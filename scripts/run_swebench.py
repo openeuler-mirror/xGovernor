@@ -543,6 +543,8 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
     interruption = threading.Event()
 
     def run_one(index, iid):
+        if interruption.is_set():
+            return {"instance_id": iid, "status": "not_run", "resolved": False}
         row = rows[iid]
         log(f"[{index}/{len(ids)}] {iid}")
         start = time.monotonic()
@@ -587,21 +589,25 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
                         log(f"[{index}/{len(ids)}] {path.name}:\n{source.read().decode(errors='replace')}")
         return result
 
+    def case_result(future, iid):
+        if future.cancelled():
+            return {"instance_id": iid, "status": "not_run", "resolved": False}
+        if isinstance(future.exception(), KeyboardInterrupt):
+            interruption.set()
+            return {"instance_id": iid, "status": "interrupted", "error": "Interrupted by user"}
+        try:
+            return future.result()
+        except Exception as exc:
+            return {"instance_id": iid, "status": "error", "resolved": False,
+                    "error": redact(str(exc))}
+
     pool = ThreadPoolExecutor(max_workers=args.jobs, thread_name_prefix="swebench")
     futures = {pool.submit(run_one, index, iid): iid for index, iid in enumerate(ids, 1)}
     interrupted = False
     try:
         for future in as_completed(futures):
             iid = futures[future]
-            try:
-                results[iid] = future.result()
-            except KeyboardInterrupt:
-                interrupted = True
-                results[iid] = {"instance_id": iid, "status": "interrupted", "error": "Interrupted by user"}
-                raise
-            except Exception as exc:
-                results[iid] = {"instance_id": iid, "status": "error", "resolved": False,
-                                "error": redact(str(exc))}
+            results[iid] = case_result(future, iid)
             completed += 1
             item = results[iid]
             log(f"[{completed}/{len(ids)} done] {iid}: {item['status']} ({item.get('elapsed_seconds', 0)}s)"
@@ -610,14 +616,13 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
         interrupted = True
-        for future, iid in futures.items():
-            if future.cancel():
-                results[iid] = {"instance_id": iid, "status": "not_run", "resolved": False}
+        interruption.set()
     finally:
         pool.shutdown(wait=True, cancel_futures=interrupted)
     if interrupted:
-        for iid in ids:
-            results.setdefault(iid, {"instance_id": iid, "status": "not_run", "resolved": False})
+        for future, iid in futures.items():
+            if iid not in results:
+                results[iid] = case_result(future, iid)
 
     ordered = [results.get(iid, {"instance_id": iid, "status": "not_run", "resolved": False}) for iid in ids]
     passed = sum(r["status"] in ("resolved", "baseline_verified") for r in ordered)
@@ -636,7 +641,7 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
     write_summary_markdown(root / "summary.md", summary)
     log(f"Summary: {passed}/{len(ids)} passed; {summary['failed']} failed; "
         f"{summary['not_run']} not run in {batch_elapsed}s")
-    if any(r["status"] == "interrupted" for r in ordered):
+    if interrupted:
         return 130
     return 0 if passed == len(ids) else 1
 
