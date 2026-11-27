@@ -65,13 +65,12 @@ impl XiaooEnvironment {
                     },
                 )?,
             );
-            if let WorkspaceSource::Git { url, .. } = &request.workspace {
-                if !url.starts_with("https://") {
-                    return Err(RuntimeHostError::InvalidRequest {
-                        message: "Docker Git workspaces require HTTPS".into(),
-                    });
-                }
-            }
+        }
+        if let WorkspaceSource::Git {
+            url, subdirectory, ..
+        } = &request.workspace
+        {
+            platform_agent_support::git::validate_git_workspace(url, subdirectory.as_deref())?;
         }
         let docker_root = docker_options
             .as_ref()
@@ -102,7 +101,7 @@ impl XiaooEnvironment {
                 (WorkspaceSource::DaemonDefault, E2B_BACKEND_ID) => (
                     E2B_WORKSPACE_ROOT.into(),
                     IsolationBoundary::Remote,
-                    NetworkIsolation::Restricted,
+                    platform_agent_support::e2b_network_isolation(request.provider_options),
                     Value::Null,
                 ),
                 (
@@ -115,7 +114,7 @@ impl XiaooEnvironment {
                 ) => (
                     E2B_WORKSPACE_ROOT.into(),
                     IsolationBoundary::Remote,
-                    NetworkIsolation::Restricted,
+                    platform_agent_support::e2b_network_isolation(request.provider_options),
                     json!({"url": url, "reference": reference, "subdirectory": subdirectory}),
                 ),
                 (WorkspaceSource::DaemonDefault, DOCKER_BACKEND_ID) => (
@@ -160,7 +159,10 @@ impl XiaooEnvironment {
             ]);
         }
         if ext.backend_id == E2B_BACKEND_ID {
-            sandbox.extend([SandboxCapability::Snapshot, SandboxCapability::Network]);
+            sandbox.insert(SandboxCapability::Snapshot);
+            if network != NetworkIsolation::Isolated {
+                sandbox.insert(SandboxCapability::Network);
+            }
         }
         if ext.backend_id == DOCKER_BACKEND_ID && self.docker_snapshots {
             sandbox.insert(SandboxCapability::Snapshot);

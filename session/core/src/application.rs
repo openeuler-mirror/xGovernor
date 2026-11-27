@@ -24,7 +24,7 @@ use platform_contracts_operation::capability::{
 use platform_contracts_operation::{OperationBackend, OperationError};
 use platform_execution::{
     self as execution, CaptureCheckpointError, OperationGuard, QuiescentCheckpointError,
-    StartInstanceError, SubmitTurnError, TurnGate,
+    LegacyStartInstanceError, SubmitTurnError, TurnGate,
 };
 use platform_sandbox::quota::{InstanceManager, PROVIDER_BINDING};
 use session_contract::{
@@ -115,9 +115,14 @@ pub(crate) fn map_runtime_error(error: RuntimeError) -> SessionDomainError {
                 capability,
             }
         }
-        RuntimeError::WorkerUnavailable { message, .. } => {
+        RuntimeError::DeadlineExceeded { message }
+        | RuntimeError::Protocol { message, .. }
+        | RuntimeError::WorkerUnavailable { message, .. } => {
             SessionDomainError::Unavailable { message }
         }
+        RuntimeError::OperationResultUnknown { code, message } => SessionDomainError::Unavailable {
+            message: format!("{code}: {message}"),
+        },
         RuntimeError::StateCorrupt { message } => SessionDomainError::InvalidRequest { message },
         RuntimeError::Internal { message } => SessionDomainError::Internal {
             message,
@@ -145,7 +150,10 @@ fn runtime_capability(
         platform_contracts_agent::RuntimeCapability::ReasoningControl => {
             session_contract::SessionRuntimeCapability::ReasoningControl
         }
-        platform_contracts_agent::RuntimeCapability::Unknown => return None,
+        platform_contracts_agent::RuntimeCapability::HardTurnTokenBudget
+        | platform_contracts_agent::RuntimeCapability::ModelDescription
+        | platform_contracts_agent::RuntimeCapability::RecentTurnTexts
+        | platform_contracts_agent::RuntimeCapability::Unknown => return None,
     })
 }
 
@@ -998,7 +1006,7 @@ impl SessionApplication {
         self.records
             .save_operation_intent(&create_intent, intent.clone())
             .await?;
-        let acquired = match execution::start_instance(
+        let acquired = match execution::start_instance_legacy(
             runtime.as_ref(),
             &manager,
             platform_contracts_sandbox::BackendId(provider_id.clone()),
@@ -1009,7 +1017,7 @@ impl SessionApplication {
         .await
         {
             Ok(acquired) => acquired,
-            Err(StartInstanceError::Provider(error)) => {
+            Err(LegacyStartInstanceError::Provider(error)) => {
                 if creation_rejected(&error) {
                     self.records
                         .finish_operation_intent(&create_intent, &intent)
@@ -1017,7 +1025,7 @@ impl SessionApplication {
                 }
                 return Err(map_provider_error(error));
             }
-            Err(StartInstanceError::Runtime { error, released }) => {
+            Err(LegacyStartInstanceError::Runtime { error, released }) => {
                 if released {
                     self.records
                         .finish_operation_intent(&create_intent, &intent)

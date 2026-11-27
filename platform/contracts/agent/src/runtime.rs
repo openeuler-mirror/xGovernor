@@ -1,6 +1,7 @@
 use crate::{
-    RuntimeCancelRequest, RuntimeCapability, RuntimeCapabilityContext, RuntimeError, RuntimeEvent,
-    RuntimeInteractionRequest, RuntimeStartRequest, RuntimeStateSnapshot, RuntimeTurnRequest,
+    AgentDriver, ExecutableProbe, RuntimeCancelRequest, RuntimeCapability,
+    RuntimeCapabilityContext, RuntimeError, RuntimeEvent, RuntimeInteractionRequest,
+    RuntimeStartRequest, RuntimeStateSnapshot, RuntimeTurnRequest,
 };
 use async_trait::async_trait;
 use platform_contracts_operation::OperationBackend;
@@ -19,6 +20,18 @@ pub struct RuntimeExecutionContext {
 /// crate. A host may adapt this trait to its own persistence and wire model.
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
+    fn executable_probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability {
+            capability: "probe_executable".into(),
+        })
+    }
+
+    fn agent_driver(&self) -> Result<Box<dyn AgentDriver + '_>, RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability {
+            capability: "instance_admission".into(),
+        })
+    }
+
     fn runtime_kind(&self) -> &str;
     fn capabilities(&self) -> BTreeSet<RuntimeCapability>;
 

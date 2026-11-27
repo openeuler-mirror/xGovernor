@@ -1,0 +1,14 @@
+[
+  {
+    "name": "reasoning-only length",
+    "status": 200,
+    "content_type": "text/event-stream",
+    "body": "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Thinking\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+  },
+  {
+    "name": "authentication",
+    "status": 401,
+    "content_type": "application/json",
+    "body": "{\"error\":{\"message\":\"authentication failed: test-secret\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}"
+  }
+]

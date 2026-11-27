@@ -19,6 +19,8 @@
 //! `platform/docs/pi_session_restore_plan.md`).
 
 mod support;
+#[path = "../src/version.rs"]
+mod version;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
@@ -40,6 +42,37 @@ use support::{
     start_runtime, started_runtime, workspace_facts, MemoryRepository, LOCAL_BACKEND_ID,
 };
 use tempfile::TempDir;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executable_admission_requires_the_exact_pi_version_line() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let expected = version::SUPPORTED_VERSION;
+    let runtime = new_pi_runtime();
+    let driver = runtime.agent_driver().unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let identity = driver.probe_executable(deadline()).await.unwrap();
+    assert_eq!(identity.version, expected);
+
+    let root = TempDir::new().unwrap();
+    let executable = root.path().join("pi");
+    let runtime = support::new_pi_runtime_with(&executable);
+    let driver = runtime.agent_driver().unwrap();
+    for output in [
+        expected.to_owned(),
+        format!("pi {expected}\n"),
+        format!("{expected}\n\n"),
+        "0.84.2\n".into(),
+    ] {
+        std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s' '{output}'\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            driver.probe_executable(deadline()).await,
+            Err(RuntimeError::InvalidRequest { message, .. }) if message == "Unsupported Pi version"
+        ));
+    }
+}
 
 fn model(provider: &str, name: &str, key: &str) -> ResolvedModel {
     ResolvedModel {
@@ -70,7 +103,8 @@ async fn deployment_model_switch_registers_only_after_verifying_binding() {
         credential: ModelCredential::new(format!("{profile}-key").into_bytes()),
     };
     let default = model("default");
-    let binding = DeploymentBinding::from_description(Some(&default), "local", None, &json!({}));
+    let binding =
+        platform_deployment::model::deployment_binding(Some(&default), "local", None, &json!({}));
     runtime
         .start(
             RuntimeStartRequest {
@@ -483,6 +517,7 @@ async fn native_pi_crash_is_reported_as_worker_unavailable() {
         RuntimeEvent::Failed { error, .. } => {
             assert_eq!(error.code, "worker_unavailable");
             assert!(error.retryable);
+            assert_eq!(error.details["usage_complete"], false);
         }
         other => panic!("Pi crash must fail the turn, got {other:?}"),
     }
@@ -644,6 +679,146 @@ async fn cancel_interrupts_a_real_pi_turn_before_its_natural_completion() {
     runtime.stop("runtime-1").await.ok();
 }
 
+#[tokio::test]
+async fn cleanup_deadline_fences_the_workspace_without_blocking_cancel() {
+    use platform_contracts_operation::capability::{
+        OperationExec, OperationExport, OperationFileSystem, OperationPathResolver, OperationSearch,
+    };
+    use platform_contracts_operation::{
+        OperationBackend, OperationBackendCapabilities, OperationError, OperationExecutionControl,
+    };
+    use tokio::sync::Notify;
+
+    struct PendingCleanup {
+        local: Arc<dyn OperationBackend>,
+        entered: Notify,
+        cancelled: Notify,
+    }
+    #[async_trait::async_trait]
+    impl OperationExecutionControl for PendingCleanup {
+        async fn begin_turn(&self, _: &str) -> Result<(), OperationError> {
+            Ok(())
+        }
+        fn block_turn(&self, _: &str) -> Result<(), OperationError> {
+            Ok(())
+        }
+        async fn cancel_turn(&self, _: &str) -> Result<(), OperationError> {
+            self.cancelled.notify_one();
+            Ok(())
+        }
+        async fn finish_turn(&self, _: &str) -> Result<(), OperationError> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+    #[async_trait::async_trait]
+    impl OperationBackend for PendingCleanup {
+        fn backend_id(&self) -> &str {
+            self.local.backend_id()
+        }
+        fn capabilities(&self) -> OperationBackendCapabilities {
+            self.local.capabilities()
+        }
+        fn paths(&self) -> &dyn OperationPathResolver {
+            self.local.paths()
+        }
+        fn files(&self) -> &dyn OperationFileSystem {
+            self.local.files()
+        }
+        fn search(&self) -> &dyn OperationSearch {
+            self.local.search()
+        }
+        fn exec(&self) -> &dyn OperationExec {
+            self.local.exec()
+        }
+        fn export(&self) -> &dyn OperationExport {
+            self.local.export()
+        }
+        fn execution_control(&self) -> Option<&dyn OperationExecutionControl> {
+            Some(self)
+        }
+        async fn shutdown(&self) -> Result<(), OperationError> {
+            self.local.shutdown().await
+        }
+    }
+
+    let workspace = TempDir::new().unwrap();
+    let backend = Arc::new(PendingCleanup {
+        local: platform_sandbox::local::local_backend(workspace.path().into(), None, None, None)
+            .unwrap(),
+        entered: Notify::new(),
+        cancelled: Notify::new(),
+    });
+    let runtime = new_pi_runtime();
+    runtime
+        .start(
+            RuntimeStartRequest {
+                runtime_id: "runtime-1".into(),
+                conversation_id: "conversation-1".into(),
+                sender_id: "sender-1".into(),
+                workspace: workspace_facts(workspace.path().to_str().unwrap()),
+                state: None,
+                model: None,
+                binding: Default::default(),
+                ext: pi_runtime_ext(),
+            },
+            platform_contracts_agent::RuntimeExecutionContext {
+                operation_backend: backend.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let turn = RuntimeTurnInput {
+        runtime_id: "runtime-1".into(),
+        turn_id: "turn-1".into(),
+        text: "trigger-multiple-responses".into(),
+        entry: Default::default(),
+        model: None,
+        binding: Default::default(),
+        reasoning_effort: None,
+        ext: Default::default(),
+    };
+    let mut events = runtime.submit_turn(turn.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), backend.entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.cancel(RuntimeCancelRequest {
+            runtime_id: "runtime-1".into(),
+            turn_id: Some("turn-1".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), backend.cancelled.notified())
+        .await
+        .unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(23), events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        Some(RuntimeEvent::Failed { error, .. }) if error.code == "operation_result_unknown"
+    ));
+    assert!(matches!(
+        runtime.submit_turn(turn).await,
+        Err(RuntimeError::Conflict { .. })
+    ));
+    assert!(matches!(
+        runtime.export_checkpoint_state("runtime-1").await,
+        Err(RuntimeError::Conflict { .. })
+    ));
+    assert!(runtime
+        .export_state("runtime-1")
+        .await
+        .unwrap()
+        .state
+        .is_null());
+    runtime.stop("runtime-1").await.unwrap();
+}
+
 /// When the cooperative abort cannot interrupt a half-dead LLM read, `cancel`
 /// must escalate: kill the worker tree, synthesize a `Cancelled` terminal
 /// event (so the turn gate is released), and lazily start a replacement worker
@@ -732,13 +907,9 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
     .await
     .expect("forced cancel must terminate within the grace period");
     match terminal {
-        RuntimeEvent::Completed { outcome, .. } => assert_eq!(
-            outcome,
-            RuntimeTurnOutcome::Cancelled,
-            "a forced cancel must synthesize Cancelled, not a worker failure"
-        ),
         RuntimeEvent::Failed { error, .. } => {
-            panic!("forced cancel surfaced as Failed: {error:?}")
+            assert_eq!(error.code, "cancelled");
+            assert_eq!(error.details["usage_complete"], false);
         }
         other => panic!("unexpected terminal event: {other:?}"),
     }
@@ -847,6 +1018,18 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
         }
     }
     let interaction_id = interaction_id.expect("expected an InteractionRequested event");
+
+    // A wrong-type answer is rejected and leaves the interaction answerable.
+    runtime
+        .answer_interaction(RuntimeInteractionInput {
+            runtime_id: "runtime-1".into(),
+            turn_id: "turn-1".into(),
+            interaction_id: interaction_id.clone(),
+            answer: RuntimeInteractionAnswer::Selection(vec!["yes".into()]),
+            ext: Default::default(),
+        })
+        .await
+        .expect_err("a selection must not answer a confirm dialog");
 
     runtime
         .answer_interaction(RuntimeInteractionInput {
@@ -1103,7 +1286,7 @@ async fn session_descriptor_tracks_confirmed_model_protocol_and_capabilities() {
             let model = profile
                 .map(|profile| self.resolve_model(profile))
                 .transpose()?;
-            Ok(DeploymentBinding::from_description(
+            Ok(platform_deployment::model::deployment_binding(
                 model.as_ref(),
                 backend,
                 template,
@@ -1217,6 +1400,15 @@ async fn application_accepts_the_next_turn_after_a_forced_cancel() {
         .expect("hung turn must be accepted");
     let mut events = submission.events.expect("turn carries an event stream");
 
+    let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first,
+        session_contract::SessionEvent::OutputDelta { ref delta, .. }
+            if delta.contains("waiting for a dead upstream")
+    ));
     app.cancel(&ctx, "runtime-1", Some("turn-1"))
         .await
         .expect("cancel must be accepted");
@@ -1224,7 +1416,10 @@ async fn application_accepts_the_next_turn_after_a_forced_cancel() {
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = events.recv().await {
             match event {
-                session_contract::SessionEvent::TurnCompleted { outcome, .. } => return outcome,
+                session_contract::SessionEvent::TurnCompleted { outcome, usage, .. } => {
+                    assert_eq!(usage, session_contract::SessionUsageReport::Unknown);
+                    return outcome;
+                }
                 session_contract::SessionEvent::TurnFailed { error, .. } => {
                     panic!("forced cancel surfaced as Failed: {error:?}")
                 }
@@ -1273,4 +1468,130 @@ async fn application_accepts_the_next_turn_after_a_forced_cancel() {
     assert_eq!(outcome, SessionTurnOutcome::Complete);
 
     app.close(&ctx, "runtime-1", Default::default()).await.ok();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_the_host_terminates_both_pi_processes() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    const FIXTURE: &str = "XG_TEST_PI_HOST";
+    const TEST: &str = "killing_the_host_terminates_both_pi_processes";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let root = std::path::PathBuf::from(root);
+        let runtime = platform_agent_pi::PiRuntime::new_with_worker(
+            root.join("sessions"),
+            support::pi_worker_path(),
+        )
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
+        start_runtime(
+            &runtime,
+            RuntimeStartRequest {
+                runtime_id: "runtime-1".into(),
+                conversation_id: "conversation".into(),
+                sender_id: "user".into(),
+                workspace: workspace_facts(root.to_str().unwrap()),
+                state: None,
+                model: None,
+                binding: Default::default(),
+                ext: pi_runtime_ext(),
+            },
+        )
+        .await
+        .unwrap();
+        println!("PI_READY");
+        std::future::pending::<()>().await;
+        drop(runtime);
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    let mut host = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(FIXTURE, root.path())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(host.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("Pi host exited");
+            if line.contains("PI_READY") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let session = root.path().join("sessions/runtime-1");
+    for path in [&session, &session.join(".pi-process")] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let role = std::fs::metadata(session.join("xgovernor-role.json")).unwrap();
+    assert_eq!(role.permissions().mode() & 0o777, 0o600);
+    let worker = std::fs::read_to_string(session.join("worker.pgid")).unwrap();
+    let worker = worker.trim();
+    let native = std::fs::read_to_string(format!("/proc/{worker}/task/{worker}/children")).unwrap();
+    let native = native.trim();
+    let alive = |pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')').unwrap().1.split_whitespace().next() != Some("Z")
+        })
+    };
+    assert!(alive(worker) && alive(native));
+    host.kill().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alive(worker) || alive(native) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bridge_requires_turn_and_operation_before_writing_workspace_files() {
+    let workspace = TempDir::new().unwrap();
+    let backend =
+        platform_sandbox::local::local_backend(workspace.path().into(), None, None, None).unwrap();
+    let bridge = platform_agent_pi::bridge::Bridge::spawn().unwrap();
+    bridge.register(
+        "fixture-token".into(),
+        backend.clone(),
+        backend.paths().workspace_root().clone(),
+        Arc::new(tokio::sync::RwLock::new(())),
+    );
+    let client = reqwest::Client::new();
+    let file = workspace.path().join("result");
+    let write = || {
+        client
+            .post(format!("{}/v1/write", bridge.base_url()))
+            .bearer_auth("fixture-token")
+            .json(&json!({"path":file, "content_base64":"b2s=", "mode":"create"}))
+    };
+    let missing = write().send().await.unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
+    let empty = write()
+        .header("x-xgovernor-turn", "turn")
+        .header("x-xgovernor-operation", "")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!file.exists());
+    let valid = write()
+        .header("x-xgovernor-turn", "turn")
+        .header("x-xgovernor-operation", "op")
+        .send()
+        .await
+        .unwrap();
+    assert!(valid.status().is_success());
+    assert_eq!(std::fs::read(file).unwrap(), b"ok");
 }

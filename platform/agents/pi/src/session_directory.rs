@@ -64,7 +64,7 @@ pub(crate) async fn create(
         runtime_id.to_owned()
     };
     let path = root.join(name);
-    match fs::create_dir(&path).await {
+    match platform_agent_support::process::create_private_dir(&path).await {
         Ok(()) => {}
         Err(error) if !branch && error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(directory_unavailable(error)),

@@ -1,3 +1,4 @@
+mod admission;
 mod checkpoint;
 mod environment;
 mod instance;
@@ -5,7 +6,9 @@ pub mod lease;
 pub mod maintenance;
 mod turn;
 pub mod turn_cancellation;
+mod turn_timing;
 
+pub use admission::*;
 pub use checkpoint::*;
 pub use environment::*;
 pub use instance::*;

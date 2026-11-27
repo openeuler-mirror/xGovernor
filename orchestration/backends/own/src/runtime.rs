@@ -13,7 +13,7 @@ use platform_contracts_sandbox::{
     ProviderSnapshotId,
 };
 use platform_execution::{
-    CaptureCheckpointError, QuiescentCheckpointError, RestoreInstanceError, StartInstanceError,
+    CaptureCheckpointError, QuiescentCheckpointError, RestoreInstanceError, LegacyStartInstanceError,
 };
 use serde_json::{json, Value};
 
@@ -118,9 +118,13 @@ fn runtime_failure(e: RuntimeError) -> BackendError {
         RuntimeError::NotFound { runtime_id } => (ErrorCode::BranchNotFound, runtime_id),
         RuntimeError::Conflict { message, .. } => (ErrorCode::BranchBusy, message),
         RuntimeError::UnsupportedCapability { capability } => (ErrorCode::Unsupported, capability),
-        RuntimeError::WorkerUnavailable { message, .. } | RuntimeError::Internal { message } => {
-            (ErrorCode::Internal, message)
+        RuntimeError::DeadlineExceeded { message } => (ErrorCode::DeadlineExceeded, message),
+        RuntimeError::OperationResultUnknown { code, message } => {
+            (ErrorCode::Internal, format!("{code}: {message}"))
         }
+        RuntimeError::Protocol { message, .. }
+        | RuntimeError::WorkerUnavailable { message, .. }
+        | RuntimeError::Internal { message } => (ErrorCode::Internal, message),
     };
     error(code, message)
 }
@@ -356,7 +360,7 @@ impl OwnBackend {
             .await
             .map_err(runtime_failure)?;
         self.record_provision(branch, ProvisionKind::Create, true)?;
-        match execution::start_instance(
+        match execution::start_instance_legacy(
             self.0.runtime.as_ref(),
             &self.0.manager,
             self.backend_id(),
@@ -367,7 +371,7 @@ impl OwnBackend {
         .await
         {
             Ok(_) => {}
-            Err(StartInstanceError::Provider(e)) => {
+            Err(LegacyStartInstanceError::Provider(e)) => {
                 let failure = error(provider_code(&e), e.to_string());
                 if definite_rejection(&e) {
                     self.mark_released(branch)?;
@@ -376,7 +380,7 @@ impl OwnBackend {
                 self.record_provision_finished(branch)?;
                 return Err(failure.into());
             }
-            Err(StartInstanceError::Runtime { error: e, released }) => {
+            Err(LegacyStartInstanceError::Runtime { error: e, released }) => {
                 if released {
                     self.mark_released(branch)?;
                 } else {

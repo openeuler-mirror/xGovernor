@@ -34,7 +34,7 @@ fn start(
             metadata: Value::Null,
         },
         state,
-        binding: DeploymentBinding::from_description(
+        binding: platform_deployment::model::deployment_binding(
             Some(&model),
             "docker",
             None,
@@ -152,6 +152,8 @@ async fn docker_swe_and_independent_checkpoint_restore() {
         &runtime,
         start("original", model_config.clone(), None),
         original.clone(),
+        serde_json::Value::Null,
+        std::time::Instant::now() + Duration::from_secs(120),
     )
     .await
     .unwrap();

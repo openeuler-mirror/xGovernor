@@ -1,5 +1,6 @@
 mod capability;
 mod deployment;
+mod driver;
 mod error;
 mod event;
 mod interaction;
@@ -12,6 +13,7 @@ mod worker;
 
 pub use capability::*;
 pub use deployment::*;
+pub use driver::*;
 pub use error::*;
 pub use event::*;
 pub use interaction::*;

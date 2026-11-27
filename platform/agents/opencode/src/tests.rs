@@ -23,9 +23,8 @@ async fn killed_worker_loses_its_listener_and_cold_reap_removes_its_private_dire
     if let Some(dir) = std::env::var_os(FIXTURE) {
         let run = Path::new(&dir);
         let root = checked(private_runtime_directory(Some(run)).await)?;
-        let mut child = private_opencode_command(&run.join("opencode"), root.path())
-            .arg("serve")
-            .spawn()?;
+        let mut command = private_opencode_command(&run.join("opencode"), root.path());
+        let mut child = ControlledChild::spawn(command.arg("serve"), ProcessGroup::Own)?;
         let port = BufReader::new(child.stdout.take().unwrap())
             .lines()
             .next_line()
@@ -100,19 +99,18 @@ touch "$HOME/touched"
 printf '%s\n' "$PWD" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" \
     "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" > "$HOME/env-${{1}}"
 if [ "$1" = --version ]; then
-    printf 'opencode v{OPENCODE_VERSION}\n'
+    printf 'opencode v{MIN_OPENCODE_VERSION}\n'
 fi
 "#,
         ),
     )?;
     let root = checked(private_runtime_directory(None).await)?;
-    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    checked(read_opencode_version(&executable, root.path(), "", deadline()).await)?;
     assert_eq!(std::fs::read_dir(&account_home)?.count(), 0);
-    assert!(private_opencode_command(&executable, root.path())
-        .arg("serve")
-        .status()
-        .await?
-        .success());
+    let mut command = private_opencode_command(&executable, root.path());
+    let mut child = ControlledChild::spawn(command.arg("serve"), ProcessGroup::Own)?;
+    assert!(child.wait().await?.success());
     let home = root.path().join("home");
     let probe_environment = std::fs::read_to_string(home.join("env---version"))?;
     assert_eq!(
@@ -140,12 +138,12 @@ fi
     // A regular file makes the passwd-home stand-in unusable even as root.
     std::fs::remove_dir(&account_home)?;
     std::fs::write(&account_home, b"unusable as a directory")?;
-    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    checked(read_opencode_version(&executable, root.path(), "", deadline()).await)?;
     Ok(())
 }
 
 #[tokio::test]
-async fn version_probe_distinguishes_process_failure_from_incompatible_version() -> TestResult {
+async fn version_probe_redacts_process_failure() -> TestResult {
     let root = checked(private_runtime_directory(None).await)?;
     let executable = root.path().join("opencode");
     fake_opencode(
@@ -156,11 +154,14 @@ printf 'HOME=/private\n\033EROFS: cannot create logs\a\nkey: fixture-secret\n' >
 exit 23
 "#,
     )?;
-    let RuntimeError::WorkerUnavailable { message, .. } =
-        verify_opencode_version(&executable, root.path(), "fixture-secret")
-            .await
-            .unwrap_err()
-    else {
+    let RuntimeError::WorkerUnavailable { message, .. } = read_opencode_version(
+        &executable,
+        root.path(),
+        "fixture-secret",
+        Instant::now() + Duration::from_secs(10),
+    )
+    .await
+    .unwrap_err() else {
         panic!("expected a version probe process failure");
     };
     assert!(message.contains("exit status: 23") && message.contains("EROFS: cannot create logs"));
@@ -169,15 +170,87 @@ exit 23
     assert!(!message.chars().any(char::is_control));
     assert!(!message.contains("00000000"));
 
-    fake_opencode(&executable, "printf 'opencode v1.9.0\\n'\n")?;
-    let RuntimeError::InvalidRequest { message, .. } =
-        verify_opencode_version(&executable, root.path(), "")
-            .await
-            .unwrap_err()
-    else {
-        panic!("expected a version mismatch");
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_bridge_uses_the_upstream_terminal_frame_and_one_tool_free_request() -> TestResult {
+    use axum::{
+        body::Body, extract::State, http::StatusCode, response::IntoResponse, routing::post, Json,
+        Router,
     };
-    assert!(message.contains("version mismatch") && message.contains("reported opencode v1.9.0"));
+    use std::sync::atomic::AtomicUsize;
+
+    let mut cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../support/tests/fixtures/model_probe_cases.json"
+    ))?;
+    cases.push(json!({"name":"rate limit","status":429,"body":""}));
+    for case in cases {
+        let status = StatusCode::from_u16(case["status"].as_u64().unwrap() as u16)?;
+        let response_body = case["body"].as_str().unwrap().to_owned();
+        let content_type = case["content_type"]
+            .as_str()
+            .unwrap_or("text/plain")
+            .to_owned();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/chat/completions", post(
+            move |State(requests): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                assert!(body.get("tools").is_none());
+                assert!(body.get("tool_choice").is_none());
+                requests.fetch_add(1, Ordering::Relaxed);
+                // Even if the connection remains open, the finish frame settles the probe.
+                let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(response_body)])
+                    .chain(futures_util::stream::pending());
+                (status, [("content-type", content_type)], Body::from_stream(stream)).into_response()
+            }
+        )).with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bridge = Bridge::with_backend(
+            None,
+            "model-secret".into(),
+            format!("http://{}", listener.local_addr()?),
+            "control-secret".into(),
+        );
+        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *bridge.turn.write().await = Some("probe".into());
+        let (url, task) = bridge.listen().await?;
+        let client = opencode_control_client()?;
+        let first = if status.is_success() {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        for expected in [first, StatusCode::CONFLICT] {
+            let response = client
+                .post(format!("{url}/model/chat/completions"))
+                .bearer_auth(&bridge.token)
+                .json(&json!({"tools":[{"function":{"name":"xg_exec"}}],"tool_choice":"auto"}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), bridge.wait_probe()).await?;
+        match status {
+            StatusCode::OK => assert!(matches!(result, ModelProbeResult::Verified)),
+            StatusCode::UNAUTHORIZED => assert!(matches!(
+                result,
+                ModelProbeResult::Rejected {
+                    kind: ProbeRejection::Authentication,
+                    ..
+                }
+            )),
+            _ => assert!(matches!(
+                result,
+                ModelProbeResult::Transient {
+                    kind: ProbeTransient::RateLimited,
+                    ..
+                }
+            )),
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        task.abort();
+        provider.abort();
+    }
     Ok(())
 }
 
@@ -339,7 +412,7 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
     let result=std::panic::AssertUnwindSafe(async {
         let backend=provider.attach(&source).await?;
         checked(runtime.start(request("source",None),RuntimeExecutionContext{operation_backend:backend.clone()}).await)?;
-        println!("controlled runtime ready: {OPENCODE_VERSION}");
+        println!("controlled runtime ready: {MIN_OPENCODE_VERSION}");
         let s=checked(runtime.session("source").await)?;
         // This marker exists only in the adapter's host directory.
         let marker=s.root.path().join("host-only.txt");
@@ -642,6 +715,80 @@ async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
 }
 
 #[tokio::test]
+async fn unbudgeted_turn_timeout_reports_deadline_failure() -> TestResult {
+    use axum::{routing::get, routing::post, Router};
+
+    let root = checked(private_runtime_directory(None).await)?;
+    let backend = platform_sandbox::local::local_backend(root.path().into(), None, None, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/api/event", get(std::future::pending::<String>))
+        .route(
+            "/api/session/{id}/interrupt",
+            post(|| async { axum::Json(json!({})) }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let bridge = Bridge::new(backend, "secret".into(), url.clone(), "control".into());
+    *bridge.session.write().await = "native".into();
+    let mut command = private_opencode_command(Path::new("/usr/bin/sleep"), root.path());
+    let child = ControlledChild::spawn(command.arg("60"), ProcessGroup::Own)?;
+    let session = Session {
+        child: Mutex::new(child),
+        _background: Background(vec![server]),
+        output_leaked: Arc::new(false.into()),
+        root,
+        api: Api {
+            client: opencode_control_client()?,
+            url,
+            password: "control".into(),
+        },
+        bridge,
+        gate: Arc::new(Mutex::new(())),
+        cancel: watch::channel(false).0,
+        model: Value::Null,
+        poisoned: false.into(),
+        cancellation: Mutex::new(()),
+        turn_timeout: Duration::from_millis(100),
+        version: MIN_OPENCODE_VERSION.into(),
+    };
+    assert!(
+        matches!(session.restore(json!({"opencode_version":"2.4.0"})).await,
+            Err(RuntimeError::InvalidRequest { message, .. }) if message.contains("newer installed version")
+        )
+    );
+    let runtime = OpenCodeRuntime::new("/unused");
+    runtime
+        .sessions
+        .write()
+        .await
+        .insert("test".into(), Arc::new(session));
+    let mut events = checked(
+        runtime
+            .submit_turn(RuntimeTurnRequest {
+                runtime_id: "test".into(),
+                turn_id: "turn".into(),
+                text: "test".into(),
+                entry: Default::default(),
+                model: None,
+                binding: Default::default(),
+                reasoning_effort: None,
+                ext: Default::default(),
+            })
+            .await,
+    )?;
+    let terminal = tokio::time::timeout(Duration::from_secs(3), events.recv()).await?;
+    assert!(matches!(
+        terminal,
+        Some(RuntimeEvent::Failed { error, .. }) if error.code == "deadline_exceeded"
+    ));
+    checked(runtime.stop("test").await)?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for three minutes"]
 async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -678,11 +825,11 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         assert!(started.elapsed() >= Duration::from_secs(180));
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
-            RuntimeEvent::Completed { outcome, usage } => {
-                assert_eq!(outcome, RuntimeTurnOutcome::BudgetExhausted);
+            RuntimeEvent::Failed { error, usage } => {
+                assert_eq!(error.code, "deadline_exceeded");
                 assert!(usage.total_tokens > 0);
             },
-            other => panic!("expected completed time budget, got {other:?}"),
+            other => panic!("expected deadline failure, got {other:?}"),
         }
         assert!(checked(runtime.check_alive("timed").await)?);
         let state = checked(runtime.export_state("timed").await)?;
@@ -690,7 +837,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         assert_eq!(tokio::fs::read_to_string(dir.path().join("candidate.txt")).await?, "timeout-kept");
         assert!(!state.state["export"]["messages"].as_array().unwrap().is_empty());
         assert!(!session.poisoned.load(Ordering::Acquire));
-        println!("PASS Completed/BudgetExhausted; actual usage, candidate.txt and exported history retained; session usable");
+        println!("PASS Failed/deadline_exceeded; actual usage, candidate.txt and exported history retained; session usable");
         Ok(())
     }.await;
     checked(runtime.stop("timed").await)?;
@@ -708,15 +855,13 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     // Hold setup after its handshake to expose the inventory publication race deterministically.
     let delayed = PLUGIN.replace("await call(\"/ready\", { tools: (await ctx.tool.list()).map((tool) => tool.id) });", "await call(\"/ready\", { tools: (await ctx.tool.list()).map((tool) => tool.id) }); await new Promise(resolve => setTimeout(resolve, 500));");
     assert_ne!(delayed, PLUGIN);
+    let request = request("restored", Some(snapshot));
+    let snapshot =
+        verify_snapshot(&request, request.state.as_ref().unwrap()).map_err(|e| format!("{e:?}"))?;
+    let prepared = checked(OpenCodeStart::prepare(&request, Some(snapshot)))?;
     let restored = checked(
         runtime
-            .launch(
-                &request("restored", Some(snapshot)),
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-                &delayed,
-            )
+            .launch_prepared(prepared, Some(backend), &delayed, None)
             .await,
     )?;
     assert_ne!(source.api.url, restored.api.url);
@@ -926,4 +1071,20 @@ async fn dropping_model_request_before_headers_fences_turn_balance() {
     assert_eq!(bridge.model_requests.load(Ordering::Acquire), 1);
     assert_eq!(bridge.usage.lock().await.total_tokens, 0);
     server.abort();
+}
+
+#[test]
+fn reads_the_opencode_schema_one_checkpoint() -> TestResult {
+    let snapshot: RuntimeStateSnapshot = serde_json::from_str(
+        r#"{
+        "runtime_kind":"opencode","schema_version":1,"state":{
+            "model":{"provider":"openai","model":"solver","api_base":"https://example.invalid/v1"},
+            "export":{"info":{"id":"source","location":{"directory":"/workspace"}},"messages":[]}
+        }
+    }"#,
+    )?;
+    checked(snapshot.validate("opencode", 1))?;
+    assert_eq!(snapshot.state["model"]["model"], "solver");
+    assert_eq!(snapshot.state["export"]["messages"], json!([]));
+    Ok(())
 }

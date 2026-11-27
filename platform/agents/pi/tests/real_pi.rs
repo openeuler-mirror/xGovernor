@@ -1,10 +1,12 @@
 //! Opt-in real Pi tests, using only a local mock provider. Run with --ignored.
 #[allow(dead_code)]
 mod support;
+#[path = "../src/version.rs"]
+mod version;
 use axum::{routing::post, Router};
 use platform_contracts_agent::{
-    AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel, RuntimeError,
-    RuntimeEvent, RuntimeStartRequest, RuntimeTurnRequest,
+    AgentRuntime, LlmApi, ModelCredential, ResolvedModel, RuntimeError, RuntimeEvent,
+    RuntimeStartRequest, RuntimeTurnRequest,
 };
 use serde_json::json;
 use std::sync::{
@@ -12,6 +14,28 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+
+async fn probe(
+    runtime: &impl AgentRuntime,
+    request: &RuntimeStartRequest,
+) -> platform_contracts_agent::ModelProbeResult {
+    use platform_contracts_agent::{AdmissionPurpose, AdmissionRequest};
+    let driver = runtime.agent_driver().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let prepared = driver
+        .prepare_start(
+            &AdmissionRequest {
+                purpose: AdmissionPurpose::SessionOpen,
+                restore_mode: None,
+                start: request,
+            },
+            None,
+            deadline,
+        )
+        .await
+        .unwrap();
+    driver.probe_model(&*prepared.material, deadline).await
+}
 
 fn model(base: &str) -> ResolvedModel {
     ResolvedModel {
@@ -40,6 +64,18 @@ fn real_pi_runtime() -> platform_agent_pi::PiRuntime {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(support::extension_dir);
     support::new_pi_runtime_with(&executable).with_pi_installation(executable, extension_dir)
+}
+
+#[tokio::test]
+#[ignore = "requires Pi CLI"]
+async fn real_installed_pi_passes_executable_admission() {
+    let runtime = real_pi_runtime();
+    let driver = runtime.agent_driver().unwrap();
+    let identity = driver
+        .probe_executable(std::time::Instant::now() + Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(identity.version, version::SUPPORTED_VERSION);
 }
 
 #[tokio::test]
@@ -74,8 +110,12 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
     )
     .unwrap();
     let runtime = real_pi_runtime();
-    let binding =
-        DeploymentBinding::from_description(Some(&model(&base)), "local", None, &json!({}));
+    let binding = platform_deployment::model::deployment_binding(
+        Some(&model(&base)),
+        "local",
+        None,
+        &json!({}),
+    );
     let start = RuntimeStartRequest {
         runtime_id: "real-model".into(),
         conversation_id: "real".into(),
@@ -86,7 +126,10 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         binding: binding.clone(),
         ext: ext(),
     };
-    runtime.probe_llm(&start).await.unwrap();
+    assert!(matches!(
+        probe(&runtime, &start).await,
+        platform_contracts_agent::ModelProbeResult::Verified
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     runtime
         .start(start, support::runtime_context(root).await)
@@ -197,7 +240,7 @@ async fn rejected_probe_allocates_no_sandbox_and_redacts_provider_errors() {
         binding: Default::default(),
         ext: ext(),
     };
-    let error = real_pi_runtime().probe_llm(&request).await.unwrap_err();
+    let error = probe(&real_pi_runtime(), &request).await;
     let message = format!("{error:?}");
     assert!(message.contains("authentication"), "{message}");
     assert!(!message.contains("test-secret"));

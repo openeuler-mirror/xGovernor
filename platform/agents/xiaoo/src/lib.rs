@@ -1,3 +1,4 @@
+mod admission;
 mod environment;
 mod interaction;
 mod model;
@@ -14,18 +15,19 @@ use model::{Credentials, Model, ModelOptions, ACTIVE};
 use operations::TurnOperations;
 use platform_agent_support::{OperationExecutionExt, RuntimeHostError};
 use platform_contracts_agent::*;
-use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
+use platform_contracts_operation::OperationBackend;
+use platform_deployment::model::{verify_binding, BindingMismatch};
 use policy::{Role, ToolPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as SyncMutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, Mutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -38,7 +40,6 @@ pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
 pub const E2B_BACKEND_ID: &str = "e2b";
 const STATE_SCHEMA_VERSION: u32 = 2;
-const SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -160,9 +161,7 @@ impl Snapshot {
 
 pub struct XiaooRuntime {
     executable: PathBuf,
-    turn_timeout: Option<Duration>,
     sessions: RwLock<HashMap<String, Arc<Session>>>,
-    starting: SyncMutex<HashSet<String>>,
 }
 
 impl Default for XiaooRuntime {
@@ -176,6 +175,7 @@ impl XiaooRuntime {
         Self::with_executable(
             std::env::var_os("XGOVERNOR_XIAOO_ACP")
                 .map(PathBuf::from)
+                .or_else(|| platform_agent_support::process::launcher_executable("xiaoo".as_ref()))
                 .unwrap_or_else(|| PathBuf::from("xiaoo")),
         )
     }
@@ -183,42 +183,13 @@ impl XiaooRuntime {
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
-            turn_timeout: Some(SESSION_TURN_TIMEOUT),
             sessions: RwLock::default(),
-            starting: SyncMutex::default(),
         }
     }
 
     /// Use the caller's turn deadline and cancellation, as in an own backend job.
     pub fn with_caller_deadline(executable: impl Into<PathBuf>) -> Self {
-        Self {
-            turn_timeout: None,
-            ..Self::with_executable(executable)
-        }
-    }
-
-    /// Verify the executable's controlled coding profile without opening a
-    /// session or sending model credentials to the child.
-    pub async fn probe_controlled_executable(&self) -> Result<(), RuntimeError> {
-        let config = r#"
-default_model = "probe"
-
-[models.probe]
-provider = "openai-compatible"
-model = "probe"
-api_base = "https://example.invalid/v1"
-api_key_env = "XIAOO_PROBE_KEY"
-
-[delegation]
-permission = "preauthorized"
-exclusive_writer = true
-allow_interaction = false
-"#;
-        let (_root, mut wire) = self
-            .launch_wire(config.into(), &Credentials::new(), true, false)
-            .await?;
-        wire.terminate().await;
-        Ok(())
+        Self::with_executable(executable)
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
@@ -239,44 +210,29 @@ allow_interaction = false
         coding: bool,
         interactive: bool,
     ) -> Result<(tempfile::TempDir, Wire), RuntimeError> {
-        let root = tempfile::Builder::new()
-            .prefix("xiaoo-acp-")
-            .tempdir()
-            .map_err(|_| unavailable("cannot create private ACP runtime directory"))?;
-        tokio::fs::write(root.path().join("acp.toml"), config)
-            .await
-            .map_err(|_| unavailable("cannot prepare ACP launcher configuration"))?;
+        let root = private_acp_config(&config).await?;
         let wire = Wire::launch(self, root.path(), credentials, coding, interactive).await?;
         Ok((root, wire))
     }
 
-    async fn launch(
+    async fn launch_prepared(
         &self,
-        request: RuntimeStartRequest,
+        prepared: admission::XiaooStart,
         backend: Arc<dyn OperationBackend>,
     ) -> Result<Session, RuntimeError> {
-        verify_binding(Some(&request.binding), &request.binding)
-            .map_err(|_| configuration_conflict())?;
-        let snapshot = request.state.as_ref().map(Snapshot::decode).transpose()?;
-        if let Some(saved) = &snapshot {
-            verify_binding(saved.binding.as_ref(), &request.binding)
-                .map_err(|_| configuration_conflict())?;
-        }
-        let selected = request
-            .model
-            .ok_or_else(|| invalid("xiaoO requires a deployment model profile"))?;
-        let model = Model::from_deployment(&selected)?;
-        let settings = Settings::read(&request.ext)?;
-        if settings.tools_enabled == Some(false)
-            && snapshot.as_ref().is_some_and(|state| state.coding)
-        {
-            return Err(unsupported("xiaoo_checkpoint_tool_policy_conflict"));
-        }
-        let coding = snapshot
-            .as_ref()
-            .map_or(settings.tools_enabled != Some(false), |state| state.coding);
+        let admission::XiaooStart {
+            workspace,
+            binding,
+            snapshot,
+            selected,
+            coding,
+            options,
+            config,
+            credentials,
+            ..
+        } = prepared;
         if coding
-            && (request.workspace.access != RuntimeWorkspaceAccess::ReadWrite
+            && (workspace.access != RuntimeWorkspaceAccess::ReadWrite
                 || !matches!(backend.backend_id(), E2B_BACKEND_ID | DOCKER_BACKEND_ID)
                 || backend.execution_control().is_none())
         {
@@ -298,37 +254,32 @@ allow_interaction = false
                 "restored workspace must keep the original logical root",
             ));
         }
-        let options = match &snapshot {
-            Some(saved) => saved.options.clone(),
-            None => SessionOptions::new(&settings, coding)?,
-        };
-        let (config, credentials) = model::launch_config(
-            &model,
-            &options.reasoning,
-            options.role.as_ref(),
-            coding,
-            options.interactive,
-        )?;
-        let (root, mut wire) = self
-            .launch_wire(config, &credentials, coding, options.interactive)
-            .await?;
+        let root = private_acp_config(&config).await?;
+        let mut wire = Wire::spawn(self, root.path(), &credentials).await?;
+        wire.initialize(coding, options.interactive).await?;
         let response = if let Some(snapshot) = snapshot {
-            if model::protected(&snapshot.conversation, &credentials) {
-                return Err(state_error(
-                    "portable conversation contains a configured credential",
-                ));
-            }
             wire.exchange(
                 IMPORT,
                 options.import_params(snapshot.conversation, &logical_root),
             )
             .await?
         } else {
-            if request.workspace.metadata.get("url").is_some() {
+            if workspace.metadata.get("url").is_some() {
                 if !coding {
                     return Err(unsupported("xiaoo_git_workspace"));
                 }
-                materialize_git(backend.as_ref(), &request.workspace.metadata).await?;
+                let git = &workspace.metadata;
+                let url = git["url"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Git workspace URL is missing"))?;
+                let subdirectory = git.get("subdirectory").filter(|value| !value.is_null());
+                platform_agent_support::git::materialize_git_workspace(
+                    backend.as_ref(),
+                    url,
+                    git["reference"].as_str(),
+                    subdirectory.map(|value| value.as_str().unwrap_or_default()),
+                )
+                .await?;
             }
             let mut params = json!({"cwd":logical_root,"mcpServers":[]});
             if options.role.is_some() {
@@ -348,7 +299,7 @@ allow_interaction = false
                 deployment_model: selected,
                 _root: root,
             }),
-            binding: request.binding,
+            binding,
             policy: options.role.as_ref().map_or_else(
                 || Role::default().ceiling(coding),
                 |role| role.ceiling(coding),
@@ -419,20 +370,6 @@ allow_interaction = false
             _root: root,
         };
         Ok(())
-    }
-}
-
-struct StartReservation<'a> {
-    starting: &'a SyncMutex<HashSet<String>>,
-    id: &'a str,
-}
-
-impl Drop for StartReservation<'_> {
-    fn drop(&mut self) {
-        self.starting
-            .lock()
-            .expect("xiaoO start registry poisoned")
-            .remove(self.id);
     }
 }
 
@@ -527,17 +464,65 @@ impl Session {
     }
 }
 
+async fn private_acp_config(config: &str) -> Result<tempfile::TempDir, RuntimeError> {
+    let root = platform_agent_support::process::private_tempdir("xiaoo-acp-", None)
+        .map_err(|_| unavailable("cannot create private ACP runtime directory"))?;
+    platform_agent_support::process::write_private_file(
+        &root.path().join("acp.toml"),
+        config.as_bytes(),
+    )
+    .await
+    .map_err(|_| unavailable("cannot prepare ACP launcher configuration"))?;
+    Ok(root)
+}
+
+#[async_trait]
+impl ExecutableProbe for XiaooRuntime {
+    fn executable_path(&self) -> &Path {
+        &self.executable
+    }
+
+    async fn probe_executable(
+        &self,
+        deadline: Instant,
+    ) -> Result<ExecutableIdentity, RuntimeError> {
+        let config = r#"
+default_model = "probe"
+
+[models.probe]
+provider = "openai-compatible"
+model = "probe"
+api_base = "https://example.invalid/v1"
+api_key_env = "XIAOO_PROBE_KEY"
+
+[delegation]
+permission = "preauthorized"
+exclusive_writer = true
+allow_interaction = false
+"#;
+        let root = private_acp_config(config).await?;
+        let mut wire = Wire::spawn(self, root.path(), &Credentials::new()).await?;
+        platform_agent_support::process::run_probe(
+            &mut wire,
+            deadline,
+            async |wire| wire.initialize(true, false).await,
+            Wire::finish_probe,
+        )
+        .await?
+        .map_err(|_| RuntimeError::DeadlineExceeded {
+            message: "xiaoO ACP executable probe timed out".into(),
+        })?
+    }
+}
+
 #[async_trait]
 impl AgentRuntime for XiaooRuntime {
-    fn validate_model(
-        &self,
-        model: Option<&platform_contracts_agent::ResolvedModel>,
-    ) -> Result<(), RuntimeError> {
-        model
-            .map(Model::from_deployment)
-            .transpose()
-            .map(|_| ())
-            .map_err(Into::into)
+    fn agent_driver(&self) -> Result<Box<dyn AgentDriver + '_>, RuntimeError> {
+        Ok(Box::new(admission::XiaooDriver(self)))
+    }
+
+    fn executable_probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        Ok(self)
     }
 
     fn runtime_kind(&self) -> &str {
@@ -575,20 +560,6 @@ impl AgentRuntime for XiaooRuntime {
         verify_binding(snapshot.binding.as_ref(), binding).map_err(|_| configuration_conflict())
     }
 
-    async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
-        let settings = Settings::read(&request.ext)?;
-        let selected = request
-            .model
-            .as_ref()
-            .ok_or_else(|| invalid("xiaoO requires a deployment model profile"))?;
-        let model = Model::from_deployment(selected)?;
-        SessionOptions::new(&settings, settings.tools_enabled != Some(false))?;
-        let (config, credentials) =
-            model::launch_config(&model, &ModelOptions::default(), None, false, false)?;
-        let (_root, mut wire) = self.launch_wire(config, &credentials, false, false).await?;
-        wire.probe().await
-    }
-
     async fn describe_llm(&self, id: &str) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
         let session = self.session(id).await?;
         let connection = session.wire.lock().await;
@@ -602,25 +573,19 @@ impl AgentRuntime for XiaooRuntime {
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        let id = request.runtime_id.clone();
-        let sessions = self.sessions.read().await;
-        {
-            let mut starting = self.starting.lock().expect("xiaoO start registry poisoned");
-            if sessions.contains_key(&id) || !starting.insert(id.clone()) {
-                return Err(invalid("xiaoO runtime ID already in use").into());
-            }
-        }
-        let _reservation = StartReservation {
-            starting: &self.starting,
-            id: &id,
-        };
-        drop(sessions);
-        let session = self.launch(request, context.operation_backend).await?;
-        self.sessions
-            .write()
-            .await
-            .insert(id.clone(), Arc::new(session));
-        Ok(())
+        let driver = admission::XiaooDriver(self);
+        let snapshot = request.state.as_ref().map(Snapshot::decode).transpose()?;
+        let prepared = admission::XiaooStart::prepare(&request, snapshot)?;
+        driver
+            .probe_executable(Instant::now() + Duration::from_secs(10))
+            .await?;
+        platform_agent_support::start_prepared_compat(
+            &driver,
+            &request.runtime_id,
+            Box::new(prepared),
+            context,
+        )
+        .await
     }
 
     async fn attach(&self, id: &str, context: RuntimeExecutionContext) -> Result<(), RuntimeError> {
@@ -747,7 +712,6 @@ impl AgentRuntime for XiaooRuntime {
             });
         }
         let (sender, receiver) = mpsc::channel(64);
-        let turn_timeout = self.turn_timeout;
         tokio::spawn(async move {
             let mut connection = session.wire.lock().await;
             let id = connection.id.clone();
@@ -772,7 +736,6 @@ impl AgentRuntime for XiaooRuntime {
                 form,
                 tools,
                 configured,
-                turn_timeout,
             )
             .await;
             if poisoned {
@@ -917,47 +880,6 @@ impl AgentRuntime for XiaooRuntime {
     }
 }
 
-async fn materialize_git(
-    backend: &dyn OperationBackend,
-    metadata: &Value,
-) -> Result<(), RuntimeError> {
-    let url = metadata["url"]
-        .as_str()
-        .filter(|s| s.starts_with("https://"))
-        .ok_or_else(|| invalid("xiaoO Git workspace requires HTTPS"))?;
-    let url = reqwest::Url::parse(url).map_err(|_| invalid("invalid Git workspace URL"))?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid("Git workspace URL must not carry credentials").into());
-    }
-    let mut args = vec!["clone".to_owned()];
-    if let Some(reference) = metadata["reference"].as_str() {
-        args.extend(["--branch".into(), reference.into()]);
-    }
-    args.extend([
-        "--".into(),
-        url.into(),
-        backend.paths().workspace_root().0.clone(),
-    ]);
-    let result = backend
-        .exec()
-        .exec(ExecRequest {
-            command: "git".into(),
-            args,
-            timeout_ms: Some(120_000),
-            ..Default::default()
-        })
-        .await
-        .map_err(|_| unavailable("xiaoO Git workspace clone failed"))?;
-    if result.exit_code != Some(0) || result.timed_out {
-        return Err(unavailable("xiaoO Git workspace clone failed"));
-    }
-    Ok(())
-}
-
 fn validate_conversation(state: &Value) -> Result<&str, RuntimeError> {
     if state["format"] == FORMAT && state["version"] == 1 {
         if let Some(profile) = state["modelProfile"]
@@ -1016,6 +938,27 @@ fn state_error(message: &str) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_xiaoo_schema_two_portable_checkpoint() {
+        let state: RuntimeStateSnapshot = serde_json::from_str(
+            r#"{
+            "runtime_kind":"xiaoo","schema_version":2,"state":{
+                "logical_root":"/workspace","coding":true,
+                "binding":{"version":1,"model_profile":"test","model_revision":1,
+                           "backend":"e2b","template":null,"deployment_digest":"fixture"},
+                "conversation":{"format":"xiaoo-acp-conversation","version":1,
+                                "modelProfile":"active","messages":[],"plan":[],"history":[]}
+            }
+        }"#,
+        )
+        .unwrap();
+        let snapshot = Snapshot::decode(&state).unwrap();
+        assert!(snapshot.coding);
+        assert_eq!(snapshot.logical_root, "/workspace");
+        assert_eq!(snapshot.binding.unwrap().version, 1);
+        assert_eq!(snapshot.conversation["messages"], json!([]));
+    }
 
     #[test]
     fn credential_scan_checks_nested_json_scalar_encodings() {

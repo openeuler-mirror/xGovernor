@@ -9,6 +9,7 @@ license.workspace = true
 platform-agent-support = { path = "../support" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-operation = { path = "../../contracts/operation" }
+platform-execution = { path = "../../execution" }
 async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true

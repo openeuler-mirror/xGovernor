@@ -29,8 +29,10 @@ test("built-in capability inheritance, protocol conflict and merged validation",
     }
     await assert.rejects(resolveModelConfig({...base,api:"unsupported"}),/Unsupported/);
 });
-test("model errors never expose upstream secrets or URLs",()=>{
-    for(const detail of ["401 token-secret https://private", "404 token-secret", "connection token-secret", "timeout token-secret", "500 token-secret"]){
-        assert.ok(!JSON.stringify(safeModelError(new Error(detail))).includes("token-secret"));
-    }
+test("model errors use structured facts and redact provider details",()=>{
+    const message = "401 token-secret https://private";
+    const unknown = safeModelError({message});
+    assert.deepEqual(unknown,{code:"llm_provider",message:"Model provider request failed"});
+    const limited = safeModelError({status:429,message});
+    assert.deepEqual(limited,{code:"llm_rate_limit",message:"Model endpoint rate limited"});
 });
