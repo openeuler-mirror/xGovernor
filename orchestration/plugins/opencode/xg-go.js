@@ -1,5 +1,5 @@
 // OpenCode loads this entry as a local plugin. Runs belong to the MCP application.
-const command = ["mcts", "mcp"];
+const command = ["xg-go", "mcp"];
 
 function connection() {
   const endpoint = process.env.XGOVERNOR_MCTS_MCP_URL;
@@ -30,21 +30,21 @@ function connection() {
 }
 
 export default {
-  id: "xgovernor.mcts",
+  id: "xg-go",
   async setup(ctx) {
     await ctx.mcp.transform((editor) => {
-      if (editor.get("mcts")) throw new Error("MCP server mcts is already configured");
-      editor.set("mcts", { ...connection(), codemode: false });
+      if (editor.get("xg-go")) throw new Error("MCP server xg-go is already configured");
+      editor.set("xg-go", { ...connection(), codemode: false });
     });
   },
   async server() {
     return {
       async config(config) {
         config.mcp ??= {};
-        if (Object.hasOwn(config.mcp, "mcts")) {
-          throw new Error("MCP server mcts is already configured");
+        if (Object.hasOwn(config.mcp, "xg-go")) {
+          throw new Error("MCP server xg-go is already configured");
         }
-        config.mcp.mcts = { ...connection(), enabled: true };
+        config.mcp["xg-go"] = { ...connection(), enabled: true };
       },
     };
   },

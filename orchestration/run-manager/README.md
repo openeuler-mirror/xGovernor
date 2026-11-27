@@ -188,7 +188,7 @@ monitoring units: a cgroup-wide stop also kills detached processes in that cgrou
 
 ## Portable run records
 
-`mcts export <run_id> --output run-record.json` repairs the run projections
+`xg-go export <run_id> --output run-record.json` repairs the run projections
 and exports a committed snapshot. The JSON document is identified by
 `format: "urn:xgovernor:run-record:1"` and has a UTC `exported_at` timestamp.
 It includes the run summary, start request, usage, result, failure, and events
@@ -202,7 +202,7 @@ The `omitted` array records the artifact ID, size in bytes, and reason for
 directory. The export is created with mode `0600` and an existing path is
 preserved.
 
-Use [`mcts view`](../cli/README.md#export-and-view-run-records) to browse the
+Use [`xg-go view`](../cli/README.md#export-and-view-run-records) to browse the
 configured run directory in the loopback viewer or open an exported record.
 
 ## Execution recordings

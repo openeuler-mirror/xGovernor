@@ -80,6 +80,12 @@ impl RunClient for &LocalClient {
 
 async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply: Reply) {
     let arguments = json!(arguments);
+    let mut wire = arguments.clone();
+    if action == RunAction::Start {
+        wire["config"].as_object_mut().unwrap().remove("algorithm");
+        wire["algorithm"] = json!("mcts");
+        wire["algorithm_parameters"] = json!({"branching": 1});
+    }
     let expected_reply = json!(reply);
     let client = LocalClient {
         calls: Mutex::new(Vec::new()),
@@ -87,7 +93,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
     };
     let server = McpServer::new(&client);
     let mut messages = vec![json!({"jsonrpc":"2.0", "id":7, "method":"tools/call",
-        "params":{"name":name, "arguments":arguments}})];
+        "params":{"name":name, "arguments":wire}})];
     if action == RunAction::Start {
         messages.insert(
             0,
@@ -118,6 +124,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
     if action == RunAction::Start {
         assert_eq!(responses.len(), 3);
         assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "xg-go");
         let names: Vec<_> = responses[1]["result"]["tools"]
             .as_array()
             .unwrap()
@@ -127,12 +134,23 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         assert_eq!(
             names,
             [
-                "mcts_start",
-                "mcts_status",
-                "mcts_cancel",
-                "mcts_result",
-                "mcts_list"
+                "run_start",
+                "run_status",
+                "run_cancel",
+                "run_result",
+                "run_list"
             ]
+        );
+        let mut conflicting = arguments.clone();
+        conflicting["algorithm"] = json!("other");
+        let rejection = server
+            .handle(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+                "params":{"name":name, "arguments":conflicting}}))
+            .await
+            .unwrap();
+        assert_eq!(
+            rejection["error"]["message"],
+            "algorithm conflicts with config.algorithm.namespace"
         );
     }
     let response = responses.last().unwrap();
@@ -143,6 +161,25 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
     );
     assert_eq!(response["result"]["isError"], false);
     assert_eq!(*client.calls.lock().unwrap(), vec![(action, arguments)]);
+
+    if action == RunAction::Start {
+        let fields = wire.as_object_mut().unwrap();
+        fields.remove("algorithm");
+        fields.remove("algorithm_parameters");
+        let response = server
+            .handle(json!({"jsonrpc":"2.0", "id":8, "method":"tools/call",
+                "params":{"name":name, "arguments":wire}}))
+            .await
+            .unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["result"],
+            expected_reply
+        );
+        assert_eq!(
+            client.calls.lock().unwrap()[1].1["config"]["algorithm"]["namespace"],
+            "mcts"
+        );
+    }
 }
 
 fn summary(status: RunStatus) -> RunSummary {
@@ -165,7 +202,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
     };
     forward(
         RunAction::Start,
-        "mcts_start",
+        "run_start",
         StartRequest {
             start_key: "stable-key".into(),
             goal: "Fix the task".into(),
@@ -188,8 +225,18 @@ async fn start_forwards_acceptance_without_running_the_task() {
                 algorithm: AlgorithmConfig {
                     namespace: "mcts".into(),
                     version: "1".into(),
-                    schema: "mcts-v1".into(),
-                    parameters: Default::default(),
+                    schema: "urn:xgovernor:mcts:run-config:1".into(),
+                    parameters: [
+                        ("max_iters".into(), json!(1)),
+                        ("branching".into(), json!(1)),
+                        ("max_concurrent".into(), json!(1)),
+                        (
+                            "task".into(),
+                            json!({"mode":"sweverified","arguments":{"instance_id":"example"}}),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
                 },
             },
             approval: StartApproval {
@@ -210,7 +257,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
 async fn status_forwards_cursor_and_application_failure() {
     forward(
         RunAction::Status,
-        "mcts_status",
+        "run_status",
         StatusRequest {
             run_id: "run-1".into(),
             after_sequence: 4,
@@ -231,7 +278,7 @@ async fn status_forwards_cursor_and_application_failure() {
     let server = McpServer::new(&client);
     let response = server
         .handle(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-        "params":{"name":"mcts_status", "arguments":StatusRequest {
+        "params":{"name":"run_status", "arguments":StatusRequest {
             run_id: "missing".into(), after_sequence: 0, limit: 10
         }}}))
         .await
@@ -244,7 +291,7 @@ async fn status_forwards_cursor_and_application_failure() {
 async fn cancel_preserves_pending_confirmation() {
     forward(
         RunAction::Cancel,
-        "mcts_cancel",
+        "run_cancel",
         CancelRequest {
             run_id: "run-1".into(),
             reason: "User requested stop".into(),
@@ -263,7 +310,7 @@ async fn cancel_preserves_pending_confirmation() {
 async fn result_preserves_summary_and_artifact_references() {
     forward(
         RunAction::Result,
-        "mcts_result",
+        "run_result",
         ResultRequest {
             run_id: "run-1".into(),
         },
@@ -293,7 +340,7 @@ async fn result_preserves_summary_and_artifact_references() {
 async fn list_preserves_filters_and_pagination() {
     forward(
         RunAction::List,
-        "mcts_list",
+        "run_list",
         ListRequest {
             source_session_id: Some("session-1".into()),
             cursor: Some("page-2".into()),

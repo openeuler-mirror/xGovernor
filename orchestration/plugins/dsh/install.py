@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the dsh MCTS MCP patch and Skill, preserving other patch bytes."""
+"""Install the dsh xg-go MCP patch and Skill, preserving other patch bytes."""
 from __future__ import annotations
 
 import argparse
@@ -10,8 +10,8 @@ from pathlib import Path
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-STATE = ".xgovernor-mcts-install.json"
-SKILL = HERE.parents[1] / "skills/mcts/SKILL.md"
+STATE = ".xg-go-install.json"
+SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 
 
 def safe(path: Path) -> Path:
@@ -29,7 +29,7 @@ def read(path: Path) -> bytes | None:
 def replace(path: Path, data: bytes) -> None:
     safe(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".mcts-", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -45,8 +45,8 @@ def digest(data: bytes) -> str:
 def load_state(path: Path, platform: str):
     data = read(path)
     state = json.loads(data) if data is not None else None
-    if state is not None and state.get("package") != "xgovernor-mcts-" + platform:
-        raise ValueError("Unrecognized MCTS installation manifest")
+    if state is not None and state.get("package") != "xg-go-" + platform:
+        raise ValueError("Unrecognized xg-go installation manifest")
     return state
 
 
@@ -61,8 +61,8 @@ def main() -> None:
         parser.exit(1, f"{error}\n")
 
 
-BEGIN = "# BEGIN xgovernor-mcts\n"
-END = "# END xgovernor-mcts\n"
+BEGIN = "# BEGIN xg-go\n"
+END = "# END xg-go\n"
 
 
 def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
@@ -72,14 +72,14 @@ def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
     patch_path = root / "cordis.patch.yml"
     original = read(patch_path)
     patch = original.decode() if original is not None else ""
-    skill = root / "skills/mcts/SKILL.md"
+    skill = root / "skills/xg-go/SKILL.md"
     current_skill = read(skill)
     block = BEGIN + (HERE / "cordis.patch.yml").read_text() + END
     if state is None:
         if uninstall:
             return
-        if current_skill is not None or BEGIN in patch or "mcp-mcts" in patch or "serverName: mcts" in patch or '"serverName": "mcts"' in patch:
-            raise ValueError("Preserving existing mcts entry or Skill")
+        if current_skill is not None or BEGIN in patch or "mcp-xg-go" in patch or "serverName: xg-go" in patch or '"serverName": "xg-go"' in patch:
+            raise ValueError("Preserving existing xg-go entry or Skill")
         # An empty YAML sequence cannot be followed by additional sequence rows.
         lines = patch.splitlines(keepends=True)
         meaningful = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
@@ -91,7 +91,7 @@ def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
     else:
         owned = state["block"]
         if patch.count(owned) != 1 or (current_skill is not None and digest(current_skill) != state["skill"]):
-            raise ValueError("Preserving modified mcts entry or Skill")
+            raise ValueError("Preserving modified xg-go entry or Skill")
         base = patch.replace(owned, "", 1)
     if uninstall:
         if base == state["base"]:
@@ -107,7 +107,7 @@ def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
     data = SKILL.read_bytes()
     replace(patch_path, (base + block).encode())
     replace(skill, data)
-    replace(state_path, (json.dumps({"package": "xgovernor-mcts-dsh", "block": block,
+    replace(state_path, (json.dumps({"package": "xg-go-dsh", "block": block,
         "skill": digest(data), "base": state["base"] if state else base,
         "original": state["original"] if state else (original.decode() if original is not None else None)}, indent=2) + "\n").encode())
 

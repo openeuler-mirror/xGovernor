@@ -18,7 +18,7 @@ const WRITE_FEEDBACK: &str = r#"
 import base64, os, stat, sys, uuid
 
 root = os.open('.', os.O_DIRECTORY | os.O_RDONLY)
-for part in ('.mcts', 'runs', sys.argv[1]):
+for part in ('.xg-go', 'runs', sys.argv[1]):
     try:
         os.mkdir(part, 0o700, dir_fd=root)
     except FileExistsError:
@@ -84,7 +84,7 @@ impl SessionRunApplication {
             .as_ref()
             .map_or(&result.run.summary, |value| &value.summary);
         let mut summary = format!(
-            "MCTS run {run_id} {status}.\n\n{}\n",
+            "xg-go run {run_id} {status}.\n\n{}\n",
             crate::httpserver::mcts_context::utf8_prefix(details, MAX_SUMMARY_BYTES)
         );
         if let Some(result) = &result.result {
@@ -160,7 +160,7 @@ impl SessionRunApplication {
                 SessionTurnRequest {
                     runtime_id: job.runtime_id.clone(),
                     text: format!(
-                "MCTS run {run_id} {status}. Its summary is in .mcts/runs/{run_id}/summary.txt. \
+                "xg-go run {run_id} {status}. Its summary is in .xg-go/runs/{run_id}/summary.txt. \
                  Tell the user the status briefly. Leave all workspace files as they are."
             ),
                     entry: Default::default(),

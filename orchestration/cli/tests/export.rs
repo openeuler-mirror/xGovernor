@@ -59,7 +59,7 @@ fn exports_repaired_run_projections_without_clobbering_files(
     });
     fs::write(&config, serde_json::to_vec(&settings)?)?;
     let export = |name: &str| -> std::io::Result<_> {
-        Command::new(env!("CARGO_BIN_EXE_mcts"))
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .arg("--config")
             .arg(&config)
             .args(["export", &run_id, "--output"])
@@ -110,7 +110,7 @@ fn exports_repaired_run_projections_without_clobbering_files(
         fs::write(directory.join(name), bytes)?;
     }
     let state = projection("state.json")?;
-    let result = Command::new(env!("CARGO_BIN_EXE_mcts"))
+    let result = Command::new(env!("CARGO_BIN_EXE_xg-go"))
         .arg("--config")
         .arg(&config)
         .args(["result", &run_id])

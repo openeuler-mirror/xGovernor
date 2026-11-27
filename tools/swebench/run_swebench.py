@@ -198,8 +198,8 @@ class Runner:
         if args.mode == "run":
             cache = REPO.parent / ".cache/xgovernor-pi-target/debug"
             self.server = choose_executable(args.server_bin,
-                [REPO / "target/release/xgovernor-server", REPO / "target/debug/xgovernor-server",
-                 cache / "xgovernor-server"], "xgovernor-server")
+                [REPO / "target/release/xg-server", REPO / "target/debug/xg-server",
+                 cache / "xg-server"], "xg-server")
             self.worker = choose_executable(args.worker_bin, [self.server.parent / "pi-worker"], "pi-worker")
             self.pi = choose_executable(args.pi, [args.extension_dir / "node_modules/.bin/pi",
                                                   shutil.which("pi")], "pi")

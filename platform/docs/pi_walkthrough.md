@@ -18,7 +18,7 @@ flowchart TB
     Client["客户端 TUI / CLI<br/>另一个仓库，只说 session-contract"]
 
     subgraph Host["宿主机"]
-        Server["xgovernor-server<br/>127.0.0.1:8787（默认）"]
+        Server["xg-server<br/>127.0.0.1:8787（默认）"]
         Pi["pi --mode rpc 子进程<br/>加载 platform/agents/pi/extension"]
         Bridge["Bridge HTTP<br/>127.0.0.1 随机端口，每会话一个 token"]
     end
@@ -65,7 +65,7 @@ pi --version   # 确认可执行文件在 PATH 上
 `platform/agents/pi` 默认会在 `PATH` 里找一个叫 `pi` 的可执行文件（`platform/agents/pi/src/lib.rs` 里的 `DEFAULT_PI_EXECUTABLE`）。如果你的安装方式不把它放上
 `PATH`，或者想用一个特定路径/版本，有两种覆盖方式，任选其一：
 
-- 进程级：设置环境变量 `XGOVERNOR_PI_EXECUTABLE=/absolute/path/to/pi` 再启动 `xgovernor-server`。
+- 进程级：设置环境变量 `XGOVERNOR_PI_EXECUTABLE=/absolute/path/to/pi` 再启动 `xg-server`。
 - 单次 open 级：在 `SessionOpenRequest.ext.runtime_pi.executable` 里传路径（见下面 §3），只影响这一个会话。
 
 还需要装一次 Pi 扩展（把 Pi 内置工具的执行转发到桥接层的那个 TS 包，见 `platform/agents/pi/extension/README.md`/`CONTRACT.md`）的依赖：
@@ -78,9 +78,9 @@ npm install
 `platform/agents/pi` 默认用 `concat!(env!("CARGO_MANIFEST_DIR"), "/extension")` 作为 `pi -e <extension_dir>` 的路径（即上面这个目录本身），单次 open 级
 可以用 `ext.runtime_pi.extension_dir` 覆盖。**这个扩展已在真实 pi 上端到端验证过**（2026-08-15，pi 0.84.2 + DeepSeek + E2B。
 
-## 2. 启动 xgovernor-server
+## 2. 启动 xg-server
 
-`xgovernor-server` 使用一个监听地址（`XGOVERNOR_BIND_ADDR`），启动时必须配置服务令牌 `XGOVERNOR_BEARER_TOKEN`。所有 HTTP/SSE 请求都携带该令牌。
+`xg-server` 使用一个监听地址（`XGOVERNOR_BIND_ADDR`），启动时必须配置服务令牌 `XGOVERNOR_BEARER_TOKEN`。所有 HTTP/SSE 请求都携带该令牌。
 
 最小可跑起来的环境变量组合：
 
@@ -279,7 +279,7 @@ curl -sS https://api.e2b.dev/sandboxes -H "X-API-Key: $E2B_API_KEY"
    `/home/user/workspace/marker.txt`，内容 `XGOVERNOR-E2E-MARKER-42`」→ `turn_completed`。
    此时 SQLite 行 `runtime_json` 已非 Null（含 `backend_id`/`pi_session_dir`），
    `$XGOVERNOR_DATA_DIR/pi-sessions/<runtime_id>/` 下出现会话 JSONL。
-2. `kill -9 <xgovernor-server pid>`（SIGKILL，无优雅退出）——SQLite 行、会话 JSONL、远端沙箱全部存活。
+2. `kill -9 <xg-server pid>`（SIGKILL，无优雅退出）——SQLite 行、会话 JSONL、远端沙箱全部存活。
 3. 重启 server（同 `XGOVERNOR_DATA_DIR`）→ 启动时 `reconcile` 把账本里 active 的沙箱重新挂回
    （e2b 经 `fetch_sandbox_detail` 重新拉 access token 并校验存活）。
 4. **同 `runtime_id` 直接** `POST /sessions/turns` 问「我们刚才在做什么？」→ 正常接受并

@@ -26,6 +26,17 @@ pub async fn admitted_service(
     config: &Configuration,
     request: &StartRequest,
 ) -> Result<Service> {
+    let algorithm = &request.config.algorithm.namespace;
+    let entry = config
+        .algorithm_entry(algorithm)
+        .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()))?;
+    if !entry.is_file() {
+        return Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            format!("algorithm {algorithm:?} is not installed"),
+        )
+        .into());
+    }
     let descriptor = configured_backend(config, &request.config.backend)?;
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(

@@ -1122,7 +1122,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
         "algorithm": {"namespace":"mcts", "version":"1", "schema":"1","parameters": {}}
     });
     let mut slash = json!({
-        "runtime_id":"runtime-1", "text":"/mcts fix it", "client_request_id":"one-start",
+        "runtime_id":"runtime-1", "text":"/xg-go fix it", "client_request_id":"one-start",
         "lease":{"client_id":"owner"}, "ext":{"mcts":{"config":repo_config}}
     });
     let first = router();
@@ -1148,7 +1148,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
 
     let restarted = router();
     let mut call = json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
-        "name":"mcts_start", "arguments":{
+        "name":"run_start", "arguments":{
             "start_key":"one-start", "goal":"fix it", "content":"",
             "code_source":{"kind":"snapshot","state_id":"session_workspace"},
             "config":repo_config, "approval":slash["ext"]["mcts"]["approval"]

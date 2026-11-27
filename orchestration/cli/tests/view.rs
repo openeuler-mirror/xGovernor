@@ -20,7 +20,7 @@ fn viewer_receives_a_clean_environment() -> orchestration_run_manager::Result<()
         }))?,
     )?;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_mcts"))
+    let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
         .arg("--config")
         .arg(configuration)
         .arg("view")

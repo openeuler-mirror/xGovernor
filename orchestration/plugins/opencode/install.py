@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install or remove the local OpenCode MCTS plugin without editing user config."""
+"""Install or remove the local OpenCode xg-go plugin without editing user config."""
 from __future__ import annotations
 
 import argparse
@@ -11,10 +11,10 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 FILES = {
-    "plugins/mcts.js": HERE / "mcts.js",
-    "skills/mcts/SKILL.md": HERE.parents[1] / "skills/mcts/SKILL.md",
+    "plugins/xg-go.js": HERE / "xg-go.js",
+    "skills/xg-go/SKILL.md": HERE.parents[1] / "skills/xg-go/SKILL.md",
 }
-STATE = ".xgovernor-mcts-install.json"
+STATE = ".xg-go-install.json"
 
 
 def default_config_dir() -> Path:
@@ -37,7 +37,7 @@ def safe_path(root: Path, relative: str) -> Path:
 
 def replace(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".mcts-", dir=path.parent)
+    descriptor, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
@@ -52,11 +52,11 @@ def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
     state_path = safe_path(root, STATE)
     state = json.loads(state_path.read_text()) if state_path.exists() else None
     if state is not None and (
-        state.get("package") != "xgovernor-mcts"
+        state.get("package") != "xg-go"
         or not isinstance(state.get("files"), dict)
         or set(state["files"]) != set(FILES)
     ):
-        raise ValueError("Unrecognized MCTS installation manifest")
+        raise ValueError("Unrecognized xg-go installation manifest")
     # Check every destination before changing any file, including on uninstall.
     for relative in FILES:
         path = safe_path(root, relative)
@@ -74,7 +74,7 @@ def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
     for relative, data in contents.items():
         replace(safe_path(root, relative), data)
     replace(state_path, (json.dumps({
-        "package": "xgovernor-mcts",
+        "package": "xg-go",
         "files": {relative: digest(data) for relative, data in contents.items()},
     }, indent=2) + "\n").encode())
 

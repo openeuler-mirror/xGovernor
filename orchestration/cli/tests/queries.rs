@@ -32,7 +32,7 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted';")
         .unwrap();
     for args in [vec!["status", "run"], vec!["result", "run"], vec!["list"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_mcts"))
+        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .arg("--config")
             .arg(&config)
             .args(args)

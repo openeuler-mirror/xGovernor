@@ -6,7 +6,7 @@
 
 - `start_instance`/`stop_instance`：创建/销毁一个 provider 实例，并把结果注册进内存registry + SQLite 账本(`platform_sandbox::ProviderInstanceLedger`)。
 - 配额：`max_sandboxes_global` 是同一部署、同一 backend 的总量上限。会话服务和 own 运行进程使用 `$XGOVERNOR_DATA_DIR/xgovernor.db`（默认 `~/.xgovernor/xgovernor.db`）中的 SQLite `provider_capacity` 账本。create/load 在调用 provider 前以 `BEGIN IMMEDIATE` 检查并预占。运行的实例记录仍在运行目录，各进程的内存计数服务于本地执行控制。所有 owner 共用上限。
-- 失败重试：创建明确被拒绝或资源确认释放后结清预占。传输错误、超时或删除结果不明时保留预占和归属证据，供所属会话或运行对账。部署可用 `mcts reap` 清扫已过期 E2B 运行。
+- 失败重试：创建明确被拒绝或资源确认释放后结清预占。传输错误、超时或删除结果不明时保留预占和归属证据，供所属会话或运行对账。部署可用 `xg-go reap` 清扫已过期 E2B 运行。
 - `reconcile()`：daemon 重启后，用账本记录逐条尝试 `attach()` 重建内存 registry——`attach()` 成功即恢复；仅明确 `NotFound` 才视为孤儿，Transport/Timeout/权限等错误保留台账并返回错误，不再依赖 provider 自己的 `list_instances()` 做门槛判断(2026-08-17 的架构修复，因为 `list_instances()` 对 local provider 而言重启后天然为空，会导致所有活跃行被误判为孤儿)。
 - `destroy_by_runtime_id`：绕开 attach，直接按账本行删 provider 实例，用于"重启后 close，还没来得及 reconcile"的场景。
 

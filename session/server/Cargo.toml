@@ -6,7 +6,7 @@ license.workspace = true
 autobins = false
 
 [[bin]]
-name = "xgovernor-server"
+name = "xg-server"
 path = "src/main.rs"
 
 [dependencies]

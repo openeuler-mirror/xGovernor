@@ -1,7 +1,7 @@
 {
-  "name": "@xgovernor/opencode-mcts",
+  "name": "@xgovernor/opencode-xg-go",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": "./mcts.js"
+  "exports": "./xg-go.js"
 }

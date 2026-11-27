@@ -1,6 +1,6 @@
 # 会话服务
 
-`xgovernor-server` 提供单个 HTTP/SSE 监听面。设置 `XGOVERNOR_BEARER_TOKEN` 为不含空白的非空服务令牌；未设置或非法时拒绝启动。客户端对全部已挂载路由（包括 health）发送 `Authorization: Bearer <token>`。所有通过认证的客户端共享一个服务身份，并可操作现有会话与 checkpoint；请仅向受信调用方分发令牌。
+`xg-server` 提供单个 HTTP/SSE 监听面。设置 `XGOVERNOR_BEARER_TOKEN` 为不含空白的非空服务令牌；未设置或非法时拒绝启动。客户端对全部已挂载路由（包括 health）发送 `Authorization: Bearer <token>`。所有通过认证的客户端共享一个服务身份，并可操作现有会话与 checkpoint；请仅向受信调用方分发令牌。
 
 `XGOVERNOR_BIND_ADDR` 默认为 `127.0.0.1:8787`。对外部署应在 TLS 反向代理后提供服务。`XGOVERNOR_DATA_DIR` 默认为 `~/.xgovernor`，保存会话库、provider 账本与运行时目录。令牌变更需重启服务。
 
@@ -27,15 +27,15 @@ local 与 E2B 分别读取 `XGOVERNOR_LOCAL_MAX_SANDBOXES_GLOBAL`、`XGOVERNOR_E
 
 各进程/独立 manager 的计数互不共享；当前上限不是跨进程或外部平台账号配额。命令行运行的 manager 同样执行其配置的全局上限。
 
-## Hosted MCTS entry
+## Hosted xg-go entry
 
-The service discovers the CLI configuration at `~/.config/mcts/config.json`.
-It looks for `mcts` next to the server executable, then at
-`~/.local/share/mcts/bin/mcts` from the
+The service discovers the CLI configuration at `~/.config/xg-go/config.json`.
+It looks for `xg-go` next to the server executable, then at
+`~/.local/share/xg-go/bin/xg-go` from the
 [default CLI installation](../../orchestration/README.md).
-Use `XGOVERNOR_MCTS_CONFIG` and `XGOVERNOR_MCTS_EXECUTABLE` to override either
+Use `XG_GO_CONFIG` and `XG_GO_EXECUTABLE` to override either
 path with an absolute path. Missing default installation files leave ordinary
-sessions available and MCTS requests return HTTP 503. Install both programs
+sessions available and xg-go requests return HTTP 503. Install both programs
 under the same host account and use the same `XGOVERNOR_DATA_DIR`, E2B
 deployment and credentials. The session database persists preparation and
 writeback progress. Use one session service per database. Enable the
@@ -44,7 +44,7 @@ for the independent worker.
 
 Drain runs submitted through the legacy HTTP API before upgrading. Retain
 their archived results. Use the CLI or MCP for new runs and approve the
-budget explicitly when starting from `/mcts`.
+budget explicitly when starting from `/xg-go`.
 
 The same service bearer protects ordinary and session-bound MCP. Use loopback,
 HTTPS or a trusted TLS tunnel. When an HTTP client sends an Origin header, it
@@ -65,5 +65,5 @@ conversation. Supply a session model configuration for the feedback turn.
 The optional host model at `XGOVERNOR_LLM_API_BASE` summarizes recent session
 context into the goal, without selecting a new repository or files.
 
-See the [session HTTP API](../docs/http_api.md#hosted-mcts) and
+See the [session HTTP API](../docs/http_api.md#hosted-xg-go) and
 [OpenCode installation](../../orchestration/plugins/opencode/README.md#remote-session-service).

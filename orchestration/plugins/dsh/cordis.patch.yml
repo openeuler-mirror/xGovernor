@@ -1,9 +1,9 @@
 - insert:
-    - id: mcp-mcts
+    - id: mcp-xg-go
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: mcts
+        serverName: xg-go
         transport: stdio
-        command: mcts
+        command: xg-go
         args: [mcp]
         failOnStartupError: true

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a native, offline-installable mcts distribution from this checkout."""
+"""Build a native, offline-installable xg-go distribution from this checkout."""
 import argparse
 import json
 import os
@@ -12,7 +12,8 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--output', type=Path,
+                        default=Path(f'xg-go-linux-{os.uname().machine}.tar.gz'))
     parser.add_argument('--profile', choices=['dev', 'release'], default='release')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
@@ -26,14 +27,14 @@ def main():
     subprocess.run(command, cwd=root, check=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=root))
     target = Path(metadata['target_directory']) / ('debug' if args.profile == 'dev' else 'release')
-    with tempfile.TemporaryDirectory(prefix='.mcts-build-', dir=output.parent) as temporary:
-        package = Path(temporary) / 'mcts'
+    with tempfile.TemporaryDirectory(prefix='.xg-go-build-', dir=output.parent) as temporary:
+        package = Path(temporary) / 'xg-go'
         package.mkdir()
         (package / 'bin').mkdir()
-        shutil.copy2(target / 'mcts', package / 'bin/mcts')
+        shutil.copy2(target / 'xg-go', package / 'bin/xg-go')
         shutil.copy2(Path(__file__).with_name('install.py'), package / 'install.py')
         shutil.copytree(root / 'orchestration/cli/examples', package / 'examples')
-        for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/mcts']:
+        for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
             shutil.copytree(root / 'orchestration' / directory, package / directory, ignore=shutil.ignore_patterns('__pycache__'))
         (package / 'wheelhouse').mkdir()
         sources = []
@@ -54,7 +55,7 @@ def main():
             'machine': os.uname().machine, 'python': list(os.sys.version_info[:2]),
         }, indent=2) + '\n')
         with tarfile.open(output, 'w:gz') as archive:
-            archive.add(package, arcname='mcts')
+            archive.add(package, arcname='xg-go')
     print(output)
 
 

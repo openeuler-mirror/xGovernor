@@ -132,7 +132,7 @@ async fn handle(
     let Some(app) = state.app else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "MCTS worker configuration is unavailable",
+            "xg-go worker configuration is unavailable",
         )
             .into_response();
     };

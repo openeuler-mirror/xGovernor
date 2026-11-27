@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use orchestration_contract::run::*;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const PROTOCOL: &str = "2025-11-25";
@@ -28,11 +28,11 @@ pub enum RunAction {
 impl RunAction {
     fn name(self) -> &'static str {
         match self {
-            Self::Start => "mcts_start",
-            Self::Status => "mcts_status",
-            Self::Cancel => "mcts_cancel",
-            Self::Result => "mcts_result",
-            Self::List => "mcts_list",
+            Self::Start => "run_start",
+            Self::Status => "run_status",
+            Self::Cancel => "run_cancel",
+            Self::Result => "run_result",
+            Self::List => "run_list",
         }
     }
 }
@@ -90,7 +90,7 @@ impl<C: RunClient> McpServer<C> {
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "xgovernor-mcts", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "Confirm budget and expected duration before starting. If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
                 })
             }
@@ -113,7 +113,13 @@ impl<C: RunClient> McpServer<C> {
                     }};
                 }
                 let response = match action {
-                    RunAction::Start => forward!(start_entry, StartRequest),
+                    RunAction::Start => {
+                        let request = match decode_tool_start(arguments) {
+                            Ok(request) => request,
+                            Err(error) => return Some(rpc_error(id, -32602, &error.message)),
+                        };
+                        self.client.start_entry(request).await.map(encode)
+                    }
                     RunAction::Status => forward!(status, StatusRequest),
                     RunAction::Cancel => forward!(cancel, CancelRequest),
                     RunAction::Result => forward!(result_entry, ResultRequest),
@@ -170,6 +176,100 @@ impl<C: RunClient> McpServer<C> {
     }
 }
 
+fn invalid_start(message: impl Into<String>) -> RunError {
+    RunError::new(RunErrorCode::InvalidRequest, message)
+}
+
+fn decode_tool_start(mut value: Value) -> Result<StartRequest, RunError> {
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| invalid_start("run_start arguments must be an object"))?;
+    let name = fields
+        .remove("algorithm")
+        .map(|name| decode::<String>(name).map_err(|_| invalid_start("algorithm must be a string")))
+        .transpose()?;
+    let parameters = fields
+        .remove("algorithm_parameters")
+        .map(|parameters| {
+            decode::<Map<String, Value>>(parameters)
+                .map_err(|_| invalid_start("algorithm_parameters must be an object"))
+        })
+        .transpose()?;
+    resolve_start_request(value, name.as_deref(), parameters)
+}
+
+/// Resolve the CLI selector and defaults without changing the typed run contract.
+pub fn decode_start_request(
+    value: Value,
+    algorithm: Option<&str>,
+) -> Result<StartRequest, RunError> {
+    resolve_start_request(value, algorithm, None)
+}
+
+fn resolve_start_request(
+    mut value: Value,
+    name: Option<&str>,
+    parameters: Option<Map<String, Value>>,
+) -> Result<StartRequest, RunError> {
+    if let Some(algorithm) = value["config"].get("algorithm") {
+        if name.is_some_and(|name| algorithm["namespace"].as_str() != Some(name)) {
+            return Err(invalid_start(
+                "algorithm conflicts with config.algorithm.namespace",
+            ));
+        }
+        if parameters
+            .is_some_and(|parameters| algorithm["parameters"].as_object() != Some(&parameters))
+        {
+            return Err(invalid_start(
+                "algorithm_parameters conflicts with config.algorithm.parameters",
+            ));
+        }
+    } else {
+        let name = name.unwrap_or("mcts");
+        let mut defaults = if name == "mcts" {
+            mcts_parameters(&value["code_source"])
+        } else {
+            Map::new()
+        };
+        defaults.extend(parameters.into_iter().flatten());
+        let config = value
+            .get_mut("config")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| invalid_start("config must be an object"))?;
+        config.insert(
+            "algorithm".into(),
+            json!({
+                "namespace": name,
+                "version": "1",
+                "schema": format!("urn:xgovernor:{name}:run-config:1"),
+                "parameters": defaults,
+            }),
+        );
+    }
+    decode(value).map_err(|_| invalid_start("invalid start request"))
+}
+
+fn mcts_parameters(source: &Value) -> Map<String, Value> {
+    let task = match (source["kind"].as_str(), source["task"].as_str()) {
+        (Some("task"), Some("swe_bench" | "swe-bench" | "sweverified")) => {
+            json!({"mode": "sweverified", "arguments": {"instance_id": source["reference"]}})
+        }
+        (Some("task"), Some("deepswe" | "deep_swe")) => {
+            json!({"mode": "deepswe", "arguments": {"task_id": source["reference"]}})
+        }
+        (Some("task"), Some("zsoft")) => {
+            json!({"mode": "zsoft", "arguments": {"task_id": source["reference"]}})
+        }
+        _ => json!({"mode": "generic"}),
+    };
+    Map::from_iter([
+        ("max_iters".into(), json!(1)),
+        ("branching".into(), json!(2)),
+        ("max_concurrent".into(), json!(1)),
+        ("task".into(), task),
+    ])
+}
+
 fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T, serde_json::Error> {
     serde_json::from_value(arguments)
 }
@@ -196,7 +296,7 @@ fn tools() -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Start => (
-                "Start a background run. Confirm budget and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
+                "Start a background run. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. Confirm budget and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
                 start_schema(),
             ),
             RunAction::List => (
@@ -237,10 +337,20 @@ fn start_schema() -> Value {
     // Serde's tagged enums/defaults/options remain defined by the run contract.
     let mut settings = schemars::gen::SchemaSettings::draft07();
     settings.inline_subschemas = true;
-    serde_json::to_value(
+    let mut schema = serde_json::to_value(
         settings
             .into_generator()
             .into_root_schema_for::<StartRequest>(),
     )
-    .expect("run request schema serializes")
+    .expect("run request schema serializes");
+    let config = &mut schema["properties"]["config"];
+    config["required"]
+        .as_array_mut()
+        .expect("run config schema lists required fields")
+        .retain(|field| field != "algorithm");
+    config["properties"]["algorithm"]["description"] =
+        json!("Full algorithm configuration. If supplied with top-level algorithm or algorithm_parameters, the corresponding values must agree.");
+    schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
+    schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
+    schema
 }

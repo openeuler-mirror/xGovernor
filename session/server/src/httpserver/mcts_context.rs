@@ -5,7 +5,7 @@ use serde::Deserialize;
 use session_core::{SecurityContext, SessionApplication};
 
 /// How many prior turns are used to summarize the task. The current
-/// `/mcts` message is intercepted before `submit_turn`, so it never reaches
+/// `/xg-go` message is intercepted before `submit_turn`, so it never reaches
 /// the runtime transcript and must be appended separately.
 const HISTORY_LIMIT: usize = 20;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,7 +58,7 @@ fn build_consolidation_context(history: &[RecentTurnText], current: &str) -> Str
     for item in history {
         parts.push(format!("[{}] {}", item.role, item.text));
     }
-    parts.push("当前 /mcts 指令:".to_string());
+    parts.push("当前 /xg-go 指令:".to_string());
     parts.push(current.trim().to_string());
     parts.join("\n\n")
 }
@@ -178,7 +178,7 @@ fn parse_goal(content: &str) -> Result<String, String> {
 }
 
 const SYSTEM_PROMPT: &str = "\
-你是任务梳理助手。根据前序对话和当前 /mcts 指令，把用户目标梳理为可执行的任务。\n\
+你是任务梳理助手。根据前序对话和当前 /xg-go 指令，把用户目标梳理为可执行的任务。\n\
 代码来源是已确认的会话工作区，任务应使用 /home/user/workspace/repo 下的现有文件。\n\
 只输出 JSON 对象 {\"goal\":\"任务描述\"}，goal 必须非空。";
 

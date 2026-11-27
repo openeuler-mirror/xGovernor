@@ -7,7 +7,11 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "mcts", about = "Run algorithms in durable background workers")]
+#[command(
+    name = "xg-go",
+    bin_name = "xg-go",
+    about = "Run algorithms in durable background workers"
+)]
 struct Arguments {
     /// Explicit unified configuration; no legacy environment fallback.
     #[arg(long)]
@@ -22,6 +26,9 @@ enum Action {
     Run {
         #[arg(long)]
         request: PathBuf,
+        /// Installed algorithm name. Defaults to mcts when the request omits it.
+        #[arg(short, long)]
+        algorithm: Option<String>,
         /// Non-interactive approval of the displayed local workspace manifest SHA-256.
         #[arg(long)]
         confirm_workspace: Option<String>,
@@ -100,8 +107,8 @@ async fn run() -> Result<()> {
         Some(path) => path,
         None => {
             let home = std::env::var_os("HOME")
-                .ok_or("HOME is required to find ~/.config/mcts/config.json; or pass --config")?;
-            PathBuf::from(home).join(".config/mcts/config.json")
+                .ok_or("HOME is required to find ~/.config/xg-go/config.json; or pass --config")?;
+            PathBuf::from(home).join(".config/xg-go/config.json")
         }
     };
     let config_path = std::fs::canonicalize(path)?;
@@ -175,6 +182,7 @@ async fn run() -> Result<()> {
     let value = match args.action {
         Action::Run {
             request,
+            algorithm,
             confirm_workspace,
         } => {
             let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
@@ -183,7 +191,7 @@ async fn run() -> Result<()> {
                     .entry("backend")
                     .or_insert_with(|| serde_json::json!({"selection":"auto"}));
             }
-            let request: StartRequest = serde_json::from_value(value)?;
+            let request = orchestration_mcp::decode_start_request(value, algorithm.as_deref())?;
             start::run(&service, &config, request, confirm_workspace).await?
         }
         Action::Status {

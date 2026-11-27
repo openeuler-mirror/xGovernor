@@ -262,12 +262,13 @@ fn unattachable_receipt_body(
 }
 
 fn leading_mcts_goal(text: &str) -> Option<String> {
+    const COMMAND: &str = "/xg-go";
     let trimmed = text.trim_start();
-    let head = trimmed.get(..5)?;
-    if !head.eq_ignore_ascii_case("/mcts") {
+    let head = trimmed.get(..COMMAND.len())?;
+    if !head.eq_ignore_ascii_case(COMMAND) {
         return None;
     }
-    let rest = &trimmed[5..];
+    let rest = &trimmed[COMMAND.len()..];
     let boundary_ok = rest.is_empty()
         || rest
             .chars()
@@ -291,7 +292,7 @@ async fn handle_mcts_turn(
     let Some(hosted) = &state.hosted_runs else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "MCTS worker configuration is unavailable"})),
+            Json(serde_json::json!({"error": "xg-go worker configuration is unavailable"})),
         )
             .into_response();
     };
@@ -329,7 +330,7 @@ async fn submit_turn(
         if goal.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "usage: /mcts <task goal>"})),
+                Json(serde_json::json!({"error": "usage: /xg-go <task goal>"})),
             )
                 .into_response();
         }
@@ -604,6 +605,16 @@ fn session_event_name(event: &SessionEvent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_command_requires_a_leading_whole_word_and_ignores_case() {
+        assert_eq!(
+            leading_mcts_goal("/Xg-Go fix it").as_deref(),
+            Some("fix it")
+        );
+        assert_eq!(leading_mcts_goal("/xg-gox fix it"), None);
+        assert_eq!(leading_mcts_goal("please /xg-go fix it"), None);
+    }
 
     #[test]
     fn unattachable_receipt_body_marks_the_receipt_without_dropping_fields() {

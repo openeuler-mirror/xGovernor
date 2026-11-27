@@ -167,7 +167,7 @@ fn install_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Wo
     let mut file_guard = None;
     let file_layer = match std::fs::create_dir_all(&log_dir) {
         Ok(()) => {
-            let file_appender = tracing_appender::rolling::daily(&log_dir, "xgovernor-server.log");
+            let file_appender = tracing_appender::rolling::daily(&log_dir, "xg-server.log");
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
             file_guard = Some(guard);
             Some(
@@ -178,7 +178,7 @@ fn install_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Wo
         }
         Err(error) => {
             eprintln!(
-                "xgovernor-server: cannot create log directory {} ({error}); logging to stderr only",
+                "xg-server: cannot create log directory {} ({error}); logging to stderr only",
                 log_dir.display()
             );
             None
@@ -194,7 +194,7 @@ fn install_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Wo
     if file_guard.is_some() {
         tracing::info!(
             dir = %log_dir.display(),
-            "file logging enabled (xgovernor-server.log.<date>, daily rolling)"
+            "file logging enabled (xg-server.log.<date>, daily rolling)"
         );
     }
 
@@ -305,12 +305,12 @@ fn hosted_worker_paths(
     worker: Option<PathBuf>,
 ) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
     let explicit = config.is_some() || worker.is_some();
-    let config = config.or_else(|| home.map(|home| home.join(".config/mcts/config.json")));
+    let config = config.or_else(|| home.map(|home| home.join(".config/xg-go/config.json")));
     let Some(config) = config else {
         return if explicit {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "set XGOVERNOR_MCTS_CONFIG to the worker configuration path",
+                "set XG_GO_CONFIG to the worker configuration path",
             ))
         } else {
             Ok(None)
@@ -320,15 +320,15 @@ fn hosted_worker_paths(
         return Ok(None);
     }
     let worker = worker.unwrap_or_else(|| {
-        let sibling = server.with_file_name("mcts");
+        let sibling = server.with_file_name("xg-go");
         if sibling.is_file() {
             sibling
         } else {
-            home.map_or(sibling, |home| home.join(".local/share/mcts/bin/mcts"))
+            home.map_or(sibling, |home| home.join(".local/share/xg-go/bin/xg-go"))
         }
     });
     if !explicit && !worker.is_file() {
-        tracing::warn!(path = %worker.display(), "MCTS worker installation is unavailable");
+        tracing::warn!(path = %worker.display(), "xg-go worker installation is unavailable");
         return Ok(None);
     }
     Ok(Some((config, worker)))
@@ -343,8 +343,8 @@ fn configured_hosted_runs(
     let Some((config, executable)) = hosted_worker_paths(
         dirs::home_dir().as_deref(),
         &std::env::current_exe()?,
-        std::env::var_os("XGOVERNOR_MCTS_CONFIG").map(PathBuf::from),
-        std::env::var_os("XGOVERNOR_MCTS_EXECUTABLE").map(PathBuf::from),
+        std::env::var_os("XG_GO_CONFIG").map(PathBuf::from),
+        std::env::var_os("XG_GO_EXECUTABLE").map(PathBuf::from),
     )?
     else {
         return Ok(state);
@@ -652,9 +652,9 @@ mod tests {
     fn hosted_runs_discover_the_default_cli_installation() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path();
-        let server = home.join("server/bin/xgovernor-server");
-        let config = home.join(".config/mcts/config.json");
-        let worker = home.join(".local/share/mcts/bin/mcts");
+        let server = home.join("server/bin/xg-server");
+        let config = home.join(".config/xg-go/config.json");
+        let worker = home.join(".local/share/xg-go/bin/xg-go");
         for path in [&config, &worker] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();

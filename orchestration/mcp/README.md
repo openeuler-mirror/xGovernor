@@ -1,8 +1,8 @@
 # Run MCP adapter
 
-`orchestration-mcp` exposes `mcts_start`, `mcts_status`, `mcts_cancel`, `mcts_result`
-and `mcts_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
-The CLI's `mcts mcp` entry constructs `McpServer::new(client)` and calls
+`orchestration-mcp` exposes `run_start`, `run_status`, `run_cancel`, `run_result`
+and `run_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
+The CLI's `xg-go mcp` entry constructs `McpServer::new(client)` and calls
 `serve` with buffered stdin and stdout. Diagnostic output belongs on stderr.
 
 Implement the five typed `RunClient` methods using the same application entry
@@ -13,6 +13,14 @@ as the CLI. Requests and responses use `orchestration_contract::run` directly:
 forwarding. Status uses `after_sequence` and `limit`; the returned
 `next_sequence` is the cursor for the next query. The MCP result includes JSON
 text and `structuredContent.result`; application failures set `isError: true`.
+
+In `run_start`, set the top-level string `algorithm` to an installed algorithm
+name. Use the top-level object `algorithm_parameters` to override its default
+parameters, for example `"algorithm": "mcts", "algorithm_parameters": {"branching": 1}`.
+MCTS is the default when neither selection form is present. The short form
+uses version `1` and schema `urn:xgovernor:<name>:run-config:1`. To supply other
+metadata or a full parameter set, pass `config.algorithm`. Any top-level
+name or parameters supplied alongside it must match its corresponding fields.
 
 The application must enforce budget confirmations and admission, deduplicate
 start keys, persist acceptance before returning the run ID, own background

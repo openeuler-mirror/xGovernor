@@ -7,11 +7,11 @@ third-party script.
 
 ## Opening a record
 
-- **Local service.** `mcts view [--port N]` starts the viewer on the
+- **Local service.** `xg-go view [--port N]` starts the viewer on the
   configured run directory. Equivalent:
 
   ```sh
-  python -m xgovernor_viewer serve --runs-dir ~/.local/share/mcts/runs --port 8765
+  python -m xgovernor_viewer serve --runs-dir ~/.local/share/xg-go/runs --port 8765
   ```
 
   Open `http://127.0.0.1:8765/`. The service listens on 127.0.0.1 only, answers
@@ -20,7 +20,7 @@ third-party script.
   `ssh -L 8765:127.0.0.1:8765 host`, or export the record and open it locally.
 - **Exported record.** Open `static/index.html` in a browser, or the page of a
   running service, and choose or drop a file produced by
-  `mcts export <run_id> --output run.json`. A bare `events.jsonl` also opens.
+  `xg-go export <run_id> --output run.json`. A bare `events.jsonl` also opens.
 - **Run directory.** Choose a run directory, or a directory holding several
   runs, with “打开运行目录”.
 
