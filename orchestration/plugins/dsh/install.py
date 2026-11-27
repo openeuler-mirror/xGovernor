@@ -1,116 +1,98 @@
 #!/usr/bin/env python3
-"""Install the dsh xg-go MCP patch and Skill, preserving other patch bytes."""
-from __future__ import annotations
+"""Install the dsh xg-go MCP patch and Skill alongside user configuration."""
 
-import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
+import sys
 
 HERE = Path(__file__).resolve().parent
-STATE = ".xg-go-install.json"
+sys.path.insert(0, str(HERE.parent))
+from install_support import APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, render_commands, render_skill, run_cli  # noqa: E402,F401
+
+from remote import TOKEN_ENV, remote_connection  # noqa: E402
+
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
-
-
-def safe(path: Path) -> Path:
-    for part in [path, *path.parents]:
-        if part.is_symlink():
-            raise ValueError(f"Refusing symlink: {part}")
-    return path
-
-
-def read(path: Path) -> bytes | None:
-    safe(path)
-    return path.read_bytes() if path.exists() else None
-
-
-def replace(path: Path, data: bytes) -> None:
-    safe(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def load_state(path: Path, platform: str):
-    data = read(path)
-    state = json.loads(data) if data is not None else None
-    if state is not None and state.get("package") != "xg-go-" + platform:
-        raise ValueError("Unrecognized xg-go installation manifest")
-    return state
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config-dir", type=Path)
-    parser.add_argument("--uninstall", action="store_true")
-    args = parser.parse_args()
-    try:
-        install(args.config_dir, uninstall=args.uninstall)
-    except (OSError, ValueError, KeyError) as error:
-        parser.exit(1, f"{error}\n")
-
-
 BEGIN = "# BEGIN xg-go\n"
 END = "# END xg-go\n"
 
 
-def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
-    root = (Path(config_dir) if config_dir is not None else Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))).expanduser().absolute()
-    state_path = root / STATE
-    state = load_state(state_path, "dsh")
-    patch_path = root / "cordis.patch.yml"
-    original = read(patch_path)
-    patch = original.decode() if original is not None else ""
+def _split(patch: str) -> tuple[str, bytes | None]:
+    if BEGIN not in patch and END not in patch:
+        if any(key in patch for key in ("mcp-xg-go", "serverName: xg-go", '"serverName": "xg-go"')):
+            raise ValueError("Preserving existing xg-go entry")
+        return patch, None
+    before, separator, rest = patch.partition(BEGIN)
+    block, end, after = rest.partition(END)
+    if not separator or not end or patch.count(BEGIN) != 1 or patch.count(END) != 1:
+        raise ValueError("Preserving modified xg-go patch markers")
+    return before + after, (BEGIN + block + END).encode("utf-8")
+
+
+def _appendable(patch: str) -> str:
+    lines = patch.splitlines(keepends=True)
+    content = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if content == ["[]"]:
+        patch = "".join(line for line in lines if line.strip() != "[]")
+    elif content and not content[0].startswith("-"):
+        raise ValueError("Use a block sequence for the dsh patch before installing")
+    return patch if not patch or patch.endswith("\n") else patch + "\n"
+
+
+def install(config_dir: Path | None = None, *, config: Path | None = None,
+            uninstall=False, algorithms: tuple[str, ...] = ()) -> None:
+    remote = None if uninstall else remote_connection()
+    default = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
+    root = (config_dir or default).expanduser().absolute()
+    registration = root / "cordis.patch.yml"
     skill = root / "skills/xg-go/SKILL.md"
-    current_skill = read(skill)
-    block = BEGIN + (HERE / "cordis.patch.yml").read_text() + END
-    if state is None:
-        if uninstall:
-            return
-        if current_skill is not None or BEGIN in patch or "mcp-xg-go" in patch or "serverName: xg-go" in patch or '"serverName": "xg-go"' in patch:
-            raise ValueError("Preserving existing xg-go entry or Skill")
-        # An empty YAML sequence cannot be followed by additional sequence rows.
-        lines = patch.splitlines(keepends=True)
-        meaningful = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        if meaningful and meaningful != ["[]"] and not meaningful[0].startswith("-"):
-            raise ValueError("Use a block sequence for the dsh patch before installing")
-        base = "".join(line for line in lines if line.strip() != "[]") if meaningful == ["[]"] else patch
-        if base and not base.endswith("\n"):
-            base += "\n"
-    else:
-        owned = state["block"]
-        if patch.count(owned) != 1 or (current_skill is not None and digest(current_skill) != state["skill"]):
-            raise ValueError("Preserving modified xg-go entry or Skill")
-        base = patch.replace(owned, "", 1)
-    if uninstall:
-        if base == state["base"]:
-            if state["original"] is None:
-                patch_path.unlink()
-            else:
-                replace(patch_path, state["original"].encode())
-        else:
-            replace(patch_path, base.encode())
-        safe(skill).unlink(missing_ok=True)
-        state_path.unlink()
+    module = root / "xg-go-commands.mjs"
+    installation = Installation(root, "dsh", (registration, skill), uninstall=uninstall,
+                                dynamic=lambda path: path == module)
+    if not installation.active:
         return
-    data = SKILL.read_bytes()
-    replace(patch_path, (base + block).encode())
-    replace(skill, data)
-    replace(state_path, (json.dumps({"package": "xg-go-dsh", "block": block,
-        "skill": digest(data), "base": state["base"] if state else base,
-        "original": state["original"] if state else (original.decode() if original is not None else None)}, indent=2) + "\n").encode())
+    current = installation.read(registration)
+    base, installed = _split(current.decode("utf-8") if current is not None else "")
+    installation.check(registration, installed)
+    installation.check(skill, installation.read(skill))
+    original = installation.original_registration if installation.state is not None else current
+
+    if uninstall:
+        if installed is not None:
+            original_base = _appendable(original.decode("utf-8") if original is not None else "")
+            current = original if base == original_base else base.encode("utf-8")
+        installation.apply({registration: current, skill: None}, {})
+        return
+
+    template = (HERE / "cordis.patch.yml").read_text()
+    if remote is None:
+        arguments = json.dumps(launch_args(config), ensure_ascii=False)
+        template = template.replace("args: [mcp]", f"args: {arguments}", 1)
+        template = template.replace("command: xg-go\n", f"command: {json.dumps(launch_command())}\n", 1)
+    else:
+        local = "        transport: stdio\n        command: xg-go\n        args: [mcp]\n"
+        binding = [f"          {key}: {json.dumps(value)}\n" for key, value in remote["headers"].items()]
+        template = template.replace(local, (
+            f"        transport: streamable-http\n        url: {json.dumps(remote['url'])}\n"
+            f"        headers:\n          Authorization: !!js '`Bearer ${{process.env.{TOKEN_ENV}}}`'\n"
+            + "".join(binding)
+        ), 1)
+    supported = (name for name in algorithms if not name[:1].isdigit())
+    if "xg-go-commands" in base:
+        raise ValueError("Preserving existing xg-go-commands entry")
+    template += f"    - id: xg-go-commands\n      name: {json.dumps(str(module))}\n"
+    prompts = {name: prompt.split("---", 2)[2].strip()
+               for name, prompt in render_commands(supported, APPENDED_COMMAND).items()}
+    code = (HERE / "commands.mjs").read_text()
+    commands = {module: (code + "const prompts = " + json.dumps(prompts) + ";\n").encode()}
+    block = BEGIN + template + END
+    data = render_skill(SKILL, algorithms)
+    installation.apply(
+        {registration: (_appendable(base) + block).encode("utf-8"), skill: data, **commands},
+        {registration: block.encode("utf-8"), skill: data, **commands},
+        original_registration=original,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(install, __doc__)

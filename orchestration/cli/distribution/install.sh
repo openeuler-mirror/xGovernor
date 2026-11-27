@@ -1,0 +1,208 @@
+#!/bin/sh
+# Install the xGovernor bundles beside this release script.
+set -eu
+
+version='@XG_VERSION@'
+mode=
+location=
+packages=xg-go
+plugins=default
+
+fail() {
+    printf '%s\n' "install.sh: $*" >&2
+    exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --from|--base-url)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value"
+            [ -z "$mode" ] || fail "choose exactly one of --from and --base-url"
+            mode=$1
+            location=$2
+            shift
+            ;;
+        --no-plugin)
+            [ "$plugins" = default ] || [ -z "$plugins" ] || fail "choose either --no-plugin or --plugin"
+            plugins=
+            ;;
+        --plugin)
+            [ "$#" -ge 2 ] || fail "--plugin requires a value"
+            case "$2" in
+                opencode|xiaoo|dsh) ;;
+                *) fail "unknown plugin: $2 (choose opencode, xiaoo or dsh)" ;;
+            esac
+            case "$plugins" in
+                default) plugins=$2 ;;
+                '') fail "choose either --no-plugin or --plugin" ;;
+                *) case " $plugins " in *" $2 "*) ;; *) plugins="$plugins $2" ;; esac ;;
+            esac
+            shift
+            ;;
+        --with-server) packages='xg-go xg-server' ;;
+        -h|--help)
+            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo|dsh]... [--no-plugin] [--with-server]'
+            exit 0
+            ;;
+        *) fail "unknown option: $1" ;;
+    esac
+    shift
+done
+[ "$plugins" != default ] || plugins=opencode
+case "$mode" in
+    --from) [ -d "$location" ] || fail "release directory not found: $location" ;;
+    --base-url)
+        case "$location" in
+            https://*) protocols='=https' ;;
+            http://*)
+                authority=${location#http://}
+                authority=${authority%%/*}
+                case "$authority" in
+                    127.0.0.1|localhost|'[::1]') ;;
+                    127.0.0.1:*|localhost:*|'[::1]':*)
+                        case "${authority##*:}" in
+                            ''|*[!0-9]*) fail "invalid loopback port" ;;
+                        esac
+                        case "${authority%:*}" in
+                            127.0.0.1|localhost|'[::1]') ;;
+                            *) fail "invalid loopback authority" ;;
+                        esac
+                        ;;
+                    *) fail "--base-url allows HTTP only for 127.0.0.1, localhost or [::1]" ;;
+                esac
+                protocols='=http,https'
+                ;;
+            *) fail "--base-url requires HTTPS or a loopback HTTP URL" ;;
+        esac
+        ;;
+    *) fail "specify --from DIR or --base-url URL" ;;
+esac
+case "$version" in
+    ''|*[!a-zA-Z0-9.+-]*) fail "use install.sh from a built release" ;;
+esac
+[ "$(uname -s)" = Linux ] || fail "Linux is required"
+arch=$(uname -m)
+case "$arch" in
+    aarch64|x86_64) ;;
+    *) fail "unsupported architecture: $arch" ;;
+esac
+: "${HOME:?Set HOME to your home directory}"
+work=$(mktemp -d) || fail "cannot create a temporary directory"
+rollback=
+installed_plugins=
+cleanup() {
+    status=$?
+    trap - 0 HUP INT TERM
+    if [ "$status" -ne 0 ]; then
+        case " $rollback " in
+            *" xg-go "*)
+                # Plugins registered by this run point at the xg-go being rolled back.
+                for target in $installed_plugins; do
+                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" --uninstall ||
+                        printf '%s\n' "install.sh: could not remove the $target plugin" >&2
+                done
+                ;;
+        esac
+        for name in $rollback; do
+            python3 "$work/$name/install.py" --uninstall ||
+                printf '%s\n' "install.sh: could not roll back $name; rerun this command to resume" >&2
+        done
+    fi
+    rm -rf -- "$work" || printf '%s\n' "install.sh: could not remove $work" >&2
+    exit "$status"
+}
+trap cleanup 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fetch() {
+    if [ "$mode" = --from ]; then
+        cp -- "$location/$1" "$work/$1"
+    else
+        asset=$1
+        shift
+        if [ "$protocols" = '=http,https' ]; then
+            set -- --noproxy '*'
+        fi
+        curl --disable -fsSL --proto "$protocols" --proto-redir '=https' "$@" \
+            -o "$work/$asset" -- "${location%/}/$asset"
+    fi
+}
+
+# Verify and extract every selected package before making any installation changes.
+for name in $packages; do
+    archive="$name-$version-linux-$arch.tar.gz"
+    fetch "$archive" || fail "could not obtain $archive"
+    fetch "$archive.sha256" || fail "could not obtain $archive.sha256"
+    checksum=$(cat "$work/$archive.sha256") || fail "could not read $archive.sha256"
+    digest=${checksum%% *}
+    [ "$checksum" = "$digest  $archive" ] || fail "invalid checksum file for $archive"
+    (cd "$work" && printf '%s\n' "$checksum" | sha256sum --check --strict -) ||
+        fail "checksum verification failed for $archive"
+    python3 -I - "$work" "$archive" "$name" "$version" "$arch" <<'PY' || fail "could not unpack or identify $archive"
+import json
+from pathlib import Path
+import sys
+import tarfile
+
+root, filename, name, version, arch = sys.argv[1:]
+root = Path(root)
+with tarfile.open(root / filename, "r:gz") as archive:
+    members = archive.getmembers()
+    if any(Path(member.name).parts[:1] != (name,) for member in members):
+        sys.exit("Unexpected top-level archive member")
+    if hasattr(tarfile, "data_filter"):
+        archive.extractall(root, members=members, filter="data")
+    else:
+        # CPython before 3.11.4 (for example Debian 12): apply the data filter's rules.
+        base = root.resolve()
+        def inside(name):
+            return (base / name).resolve().is_relative_to(base)
+        for member in members:
+            link = str(Path(member.name).parent / member.linkname) if member.issym() else member.linkname
+            if (Path(member.name).is_absolute() or not inside(member.name)
+                    or (member.issym() or member.islnk()) and (Path(member.linkname).is_absolute() or not inside(link))
+                    or not (member.isreg() or member.isdir() or member.issym() or member.islnk())):
+                sys.exit("Unsafe archive member")
+            member.uid = member.gid = 0
+            member.uname = member.gname = ""
+            member.mode &= 0o755
+        archive.extractall(root, members=members)
+info = json.loads((root / name / "distribution.json").read_bytes())
+if (info["name"], info["version"], info["machine"]) != (name, version, arch):
+    sys.exit("Archive identity does not match the release")
+PY
+done
+
+deployment_state() {
+    python3 -I - "$work/$1/install.py" "$prefix/$1" <<'PY'
+import os
+from pathlib import Path
+import runpy
+import sys
+
+installer = runpy.run_path(sys.argv[1])
+prefix = Path(sys.argv[2]).absolute()
+paths = (prefix / installer["DEPLOYMENT"], *installer["journal_paths"](prefix))
+print("existing" if any(os.path.lexists(path) for path in paths) else "new")
+PY
+}
+
+prefix="$HOME/.local/share"
+for name in $packages; do
+    state=$(deployment_state "$name") || fail "could not inspect $name deployment"
+    if [ "$state" = new ]; then
+        rollback="$name $rollback"
+    fi
+    python3 "$work/$name/install.py" || fail "$name installation failed"
+done
+for target in $plugins; do
+    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" ||
+        fail "$target plugin installation failed"
+    installed_plugins="$installed_plugins $target"
+done
+rollback=
+
+printf '%s\n' 'Next, set PATH and edit the model settings and credentials:' \
+    'export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH" && vi "$HOME/.config/xg-go/config.json" "$HOME/.config/xg-go/credentials/solver.key" "$HOME/.config/xg-go/credentials/e2b.key"'

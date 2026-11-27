@@ -1,32 +1,16 @@
 // OpenCode loads this entry as a local plugin. Runs belong to the MCP application.
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const python = "python3";
 const command = ["xg-go", "mcp"];
 
 function connection() {
-  const endpoint = process.env.XG_GO_MCP_URL;
-  if (endpoint === undefined) return { type: "local", command };
-
-  const url = new URL(endpoint);
-  const bound = /^\/api\/v1\/sessions\/[^/]+\/mcp$/.test(url.pathname);
-  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  if (
-    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
-    url.username || url.password || url.search || url.hash ||
-    (!bound && url.pathname !== "/api/v1/mcp")
-  ) {
-    throw new Error("Configure a secure xGovernor MCP endpoint");
-  }
-
-  const token = process.env.XGOVERNOR_BEARER_TOKEN;
-  if (!token || /\s/.test(token)) throw new Error("Configure XGOVERNOR_BEARER_TOKEN");
-  const headers = { Authorization: `Bearer ${token}` };
-  if (bound) {
-    const clientId = process.env.XG_GO_CLIENT_ID;
-    if (!clientId || !/^[\x20-\x7e]{1,256}$/.test(clientId) || clientId !== clientId.trim()) {
-      throw new Error("Configure XG_GO_CLIENT_ID with the session lease holder");
-    }
-    headers["X-XGovernor-Client-Id"] = clientId;
-  }
-  return { type: "remote", url: url.href, oauth: false, headers };
+  if (process.env.XG_GO_MCP_URL === undefined) return { type: "local", command };
+  const validator = fileURLToPath(new URL("../xg-go-remote.py", import.meta.url));
+  const { url, headers } = JSON.parse(execFileSync(python, [validator], { encoding: "utf8" }));
+  headers.Authorization = `Bearer ${process.env.XGOVERNOR_BEARER_TOKEN}`;
+  return { type: "remote", url, oauth: false, headers };
 }
 
 export default {

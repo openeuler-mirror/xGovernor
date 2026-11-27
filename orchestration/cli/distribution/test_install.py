@@ -1,10 +1,13 @@
-"""Tests for credential files created by the native installer."""
+"""Tests for the native bundle installer."""
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,7 +17,7 @@ import install
 
 
 class InstallTest(unittest.TestCase):
-    def test_installs_private_random_approval_key_and_config_reference(self):
+    def test_custom_deployment_uninstalls_using_manifest_without_credentials(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             bundle = root / 'bundle'
@@ -26,21 +29,26 @@ class InstallTest(unittest.TestCase):
             (bootstrap / 'bootstrap.py').write_text('# distribution initializer')
             (bootstrap / 'helper.py').write_text('# distribution helper')
             (bundle / 'bin/xg-go').touch()
-            (bundle / 'distribution.json').write_text(json.dumps({
-                'python': list(sys.version_info[:2]), 'machine': os.uname().machine,
-            }))
+            shutil.copy2(install.__file__, bundle / 'install.py')
             (bundle / 'examples/config.json').write_text(json.dumps({
                 'models': {'solver': {'credential_ref': 'file:solver.key'}}, 'backends': [],
             }))
 
+            (bundle / 'distribution.json').write_text(json.dumps({
+                'name': 'xg-go', 'version': '0.1.0', 'commit': 'test-commit',
+                'python': list(sys.version_info[:2]), 'machine': os.uname().machine,
+                'files': install.inventory(bundle),
+            }))
             keys = []
             for index in range(2):
                 prefix = root / f'install{index}'
                 config = root / f'config{index}' / 'config.json'
                 with (
+                    patch.dict(os.environ, {'HOME': str(root)}),
                     patch.object(install, '__file__', str(bundle / 'install.py')),
                     patch.object(sys, 'argv', ['install.py', '--prefix', str(prefix), '--config', str(config)]),
                     patch.object(install.subprocess, 'run'),
+                    patch.object(install, 'relocate_venv'),
                     patch.object(install.shutil, 'which', return_value='/usr/bin/opencode'),
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
@@ -55,9 +63,117 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
                 self.assertEqual(key.stat().st_uid, os.geteuid())
                 keys.append(key.read_bytes())
-                self.assertEqual((key.parent / 'solver.key').read_bytes(), b'')
+                solver_key = key.parent / 'solver.key'
+                self.assertEqual(solver_key.read_bytes(), b'')
+                solver_key.write_text('private-test-value')
+                manifest = prefix / install.DEPLOYMENT
+                encoded = manifest.read_text()
+                deployment = json.loads(encoded)
+                self.assertEqual(deployment['owner_uid'], os.geteuid())
+                self.assertEqual(deployment['paths']['config'], str(config))
+                self.assertIn(f'file:{solver_key}', deployment['credential_refs'])
+                self.assertNotIn('private-test-value', encoded)
+                self.assertNotIn(keys[-1].hex(), encoded)
+                subprocess.run([sys.executable, str(prefix / 'uninstall.py'), '--uninstall'], check=True,
+                               env=dict(os.environ, HOME=str(root)))
+                self.assertFalse(prefix.exists())
+                self.assertFalse(config.parent.exists())
             self.assertTrue(all(len(key) == 32 for key in keys))
             self.assertNotEqual(*keys)
+
+
+    def test_replay_checks_write_and_remove_states_before_mutating(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            journal, retired = root / 'journal', root / 'journal.done'
+            install.create_journal(journal)
+            target, obsolete = root / 'config', root / 'obsolete'
+            manifest = root / install.DEPLOYMENT
+            staged = journal / 'config'
+            staged.write_text('planned')
+            obsolete.write_text('old')
+            (journal / install.DEPLOYMENT).write_text('manifest')
+            plan = {
+                'mkdir': [], 'write': {str(target): staged.name}, 'remove': [str(obsolete)],
+                'prune': [], 'deployment': str(manifest), 'temporary': '.write',
+                'states': {
+                    str(target): [None, install.file_state(staged)],
+                    str(obsolete): [install.file_state(obsolete), None],
+                    str(manifest): [None, install.file_state(journal / install.DEPLOYMENT)],
+                },
+            }
+            install.write_json(journal / install.PLAN, plan)
+            for path in (target, obsolete):
+                path.write_text('other deployment')
+                with self.assertRaisesRegex(ValueError, str(path)):
+                    install.recover(journal, retired)
+                self.assertEqual(path.read_text(), 'other deployment')
+                self.assertFalse(manifest.exists())
+                if path == target:
+                    target.unlink()
+                else:
+                    self.assertFalse(target.exists())
+                    obsolete.write_text('old')
+            install.apply_plan(journal, plan)
+            self.assertTrue(install.recover(journal, retired))
+            self.assertEqual(target.read_text(), 'planned')
+            self.assertFalse(obsolete.exists())
+
+    def test_recovery_preserves_unmarked_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Path(temp) / 'journal'
+            retired = journal.with_suffix('.done')
+            for path in (journal, retired):
+                path.mkdir()
+                sentinel = path / 'user-file'
+                sentinel.write_text('user data')
+                with self.assertRaisesRegex(ValueError, str(path)):
+                    install.recover(journal, retired)
+                self.assertEqual(sentinel.read_text(), 'user data')
+                (path / install.JOURNAL_MARK).write_bytes(install.JOURNAL_VERSION)
+                install.recover(journal, retired)
+                self.assertFalse(path.exists())
+
+    def test_config_directory_collision_does_not_start_installation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / 'bundle'
+            bundle.mkdir()
+            config = root / 'settings/credentials'
+            (bundle / install.DISTRIBUTION).write_text(json.dumps({
+                'name': 'xg-go', 'python': list(sys.version_info[:2]),
+                'machine': os.uname().machine, 'files': {},
+            }))
+            with (
+                patch.dict(os.environ, {'HOME': str(root)}),
+                patch.object(install, '__file__', str(bundle / 'install.py')),
+                patch.object(sys, 'argv', ['install.py', '--config', str(config)]),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+                self.assertRaises(SystemExit) as error,
+            ):
+                install.main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn(str(config), errors.getvalue())
+            self.assertEqual(list(root.iterdir()), [bundle])
+
+    def test_ordinary_reinstall_preserves_data_left_by_uninstall(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, prefix = root / 'source', root / 'prefix'
+            journal, retired = root / 'journal', root / 'journal.done'
+            for directory in install.PACKAGE_DIRS['xg-server']:
+                (source / directory).mkdir(parents=True)
+            for entry in ('bin/xg-server', 'install.py', install.DISTRIBUTION):
+                (source / entry).touch()
+            distribution = {'name': 'xg-server', 'version': '0.1.0', 'commit': 'test'}
+            with patch.object(os, 'setxattr', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+                install.install(source, prefix, None, distribution, False, journal, retired, -1)
+            user = prefix / 'share/user-file'
+            user.write_text('user data')
+            install.uninstall(prefix)
+            install.install(source, prefix, None, distribution, False, journal, retired, -1)
+            self.assertEqual(user.read_text(), 'user data')
+            self.assertTrue((prefix / 'bin/xg-server').is_file())
 
 
 if __name__ == '__main__':

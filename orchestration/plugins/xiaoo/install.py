@@ -1,116 +1,78 @@
 #!/usr/bin/env python3
-"""Install the xiaoO xg-go MCP entry and user Skill; preserve unrelated settings."""
-from __future__ import annotations
+"""Install the xiaoO xg-go MCP entry and Skill alongside user configuration."""
 
-import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import tempfile
+import sys
+import tomllib
 
 HERE = Path(__file__).resolve().parent
-STATE = ".xg-go-install.json"
+sys.path.insert(0, str(HERE.parent))
+from install_support import APPENDED_COMMAND, Installation, STATE, command_file, json_bytes, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
+
+from remote import TOKEN_ENV, remote_connection  # noqa: E402
+
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 
 
-def safe(path: Path) -> Path:
-    for part in [path, *path.parents]:
-        if part.is_symlink():
-            raise ValueError(f"Refusing symlink: {part}")
-    return path
-
-
-def read(path: Path) -> bytes | None:
-    safe(path)
-    return path.read_bytes() if path.exists() else None
-
-
-def replace(path: Path, data: bytes) -> None:
-    safe(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def load_state(path: Path, platform: str):
-    data = read(path)
-    state = json.loads(data) if data is not None else None
-    if state is not None and state.get("package") != "xg-go-" + platform:
-        raise ValueError("Unrecognized xg-go installation manifest")
-    return state
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config-dir", type=Path)
-    parser.add_argument("--uninstall", action="store_true")
-    args = parser.parse_args()
-    try:
-        install(args.config_dir, uninstall=args.uninstall)
-    except (OSError, ValueError, KeyError) as error:
-        parser.exit(1, f"{error}\n")
-
-
-def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
-    root = (Path(config_dir) if config_dir is not None else Path.home() / ".config/xiaoo").expanduser().absolute()
-    state_path = root / STATE
-    state = load_state(state_path, "xiaoo")
-    config_path = root / "mcp.json"
-    original = read(config_path)
-    config = json.loads(original) if original is not None else {}
-    servers = config.setdefault("mcpServers", {})
-    if not isinstance(servers, dict):
+def _config(data: bytes | None) -> dict:
+    value = json.loads(data) if data is not None else {}
+    if not isinstance(value, dict) or not isinstance(value.setdefault("mcpServers", {}), dict):
         raise ValueError("mcpServers must be an object")
-    entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
+    return value
+
+
+def _entry_bytes(entry) -> bytes:
+    return json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def install(config_dir: Path | None = None, *, config: Path | None = None,
+            uninstall=False, algorithms: tuple[str, ...] = ()) -> None:
+    remote = None if uninstall else remote_connection()
+    root = (config_dir or Path.home() / ".config/xiaoo").expanduser().absolute()
+    registration = root / "mcp.json"
     skill = Path.home() / ".xiaoo/skills/xg-go/SKILL.md"
-    current_skill = read(skill)
-    # Preflight every owned destination before changing any of them.
-    if state is None:
-        if uninstall:
-            return
-        if "xg-go" in servers or current_skill is not None:
-            raise ValueError("Preserving existing xg-go server or Skill")
-        toml_path = root / "config.toml"
-        if read(toml_path) is not None:
-            import tomllib
-            toml = tomllib.loads(toml_path.read_text())
-            if any(s.get("name") == "xg-go" for s in toml.get("mcp", {}).get("servers", [])):
-                raise ValueError("Preserving existing TOML xg-go server")
-    else:
-        if servers.get("xg-go") != state["entry"] or (current_skill is not None and digest(current_skill) != state["skill"]):
-            raise ValueError("Preserving modified xg-go server or Skill")
-    if uninstall:
-        del servers["xg-go"]
-        # Restore exact original bytes when no unrelated JSON values changed.
-        if config == state["before"]:
-            if state["original"] is None:
-                config_path.unlink()
-            else:
-                replace(config_path, state["original"].encode())
-        else:
-            replace(config_path, (json.dumps(config, indent=2) + "\n").encode())
-        safe(skill).unlink(missing_ok=True)
-        state_path.unlink()
+    commands = skill.parents[2] / "commands"
+    installation = Installation(root, "xiaoo", (registration, skill), uninstall=uninstall,
+                                dynamic=lambda p: command_file(commands, p))
+    if not installation.active:
         return
-    data = SKILL.read_bytes()
-    before = state["before"] if state else json.loads(json.dumps(config))
+    current = installation.read(registration)
+    value = _config(current)
+    servers = value["mcpServers"]
+    installed = _entry_bytes(servers["xg-go"]) if "xg-go" in servers else None
+    installation.check(registration, installed)
+    installation.check(skill, installation.read(skill))
+    original = installation.original_registration if installation.state is not None else current
+
+    if uninstall:
+        if installed is not None:
+            del servers["xg-go"]
+            current = original if value == _config(original) else json_bytes(value)
+        installation.apply({registration: current, skill: None}, {})
+        return
+
+    toml = read(root / "config.toml")
+    if toml is not None:
+        entries = tomllib.loads(toml.decode("utf-8")).get("mcp", {}).get("servers", [])
+        if any(server.get("name") == "xg-go" for server in entries):
+            raise ValueError("Preserving existing TOML xg-go server")
+    if remote is None:
+        entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
+        entry["command"] = launch_command()
+        entry["args"] = launch_args(config)
+    else:
+        entry = {"transport": "streamable_http", "bearer_token_env": TOKEN_ENV, **remote}
     servers["xg-go"] = entry
-    replace(config_path, (json.dumps(config, indent=2) + "\n").encode())
-    replace(skill, data)
-    replace(state_path, (json.dumps({"package": "xg-go-xiaoo", "entry": entry,
-        "skill": digest(data), "before": before,
-        "original": state["original"] if state else (original.decode() if original is not None else None)}, indent=2) + "\n").encode())
+    data = render_skill(SKILL, algorithms)
+    prompts = {commands / f"{name}.md": prompt.encode() for name, prompt in
+               render_commands(algorithms, APPENDED_COMMAND).items()}
+    installation.apply(
+        {registration: json_bytes(value), skill: data, **prompts},
+        {registration: _entry_bytes(entry), skill: data, **prompts},
+        original_registration=original,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(install, __doc__)
