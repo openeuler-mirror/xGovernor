@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_opencode_host.opencode_adapter import FakeSessionApi, OpenCodeAdapter, load_agent_profiles
@@ -305,8 +306,8 @@ class AgentTurnExecTests(unittest.TestCase):
             # Dual-tower Expansion.output is harvested <solution> text; FakeSession
             # replies are plain assistant prose, so the solution slot stays empty.
             self.assertEqual(expansion.output, "")
-            self.assertIn("verification author", task.init_author())
-            self.assertIn("implement or fix the product code", task.init_solver())
+            self.assertIn("verification author", prompts_for(task).init_author())
+            self.assertIn("implement or fix the product code", prompts_for(task).init_solver())
             # Follow-up expand should include oracle feedback from the parent.
             child.score = expansion.score
             child.feedback = expansion.feedback
@@ -353,11 +354,11 @@ class AgentTurnExecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             task = OpenCodeGenericTask(goal="Fix the issue", oracle_dir=Path(tmp))
             profiles = load_agent_profiles("generic", prompt_repo=task.prompt_repo)
-            self.assertIn("Repository: .", task.init_solver())
-            followup = task.step_solver({"feedback": "FAIL example"})
+            self.assertIn("Repository: .", prompts_for(task).init_solver())
+            followup = prompts_for(task).step_solver({"feedback": "FAIL example"})
             self.assertIn("Repository: .", followup)
             self.assertIn("FAIL example", followup)
-            self.assertIn("./verify.sh", task.init_author())
+            self.assertIn("./verify.sh", prompts_for(task).init_author())
             for name in ("author-init", "author-step", "solver-init"):
                 self.assertNotIn("/home/user/workspace/repo", profiles[name].prompt)
             self.assertIn("./verify.sh", profiles["author-init"].prompt)

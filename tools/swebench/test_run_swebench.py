@@ -314,10 +314,9 @@ class AgentLifecycleTests(unittest.TestCase):
 
         def docker(*args, **kwargs):
             if args[0] == "inspect":
-                source = (runner.REPO / "platform/sandbox/src/docker/image").resolve()
                 mounts = [
                     {"Type": "bind", "RW": False, "Propagation": "rprivate",
-                     "Source": str(source / name), "Destination": f"/opt/xgovernor-bootstrap/{name}"}
+                     "Source": f"/deployment/share/docker-bootstrap/{name}", "Destination": f"/opt/xgovernor-bootstrap/{name}"}
                     for name in ("bootstrap.py", "helper.py")
                 ]
                 return types.SimpleNamespace(stdout=json.dumps([{"HostConfig": {"NetworkMode": network},

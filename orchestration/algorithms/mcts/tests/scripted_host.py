@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 
 AGENT_OUTPUT = (
     "<solution>mock patch</solution>"

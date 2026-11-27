@@ -19,7 +19,7 @@ pub use root::{GitMetadataOutsideAllowedRoot, RootIdentity};
 pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_CONTENT_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-pub const MAX_FILES: usize = 20_000;
+pub const MAX_FILES: usize = 10_000;
 pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const EXTRACT_SCRIPT: &str = include_str!("../scripts/extract.py");
 
@@ -343,8 +343,12 @@ fn inventory(root: &Root) -> Result<BTreeMap<String, Entry>> {
             count += 1;
             total += record.bytes;
             ensure!(
-                count <= MAX_FILES && total <= MAX_CONTENT_BYTES,
-                "workspace count or expanded-byte cap exceeded; reduce scope"
+                count <= MAX_FILES,
+                "workspace exceeds the {MAX_FILES}-file delivery limit; reduce scope"
+            );
+            ensure!(
+                total <= MAX_CONTENT_BYTES,
+                "workspace expanded-byte limit exceeded; reduce scope"
             );
         }
         result.insert(name.to_owned(), entry);

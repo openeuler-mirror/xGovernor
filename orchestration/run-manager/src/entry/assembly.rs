@@ -1,13 +1,13 @@
 //! Native backend assembly. Admission and worker instances use backend declarations.
 use std::{path::Path, sync::Arc, time::Duration};
 
-use crate::{config::*, Result};
+use super::solver;
+use crate::{config::*, Result, RunManager};
 use orchestration_backend_own::OwnBackend;
 use orchestration_contract::{
     execution::*,
     run::{BackendKind, RunError, RunErrorCode},
 };
-use platform_agent_opencode::OpenCodeRuntime;
 use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{
@@ -19,6 +19,7 @@ use serde_json::json;
 
 pub(super) async fn assemble(
     descriptor: &BackendDescriptor,
+    identity: &SolverIdentity,
     config: &Configuration,
     directory: &Path,
     context: CallContext,
@@ -30,34 +31,20 @@ pub(super) async fn assemble(
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
     }
-    let (model_name, executable) = match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
+    let model_name = match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
         (BackendKind::E2b, Some(e2b), None) => {
             if e2b.timeout_secs == 0 {
                 return Err("E2B timeout must be positive".into());
             }
-            (&e2b.model, &e2b.opencode_executable)
+            &e2b.model
         }
-        (BackendKind::Docker, None, Some(docker)) => (&docker.model, &docker.opencode_executable),
+        (BackendKind::Docker, None, Some(docker)) => &docker.model,
         _ => return Err("own backend requires matching E2B or Docker configuration".into()),
     };
     let model = config
         .models
         .get(model_name)
         .ok_or("configured backend model is missing")?;
-    if !executable.is_absolute() {
-        return Err("OpenCode executable must be absolute".into());
-    }
-    if !executable.is_file() {
-        let backend = if descriptor.e2b.is_some() {
-            "e2b"
-        } else {
-            "docker"
-        };
-        return Err(format!(
-            "OpenCode executable {} was not found as a file. Install OpenCode and set backends[].{backend}.opencode_executable to the absolute path from command -v opencode",
-            executable.display(),
-        ).into());
-    }
     let llm = if resolve_files {
         Some(ResolvedModel {
             profile: model_name.clone(),
@@ -79,7 +66,11 @@ pub(super) async fn assemble(
         &deployment_db(),
         &context.run_id,
     )?);
-    let runtime = Arc::new(OpenCodeRuntime::new(executable));
+    let runtime = solver::runtime(
+        identity,
+        (resolve_files && descriptor.kind == BackendKind::E2b).then_some(directory),
+    );
+    let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();
     let store = directory.join("backend.sqlite");
     let (own, manager) = if let Some(e2b) = &descriptor.e2b {
@@ -115,7 +106,7 @@ pub(super) async fn assemble(
             grants(true),
             policy,
             llm,
-            Default::default(),
+            bootstrap,
         )?;
         if resolve_files {
             own.record_recovery_connection(&e2b_recovery_descriptor(e2b))?;
@@ -165,7 +156,7 @@ pub(super) async fn assemble(
             grants(false),
             policy,
             llm,
-            Default::default(),
+            bootstrap,
             &provider,
         )
         .await
@@ -235,11 +226,17 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
             let options = e2b_provider_options(settings, true)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 Arc::new(E2bProvider::new().with_cleanup_options(options)),
-                Arc::new(OpenCodeRuntime::new(&settings.opencode_executable)),
+                solver::legacy_opencode(&settings.opencode_executable),
                 deployment_db(),
                 e2b_recovery_descriptor(settings),
             ))
         });
+    let manager = config
+        .runs_dir
+        .join("runs.sqlite")
+        .is_file()
+        .then(|| RunManager::open_read_only(&config.runs_dir))
+        .transpose()?;
     let mut results = Vec::new();
     if config.runs_dir.exists() {
         for directory in std::fs::read_dir(&config.runs_dir)? {
@@ -264,7 +261,41 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     );
                 }
             }
-            if let Some(Ok((provider, runtime, db, descriptor))) = &e2b {
+            let recorded = match manager
+                .as_ref()
+                .map(|manager| manager.recorded_solver(id))
+                .transpose()
+            {
+                Ok(recorded) => recorded.flatten(),
+                Err(error) => {
+                    results.push(json!({"run_id": id, "error": error.to_string()}));
+                    continue;
+                }
+            };
+            if let Some((Some(BackendKind::E2b), identity)) = &recorded {
+                if identity
+                    .as_ref()
+                    .is_none_or(|identity| identity.kind == SolverAgentKind::Opencode)
+                {
+                    let cleanup = (|| {
+                        let Some(_lock) = orchestration_backend_own::lock_run(&path)? else {
+                            return Ok(0);
+                        };
+                        platform_agent_opencode::OpenCodeRuntime::reap_run_directory(&path)
+                    })();
+                    if let Err(error) = cleanup {
+                        results.push(
+                            json!({"run_id": id, "error": format!("OpenCode cleanup: {error}")}),
+                        );
+                    }
+                }
+            }
+            if let Some(Ok((provider, legacy, db, descriptor))) = &e2b {
+                let identity = match recorded {
+                    Some((Some(BackendKind::E2b), Some(identity))) => identity,
+                    Some((Some(kind), _)) if kind != BackendKind::E2b => continue,
+                    _ => legacy.clone(),
+                };
                 match OwnBackend::reap_expired_e2b(
                     &path,
                     db,
@@ -272,7 +303,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     OWN_BACKEND_OWNER,
                     descriptor,
                     provider.clone(),
-                    runtime.clone(),
+                    solver::runtime(&identity, None),
                 )
                 .await
                 {

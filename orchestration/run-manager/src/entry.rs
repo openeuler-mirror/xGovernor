@@ -1,6 +1,7 @@
 //! Shared host-side admission and worker assembly.
 mod assembly;
 pub(crate) mod hosted;
+mod solver;
 mod workspace;
 
 pub use assembly::reap;
@@ -39,11 +40,27 @@ pub async fn admitted_service(
         .into());
     }
     config.zsoft_directory_for(request)?;
+    config.swebench_identity(request)?;
     let descriptor = configured_backend(config, &request.config.backend)?;
     validate_cost_budget(request, descriptor.kind)?;
+    let identity = solver::admit(descriptor).await?;
+    if identity.kind == crate::config::SolverAgentKind::Xiaoo
+        && request
+            .config
+            .requirements
+            .capabilities
+            .contains(&orchestration_contract::execution::Capability::AgentTurnTokenBudget)
+    {
+        return Err(RunError::new(
+            RunErrorCode::CapabilityMismatch,
+            "xiaoO does not enforce a hard token budget within an Agent turn",
+        )
+        .into());
+    }
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(
         descriptor,
+        &identity,
         config,
         probe.path(),
         CallContext {
@@ -63,7 +80,8 @@ pub async fn admitted_service(
             kind: descriptor.kind,
             capabilities: backend.capabilities(),
         }],
-    )?;
+    )?
+    .with_admitted_solver(descriptor.kind, identity);
     Ok(Service {
         manager,
         configuration: service.configuration.clone(),
@@ -246,6 +264,13 @@ async fn open_run_backend(
         .iter()
         .find(|backend| backend.kind == selected)
         .ok_or("recorded backend is no longer configured")?;
+    let identity = match manager.solver_identity(run_id)? {
+        Some(identity) => identity,
+        None => solver::legacy(descriptor)?,
+    };
+    if execute {
+        solver::verify(&identity).await?;
+    }
     let directory = manager.run_directory(run_id)?;
     let seed = if execute {
         manager
@@ -258,6 +283,7 @@ async fn open_run_backend(
     };
     assembly::assemble(
         descriptor,
+        &identity,
         config,
         &directory,
         CallContext {
@@ -271,4 +297,123 @@ async fn open_run_backend(
         workspace_upload,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SolverAgentKind;
+    use orchestration_contract::execution::Capability;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const ACP_PROBE: &str = r#"#!/usr/bin/python3
+import json, os, sys
+assert sys.argv[1:3] == ['acp', '--config']
+assert 'XIAOO_PROBE_KEY' not in os.environ
+request = json.loads(sys.stdin.readline())
+assert request['method'] == 'initialize'
+assert request['params']['clientCapabilities']['terminal']
+print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
+    'protocolVersion': 1,
+    'agentInfo': {'name': 'xiaoo', 'version': '0.1.0-acp.preview'},
+    '_meta': {'org.openeuler.xiaoo/build': {'commit': 'COMMIT'}},
+    'agentCapabilities': {'loadSession': True, '_meta': {'org.openeuler.xiaoo/acp': {
+        'version': 1, 'mode': 'controlled-coding', 'turnToolPolicy': True,
+        'state': {'format': 'xiaoo-acp-conversation', 'version': 1, 'readVersions': [1]}}}}}}), flush=True)
+assert not sys.stdin.readline()
+"#;
+
+    #[tokio::test]
+    async fn admission_records_the_solver_used_after_configuration_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let executable = path.join("xiaoo");
+        let build = platform_agent_xiaoo::SUPPORTED_BUILD_COMMIT;
+        fs::write(&executable, ACP_PROBE.replace("COMMIT", "old"))?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(path.join("algorithms/mcts"))?;
+        fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
+        let runs = path.join("runs");
+        let mut config: Configuration = serde_json::from_value(json!({
+            "runs_dir": runs, "algorithms_dir": path.join("algorithms"),
+            "models": {"solver": {"provider":"openai-compatible","model":"test",
+                "api_base":"https://example.invalid","credential_ref":"file:/not-needed"}},
+            "backends": [{"kind":"e2b","driver":"own","e2b":{
+                "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
+                "credential_ref":"env:NOT_NEEDED","timeout_secs":60,
+                "solver_agent":{"kind":"xiaoo","executable":executable}
+            }}]
+        }))?;
+        let service = Service {
+            manager: RunManager::open(&runs, vec![])?,
+            configuration: path.join("config.json"),
+            executable: path.join("xg-go"),
+        };
+        let mut request: StartRequest = serde_json::from_value(json!({
+            "start_key":"selected-solver","goal":"repair","content":"",
+            "code_source":{"kind":"snapshot","state_id":"root"},
+            "config":{"budget":{"max_tokens":100,"max_time_ms":30000},"network_policy":"offline",
+                "backend":{"selection":"auto"},"requirements":{"capabilities":[],
+                    "isolation":"none","joint_snapshots":false,"independent_branches":false},
+                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
+            "approval":{"budget":{"max_tokens":100,"max_time_ms":30000}}
+        }))?;
+        let rejected = admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert!(rejected.to_string().contains("preview build"));
+        assert!(service.manager.find_start(&request.start_key)?.is_none());
+
+        fs::write(&executable, ACP_PROBE.replace("COMMIT", build))?;
+        request
+            .config
+            .requirements
+            .capabilities
+            .insert(Capability::AgentTurnTokenBudget);
+        let rejected = admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert!(rejected.to_string().contains("hard token budget"));
+        request.config.requirements.capabilities.clear();
+        let admitted = admitted_service(&service, &config, &request).await?;
+        let run_id = admitted.manager.start_run(request.clone())?.run_id;
+        let identity = admitted.manager.solver_identity(&run_id)?.unwrap();
+        assert_eq!(identity.kind, SolverAgentKind::Xiaoo);
+        assert_eq!(identity.executable, executable);
+        assert_eq!(identity.build_commit.as_deref(), Some(build));
+
+        config.backends[0].e2b.as_mut().unwrap().solver_agent = None;
+        fs::write(&executable, ACP_PROBE.replace("COMMIT", "old"))?;
+        // Recovery can inspect and reap without starting the recorded executable.
+        let backend = open_run_backend(
+            &admitted.manager,
+            &config,
+            &run_id,
+            Some(BackendKind::E2b),
+            &request,
+            false,
+            None,
+        )
+        .await?;
+        assert!(!backend
+            .capabilities()
+            .capabilities
+            .contains(&Capability::AgentTurnTokenBudget));
+        run_worker(&admitted.manager, &config, &run_id).await?;
+        let response = admitted.manager.result_run(ResultRequest {
+            run_id: run_id.clone(),
+        })?;
+        assert_eq!(response.run.status, RunStatus::Failed);
+        assert_eq!(response.run.cleanup, CleanupStatus::Complete);
+        assert!(response.failure.unwrap().message.contains("preview build"));
+        assert!(!admitted
+            .manager
+            .run_directory(&run_id)?
+            .join("execution.json")
+            .exists());
+        Ok(())
+    }
 }

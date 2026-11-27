@@ -1192,7 +1192,8 @@ impl ExecutionBackend for OwnBackend {
             b.0.store.put("job", &job, &record)?;
             let input = RuntimeTurnRequest {
                 runtime_id: request.branch_id.clone(), turn_id: job.clone(),
-                text: request.input, entry: Default::default(), model: None, binding: Default::default(),
+                text: request.input, entry: Default::default(), model: None,
+                binding: b.agent_binding(b.0.llm.as_ref()),
                 reasoning_effort: None, ext: Default::default(),
             };
             let mut events = execution::submit_turn_with_budget(
@@ -1234,7 +1235,7 @@ impl ExecutionBackend for OwnBackend {
                                 };
                             }
                             Some(RuntimeEvent::Failed { error, usage }) => {
-                                break failed_runtime_turn(error, usage, request.token_budget.is_some());
+                                break failed_runtime_turn(error, usage, request.token_budget.is_some(), expired);
                             }
                             None => {
                                 if worker.stop_branch(&request.branch_id).await.is_err() { return; }
@@ -1272,6 +1273,7 @@ fn failed_runtime_turn(
     error: platform_contracts_agent::RuntimeFailure,
     usage: RuntimeUsage,
     budgeted: bool,
+    expired: bool,
 ) -> JobState {
     let observed = &error.details["observed_usage"];
     let counts = if error.details["usage_complete"] != false {
@@ -1293,7 +1295,11 @@ fn failed_runtime_turn(
     } else {
         BTreeMap::new()
     };
-    failed(&error.code, &error.message, counts)
+    if expired && error.code != "operation_result_unknown" {
+        failed("deadline_exceeded", "Agent deadline expired", counts)
+    } else {
+        failed(&error.code, &error.message, counts)
+    }
 }
 
 fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
@@ -1312,7 +1318,7 @@ mod tests {
     use runtime::classify_restore_error;
 
     #[test]
-    fn incomplete_runtime_cancellation_preserves_only_observed_counts_in_receipt() {
+    fn expired_turn_preserves_only_observed_counts_in_receipt() {
         let state = failed_runtime_turn(
             platform_contracts_agent::RuntimeFailure {
                 code: "cancelled".into(),
@@ -1326,11 +1332,12 @@ mod tests {
                 total_tokens: 7,
             },
             false,
+            true,
         );
         let JobState::Failed(receipt) = state else {
             panic!("expected cancellation receipt")
         };
-        assert_eq!(receipt.failure.code, "cancelled");
+        assert_eq!(receipt.failure.code, "deadline_exceeded");
         assert_eq!(
             receipt.usage,
             [

@@ -83,6 +83,7 @@ const PLUGIN: &str = include_str!("../plugin/bridge.js");
 #[derive(Clone)]
 pub struct OpenCodeRuntime {
     executable: PathBuf,
+    run_directory: Option<PathBuf>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
     starting: Arc<Mutex<HashSet<String>>>,
 }
@@ -207,11 +208,21 @@ fn opencode_control_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder().pool_max_idle_per_host(0).build()
 }
 
-async fn private_runtime_directory() -> Result<tempfile::TempDir, RuntimeError> {
-    let root = tempfile::Builder::new()
-        .prefix("opencode-")
-        .tempdir()
-        .map_err(|_| failure("Cannot create private runtime directory"))?;
+const RUNTIME_DIRECTORY_PREFIX: &str = "opencode-";
+
+async fn private_runtime_directory(run: Option<&Path>) -> Result<tempfile::TempDir, RuntimeError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(RUNTIME_DIRECTORY_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let root = match run {
+        Some(directory) => builder.tempdir_in(directory),
+        None => builder.tempdir(),
+    }
+    .map_err(|_| failure("Cannot create private runtime directory"))?;
     for name in [
         "workspace",
         "home",
@@ -245,6 +256,7 @@ fn private_opencode_command(executable: &Path, root: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    process_group::kill_on_parent_death(command.as_std_mut());
     command
 }
 
@@ -296,6 +308,13 @@ fn probe_diagnostic(output: &[u8], truncated: bool, key: &str) -> String {
     } else {
         lines.trim().replace(key, "[redacted]")
     }
+}
+
+/// Check the configured executable before admitting a new controlled run.
+pub async fn probe_version(executable: &Path) -> Result<&'static str, RuntimeError> {
+    let directory = private_runtime_directory(None).await?;
+    verify_opencode_version(executable, directory.path(), "").await?;
+    Ok(OPENCODE_VERSION)
 }
 
 async fn verify_opencode_version(
@@ -485,10 +504,43 @@ impl OpenCodeRuntime {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            run_directory: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             starting: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+    pub fn with_run_directory(mut self, directory: &Path) -> Self {
+        self.run_directory = Some(directory.to_path_buf());
+        self
+    }
+
+    /// Remove private runtime directories once the caller holds the run lock.
+    pub fn reap_run_directory(directory: &Path) -> std::io::Result<usize> {
+        use std::os::unix::fs::MetadataExt;
+
+        let owner = directory.metadata()?.uid();
+        let mut removed = 0;
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let owned_name = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(RUNTIME_DIRECTORY_PREFIX))
+                .is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                });
+            if !owned_name {
+                continue;
+            }
+            let metadata = entry.path().symlink_metadata()?;
+            if metadata.is_dir() && metadata.uid() == owner && metadata.mode() & 0o777 == 0o700 {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
         self.sessions
             .read()
@@ -549,7 +601,7 @@ impl OpenCodeRuntime {
         }
         let control_client = opencode_control_client()
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
-        let root = private_runtime_directory().await?;
+        let root = private_runtime_directory(self.run_directory.as_deref()).await?;
         verify_opencode_version(&self.executable, root.path(), &key).await?;
         let config_dir = root.path().join("config");
         tokio::fs::create_dir_all(config_dir.join("plugins"))

@@ -497,10 +497,26 @@ async fn diff_fixture(
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "-q"]);
+    fs::write(source.join("baseline.sh"), "#!/bin/sh\n").unwrap();
+    git(&source, &["add", "baseline.sh"]);
     if large_file {
         let file = fs::File::create(source.join("unchanged.dat")).unwrap();
         file.set_len(17 * 1024 * 1024).unwrap();
-        git(&source, &["add", "unchanged.dat"]);
+        for index in 0..3 {
+            fs::write(
+                source.join(format!("unchanged-{index}.txt")),
+                "unchanged\n".repeat(40_000),
+            )
+            .unwrap();
+        }
+        for module in ["tarfile.py", "hashlib.py"] {
+            fs::write(
+                source.join(module),
+                "raise RuntimeError('workspace module loaded')\n",
+            )
+            .unwrap();
+        }
+        git(&source, &["add", "."]);
     }
     git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
     let commit = git(&source, &["rev-parse", "HEAD"]);
@@ -599,12 +615,123 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
     assert!(first.content.contains("+change\n"));
     assert!(!first.content.contains("unchanged.dat"));
     assert_eq!(branch_records(), original_count + 1);
-    assert_eq!(backend.diff(request).await.unwrap().content, first.content);
+    assert_eq!(
+        backend.diff(request.clone()).await.unwrap().content,
+        first.content
+    );
     assert_eq!(
         branch_records(),
         original_count + 1,
         "no second baseline restore for an addition"
     );
+    let state_dir = root.0.join("state");
+    backend
+        .export_workspace(ExportWorkspaceRequest {
+            context: diff_mutation(&request.context, "archive"),
+            source: WorkspaceRef::Branch(request.branch_id),
+            run_directory: state_dir.to_string_lossy().into(),
+            path: "workspace.tar".into(),
+            max_bytes: 32 * 1024 * 1024,
+            include_vcs_metadata: false,
+        })
+        .await
+        .unwrap();
+    let archive = state_dir.join("workspace.tar");
+    assert!(archive.metadata().unwrap().len() > 1024 * 1024);
+    let contents = Command::new("tar")
+        .arg("-xOf")
+        .arg(&archive)
+        .arg("added.txt")
+        .output()
+        .unwrap();
+    assert!(contents.status.success(), "{:?}", contents.stderr);
+    assert_eq!(contents.stdout, b"change\n");
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn diff_rescans_a_cached_manifest_without_executable_modes() {
+    use sha2::{Digest, Sha256};
+
+    let root = TestDirectory::new();
+    let (backend, _, request) = diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let state = request.base_state_id.clone();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
+    let contents = b"#!/bin/sh\n";
+    let legacy = serde_json::json!({
+        "baseline.sh": {
+            "sha256": format!("{:x}", Sha256::digest(contents)),
+            "size": contents.len(),
+        },
+    });
+    db.execute(
+        "INSERT INTO own_objects VALUES ('diff_manifest', ?1, ?2)",
+        rusqlite::params![state, legacy.to_string()],
+    )
+    .unwrap();
+
+    assert!(backend.diff(request).await.unwrap().content.is_empty());
+    let body: String = db
+        .query_row(
+            "SELECT body FROM own_objects WHERE kind='diff_manifest' AND id=?1",
+            [&state],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let refreshed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refreshed["baseline.sh"]["executable"], false);
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_patch_reproduces_chmod_and_new_executable() {
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let branch_request = format!("load:{}", request.branch_id);
+    let instances = provider.list_instances().await.unwrap();
+    let instance = instances
+        .iter()
+        .find(|instance| instance.metadata["request_id"] == branch_request)
+        .unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    fs::set_permissions(
+        workspace.join("baseline.sh"),
+        fs::Permissions::from_mode(0o655),
+    )
+    .unwrap();
+    fs::write(workspace.join("new.sh"), "#!/bin/sh\necho ready\n").unwrap();
+    fs::set_permissions(workspace.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let patch = backend.diff(request).await.unwrap();
+    let source = root.0.join("source");
+    let mut apply = Command::new("git")
+        .args(["apply", "-"])
+        .current_dir(&source)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    apply
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(patch.content.as_bytes())
+        .unwrap();
+    assert!(apply.wait().unwrap().success(), "{}", patch.content);
+    for name in ["baseline.sh", "new.sh"] {
+        let installed = source.join(name);
+        let selected = workspace.join(name);
+        assert_eq!(fs::read(&installed).unwrap(), fs::read(&selected).unwrap());
+        let is_executable = |path| fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0;
+        assert_eq!(
+            is_executable(&installed),
+            is_executable(&selected),
+            "{name}"
+        );
+        assert!(is_executable(&installed), "{name} must remain executable");
+    }
     backend.cleanup().await.unwrap();
 }
 

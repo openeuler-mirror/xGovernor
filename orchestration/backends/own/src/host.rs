@@ -532,6 +532,8 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             .exec(OperationExecRequest {
                 command: "python3".into(),
                 args: vec![
+                    "-I".into(),
+                    "-B".into(),
                     "-c".into(),
                     script.into(),
                     request.max_bytes.to_string(),

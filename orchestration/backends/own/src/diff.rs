@@ -1,4 +1,5 @@
 use super::*;
+use orchestration_workspace_pack::MAX_FILES;
 use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
 use sha2::{Digest, Sha256};
 use tokio::time::{timeout_at, Instant};
@@ -12,6 +13,23 @@ const MAX_BATCH_PATH_BYTES: usize = 32 * 1024;
 struct FileDigest {
     sha256: String,
     size: u64,
+    // A previous cached manifest has no mode evidence and must be rescanned.
+    #[serde(default)]
+    executable: Option<bool>,
+}
+
+impl FileDigest {
+    fn same_content(&self, other: &Self) -> bool {
+        self.size == other.size && self.sha256 == other.sha256
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.executable == Some(true) {
+            "100755"
+        } else {
+            "100644"
+        }
+    }
 }
 
 type Manifest = BTreeMap<String, FileDigest>;
@@ -53,6 +71,7 @@ impl OwnBackend {
                 .0
                 .store
                 .get::<Manifest>(MANIFEST, &request.base_state_id)?
+                .filter(|saved| saved.values().all(|file| file.executable.is_some()))
             {
                 return Ok(saved);
             }
@@ -90,9 +109,11 @@ impl OwnBackend {
             read_changed(current.as_ref(), &new_paths, deadline)
         )?;
         // Patch construction has no access to execution resources or their locks.
-        let content = tokio::task::spawn_blocking(move || workspace_diff(&old, &new))
-            .await
-            .map_err(internal)?;
+        let content = tokio::task::spawn_blocking(move || {
+            render_workspace_diff(&base, &candidate, &old, &new)
+        })
+        .await
+        .map_err(internal)?;
         Ok(Content { content })
     }
 
@@ -174,7 +195,13 @@ async fn workspace_manifest(
     backend: &dyn OperationBackend,
     deadline: Instant,
 ) -> BackendResult<Manifest> {
-    workspace_json(backend, "manifest", std::iter::empty(), deadline).await
+    workspace_json(
+        backend,
+        "manifest",
+        [MAX_FILES.to_string().as_str()],
+        deadline,
+    )
+    .await
 }
 
 fn changed_files<'a>(
@@ -184,7 +211,10 @@ fn changed_files<'a>(
     let mut bytes = 0u64;
     let mut changed = Vec::new();
     for (path, digest) in here {
-        if other.get(path) != Some(digest) {
+        if other
+            .get(path)
+            .is_none_or(|other| !digest.same_content(other))
+        {
             bytes = bytes.saturating_add(digest.size);
             if bytes > MAX_CHANGED_BYTES {
                 return Err(error(
@@ -265,6 +295,8 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
         return Err(diff_deadline());
     }
     let mut args = vec![
+        "-I".into(),
+        "-B".into(),
         "-c".into(),
         include_str!("workspace_diff.py").into(),
         mode.into(),
@@ -284,15 +316,23 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
     if result.timed_out {
         return Err(diff_deadline());
     }
+    if mode == "manifest" && result.exit_code == Some(42) {
+        return Err(error(
+            ErrorCode::ExportTooLarge,
+            format!("workspace exceeds the {MAX_FILES}-file delivery limit"),
+        ));
+    }
     if result.exit_code != Some(0) {
         return Err(internal(format!("workspace diff {mode} failed")));
     }
     serde_json::from_slice(&result.stdout).map_err(internal)
 }
 
-pub(super) fn workspace_diff(
-    base: &BTreeMap<String, Vec<u8>>,
-    current: &BTreeMap<String, Vec<u8>>,
+fn render_workspace_diff(
+    base: &Manifest,
+    current: &Manifest,
+    old_files: &BTreeMap<String, Vec<u8>>,
+    new_files: &BTreeMap<String, Vec<u8>>,
 ) -> String {
     let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
     let mut patch = String::new();
@@ -304,24 +344,44 @@ pub(super) fn workspace_diff(
         }
         let a = patch_path('a', path);
         let b = patch_path('b', path);
+        let git_header = format!("diff --git {a} {b}\n");
+        if let (Some(old), Some(new)) = (old, new) {
+            if old.same_content(new) {
+                patch.push_str(&git_header);
+                patch.push_str(&format!(
+                    "old mode {}\nnew mode {}\n",
+                    old.mode(),
+                    new.mode()
+                ));
+                continue;
+            }
+        }
         let from = if old.is_some() { &a } else { "/dev/null" };
         let to = if new.is_some() { &b } else { "/dev/null" };
         let (old_bytes, new_bytes) = (
-            old.map(Vec::as_slice).unwrap_or_default(),
-            new.map(Vec::as_slice).unwrap_or_default(),
+            old_files.get(path).map(Vec::as_slice).unwrap_or_default(),
+            new_files.get(path).map(Vec::as_slice).unwrap_or_default(),
         );
         match (
             std::str::from_utf8(old_bytes),
             std::str::from_utf8(new_bytes),
         ) {
             (Ok(old_text), Ok(new_text)) => {
-                patch.push_str(&format!("diff --git {a} {b}\n"));
-                if old.is_none() {
-                    patch.push_str("new file mode 100644\n");
-                } else if new.is_none() {
-                    patch.push_str("deleted file mode 100644\n");
+                patch.push_str(&git_header);
+                match (old, new) {
+                    (None, Some(new)) => patch.push_str(&format!("new file mode {}\n", new.mode())),
+                    (Some(old), None) => {
+                        patch.push_str(&format!("deleted file mode {}\n", old.mode()))
+                    }
+                    (Some(old), Some(new)) if old.mode() != new.mode() => {
+                        patch.push_str(&format!(
+                            "old mode {}\nnew mode {}\n",
+                            old.mode(),
+                            new.mode()
+                        ));
+                    }
+                    _ => {}
                 }
-                // The mode header alone represents an empty addition or deletion.
                 patch.push_str(
                     &similar::TextDiff::from_lines(old_text, new_text)
                         .unified_diff()
@@ -333,6 +393,29 @@ pub(super) fn workspace_diff(
         }
     }
     patch
+}
+
+#[cfg(test)]
+pub(super) fn workspace_diff(
+    base: &BTreeMap<String, Vec<u8>>,
+    current: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let manifest = |files: &BTreeMap<String, Vec<u8>>| -> Manifest {
+        files
+            .iter()
+            .map(|(path, bytes)| {
+                (
+                    path.clone(),
+                    FileDigest {
+                        size: bytes.len() as u64,
+                        sha256: format!("{:x}", Sha256::digest(bytes)),
+                        executable: Some(false),
+                    },
+                )
+            })
+            .collect()
+    };
+    render_workspace_diff(&manifest(base), &manifest(current), base, current)
 }
 
 fn patch_path(prefix: char, path: &str) -> String {

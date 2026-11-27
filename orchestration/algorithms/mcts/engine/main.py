@@ -13,13 +13,8 @@ from xgovernor_tasks.common.mode import MODES
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mock', action='store_true')
     parser.add_argument('--mode', choices=sorted(MODES.all()))
     preliminary, _ = parser.parse_known_args(argv)
-    if preliminary.mock:
-        from xgovernor_mcts.bridge.mock_lifecycle import serve_mock_stdio
-        serve_mock_stdio()
-        return
     if not preliminary.mode:
         parser.error('--mode is required for a production benchmark server')
     spec = MODES.get(preliminary.mode)

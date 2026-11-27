@@ -358,6 +358,77 @@ async fn stdio_turn_cancel_and_independent_restores() {
 }
 
 #[tokio::test]
+async fn caller_deadline_outlives_the_session_fallback() {
+    use tokio::sync::mpsc::error::TryRecvError;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("xiaoo");
+    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    let solver = XiaooRuntime::with_caller_deadline(&binary);
+    let session = XiaooRuntime::with_executable(&binary);
+
+    let mut pending = Vec::new();
+    for (id, runtime) in [("solver", &solver), ("session", &session)] {
+        let context = RuntimeExecutionContext {
+            operation_backend: platform_sandbox::local::local_backend(
+                dir.path().into(),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        };
+        runtime.start(start(id, None), context).await.unwrap();
+        let mut events = runtime.submit_turn(request(id, "wait")).await.unwrap();
+        let started = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(started, Some(RuntimeEvent::OutputDelta { delta, .. }) if delta == "ready")
+        );
+        pending.push(events);
+    }
+    let session_events = pending.pop().unwrap();
+    let mut solver_events = pending.pop().unwrap();
+
+    pause();
+    advance(Duration::from_secs(601)).await;
+    resume();
+
+    let (_, terminal) = terminal_output(session_events).await;
+    assert!(matches!(terminal, RuntimeEvent::Failed { error, .. }
+        if error.code == "deadline_exceeded"
+            && error.details["observed_usage"]["input_tokens"] == 7));
+    assert!(session.check_alive("session").await.unwrap());
+    assert!(matches!(solver_events.try_recv(), Err(TryRecvError::Empty)));
+
+    pause();
+    advance(Duration::from_secs(299)).await;
+    resume();
+
+    solver
+        .cancel(RuntimeCancelRequest {
+            runtime_id: "solver".into(),
+            turn_id: Some("wait".into()),
+        })
+        .await
+        .unwrap();
+    let (_, terminal) = terminal_output(solver_events).await;
+    assert!(matches!(terminal, RuntimeEvent::Failed { error, .. } if error.code == "cancelled"));
+    assert!(solver.check_alive("solver").await.unwrap());
+    assert!(matches!(
+        turn(&session, "session", "follow up").await.1,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            ..
+        }
+    ));
+    solver.stop("solver").await.unwrap();
+    session.stop("session").await.unwrap();
+}
+
+#[tokio::test]
 async fn rejects_old_build_even_with_the_current_preview_version() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");

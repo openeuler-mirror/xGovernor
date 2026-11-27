@@ -13,7 +13,7 @@
 //!
 //! Cross-platform:
 //! - Linux and macOS both support process groups via `setpgid()` and `killpg()`
-//! - No platform-specific fallback needed (unlike PR_SET_PDEATHSIG which is Linux-only)
+//! - Linux also offers a parent-death signal for a direct child.
 //!
 //! Ported verbatim from xiaoO's `operation_backend::process_group`.
 
@@ -27,6 +27,28 @@ use std::sync::LazyLock;
 #[cfg(unix)]
 static ACTIVE_PGIDS: LazyLock<Arc<Mutex<HashSet<i32>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashSet::new())));
+
+/// On Linux, kill the direct child if its spawning process disappears.
+#[cfg(target_os = "linux")]
+pub fn kill_on_parent_death(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // Only async-signal-safe operations are used between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::other("parent disappeared during spawn"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn kill_on_parent_death(_command: &mut std::process::Command) {}
 
 /// Register a process group ID.
 ///

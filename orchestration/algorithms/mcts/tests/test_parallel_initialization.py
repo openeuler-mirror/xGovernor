@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
-from xgovernor_mcts.tests.test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
+from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
 
 
 ORACLE_PATH = "/home/user/workspace/repo/testcases.py"

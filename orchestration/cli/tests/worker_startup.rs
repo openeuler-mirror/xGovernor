@@ -20,6 +20,9 @@ fn worker_reports_empty_credential_as_a_clean_initialization_failure(
     let credential = root.path().join("solver.key");
     fs::write(&credential, "")?;
     fs::set_permissions(&credential, fs::Permissions::from_mode(0o600))?;
+    let opencode = root.path().join("opencode");
+    fs::write(&opencode, "#!/bin/sh\necho 'opencode v2.3.0'\n")?;
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
     let configuration = root.path().join("config.json");
     fs::write(
         &configuration,
@@ -29,7 +32,7 @@ fn worker_reports_empty_credential_as_a_clean_initialization_failure(
                 "api_base": "https://example.invalid", "credential_ref": format!("file:{}", credential.display())}},
             "backends": [{"kind": "e2b", "driver": "own", "e2b": {
                 "api_url": "https://api.example.invalid", "domain": "example.invalid", "envd_scheme": "https",
-                "credential_ref": "env:E2B_API_KEY", "timeout_secs": 30, "opencode_executable": "/bin/true"
+                "credential_ref": "env:E2B_API_KEY", "timeout_secs": 30, "opencode_executable": opencode
             }}]
         }).to_string(),
     )?;

@@ -30,13 +30,13 @@ class Handler(BaseHTTPRequestHandler):
         process = json.loads(body[5:])["process"]
         assert process["cwd"] == "/custom/repo"
         args = process["args"]
-        assert process["cmd"] == "timeout" and args[2:4] == ["python3", "-c"]
-        assert args[4] == self.server.diff_script.read_text()
-        assert args[5:] in (["manifest"], ["read", "tracked.txt"])
+        assert process["cmd"] == "timeout" and args[2:6] == ["python3", "-I", "-B", "-c"]
+        assert args[6] == self.server.diff_script.read_text()
+        assert args[7:] in (["manifest", "10000"], ["read", "tracked.txt"])
         assert self.server.attachments in (1, 2)
         directory = self.server.workspace / str(self.server.attachments)
         result = subprocess.check_output(
-            [sys.executable, "-I", "-B", str(self.server.diff_script), *args[5:]],
+            [sys.executable, "-I", "-B", str(self.server.diff_script), *args[7:]],
             cwd=directory,
             timeout=3,
         )

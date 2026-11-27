@@ -14,6 +14,77 @@ fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory() -> TestResult
+{
+    use std::os::unix::fs::symlink;
+    const FIXTURE: &str = "XG_TEST_OPENCODE_WORKER";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let run = Path::new(&dir);
+        let root = checked(private_runtime_directory(Some(run)).await)?;
+        let mut child = private_opencode_command(&run.join("opencode"), root.path())
+            .arg("serve")
+            .spawn()?;
+        let port = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await?
+            .unwrap();
+        println!("PORT={port}");
+        child.wait().await?;
+        return Ok(());
+    }
+    let run = tempfile::tempdir()?;
+    fake_opencode(
+        &run.path().join("opencode"),
+        r#"exec python3 -I -B -u -c '
+import socket, time
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+sock.listen()
+print(sock.getsockname()[1])
+time.sleep(60)
+'"#,
+    )?;
+    let protected = tempfile::tempdir()?;
+    symlink(protected.path(), run.path().join("opencode-ABC123"))?;
+    let mut worker = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory",
+            "--nocapture",
+        ])
+        .env(FIXTURE, run.path())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let port = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await? {
+            if let Some(port) = line.strip_prefix("PORT=") {
+                return Ok(port.parse::<u16>().unwrap());
+            }
+        }
+        Err(std::io::Error::other("worker exited before serve started"))
+    })
+    .await??;
+    let address = ("127.0.0.1", port);
+    tokio::net::TcpStream::connect(address).await?;
+    worker.kill().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(OpenCodeRuntime::reap_run_directory(run.path())?, 1);
+    assert_eq!(OpenCodeRuntime::reap_run_directory(run.path())?, 0);
+    assert!(protected.path().is_dir());
+    assert!(run.path().join("opencode-ABC123").is_symlink());
+    Ok(())
+}
+
 #[tokio::test]
 async fn version_probe_and_serve_use_the_same_private_directories() -> TestResult {
     let fixture = tempfile::tempdir()?;
@@ -34,7 +105,7 @@ fi
 "#,
         ),
     )?;
-    let root = checked(private_runtime_directory().await)?;
+    let root = checked(private_runtime_directory(None).await)?;
     checked(verify_opencode_version(&executable, root.path(), "").await)?;
     assert_eq!(std::fs::read_dir(&account_home)?.count(), 0);
     assert!(private_opencode_command(&executable, root.path())
@@ -75,7 +146,7 @@ fi
 
 #[tokio::test]
 async fn version_probe_distinguishes_process_failure_from_incompatible_version() -> TestResult {
-    let root = checked(private_runtime_directory().await)?;
+    let root = checked(private_runtime_directory(None).await)?;
     let executable = root.path().join("opencode");
     fake_opencode(
         &executable,

@@ -22,6 +22,21 @@ fn target() -> BackendTarget {
 }
 
 #[test]
+fn rejects_upload_above_the_delivery_file_limit() -> Result<()> {
+    let repo = fixture();
+    for index in 0..=MAX_FILES {
+        fs::write(repo.path().join(format!("file-{index}")), "")?;
+    }
+    let error = prepare_scoped(repo.path(), repo.path(), None, target())
+        .err()
+        .expect("oversized workspace must be refused before upload");
+    assert!(error
+        .to_string()
+        .contains(&format!("{MAX_FILES}-file delivery limit")));
+    Ok(())
+}
+
+#[test]
 fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
     let allowed = tempfile::tempdir()?;
     let main = allowed.path().join("main");

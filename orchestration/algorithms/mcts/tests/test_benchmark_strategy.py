@@ -10,7 +10,7 @@ from unittest.mock import patch
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 from xgovernor_tasks.swe_bench.scorer import pytest as swe_pytest
 
 

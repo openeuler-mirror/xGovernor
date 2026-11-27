@@ -1150,6 +1150,7 @@ dependencies = [
  "orchestration-mcp",
  "orchestration-workspace-pack",
  "platform-agent-opencode",
+ "platform-agent-xiaoo",
  "platform-contracts-agent",
  "platform-contracts-sandbox",
  "platform-execution",

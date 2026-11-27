@@ -5,9 +5,10 @@ import tempfile
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest import mock
 
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 from xgovernor_tasks.swe_bench.official import evaluate as swe_evaluate
 from xgovernor_tasks.swe_bench.scorer import pytest as score_swe
 from xgovernor_tasks.zsoft.official import evaluate as zsoft_evaluate
@@ -36,25 +37,14 @@ class _Task:
 
 class OfficialHost(FakeHostCapabilities):
     """Fake host that makes every command a completed asynchronous job."""
-    def __init__(self, *, verdict=True, zsoft=False):
-        super().__init__()
-        self.verdict = verdict
-        self.zsoft = zsoft
-        self.waited = []
 
     def wait(self, receipt):
-        self.waited.append(receipt["job_id"])
         job = self.jobs[receipt["job_id"]]
         argv = " ".join(job.get("argv", []))
         if "git status" in argv:
             job.update(status="completed", output=" M app.py", exit_code=0)
         elif "git diff" in argv:
             job.update(status="completed", output="diff --git a/app.py b/app.py", exit_code=0)
-        elif "zsoft-poc evaluate" in argv:
-            payload = {"task_id": "zsoft-mock", "attempt_id": "a1", "result": {
-                "status": "completed", "success": self.verdict,
-                "summary": "mock judge", "checks": [], "details": {}}}
-            job.update(status="completed", output=json.dumps(payload), exit_code=0)
         else:
             job.update(status="completed", output="", exit_code=0)
         return job
@@ -63,9 +53,6 @@ class OfficialHost(FakeHostCapabilities):
         if path.endswith("poc.py"):
             self._call("file_read", branch_id=branch_id, path=path, timeout_ms=timeout_ms)
             return b"print('poc')\n"
-        if path.endswith("verdict.json"):
-            self._call("file_read", branch_id=branch_id, path=path, timeout_ms=timeout_ms)
-            return json.dumps({"passed": self.verdict}).encode()
         return super().file_read(branch_id, path, timeout_ms=timeout_ms)
 
 
@@ -100,41 +87,43 @@ class OfficialMockTests(unittest.TestCase):
                     self.assertEqual(score_swe(host, branch, task, wait_job=host.wait)[0], 1.0)
                     passed, patch = swe_evaluate(candidate_id, task, Path(tmp) / branch,
                                                 host=host, branch_id=branch, wait_job=host.wait)
-                    self.assertTrue(passed)
+                    self.assertIsNone(passed)
                     self.assertIn("diff --git", patch.read_text())
 
                 finish()
                 identities = dict(host.identities)
                 finish()
                 self.assertEqual(host.identities, identities, "retry changed operation identities")
-        # ensure, pytest, artifact status/diff, official preparation/run, prediction
-        self.assertEqual(len(host.identities), 14)
+        # ensure, pytest and artifact status/diff for each branch
+        self.assertEqual(len(host.identities), 8)
 
-    def test_swe_official_waits_for_receipts_and_persists_verdict(self):
-        host = OfficialHost(verdict=True)
-        candidate_id = "root/c0"
+    def test_swe_official_runs_the_host_harness_with_the_selected_patch(self):
+        host = OfficialHost()
         task = _Task()
-        with tempfile.TemporaryDirectory() as tmp:
-            passed, artifact = swe_evaluate(candidate_id, task, Path(tmp), host=host,
-                                            branch_id="branch-root", wait_job=host.wait)
-            self.assertTrue(passed)
-            self.assertEqual(artifact.read_text(), "diff --git a/app.py b/app.py")
-            out = Path(tmp)
-            self.assertTrue((out / "official_result.json").exists())
-            self.assertGreaterEqual(len(host.waited), 3)
-            self.assertTrue(any("swebench.harness.run_evaluation" in " ".join(c[1]["argv"])
-                                for c in host.calls if c[0] == "exec"))
+        task.official_python = "/configured/python"
 
-    def test_swe_verdict_false_is_not_synthetic_success(self):
-        host = OfficialHost(verdict=False)
-        candidate_id = "root/c0"
-        with tempfile.TemporaryDirectory() as tmp:
-            passed, _ = swe_evaluate(candidate_id, _Task(), Path(tmp), host=host,
-                                     branch_id="branch-root", wait_job=host.wait)
+        def run(command, **kwargs):
+            if "swebench.harness.run_evaluation" in command:
+                prediction = Path(command[command.index("--predictions_path") + 1])
+                self.assertEqual(json.loads(prediction.read_text())["model_patch"],
+                                 "diff --git a/app.py b/app.py")
+                (kwargs["cwd"] / "verdict.json").write_text(
+                    json.dumps({task.instance_id: {"resolved": False}}),
+                )
+            return CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("shutil.which", return_value="/usr/bin/docker"), \
+             mock.patch("subprocess.run", side_effect=run):
+            passed, artifact = swe_evaluate("root/c0", task, Path(tmp), host=host,
+                                            branch_id="branch-root", wait_job=host.wait)
             self.assertFalse(passed)
+            self.assertEqual(artifact.read_text(), "diff --git a/app.py b/app.py")
+            self.assertEqual(json.loads((Path(tmp) / "official_result.json").read_text())["status"], "failed")
+            self.assertEqual(len([call for call in host.calls if call[0] == "exec"]), 2)
 
     def test_zsoft_official_reads_poc_and_waits_for_host_judge(self):
-        host = OfficialHost(verdict=True, zsoft=True)
+        host = OfficialHost()
         candidate_id = "root/c0"
         result = {
             "task_id": "zsoft-mock",
@@ -159,7 +148,7 @@ class OfficialMockTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / "official.stderr.log").exists())
 
     def test_zsoft_noncompleted_status_fails(self):
-        host = OfficialHost(verdict=True)
+        host = OfficialHost()
         candidate_id = "root/c0"
         result = {
             "task_id": "zsoft-mock",

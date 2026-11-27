@@ -17,7 +17,7 @@ from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_tasks.swe_bench.scorer import pytest as swe_pytest
 
-from xgovernor_mcts.benchmarks.scripted_host import ScriptedHost
+from scripted_host import ScriptedHost
 
 
 class MockBenchmarkTask:

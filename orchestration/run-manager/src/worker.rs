@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,49 @@ use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::store::{atomic_json, atomic_write};
 use crate::{Result, RunManager, Usage};
+
+fn verify_swebench_row(
+    reference: &str,
+    source: &crate::config::GitWorkspace,
+    row: &mut Value,
+) -> Result<()> {
+    fn repository_name(repository: &str) -> &str {
+        let repository = repository.trim_end_matches('/');
+        let repository = repository.strip_suffix(".git").unwrap_or(repository);
+        for prefix in [
+            "https://github.com/",
+            "http://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+        ] {
+            if let Some(name) = repository.strip_prefix(prefix) {
+                return name;
+            }
+        }
+        repository
+    }
+    let repository = repository_name(&source.repository);
+    if row["instance_id"].as_str() != Some(reference)
+        || row["repo"]
+            .as_str()
+            .is_none_or(|value| !repository_name(value).eq_ignore_ascii_case(repository))
+        || source.commit.len() != 40
+        || !source.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || row["base_commit"]
+            .as_str()
+            .is_none_or(|commit| !source.commit.eq_ignore_ascii_case(commit))
+    {
+        return Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            "SWE-bench instance ID, repository, and base commit must match the configured task source",
+        ).into());
+    }
+    row["repo"] = json!(repository);
+    let fields = row.as_object_mut().expect("verified SWE row");
+    fields.remove("patch");
+    fields.remove("test_patch");
+    Ok(())
+}
 
 const CALL_MS: u64 = 1000;
 const MAX_LINE: u64 = 1024 * 1024;
@@ -178,6 +221,8 @@ struct Resources {
     operations: BTreeMap<String, OperationIdentity>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     turn_reservations: BTreeMap<String, TurnReservation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    soft_turn_jobs: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     token_cutoff: bool,
 }
@@ -504,6 +549,14 @@ impl<'a> Worker<'a> {
             }
             if let Some(id) = value["job_id"].as_str() {
                 self.resources.jobs.entry(id.into()).or_insert(false);
+                if method == "host.agent_turn"
+                    && !self
+                        .resources
+                        .turn_reservations
+                        .contains_key(&context.idempotency_key)
+                {
+                    self.resources.soft_turn_jobs.insert(id.into());
+                }
             }
         }
         self.persist()?;
@@ -530,7 +583,17 @@ impl<'a> Worker<'a> {
             .resources
             .turn_reservations
             .values()
-            .any(|reservation| !reservation.settled);
+            .any(|reservation| !reservation.settled)
+            || self
+                .resources
+                .soft_turn_jobs
+                .iter()
+                .any(|job| self.resources.jobs.get(job) == Some(&false))
+            || self
+                .resources
+                .operations
+                .values()
+                .any(|operation| operation.method == "host.agent_turn");
         let _ = self.manager.account_usage(&self.run_id, self.usage.clone());
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
@@ -542,13 +605,9 @@ impl<'a> Worker<'a> {
                         self.resources
                             .turn_reservations
                             .retain(|_, turn| !turn.settled);
-                        self.resources.operations.retain(|_, operation| {
-                            operation.method == "host.agent_turn"
-                                && self
-                                    .resources
-                                    .turn_reservations
-                                    .contains_key(&operation.idempotency_key)
-                        });
+                        self.resources
+                            .operations
+                            .retain(|_, operation| operation.method == "host.agent_turn");
                         let unresolved_jobs: BTreeSet<_> = self
                             .resources
                             .turn_reservations
@@ -559,8 +618,12 @@ impl<'a> Worker<'a> {
                             })
                             .collect();
                         self.resources
-                            .jobs
-                            .retain(|id, _| unresolved_jobs.contains(id.as_str()));
+                            .soft_turn_jobs
+                            .retain(|id| self.resources.jobs.get(id) == Some(&false));
+                        self.resources.jobs.retain(|id, _| {
+                            unresolved_jobs.contains(id.as_str())
+                                || self.resources.soft_turn_jobs.contains(id)
+                        });
                         let _ = self.persist();
                         CleanupStatus::Complete
                     }
@@ -579,19 +642,31 @@ impl<'a> Worker<'a> {
     }
 
     async fn reconcile_turn_receipts(&mut self) -> Result<()> {
-        let pending: Vec<_> = self
+        let pending_hard = self
             .resources
             .turn_reservations
             .iter()
             .filter(|(_, turn)| turn.reply.is_none())
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in pending {
-            let operation = OperationIdentity {
+            .map(|(key, _)| OperationIdentity {
                 run_id: self.run_id.clone(),
                 method: "host.agent_turn".into(),
                 idempotency_key: key.clone(),
-            };
+            });
+        let pending_soft = self
+            .resources
+            .operations
+            .values()
+            .filter(|operation| {
+                operation.method == "host.agent_turn"
+                    && !self
+                        .resources
+                        .turn_reservations
+                        .contains_key(&operation.idempotency_key)
+            })
+            .cloned();
+        let pending: Vec<_> = pending_hard.chain(pending_soft).collect();
+        for operation in pending {
+            let key = operation.idempotency_key.clone();
             let mut context = self.context();
             context.timeout_ms = CALL_MS;
             let resolution = tokio::time::timeout(
@@ -608,7 +683,21 @@ impl<'a> Worker<'a> {
                 }
                 _ => continue,
             };
-            self.bind_turn_receipt(&key, reply)?;
+            if self.resources.turn_reservations.contains_key(&key) {
+                self.bind_turn_receipt(&key, reply)?;
+            } else {
+                if let Ok(receipt) = reply {
+                    self.resources
+                        .jobs
+                        .entry(receipt.job_id.clone())
+                        .or_insert(false);
+                    self.resources.soft_turn_jobs.insert(receipt.job_id);
+                }
+                self.resources
+                    .operations
+                    .remove(&format!("host.agent_turn:{key}"));
+                self.persist()?;
+            }
         }
         Ok(())
     }
@@ -649,7 +738,12 @@ impl<'a> Worker<'a> {
             .resources
             .jobs
             .iter()
-            .filter(|(id, done)| !**done && (!turns_only || turn_jobs.contains(id.as_str())))
+            .filter(|(id, done)| {
+                !**done
+                    && (!turns_only
+                        || turn_jobs.contains(id.as_str())
+                        || self.resources.soft_turn_jobs.contains(*id))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in pending {
@@ -670,8 +764,59 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    async fn swebench_instance(&self) -> Result<Option<Value>> {
+        let Some((reference, source)) = self.config.swebench_identity(&self.request)? else {
+            return Ok(None);
+        };
+        let parameters = &self.request.config.algorithm.parameters;
+        let arguments = &parameters.get("task").expect("verified SWE task")["arguments"];
+        let invalid = |message| RunError::new(RunErrorCode::InvalidRequest, message);
+        let mut row = if let Some(path) = arguments["instance_file"].as_str() {
+            let path = self.directory.join(path);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| invalid("cannot read the SWE-bench instance file"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("the SWE-bench instance file must contain a JSON record"))?
+        } else {
+            let mut command = Command::new(&self.config.python_executable);
+            command
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import json, sys
+from xgovernor_tasks.common.mode import MODES
+spec = MODES.get("sweverified")
+arguments = json.loads(sys.argv[1])
+arguments.pop("verified_instance", None)
+arguments.setdefault("testbench", "sweverified")
+print(json.dumps(spec.loader()(spec, **arguments).row))
+"#,
+                ])
+                .arg(arguments.to_string())
+                .current_dir(&self.directory)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+                .await
+                .map_err(|_| invalid("SWE-bench instance lookup timed out"))??;
+            if !output.status.success() {
+                return Err(invalid(
+                    "cannot load the SWE-bench instance; check the dataset or instance_file",
+                )
+                .into());
+            }
+            serde_json::from_slice(&output.stdout)
+                .map_err(|_| invalid("SWE-bench instance lookup returned an invalid record"))?
+        };
+        verify_swebench_row(reference, source, &mut row)?;
+        Ok(Some(row))
+    }
+
     async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
         let zsoft_directory = self.config.zsoft_directory_for(&self.request)?;
+        let swebench_instance = self.swebench_instance().await?;
         if !self
             .backend
             .capabilities()
@@ -716,7 +861,10 @@ impl<'a> Worker<'a> {
             .algorithm_entry(&self.request.config.algorithm.namespace)?;
         atomic_json(
             &self.directory.join("task-runtime.json"),
-            &json!({"swebench_python":self.config.swebench_python}),
+            &json!({
+                "swebench_python": self.config.swebench_python,
+                "swebench_instance": swebench_instance,
+            }),
         )?;
         let mut command = Command::new(&self.config.python_executable);
         command
@@ -733,19 +881,7 @@ impl<'a> Worker<'a> {
         if let Some(directory) = zsoft_directory {
             command.env("ZSOFT_TASKS_DIR", directory);
         }
-        // Kill the algorithm if its owning worker disappears unexpectedly.
-        let parent = std::process::id();
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(std::io::Error::other("worker disappeared during spawn"));
-                }
-                Ok(())
-            });
-        }
+        platform_sandbox::process_group::kill_on_parent_death(command.as_std_mut());
         let launched_at = Instant::now();
         let mut child = command.spawn()?;
         let outcome = tokio::select! {
@@ -1085,6 +1221,7 @@ impl<'a> Worker<'a> {
             && (usage.contains_key("total_tokens")
                 || usage.contains_key("tokens")
                 || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens")));
+        delta.token_usage_incomplete = !known && self.resources.soft_turn_jobs.contains(job);
         let turn = reservation.as_ref().map(|(key, _)| (key.as_str(), known));
         self.usage = self
             .manager
@@ -1845,6 +1982,46 @@ mod tests {
         })).unwrap()
     }
 
+    #[test]
+    fn soft_token_usage_keeps_the_observed_lower_bound_and_marks_missing_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            dir.path().join("runs"),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": dir.path().join("runs"), "algorithms_dir": dir.path(), "models": {},
+        }))?;
+        let request = test_request("test");
+        let run_id = manager.start_run(request.clone())?.run_id;
+        manager.claim(&run_id)?;
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            request,
+            backend,
+            &run_id,
+            manager.run_directory(&run_id)?,
+        );
+        worker.account_job("command", &BTreeMap::new(), false)?;
+        assert!(!worker.usage.token_usage_incomplete);
+        worker
+            .resources
+            .soft_turn_jobs
+            .extend(["partial".into(), "missing".into()]);
+        let observed = [("observed_total_tokens".into(), 17)].into();
+        worker.account_job("partial", &observed, false)?;
+        worker.account_job("partial", &observed, false)?;
+        worker.account_job("missing", &BTreeMap::new(), false)?;
+        assert_eq!(worker.usage.tokens, 17);
+        assert!(worker.usage.token_usage_incomplete);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lease_survives_an_algorithm_diff_longer_than_its_ttl() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2347,6 +2524,64 @@ read()
                     && event["payload"]["data"] == details
             ));
         assert!(!events.contains(SECRET));
+    }
+
+    #[test]
+    fn swebench_requires_the_configured_instance_repository_and_commit() {
+        let commit = "a".repeat(40);
+        let source = crate::config::GitWorkspace {
+            repository: "https://github.com/example/repository.git".into(),
+            commit: commit.clone(),
+        };
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {},
+            "tasks": {"swe_bench": {
+                "image": "fixture", "working_directory": "/testbed",
+                "default_network_policy": "offline",
+                "instances": {"example__repository-1": source},
+            }},
+        }))
+        .unwrap();
+        let mut request = test_request("mcts");
+        request.code_source = CodeSource::Task {
+            task: "swe_bench".into(),
+            reference: "example__repository-1".into(),
+        };
+        request.config.algorithm.parameters.insert(
+            "task".into(),
+            json!({
+                "mode":"sweverified", "arguments":{"instance_id":"example__repository-2"},
+            }),
+        );
+        let error = config.swebench_identity(&request).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("must match task.arguments.instance_id"));
+        request.config.algorithm.parameters.get_mut("task").unwrap()["arguments"]["instance_id"] =
+            json!("example__repository-1");
+        assert_eq!(
+            config.swebench_identity(&request).unwrap().unwrap().0,
+            "example__repository-1",
+        );
+        let row = json!({
+            "instance_id": "example__repository-1",
+            "repo": "example/repository",
+            "base_commit": commit,
+            "patch": "hidden",
+            "test_patch": "hidden"
+        });
+        for (field, value) in [
+            ("instance_id", json!("example__repository-2")),
+            ("repo", json!("other/repository")),
+            ("base_commit", json!("b".repeat(40))),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = value;
+            assert!(verify_swebench_row("example__repository-1", &source, &mut wrong).is_err());
+        }
+        let mut checked = row;
+        verify_swebench_row("example__repository-1", &source, &mut checked).unwrap();
+        assert!(checked.get("patch").is_none() && checked.get("test_patch").is_none());
     }
 
     #[tokio::test]

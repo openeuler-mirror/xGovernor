@@ -268,7 +268,6 @@ class Runner:
                 "credential_ref": "env:XGOV_SWE_LLM_KEY", "capabilities": {"input": ["text"]},
             }},
         })
-        bootstrap_sources = (REPO / "platform/sandbox/src/docker/image").resolve()
         env = dict(os.environ)
         env.update({"XGOVERNOR_DATA_DIR": str(state), "XGOVERNOR_BEARER_TOKEN": token,
             "XGOVERNOR_BIND_ADDR": bind_addr,
@@ -278,7 +277,6 @@ class Runner:
             "XGOVERNOR_PI_EXECUTABLE": str(wrapper),
             "XGOVERNOR_DOCKER_CLI": self.args.docker, "XGOVERNOR_DOCKER_SOCKET": self.args.docker_socket,
             "XGOVERNOR_DOCKER_DEPLOYMENT": deployment,
-            "XGOVERNOR_DOCKER_BOOTSTRAP_DIR": str(bootstrap_sources),
             "XGOVERNOR_DOCKER_CPUS": str(self.args.cpus), "XGOVERNOR_DOCKER_MEMORY_MB": str(self.args.memory_mb),
             "XGOVERNOR_DOCKER_PIDS": "512", "XGOVERNOR_DOCKER_DISK_BYTES": str(8 * 1024**3),
             "XGOVERNOR_DOCKER_OUTPUT_BYTES": str(16 * 1024**2),
@@ -330,7 +328,7 @@ class Runner:
                         "workspace_root": inspected["Config"].get("WorkingDir")}
             save(folder / "container.json", verified)
             expected_mounts = {
-                (str(bootstrap_sources / name), f"/opt/xgovernor-bootstrap/{name}")
+                f"/opt/xgovernor-bootstrap/{name}"
                 for name in ("bootstrap.py", "helper.py")
             }
             mounts = verified["mounts"]
@@ -338,7 +336,7 @@ class Runner:
                 len(mounts) == len(expected_mounts)
                 and all(mount.get("Type") == "bind" and mount.get("RW") is False
                         and mount.get("Propagation") == "rprivate" for mount in mounts)
-                and {(mount.get("Source"), mount.get("Destination")) for mount in mounts} == expected_mounts
+                and {mount.get("Destination") for mount in mounts} == expected_mounts
             )
             if (verified["network_mode"] != "none" or not approved_mounts
                     or verified["bootstrap_user"] != "0:0" or verified["workspace_root"] != "/testbed"):

@@ -12,12 +12,10 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 
 The host starts `python3 -m xgovernor_mcts.engine.main --mode sweverified --instance-id <id>` over stdio. SWE dataset loading additionally requires `datasets`. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. The SDK provides the execution client and stdio transport. The task package provides task operations. MCTS role profiles are in `roles/tasks/`.
 
-The optional `run_union.sh` wrapper reads `config.env` beside the script; start it with the Python environment containing these installed packages.
-
 For durable runs, set `algorithms_dir` to `orchestration/algorithms` and install
 the four packages in the `python3` environment used by run management. The
 manager invokes `mcts/__main__.py` in the private run directory. It reads that
-run's persisted `config.json`; no legacy environment or `config.env` is read.
+run's persisted `config.json`.
 Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
 `schema: "urn:xgovernor:mcts:run-config:1"` and parameters such as:
 

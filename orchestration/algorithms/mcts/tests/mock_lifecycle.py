@@ -1,14 +1,11 @@
-"""Stdio lifecycle server for the local ``--mock`` plugin mode."""
+"""In-process run executor for lifecycle tests."""
 
 from __future__ import annotations
 
 import threading
 from typing import Any
 
-from xgovernor_mcts.tests.mock_search import run_mock_search
-from xgovernor_mcts.bridge.lifecycle import RunRegistry
-from xgovernor_mcts.bridge.server import LifecycleServer
-from xgovernor_sdk.stdio_transport import StdioTransport
+from mock_search import run_mock_search
 
 
 class MockRunExecutor:
@@ -50,13 +47,3 @@ class MockRunExecutor:
 
     def cancel(self, reason: str) -> None:
         self.reason = reason
-
-
-class MockLifecycleServer(LifecycleServer):
-    def _make_executor(self, params: dict[str, Any]):
-        emit = lambda method, payload: self._emit(params["run_id"], method, payload)
-        return MockRunExecutor(params, self.transport, emit)
-
-
-def serve_mock_stdio() -> None:
-    MockLifecycleServer(StdioTransport(), RunRegistry()).serve_forever()

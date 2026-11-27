@@ -31,13 +31,14 @@ use tokio::sync::{mpsc, Mutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 use wire::{session_id, Wire, EXPORT, FORMAT, IMPORT, PROFILE};
 
-pub const SUPPORTED_BUILD_COMMIT: &str = "dfc6aa6b08f05fe30d7834a9fbf3cef662e79192";
+pub const SUPPORTED_BUILD_COMMIT: &str = "a7b3053379a13444e71f75084463ca489beaa6c4";
 pub const SUPPORTED_VERSION: &str = "0.1.0-acp.preview";
 pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
 pub const E2B_BACKEND_ID: &str = "e2b";
 const STATE_SCHEMA_VERSION: u32 = 2;
+const SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -159,6 +160,7 @@ impl Snapshot {
 
 pub struct XiaooRuntime {
     executable: PathBuf,
+    turn_timeout: Option<Duration>,
     sessions: RwLock<HashMap<String, Arc<Session>>>,
     starting: SyncMutex<HashSet<String>>,
 }
@@ -181,9 +183,42 @@ impl XiaooRuntime {
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            turn_timeout: Some(SESSION_TURN_TIMEOUT),
             sessions: RwLock::default(),
             starting: SyncMutex::default(),
         }
+    }
+
+    /// Use the caller's turn deadline and cancellation, as in an own backend job.
+    pub fn with_caller_deadline(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            turn_timeout: None,
+            ..Self::with_executable(executable)
+        }
+    }
+
+    /// Verify the executable's controlled coding profile without opening a
+    /// session or sending model credentials to the child.
+    pub async fn probe_controlled_executable(&self) -> Result<(), RuntimeError> {
+        let config = r#"
+default_model = "probe"
+
+[models.probe]
+provider = "openai-compatible"
+model = "probe"
+api_base = "https://example.invalid/v1"
+api_key_env = "XIAOO_PROBE_KEY"
+
+[delegation]
+permission = "preauthorized"
+exclusive_writer = true
+allow_interaction = false
+"#;
+        let (_root, mut wire) = self
+            .launch_wire(config.into(), &Credentials::new(), true, false)
+            .await?;
+        wire.terminate().await;
+        Ok(())
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
@@ -712,6 +747,7 @@ impl AgentRuntime for XiaooRuntime {
             });
         }
         let (sender, receiver) = mpsc::channel(64);
+        let turn_timeout = self.turn_timeout;
         tokio::spawn(async move {
             let mut connection = session.wire.lock().await;
             let id = connection.id.clone();
@@ -736,6 +772,7 @@ impl AgentRuntime for XiaooRuntime {
                 form,
                 tools,
                 configured,
+                turn_timeout,
             )
             .await;
             if poisoned {

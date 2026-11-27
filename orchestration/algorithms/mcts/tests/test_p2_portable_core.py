@@ -4,7 +4,7 @@ import threading
 from xgovernor_sdk.host_api import FakeClock, RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.mcts_coordinator import Expansion, Coordinator as HostCoordinator
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 
 
 class P2PortableCoreTests(unittest.TestCase):

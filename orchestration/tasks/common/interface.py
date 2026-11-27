@@ -31,7 +31,7 @@ def prepare(
         bootstrap = getattr(task, "bootstrap_prepare", None)
         if bootstrap is not None:
             bootstrap(host, branch)
-        root = "/testbed" if getattr(task, "prepared_root", False) else paths_for(task).workspace
+        root = getattr(task, "materialize_cwd", None) or paths_for(task).workspace
         receipt = host.exec(
             branch, login_script(task.materialize_script()), cwd=root,
             timeout_ms=remaining_ms(), idempotency_key=f"{run_id}:materialize",

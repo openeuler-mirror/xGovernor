@@ -1,7 +1,7 @@
 //! Platform execution and run-private resource settlement.
 use super::*;
 use platform_contracts_agent::{
-    RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot, RuntimeWorkspace,
+    DeploymentBinding, RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot, RuntimeWorkspace,
     RuntimeWorkspaceAccess,
 };
 use platform_contracts_operation::{
@@ -211,15 +211,35 @@ impl OwnBackend {
         Ok(options)
     }
 
-    fn branch_start(&self, branch: &str, workspace: RuntimeWorkspace) -> RuntimeStartRequest {
+    pub(super) fn agent_binding(&self, model: Option<&ResolvedModel>) -> DeploymentBinding {
+        if self.0.runtime.runtime_kind() != "xiaoo" {
+            return DeploymentBinding::default();
+        }
+        DeploymentBinding::from_description(
+            model,
+            self.0.environment.backend_id(),
+            None,
+            &json!({
+                "run_id": self.0.context.run_id,
+                "network_policy": self.0.policy,
+            }),
+        )
+    }
+
+    fn branch_start(
+        &self,
+        branch: &str,
+        workspace: RuntimeWorkspace,
+        model: Option<ResolvedModel>,
+    ) -> RuntimeStartRequest {
         RuntimeStartRequest {
             runtime_id: branch.into(),
             conversation_id: branch.into(),
             sender_id: self.0.owner.clone(),
             workspace,
             state: None,
-            model: self.0.llm.clone(),
-            binding: Default::default(),
+            binding: self.agent_binding(model.as_ref()),
+            model,
             ext: self.0.bootstrap.clone(),
         }
     }
@@ -329,8 +349,7 @@ impl OwnBackend {
             revision: None,
             metadata: Value::Null,
         };
-        let mut request = self.branch_start(branch, workspace.clone());
-        request.model = llm;
+        let request = self.branch_start(branch, workspace.clone(), llm);
         self.0
             .runtime
             .probe_llm(&request)
@@ -439,8 +458,22 @@ impl OwnBackend {
             }
             Err(QuiescentCheckpointError::Capture(CaptureCheckpointError::Snapshot {
                 error: e,
-                ..
+                state,
             })) => {
+                if self.0.environment == Environment::E2b {
+                    intent.started_ms = chrono::Utc::now().timestamp_millis();
+                    intent.absent_since_ms = None;
+                    self.0.store.put("capture", &state_id, &intent)?;
+                    if definite_rejection(&e) {
+                        self.0
+                            .runtime
+                            .delete_checkpoint_state(&state)
+                            .await
+                            .map_err(runtime_failure)?;
+                        self.0.store.remove("capture", &state_id)?;
+                        return Err(error(provider_code(&e), e.to_string()));
+                    }
+                }
                 if let Some(snapshot) = match &e {
                     ProviderControlError::ProviderFailure { details, .. } => {
                         details["snapshot_id"].as_str()
@@ -569,7 +602,7 @@ impl OwnBackend {
         let mut workspace = manifest.workspace;
         workspace.workspace_id = branch.into();
         workspace.metadata = Value::Null;
-        let mut request = self.branch_start(branch, workspace.clone());
+        let mut request = self.branch_start(branch, workspace.clone(), self.0.llm.clone());
         request.state = history;
         let options = self.provider_options(&workspace.root, &json!({}))?;
         let _branch = self.branch_lock(branch).lock_owned().await;
@@ -958,12 +991,21 @@ impl OwnBackend {
                     intent.provider_step = None;
                     if !ids.is_empty() {
                         intent.absent_since_ms = None;
+                        if self.0.environment == Environment::E2b && ids.len() == 1 {
+                            // Preserve the positively identified resource if
+                            // the worker is lost while deleting it.
+                            intent.snapshot = Some(ids[0].clone());
+                        }
                     }
-                    if ids.is_empty()
-                        && !absence_confirmed(intent.started_ms, &mut intent.absent_since_ms)
-                    {
-                        self.0.store.put("capture", &id, &intent)?;
-                        return Ok(());
+                    if ids.is_empty() {
+                        let elapsed =
+                            absence_confirmed(intent.started_ms, &mut intent.absent_since_ms);
+                        // A successful inventory read never proves that an
+                        // E2B snapshot POST has reached a terminal state.
+                        if self.0.environment == Environment::E2b || !elapsed {
+                            self.0.store.put("capture", &id, &intent)?;
+                            return Ok(());
+                        }
                     }
                     self.0.store.put("capture", &id, &intent)?;
                     for id in ids {
@@ -1321,10 +1363,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let finished = Arc::new(AtomicBool::new(false));
         let provider_snapshot_deleted = Arc::new(AtomicBool::new(false));
+        let snapshot_visible = Arc::new(AtomicBool::new(true));
         let state_id = "checkpoint-root";
         let responder = {
             let finished = finished.clone();
             let deleted = provider_snapshot_deleted.clone();
+            let visible = snapshot_visible.clone();
             std::thread::spawn(move || {
                 let alias = format!("xgovernor-checkpoint-{:x}", Sha256::digest(state_id));
                 while !finished.load(Ordering::Acquire) {
@@ -1350,7 +1394,12 @@ mod tests {
                         }
                     }
                     let (status, body) = if request.starts_with("GET /snapshots?") {
-                        ("200 OK", json!([{"snapshotID":"snapshot-live","names":[format!("team/{alias}:default")]}]).to_string())
+                        let entries = if visible.load(Ordering::Acquire) {
+                            json!([{"snapshotID":"snapshot-live","names":[format!("team/{alias}:default")]}])
+                        } else {
+                            json!([])
+                        };
+                        ("200 OK", entries.to_string())
                     } else {
                         assert!(request.starts_with("DELETE /templates/snapshot-live "));
                         deleted.store(true, Ordering::Release);
@@ -1434,13 +1483,51 @@ mod tests {
                 })
             })
             .await;
-        finished.store(true, Ordering::Release);
-        responder.join().unwrap();
         assert_eq!(published.unwrap().state_id, state_id);
         assert!(
             !provider_snapshot_deleted.load(Ordering::Acquire),
             "heartbeat deleted the provider snapshot before root publication"
         );
+
+        backend.0.store.remove("state", state_id).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        backend
+            .0
+            .store
+            .put(
+                "capture",
+                state_id,
+                &CaptureIntent {
+                    source: "root".into(),
+                    started_ms: now - 130_000,
+                    state: Some(RuntimeStateSnapshot::try_new("opencode", 1, &json!({})).unwrap()),
+                    snapshot: None,
+                    absent_since_ms: Some(now - 6_000),
+                    provider_step: None,
+                },
+            )
+            .unwrap();
+        snapshot_visible.store(false, Ordering::Release);
+        backend.heartbeat().await.unwrap();
+        assert!(backend
+            .0
+            .store
+            .get::<CaptureIntent>("capture", state_id)
+            .unwrap()
+            .is_some());
+        assert!(!provider_snapshot_deleted.load(Ordering::Acquire));
+
+        snapshot_visible.store(true, Ordering::Release);
+        backend.heartbeat().await.unwrap();
+        assert!(backend
+            .0
+            .store
+            .get::<CaptureIntent>("capture", state_id)
+            .unwrap()
+            .is_none());
+        assert!(provider_snapshot_deleted.load(Ordering::Acquire));
+        finished.store(true, Ordering::Release);
+        responder.join().unwrap();
     }
 
     #[tokio::test]

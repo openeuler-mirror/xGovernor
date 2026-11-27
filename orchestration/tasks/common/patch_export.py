@@ -17,7 +17,7 @@ _UNIFIED = r"--- [^\n]+\n\+\+\+ [^\n]+\n(?=@@ )"
 # A mode line alone also represents an empty file addition or deletion.
 _SECTION = re.compile(
     rf"^diff --git {_GIT_PATH} (?P<git_path>{_GIT_PATH})\n"
-    rf"(?:(?P<mode>new|deleted) file mode [0-7]+\n)?(?P<hunks>{_UNIFIED})?"
+    rf"(?:(?P<mode>new|deleted) file mode [0-7]+\n|(?P<mode_change>old mode [0-7]+\nnew mode [0-7]+\n))?(?P<hunks>{_UNIFIED})?"
     r"|^--- (?P<old>[^\n]+)\n\+\+\+ (?P<new>[^\n]+)\n(?=@@ )"
     r"|^Binary files (?:/dev/null and (?P<binary_add>[^\n]+)"
     r"|a/(?P<binary_change>[^\n]+) and b/(?P=binary_change)"
@@ -48,7 +48,7 @@ def _relative_path(path: str) -> PurePosixPath:
 
 def _section_file(section: re.Match[str]) -> tuple[PurePosixPath, bool, bool]:
     if section["git_path"]:
-        if not (section["mode"] or section["hunks"]):
+        if not (section["mode"] or section["mode_change"] or section["hunks"]):
             raise ValueError("backend workspace diff is missing a file header")
         return _relative_path(section["git_path"]), section["mode"] == "new", False
     if section["old"]:

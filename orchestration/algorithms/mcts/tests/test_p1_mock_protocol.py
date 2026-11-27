@@ -3,7 +3,7 @@ import time
 import unittest
 
 from xgovernor_sdk.protocol import ProtocolError, notification
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.job_registry import JobRegistry
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
@@ -164,7 +164,7 @@ class LifecycleServerMockTests(unittest.TestCase):
 
 class MockLifecycleExecutorTests(unittest.TestCase):
     def test_mock_executor_emits_started_and_completed(self):
-        from xgovernor_mcts.bridge.mock_lifecycle import MockRunExecutor
+        from mock_lifecycle import MockRunExecutor
 
         params = {
             'plugin_id': 'mcts',

@@ -11,6 +11,14 @@ from xgovernor_tasks.swe_bench.artifact import git_diff
 
 
 class PatchExportTest(unittest.TestCase):
+    def test_preserves_git_executable_modes(self):
+        patch = (
+            "diff --git a/old.sh b/old.sh\nold mode 100644\nnew mode 100755\n"
+            "diff --git a/new.sh b/new.sh\nnew file mode 100755\n"
+            "--- /dev/null\n+++ b/new.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\n"
+        )
+        self.assertEqual(filter_workspace_patch(patch), patch)
+
     def test_git_headers_keep_all_hunks_with_their_file(self):
         modified = "diff --git a/main.py b/main.py\n--- a/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-old\n+new\n"
         name = r"new \303\251.py"

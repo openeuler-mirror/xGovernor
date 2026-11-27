@@ -42,13 +42,22 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
             .write_all(value)
             .unwrap();
     }
+    let opencode = root.join("opencode");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&opencode)
+        .unwrap()
+        .write_all(b"#!/bin/sh\necho 'opencode v2.3.0'\n")
+        .unwrap();
     let mut config = json!({
         "runs_dir": "runs", "algorithms_dir": "algorithms",
         "workspace_approval_key_ref": format!("file:{}", root.join("approval.key").display()),
         "models":{"solver":{"provider":"test","model":"test","api_base":"https://example.invalid","credential_ref":"env:MODEL"}},
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-            "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30,"opencode_executable":"/bin/true"
+            "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30,"opencode_executable":opencode
         }}]
     });
     let request = json!({

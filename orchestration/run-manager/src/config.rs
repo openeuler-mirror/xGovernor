@@ -299,6 +299,8 @@ pub struct E2bDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_agent: Option<SolverAgent>,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
 }
@@ -314,6 +316,32 @@ pub struct DockerDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_agent: Option<SolverAgent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverAgentKind {
+    Opencode,
+    Xiaoo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolverAgent {
+    pub kind: SolverAgentKind,
+    pub executable: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SolverIdentity {
+    pub kind: SolverAgentKind,
+    pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
 }
 
 fn default_docker_socket() -> String {
@@ -433,6 +461,50 @@ impl Configuration {
         };
         orchestration_workspace_pack::prepare(path, target)
             .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
+    }
+
+    /// A managed SWE solve and its official evaluation share one instance.
+    pub(crate) fn swebench_identity<'a>(
+        &'a self,
+        request: &'a StartRequest,
+    ) -> Result<Option<(&'a str, &'a GitWorkspace)>> {
+        let algorithm = &request.config.algorithm;
+        if algorithm.namespace != "mcts"
+            || algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task["mode"].as_str())
+                != Some("sweverified")
+        {
+            return Ok(None);
+        }
+        let mismatch = |message| RunError::new(RunErrorCode::InvalidRequest, message);
+        let CodeSource::Task { task, reference } = &request.code_source else {
+            return Err(mismatch(
+                "SWE-bench requires a task code source with an instance reference",
+            )
+            .into());
+        };
+        let requested = algorithm
+            .parameters
+            .get("task")
+            .and_then(|task| task["arguments"]["instance_id"].as_str());
+        if !matches!(task.as_str(), "swe_bench" | "swe-bench" | "sweverified")
+            || requested != Some(reference.as_str())
+        {
+            return Err(mismatch(
+                "SWE-bench code_source.reference must match task.arguments.instance_id",
+            )
+            .into());
+        }
+        let source = self
+            .tasks
+            .get(task)
+            .and_then(|task| task.instances.get(reference))
+            .ok_or_else(|| {
+                mismatch("SWE-bench instance repository and base commit are not configured")
+            })?;
+        Ok(Some((reference, source)))
     }
 
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {

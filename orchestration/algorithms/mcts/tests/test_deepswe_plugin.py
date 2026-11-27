@@ -2,10 +2,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_opencode_host.opencode_adapter import FakeSessionApi, OpenCodeError, load_agent_profiles
 from xgovernor_opencode_host.run_opencode_mcts import build_parser
 from xgovernor_tasks.common.mode import MODES
-from xgovernor_mcts.tests.test_opencode_agent_turn import _WaitHost, _git, _init_repo
+from test_opencode_agent_turn import _WaitHost, _git, _init_repo
 
 
 class DeepSWEPluginTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class DeepSWEPluginTests(unittest.TestCase):
             root = Path(tmp)
             source = _init_repo(root)
             task = spec.loader()(spec, goal=goal, oracle_dir=root, task_id="case", root_state_id="state-root")
-            self.assertIn("./verify.sh", task.init_author())
+            self.assertIn("./verify.sh", prompts_for(task).init_author())
             sessions = FakeSessionApi()
             adapter = spec.opencode_adapter(session_api=sessions, profiles=profiles)
             waiter = _WaitHost(adapter)
@@ -29,7 +30,7 @@ class DeepSWEPluginTests(unittest.TestCase):
             permissions = {rule["action"]: rule["effect"] for rule in sessions.sessions[session_id].permissions}
             self.assertEqual(permissions["bash"], "allow")
             self.assertEqual(permissions["external_directory"], "allow")
-            turns = {"solver-init": task.init_solver(), "solver-step": task.step_solver({"feedback": "previous"})}
+            turns = {"solver-init": prompts_for(task).init_solver(), "solver-step": prompts_for(task).step_solver({"feedback": "previous"})}
             for profile, text in turns.items():
                 with self.subTest(profile=profile):
                     receipt = adapter.agent_turn(branch, text, timeout_ms=1_000, idempotency_key=profile, profile=profile)

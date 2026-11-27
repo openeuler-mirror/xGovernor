@@ -2,7 +2,7 @@
 
 Run from the MCTS repository root:
 
-    ./.venv/bin/python -m xgovernor_mcts.benchmarks.gen_mcts_fixtures \
+    python3 orchestration/algorithms/mcts/tests/gen_mcts_fixtures.py \
       --schema docs/protocols/mcts-rpc-v1.schema.json \
       --out docs/protocols/fixtures
 """

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from xgovernor_mcts.engine.retest_gate import RetestGate, retest_gate_enabled
 from xgovernor_mcts.engine.token_budget import token_fuse_limit_from_env
 from xgovernor_mcts.engine.submission_selector import select_node
 from xgovernor_mcts.memory import MemoryPool
+from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_mcts.memory.merger import SemanticMerger
 from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version, strip_testcases_version
 from xgovernor_tasks.common import interface as task_ops
@@ -166,8 +168,7 @@ class SearchStrategy(Protocol):
 class BenchmarkStrategy:
     """Task-specific expansion and scoring.
 
-    The strategy is deliberately small: task plugins own prompt/oracle semantics;
-    this class only connects them to the host branch/job boundary.
+    Compose MCTS role requests with task scoring over the host branch/job boundary.
     """
     task: Any
     scorer: Callable[..., tuple[float, str]] | None = None
@@ -189,6 +190,11 @@ class BenchmarkStrategy:
     _last_memory_json: str = field(default="{}", init=False, repr=False)
     _initial_author: tuple[str, dict] | None = field(default=None, init=False, repr=False)
     _initial_author_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    _prompts: Any = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self._prompts = prompts_for(self.task)
 
     def prepare(self, executor: "RunExecutor") -> None:
         """Materialize the task root and snapshot a clean search root (no oracle)."""
@@ -218,7 +224,7 @@ class BenchmarkStrategy:
         branch = host.fork(self.search_root_state_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:author:init:fork", offline=True)
         branch_id = branch["branch_id"]
         try:
-            receipt = host.agent_turn(branch_id, self.task.init_author(), timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:author:init", profile="author-init")
+            receipt = host.agent_turn(branch_id, self._prompts.init_author(), timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:author:init", profile="author-init")
             with self._initial_author_lock:
                 self._initial_author = (branch_id, receipt)
             author_job = executor.wait_job(receipt)
@@ -330,7 +336,7 @@ class BenchmarkStrategy:
             branch_id = branch["branch_id"]
             repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
             try:
-                prompt = self.task.step_author({"memory": query}, node_id="solver-query")
+                prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.remaining_ms(), idempotency_key=f"{scope}:step", profile="author-step")
                 executor.wait_job(receipt)
                 updated = host.file_read(branch_id, repo_path, timeout_ms=executor.remaining_ms())
@@ -528,8 +534,8 @@ class BenchmarkStrategy:
             "query": parent.query,
         }
         if parent.parent is None and not parent.solution:
-            return self.task.init_solver()
-        return self.task.step_solver(prior)
+            return self._prompts.init_solver()
+        return self._prompts.step_solver(prior)
 
     def _fork_for_scoring(self, executor: "RunExecutor", host: Any, state_id: str, key: str) -> dict[str, Any]:
         options = {} if self.inherit_scoring_history else {"inherit_history": False}
@@ -645,6 +651,7 @@ class RunExecutor:
         self.transport = transport
         self.emit = emit
         self.managed_parameters = managed_parameters
+        self.run_directory = Path.cwd()
         self.context = RunContext(params["plugin_id"], params["run_id"], params["root_state_id"], set(params["granted_capabilities"]))
         self.host = RpcHostCapabilities(
             transport, plugin_id=params["plugin_id"], run_id=params["run_id"],
@@ -864,6 +871,32 @@ class RunExecutor:
                 idempotency_key=f"{self.context.run_id}:{selected.node_id}:official-release",
             )
 
+    def _write_output(self, name: str, text: str) -> Path:
+        task = getattr(self.strategy, "task", None)
+        mode = getattr(getattr(task, "spec", None), "id", None)
+        if mode == "generic":
+            # The worker starts the algorithm in its allocated run directory.
+            # A temporary file and replacement also avoid following an old link.
+            target = self.run_directory / name
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.run_directory, delete=False
+            ) as file:
+                temporary = Path(file.name)
+                try:
+                    file.write(text)
+                    file.close()
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return target
+        output = self.run_directory / "output"
+        if mode is not None:
+            output = output / mode / task.instance_id
+        output.mkdir(parents=True, exist_ok=True)
+        target = output / name
+        target.write_text(text, encoding="utf-8")
+        return target
+
     def _export_final_artifact(self, selected):
         """Fork the selected candidate and export its artifact to the output dir.
 
@@ -902,10 +935,7 @@ class RunExecutor:
         artifact = (artifact or "").strip()
         if not artifact:
             return ""
-        out_dir = Path("output") / task.spec.id / task.instance_id
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / "artifact.txt"
-        out_file.write_text(artifact + "\n", encoding="utf-8")
+        out_file = self._write_output("artifact.txt", artifact + "\n")
         self.emit("plugin.progress", {"summary": f"Final artifact exported to {out_file}"})
         return artifact
 
@@ -1030,14 +1060,7 @@ class RunExecutor:
         )
 
         try:
-            if task is not None and getattr(task, "spec", None) is not None:
-                out_dir = Path("output") / task.spec.id / task.instance_id
-            else:
-                out_dir = Path("output")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "search.log").write_text(
-                "\n".join(lines) + "\n", encoding="utf-8"
-            )
+            self._write_output("search.log", "\n".join(lines) + "\n")
         except Exception as exc:
             self.emit(
                 "plugin.progress",
@@ -1133,9 +1156,10 @@ class RunExecutor:
             self.extension("search_stopped", reason=self._stop_reason(),
                            remaining_tokens=self.remaining_tokens if self.managed_parameters is not None
                            and not self.token_usage_incomplete.is_set() else None)
+            managed = self.managed_parameters is not None
             final_artifact = ""
-            final_files = {}
-            if selected is not None and self._official_target() is None:
+            final_files = None if managed else {}
+            if not managed and selected is not None and self._official_target() is None:
                 final_artifact = self._export_final_artifact(selected)
                 final_files = self._export_final_files(selected)
             official_result = None
@@ -1145,14 +1169,15 @@ class RunExecutor:
                     status = getattr(strategy.task, "official_status", None) or ("passed" if official_result[0] else "failed")
                     self.emit("plugin.progress", {"summary": f"Official evaluation: {status}; {getattr(strategy.task, 'official_reason', '')}"})
             version = getattr(self.strategy, "evaluation_version", "benchmark-v1")
-            evidence = [{"evidence_id": n.node_id, "kind": "test_report", "content": n.feedback} for n in nodes]
+            result_nodes = ([selected] if selected is not None else []) if managed else nodes
+            evidence = [{"evidence_id": n.node_id, "kind": "test_report", "content": n.feedback} for n in result_nodes]
             if official_result is not None:
                 evidence.append({
                     "evidence_id": f"official:{selected.node_id if selected else 'none'}",
                     "kind": "official_report",
                     "content": f"status={getattr(strategy.task, 'official_status', None) or ('passed' if official_result[0] else 'failed')}; {getattr(strategy.task, 'official_reason', '')}",
                 })
-            candidates = [{"candidate_id": n.node_id, "state_id": n.state_id, "score": n.score, "evaluation_version": f"{version}:oracle-v{n.oracle_version}" if n.oracle_version is not None else version, "summary": n.feedback, "evidence_refs": [n.node_id]} for n in nodes]
+            candidates = [{"candidate_id": n.node_id, "state_id": n.state_id, "score": n.score, "evaluation_version": f"{version}:oracle-v{n.oracle_version}" if n.oracle_version is not None else version, "summary": n.feedback, "evidence_refs": [n.node_id]} for n in result_nodes]
             limitations = []
             if not nodes:
                 limitations.append("No candidates: no Solver path completed with a valid evaluation")
@@ -1171,8 +1196,18 @@ class RunExecutor:
             if retest_gate is not None:
                 self.emit("plugin.progress", {"summary": f"RetestGate stats: {retest_gate.stats()}"})
             self._write_search_trace(root, selected)
+            answer = final_artifact or (selected.solution if selected else "")
+            if managed:
+                # The worker delivers files from the selected state. Keep the
+                # terminal record bounded even when feedback is very large.
+                answer = answer[:4096]
+                for candidate in candidates:
+                    candidate["summary"] = candidate["summary"][:4096]
+                for item in evidence:
+                    item["content"] = item["content"][:4096]
+                limitations = [item[:1024] for item in limitations[:8]]
             result = ResultBuilder(root_state_id=self.context.root_state_id).build(
-                answer=final_artifact or (selected.solution if selected else ""),
+                answer=answer,
                 summary=f"Evaluated {len(nodes)} candidates" if nodes else "No candidates: all evaluation paths failed or search stopped before evaluation",
                 stop_reason=self._stop_reason() if nodes or self.token_usage_incomplete.is_set() else "no_candidates",
                 candidates=candidates, evidence=evidence,
