@@ -38,6 +38,9 @@ use platform_contracts_sandbox::{
     ProviderOperationCapabilities, ProviderPauseRequest, ProviderResourceAllocation,
     ProviderResourceLimits, ProviderSnapshot, ProviderSnapshotId,
 };
+use platform_deployment::credential::{
+    normalize_inline_credential, resolve_credential_ref, CredentialPurpose,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -433,7 +436,7 @@ impl E2bProvider {
                     search: true,
                     export_file: true,
                     lsp: false,
-                    network: true,
+                    network: !super::network_isolated(&provider_options_value),
                 },
             },
             resources: ProviderResourceAllocation {
@@ -773,10 +776,7 @@ impl E2bProvider {
                 .map(|record| record.provider_options.clone());
             if found.is_none()
                 && self.cleanup_options.is_null()
-                && std::env::var("E2B_API_KEY")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .is_none()
+                && resolve_credential_ref("env:E2B_API_KEY", CredentialPurpose::E2b).is_err()
             {
                 return Err(ProviderControlError::Transport {
                     message: "E2B snapshot deletion requires resolvable credentials".into(),
@@ -1637,25 +1637,29 @@ fn normalize_sandbox_domain(value: &str) -> Result<String, ProviderControlError>
 }
 
 fn resolve_api_key(options: &E2bProviderOptions) -> Result<String, ProviderControlError> {
-    if let Some(api_key) = options
+    let unavailable = || ProviderControlError::InvalidRequest {
+        message: "e2b provider requires api_key or a nonempty credential environment variable"
+            .into(),
+    };
+    let credential = if let Some(api_key) = options
         .api_key
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
+        .filter(|value| !value.trim_ascii().is_empty())
     {
-        return Ok(api_key.to_string());
-    }
-
-    let env_name = options
-        .api_key_env
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("E2B_API_KEY");
-    std::env::var(env_name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ProviderControlError::InvalidRequest {
-            message: format!("e2b provider requires api_key or non-empty env var {env_name}"),
-        })
+        normalize_inline_credential(api_key).map_err(|_| unavailable())?
+    } else {
+        let env_name = options
+            .api_key_env
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("E2B_API_KEY");
+        resolve_credential_ref(&format!("env:{env_name}"), CredentialPurpose::E2b)
+            .map_err(|_| unavailable())?
+    };
+    credential
+        .as_str()
+        .map(str::to_owned)
+        .map_err(|_| unavailable())
 }
 
 fn workspace_path(value: &str) -> Result<BackendPath, ProviderControlError> {
@@ -1985,13 +1989,7 @@ fn redacted_provider_options(provider_options: &Value, options: &E2bProviderOpti
         }
     }
     if let Some(network) = provider_options.get("network") {
-        let without_allowlist = network.is_null()
-            || network.as_object().is_some_and(|settings| {
-                settings
-                    .get("allowOut")
-                    .is_none_or(|entries| entries.as_array().is_some_and(Vec::is_empty))
-            });
-        if !without_allowlist {
+        if !super::without_outbound_exceptions(network) {
             // Keep the fact that outbound exceptions prevent an offline claim.
             object.insert("network".into(), json!({"allowOut": ["configured"]}));
         }
@@ -2645,6 +2643,17 @@ mod tests {
             assert!(delay_ms >= base - base / 5);
             assert!(delay_ms <= base + base / 5);
         }
+    }
+
+    #[test]
+    fn inline_api_key_obeys_credential_text_rules() {
+        let mut options = E2bProviderOptions {
+            api_key: Some(" \t fixture-key \r\n".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_api_key(&options).unwrap(), "fixture-key");
+        options.api_key = Some("invalid\0key".into());
+        assert!(resolve_api_key(&options).is_err());
     }
 
     #[test]

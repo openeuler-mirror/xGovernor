@@ -1284,6 +1284,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "platform-compat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "platform-agent-opencode",
+ "platform-agent-pi",
+ "platform-agent-xiaoo",
+ "platform-contracts-agent",
+ "platform-contracts-sandbox",
+ "platform-execution",
+ "platform-sandbox",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "platform-contracts-agent"
 version = "0.1.0"
 dependencies = [
@@ -1358,6 +1378,8 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
+ "platform-storage",
  "rand 0.8.7",
  "reqwest",
  "rusqlite",

@@ -11,6 +11,7 @@ members = [
     "platform/agents/pi",
     "platform/agents/opencode",
     "platform/agents/xiaoo",
+    "platform/tests/compat",
     "platform/contracts/sandbox",
     "session/contract",
     "platform/contracts/operation",

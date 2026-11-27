@@ -40,7 +40,7 @@ pub fn kill_on_parent_death(command: &mut std::process::Command) {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() as u32 != parent {
-                return Err(std::io::Error::other("parent disappeared during spawn"));
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())
         });
