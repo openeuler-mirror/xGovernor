@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>运行回放</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">运行回放</div>
+    <div class="sources">
+      <label class="run-picker" id="run-picker" hidden>
+        <span class="visually-hidden">选择运行</span>
+        <select id="run-select"></select>
+      </label>
+      <label class="button" title="打开导出的运行记录（.json）或 events.jsonl">
+        打开记录文件
+        <input type="file" id="file-input" accept=".json,.jsonl,application/json" hidden>
+      </label>
+      <label class="button" title="选择一个运行目录，或包含多个运行的目录">
+        打开运行目录
+        <input type="file" id="dir-input" webkitdirectory multiple hidden>
+      </label>
+      <label class="run-picker" id="dir-picker" hidden>
+        <span class="visually-hidden">目录中的运行</span>
+        <select id="dir-select"></select>
+      </label>
+    </div>
+    <button type="button" class="icon-button" id="theme-toggle" title="切换浅色与深色">◐</button>
+  </header>
+
+  <section class="summary" id="summary" aria-label="运行摘要" hidden></section>
+
+  <main class="workspace" id="workspace" hidden>
+    <section class="graph-pane" aria-label="分支图">
+      <div class="graph-tools">
+        <button type="button" class="icon-button" id="zoom-in" title="放大">+</button>
+        <button type="button" class="icon-button" id="zoom-out" title="缩小">−</button>
+        <button type="button" class="button small" id="zoom-fit">适应</button>
+        <div class="legend" aria-hidden="true">
+          <span><i class="dot running"></i>进行中</span>
+          <span><i class="dot done"></i>完成</span>
+          <span><i class="dot failed"></i>失败</span>
+          <span><i class="dot selected"></i>选中</span>
+        </div>
+      </div>
+      <svg id="graph" role="img" aria-label="分支图"><g id="graph-root"></g></svg>
+      <p class="graph-empty" id="graph-empty" hidden>此刻还没有节点</p>
+      <p class="caption" id="caption"></p>
+    </section>
+
+    <aside class="side" aria-label="详情">
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="events" aria-selected="true">事件</button>
+        <button type="button" role="tab" data-tab="node" aria-selected="false">节点</button>
+        <button type="button" role="tab" data-tab="result" aria-selected="false">结果</button>
+        <button type="button" role="tab" data-tab="run" aria-selected="false">运行</button>
+      </nav>
+      <div class="tab-body" id="tab-events" role="tabpanel">
+        <div class="filters" id="filters">
+          <label><input type="checkbox" data-kind="execution" checked>执行</label>
+          <label><input type="checkbox" data-kind="artifact" checked>产物</label>
+          <label><input type="checkbox" id="future-toggle">显示之后的事件</label>
+        </div>
+        <ol class="events" id="events"></ol>
+      </div>
+      <div class="tab-body" id="tab-node" role="tabpanel" hidden></div>
+      <div class="tab-body" id="tab-result" role="tabpanel" hidden></div>
+      <div class="tab-body" id="tab-run" role="tabpanel" hidden></div>
+    </aside>
+  </main>
+
+  <footer class="replay" id="replay" hidden>
+    <button type="button" class="icon-button" id="to-start" title="回到开头">⏮</button>
+    <button type="button" class="icon-button" id="step-back" title="上一个事件（←）">◀</button>
+    <button type="button" class="icon-button primary" id="play" title="播放（空格）">▶</button>
+    <button type="button" class="icon-button" id="step-forward" title="下一个事件（→）">▶▏</button>
+    <button type="button" class="icon-button" id="to-end" title="到最后">⏭</button>
+    <input type="range" id="scrub" min="0" max="0" value="0" aria-label="回放位置">
+    <span class="position" id="position"></span>
+    <label class="speed">
+      <span class="visually-hidden">速度</span>
+      <select id="speed">
+        <option value="600">慢</option>
+        <option value="250" selected>中</option>
+        <option value="60">快</option>
+      </select>
+    </label>
+    <label class="follow" id="follow-label" hidden><input type="checkbox" id="follow" checked>跟随</label>
+  </footer>
+
+  <section class="empty" id="empty">
+    <div class="drop" id="drop">
+      <h1>运行回放</h1>
+      <p>拖入导出的运行记录（<code>.json</code>），或用上方按钮打开记录文件、运行目录。</p>
+      <p class="muted" id="empty-hint">记录只在本页读取，不会上传。</p>
+      <p class="error" id="load-error" role="alert" hidden></p>
+    </div>
+  </section>
+
+  <script src="replay.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

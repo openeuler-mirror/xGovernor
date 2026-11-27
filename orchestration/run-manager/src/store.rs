@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::config::{select_backend, BackendRegistration};
 use crate::entry::HostedStartError;
+use crate::export;
 use crate::Result;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,9 +76,18 @@ struct Record {
     failure: Option<orchestration_contract::execution::Failure>,
 }
 
+impl Record {
+    fn projected_usage(&self) -> Usage {
+        // Pending usage is a lower bound even before a vanished owner is observed.
+        let mut usage = self.usage.clone();
+        usage.token_usage_incomplete |= !self.pending_token_turns.is_empty();
+        usage
+    }
+}
+
 /// SQLite is authoritative. Per-run JSON files are crash-repairable projections
-/// rebuilt after committed mutations. Read-only queries never repair projections. Transactions
-/// serialize multiple entry processes and worker writes without a daemon lock.
+/// rebuilt after committed mutations and before export. Read-only queries never
+/// repair them. Transactions serialize multiple entry processes and worker writes.
 #[derive(Clone)]
 pub struct RunManager {
     root: PathBuf,
@@ -437,6 +447,36 @@ impl RunManager {
         })
     }
 
+    /// Export the portable record for an active or terminal run.
+    pub fn export_run(&self, run_id: &str, output: &Path, max_patch_bytes: u64) -> Result<()> {
+        self.project(run_id)?;
+        let record = self.read(run_id, |tx, record| {
+            let directory = self.root.join(&record.summary.run_id);
+            let mut query =
+                tx.prepare("SELECT event FROM events WHERE run_id=?1 ORDER BY sequence")?;
+            let events = query
+                .query_map([run_id], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str::<serde_json::Value>(&row?)?))
+                .collect::<Result<Vec<_>>>()?;
+            let (patch, omitted) = export::patch_and_omissions(&directory, max_patch_bytes)?;
+            Ok(serde_json::json!({
+                "format": "urn:xgovernor:run-record:1",
+                "exported_at": utc_timestamp(tx)?,
+                "run": record.summary,
+                "request": record.request,
+                "usage": record.projected_usage(),
+                "result": record.result,
+                "failure": record.failure,
+                "events": events,
+                "selection": export::read_optional_json(&directory.join("selection.json"))?,
+                "patch": patch,
+                "cleanup": export::read_optional_json(&directory.join("cleanup.json"))?,
+                "omitted": omitted,
+            }))
+        })?;
+        export::write(output, &record)
+    }
+
     pub fn list_runs(&self, request: ListRequest) -> Result<ListResponse> {
         let connection = self.reader_connection()?;
         let mut query = connection.prepare("SELECT id FROM runs WHERE id>?1 ORDER BY id")?;
@@ -666,12 +706,9 @@ impl RunManager {
         fs::create_dir_all(&directory)?;
         atomic_json(&directory.join("config.json"), &record.request)?;
         atomic_json(&directory.join("state.json"), &record.summary)?;
-        let mut usage = record.usage;
-        // Mark the projected total as a lower bound before any model work can
-        // start. This also covers the interval before a vanished owner is observed.
-        usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
-        atomic_json(&directory.join("usage.json"), &usage)?;
+        atomic_json(&directory.join("usage.json"), &record.projected_usage())?;
         atomic_json(&directory.join("result.json"), &record.result)?;
+        atomic_json(&directory.join("failure.json"), &record.failure)?;
         let mut query = tx.prepare("SELECT event FROM events WHERE run_id=?1 ORDER BY sequence")?;
         let mut events = Vec::new();
         for json in query.query_map([&record.summary.run_id], |r| r.get::<_, String>(0))? {
@@ -756,6 +793,12 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+fn utc_timestamp(tx: &Transaction<'_>) -> rusqlite::Result<String> {
+    tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+        row.get(0)
+    })
+}
+
 fn append_lifecycle(tx: &Transaction<'_>, record: &Record) -> Result<()> {
     let sequence: u64 = tx.query_row(
         "SELECT COUNT(*) FROM events WHERE run_id=?1",
@@ -799,11 +842,7 @@ fn append_event(
         [id],
         |r| r.get(0),
     )?;
-    // SQLite supplies a UTC RFC3339 timestamp without another clock dependency.
-    let timestamp: String =
-        tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
-            r.get(0)
-        })?;
+    let timestamp = utc_timestamp(tx)?;
     let event = RunEvent {
         run_id: id.into(),
         sequence,

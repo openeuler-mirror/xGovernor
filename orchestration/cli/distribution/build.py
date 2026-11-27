@@ -20,6 +20,8 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         parser.error('output already exists')
+    if not (root / 'orchestration/viewer/pyproject.toml').is_file():
+        parser.error('orchestration/viewer/pyproject.toml is required to bundle the viewer')
     command = ['cargo', 'build', '--locked', '-p', 'orchestration-cli', '--profile', args.profile]
     subprocess.run(command, cwd=root, check=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=root))
@@ -40,6 +42,7 @@ def main():
             ('tasks', 'tasks'),
             ('algorithm', 'algorithms/mcts'),
             ('legacy', 'legacy/opencode-host'),
+            ('viewer', 'viewer'),
         ]:
             destination = Path(temporary) / name
             shutil.copytree(root / 'orchestration' / relative, destination,

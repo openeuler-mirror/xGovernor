@@ -30,6 +30,22 @@ contains `plugins/opencode` and `skills/mcts`.
 For a user-directory bundle including the private Python environment, plugin
 assets and configuration, follow the [installation guide](../README.md).
 
+## Export and view run records
+
+```sh
+mcts export <run_id> --output run-record.json
+mcts view --port 8765
+```
+
+Export accepts active and terminal runs. It creates a new JSON file with
+mode `0600` and refuses to overwrite an existing path. See the
+[run record format](../run-manager/README.md#portable-run-records).
+
+The installed distribution includes the viewer. `view` starts it in the
+foreground with the configured `python_executable` and `runs_dir`, and serves
+the run list on `127.0.0.1`. Omit `--port` to use the viewer's default. Open
+the loopback URL in a browser to browse runs and replay events.
+
 ## Docker backend
 
 Add the following entry to `backends` in the host configuration. Use an image

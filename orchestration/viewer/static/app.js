@@ -1,0 +1,759 @@
+// Replay viewer page. Record text is always rendered with textContent.
+(function () {
+  "use strict";
+
+  const R = window.Replay;
+  const $ = (id) => document.getElementById(id);
+  const SVG = "http://www.w3.org/2000/svg";
+  const CARD_W = 168;
+  const CARD_H = 58;
+  const STEP_X = 196;
+  const STEP_Y = 112;
+  const DETAIL_LIMIT = 20000;
+  const PATCH_LIMIT = 8 * 1024 * 1024;
+  const POLL_MS = 2000;
+
+  const ui = {
+    record: null, index: 0, playing: false, timer: null, node: null, tab: "events",
+    view: { x: 0, y: 0, k: 1 }, autoFit: true, serverRun: null, poll: null, pollBusy: false,
+    groups: null, hidden: new Set(), showFuture: false, openDetail: null, nodeCount: -1,
+  };
+
+  // ---------- small DOM helpers ----------
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [name, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (name === "class") node.className = value;
+      else if (name === "text") node.textContent = value;
+      else if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+      else node.setAttribute(name, value === true ? "" : value);
+    }
+    for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child instanceof Node ? child : String(child));
+    return node;
+  }
+  function svg(tag, attrs, ...children) {
+    const node = document.createElementNS(SVG, tag);
+    for (const [name, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined) continue;
+      if (name === "text") node.textContent = value;
+      else node.setAttribute(name, value);
+    }
+    for (const child of children) if (child) node.append(child);
+    return node;
+  }
+  const none = (text) => el("span", { class: "none", text: text || "无数据" });
+  const value = (v) => (v === null || v === undefined || v === "" ? none() : String(v));
+  function fields(rows) {
+    const list = el("dl", { class: "fields" });
+    for (const [label, content] of rows) list.append(el("dt", { text: label }), el("dd", {}, content === null || content === undefined ? none() : content));
+    return list;
+  }
+  function block(text, className) {
+    return el("pre", { class: "block" + (className ? " " + className : ""), text: String(text) });
+  }
+  function jsonText(data) {
+    const text = JSON.stringify(data, null, 2);
+    return text.length > DETAIL_LIMIT ? text.slice(0, DETAIL_LIMIT) + `\n… 已截断（共 ${text.length} 字符）` : text;
+  }
+  function collapsible(title, content, open) {
+    const details = el("details", open ? { open: true } : {}, el("summary", { text: title }));
+    details.append(typeof content === "string" ? block(content) : content);
+    return details;
+  }
+  function timeText(timestamp) {
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return "—";
+    return date.toLocaleTimeString("zh-CN", { hour12: false });
+  }
+  function dateTimeText(timestamp) {
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return null;
+    return date.toLocaleString("zh-CN", { hour12: false });
+  }
+  function storage(action, key, data) {
+    try {
+      if (action === "get") return window.localStorage.getItem(key);
+      window.localStorage.setItem(key, data);
+    } catch (_) { /* storage may be unavailable */ }
+    return null;
+  }
+
+  // ---------- loading ----------
+  function showError(message) {
+    stopPolling();
+    $("empty").hidden = false;
+    for (const id of ["summary", "workspace", "replay"]) $(id).hidden = true;
+    const box = $("load-error");
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  function setRecord(record, keepPosition) {
+    const previousEnd = ui.record ? ui.record.events.length : 0;
+    const atEnd = !ui.record || ui.index >= previousEnd;
+    ui.record = record;
+    if (!keepPosition) {
+      ui.index = record.events.length;
+      ui.node = null;
+      ui.autoFit = true;
+      ui.openDetail = null;
+      ui.nodeCount = -1;
+      stopPlaying();
+    } else if (atEnd && $("follow").checked) {
+      ui.index = record.events.length;
+    }
+    $("empty").hidden = true;
+    $("load-error").hidden = true;
+    for (const id of ["summary", "workspace", "replay"]) $(id).hidden = false;
+    const live = !!ui.serverRun && !R.TERMINAL.has(record.run && record.run.status);
+    $("follow-label").hidden = !live;
+    document.title = "运行回放 · " + (R.codeSourceText(record.request && record.request.code_source) || (record.run && record.run.run_id) || "");
+    if (!keepPosition) ui.follow = true;
+    buildEvents();
+    render();
+  }
+
+  function loadText(text, name) {
+    if (/\.jsonl$/i.test(name)) return R.fromFiles({ "events.jsonl": text });
+    let data;
+    try { data = JSON.parse(text); } catch (_) { throw new Error("文件不是 JSON：" + name); }
+    return R.normalize(data);
+  }
+
+  async function openFile(file) {
+    if (!file) return;
+    stopPolling();
+    ui.serverRun = null;
+    try {
+      setRecord(loadText(await file.text(), file.name));
+    } catch (error) {
+      showError(error.message || String(error));
+    }
+  }
+
+  async function openDirectory(files) {
+    stopPolling();
+    ui.serverRun = null;
+    const groups = new Map();
+    for (const file of files) {
+      if (!R.RECORD_FILES.includes(file.name)) continue;
+      const path = file.webkitRelativePath || file.name;
+      const directory = path.slice(0, Math.max(0, path.length - file.name.length - 1));
+      if (!groups.has(directory)) groups.set(directory, {});
+      groups.get(directory)[file.name] = file;
+    }
+    const usable = Array.from(groups.entries()).filter(([, entry]) => entry["events.jsonl"] || entry["state.json"]);
+    if (!usable.length) { showError("所选目录中没有运行记录（events.jsonl 或 state.json）"); return; }
+    usable.sort((a, b) => a[0].localeCompare(b[0]));
+    ui.groups = new Map(usable);
+    const select = $("dir-select");
+    select.replaceChildren(...usable.map(([directory]) => el("option", { value: directory, text: directory.split("/").pop() || directory })));
+    $("dir-picker").hidden = usable.length < 2;
+    $("run-picker").hidden = true;
+    await openGroup(usable[0][0]);
+  }
+
+  async function openGroup(directory) {
+    const entry = ui.groups.get(directory);
+    const texts = {};
+    for (const [name, file] of Object.entries(entry)) {
+      if (name === "selected.patch" && file.size > PATCH_LIMIT) continue;
+      texts[name] = await file.text();
+    }
+    try {
+      const record = R.fromFiles(texts);
+      if (entry["selected.patch"] && entry["selected.patch"].size > PATCH_LIMIT) {
+        record.omitted.push({ artifact_id: "selected.patch", bytes: entry["selected.patch"].size, reason: "size_limit" });
+      }
+      setRecord(record);
+    } catch (error) {
+      showError(error.message || String(error));
+    }
+  }
+
+  async function fetchJson(url) {
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) throw new Error(`请求失败（${response.status}）`);
+    return response.json();
+  }
+
+  async function initServer() {
+    if (!/^https?:$/.test(location.protocol)) return;
+    let listing;
+    try { listing = await fetchJson("api/runs"); } catch (_) { return; }
+    const runs = Array.isArray(listing.runs) ? listing.runs : [];
+    $("empty-hint").textContent = runs.length ? "记录只在本机读取。" : "运行目录中还没有运行；也可以打开导出的记录文件。";
+    if (!runs.length) return;
+    const select = $("run-select");
+    select.replaceChildren(...runs.map((run) => el("option", {
+      value: run.run_id,
+      text: [run.task || run.goal || run.run_id.slice(0, 8), R.STATUS_TEXT[run.status] || run.status, dateTimeText(run.updated_at)].filter(Boolean).join(" · "),
+    })));
+    $("run-picker").hidden = false;
+    const wanted = new URLSearchParams(location.hash.slice(1)).get("run");
+    const chosen = runs.some((run) => run.run_id === wanted) ? wanted : runs[0].run_id;
+    select.value = chosen;
+    await openServerRun(chosen);
+  }
+
+  async function openServerRun(runId) {
+    stopPolling();
+    ui.serverRun = runId;
+    $("dir-picker").hidden = true;
+    const params = new URLSearchParams(location.hash.slice(1));
+    params.set("run", runId);
+    history.replaceState(null, "", "#" + params.toString());
+    try {
+      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId))));
+      applyHash();
+    } catch (error) {
+      showError(error.message || String(error));
+      return;
+    }
+    schedulePoll();
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (!ui.serverRun || !ui.record || R.TERMINAL.has(ui.record.run && ui.record.run.status)) return;
+    ui.poll = setTimeout(poll, POLL_MS);
+  }
+  function stopPolling() {
+    if (ui.poll) clearTimeout(ui.poll);
+    ui.poll = null;
+  }
+  async function poll() {
+    const runId = ui.serverRun;
+    try {
+      const update = await fetchJson(`api/runs/${encodeURIComponent(runId)}?after=${R.lastSequence(ui.record)}`);
+      if (runId !== ui.serverRun) return;
+      setRecord(R.merge(ui.record, update), true);
+    } catch (_) { /* retry on the next tick */ }
+    if (runId === ui.serverRun) schedulePoll();
+  }
+
+  // ---------- rendering ----------
+  function currentSequence() {
+    const events = ui.record.events;
+    return ui.index > 0 ? Number(events[ui.index - 1].sequence) || 0 : 0;
+  }
+
+  function render() {
+    const record = ui.record;
+    const state = R.project(record, ui.index > 0 ? currentSequence() : -1);
+    const atEnd = ui.index >= record.events.length;
+    renderSummary(R.summarize(record, state, atEnd));
+    renderGraph(state);
+    renderCaption(state);
+    updateEvents();
+    renderTab(state, atEnd);
+    renderReplay();
+  }
+
+  function stat(label, content, options) {
+    const opts = options || {};
+    const missing = content === null || content === undefined || content === "";
+    const node = el("div", { class: "value" + (missing ? " unknown" : opts.tone ? " " + opts.tone : ""), title: opts.title || (missing ? null : String(content)) }, missing ? "无数据" : content);
+    if (opts.small && !missing) node.append(el("small", { text: opts.small }));
+    return el("div", { class: "stat" + (opts.wide ? " wide" : "") }, el("div", { class: "label", text: label }), node);
+  }
+
+  function renderSummary(s) {
+    const tone = s.status === "completed" ? "ok" : (s.status === "failed" || s.status === "interrupted") ? "bad" : (s.status === "running" || s.status === "cancelling") ? "running" : null;
+    const usage = s.usage ? (typeof s.usage.tokens === "number" ? s.usage.tokens.toLocaleString("zh-CN") + " tokens" : null) : null;
+    const official = s.official ? s.official.text : null;
+    $("summary").replaceChildren(
+      stat("任务", s.task || s.goal, { wide: true, title: [s.task, s.goal].filter(Boolean).join("\n") }),
+      stat("状态", s.statusText, { tone }),
+      stat("后端", s.backend),
+      stat("节点", String(s.nodes), { small: s.scored ? `已评分 ${s.scored}` : null }),
+      stat("最高分", s.best ? R.formatNumber(s.best.value) : null, { small: s.best ? s.best.version || "评分版本无数据" : null, title: s.best ? `${s.best.node} · ${s.best.name} · ${s.best.version || "评分版本无数据"}` : null }),
+      stat("用时", s.duration),
+      stat("选中", s.selected.length ? s.selected.join("、") : null),
+      stat("停止原因", s.stopText),
+      stat("官方评测", official, { tone: s.official && s.official.status === "passed" ? "ok" : s.official && s.official.status === "failed" ? "bad" : null }),
+      stat("用量", usage, { small: s.usage && s.usage.token_usage_incomplete ? "不完整" : null }),
+      stat("清理", s.cleanup ? (R.CLEANUP_TEXT[s.cleanup] || s.cleanup) : null),
+    );
+  }
+
+  function nodeTone(node) {
+    // The latest status decides; a failed turn that was retried stays a marker only.
+    const status = String(node.status || "").toLowerCase();
+    if (/fail|error/.test(status)) return "failed";
+    if (/running|pending|started|scoring|retry/.test(status)) return "running";
+    if (!status && node.failure !== null) return "failed";
+    return "done";
+  }
+
+  function truncate(text, limit) {
+    const value = String(text ?? "");
+    return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
+  }
+
+  function renderGraph(state) {
+    const root = $("graph-root");
+    const layout = R.layout(state);
+    const path = R.selectedPath(state);
+    const selected = new Set(state.selection ? state.selection.candidates : []);
+    const current = currentSequence();
+    const fresh = ui.playing || ui.stepped;
+    ui.stepped = false;
+    const position = (id) => {
+      const p = layout.positions.get(id);
+      return { x: p.x * STEP_X, y: p.depth * STEP_Y };
+    };
+    const edges = svg("g", {});
+    for (const edge of layout.edges) {
+      const a = position(edge.from);
+      const b = position(edge.to);
+      const y1 = a.y + CARD_H / 2;
+      const y2 = b.y - CARD_H / 2;
+      const middle = (y1 + y2) / 2;
+      const onPath = path.has(edge.from) && path.has(edge.to);
+      edges.append(svg("path", {
+        class: "edge" + (edge.primary ? "" : " extra") + (onPath ? " path" : ""),
+        d: `M${a.x},${y1} C${a.x},${middle} ${b.x},${middle} ${b.x},${y2}`,
+      }));
+    }
+    const nodes = svg("g", {});
+    for (const id of state.order) {
+      const node = state.nodes.get(id);
+      const p = position(id);
+      const score = R.nodeScore(node);
+      const classes = ["node", nodeTone(node)];
+      if (path.has(id)) classes.push("path");
+      if (selected.has(id)) classes.push("selected");
+      if (ui.node === id) classes.push("focus");
+      if (fresh && node.sequences.includes(current)) classes.push("fresh");
+      const group = svg("g", { class: classes.join(" "), transform: `translate(${p.x - CARD_W / 2},${p.y - CARD_H / 2})`, "data-node": id, tabindex: "0", role: "button" });
+      group.append(svg("title", { text: `${id}\n角色：${node.role ?? "无数据"}\n状态：${node.status ?? "无数据"}` }));
+      group.append(svg("rect", { class: "card", width: CARD_W, height: CARD_H, rx: 8 }));
+      group.append(svg("text", { x: 12, y: 22, text: truncate(id, score ? 13 : 19) }));
+      group.append(svg("text", { class: "sub", x: 12, y: 40, text: truncate(`${node.role ?? "无数据"} · ${node.status ?? "无数据"}`, 22) }));
+      const marks = [];
+      if (node.oracleRevision !== null && node.oracleRevision !== undefined) marks.push(`测试 v${node.oracleRevision}`);
+      if (node.failure !== null) marks.push("回合失败");
+      if (marks.length) group.append(svg("text", { class: "marker", x: 12, y: 53, text: marks.join(" · ") }));
+      if (score) {
+        const text = R.formatNumber(score.value);
+        const width = 12 + text.length * 8;
+        const tone = score.value >= 1 ? " high" : score.value <= 0 ? " low" : "";
+        group.append(svg("g", { class: "badge" + tone, transform: `translate(${CARD_W - width - 8},8)` },
+          svg("rect", { width, height: 22, rx: 11 }),
+          svg("text", { x: width / 2, y: 15.5, "text-anchor": "middle", text })));
+      }
+      nodes.append(group);
+    }
+    root.replaceChildren(edges, nodes);
+    $("graph-empty").hidden = state.order.length > 0;
+    ui.bounds = {
+      minX: -CARD_W / 2, minY: -CARD_H / 2,
+      maxX: (layout.width - 1) * STEP_X + CARD_W / 2, maxY: layout.depth * STEP_Y + CARD_H / 2,
+    };
+    if (ui.autoFit && state.order.length !== ui.nodeCount) fit();
+    ui.nodeCount = state.order.length;
+    applyView();
+  }
+
+  function fit() {
+    const box = $("graph").getBoundingClientRect();
+    if (!box.width || !box.height || !ui.bounds) return;
+    const pad = 56;
+    const width = ui.bounds.maxX - ui.bounds.minX;
+    const height = ui.bounds.maxY - ui.bounds.minY;
+    const k = Math.min((box.width - pad * 2) / width, (box.height - pad * 2 - 30) / height, 1.4);
+    ui.view.k = Math.max(0.15, k);
+    ui.view.x = (box.width - width * ui.view.k) / 2 - ui.bounds.minX * ui.view.k;
+    ui.view.y = pad + 30 + ((box.height - pad * 2 - 30) - height * ui.view.k) / 2 - ui.bounds.minY * ui.view.k;
+  }
+  function applyView() {
+    $("graph-root").setAttribute("transform", `translate(${ui.view.x},${ui.view.y}) scale(${ui.view.k})`);
+  }
+  function zoom(factor, cx, cy) {
+    const box = $("graph").getBoundingClientRect();
+    const x = cx === undefined ? box.width / 2 : cx;
+    const y = cy === undefined ? box.height / 2 : cy;
+    const k = Math.min(3, Math.max(0.1, ui.view.k * factor));
+    ui.view.x = x - (x - ui.view.x) * (k / ui.view.k);
+    ui.view.y = y - (y - ui.view.y) * (k / ui.view.k);
+    ui.view.k = k;
+    ui.autoFit = false;
+    applyView();
+  }
+
+  function renderCaption(state) {
+    const event = state.lastEvent;
+    if (!event) { $("caption").textContent = "回放开头：还没有事件"; return; }
+    const line = R.describe(event);
+    $("caption").textContent = `#${event.sequence} ${timeText(event.timestamp)} ${line.label}：${line.text}`;
+  }
+
+  // ---------- event list ----------
+  function buildEvents() {
+    const list = $("events");
+    const rows = ui.record.events.map((event, index) => {
+      const line = R.describe(event);
+      const item = el("li", { "data-index": String(index + 1), "data-kind": event.type === "execution" ? "execution" : event.type === "artifact" ? "artifact" : line.kind });
+      item.append(el("button", { type: "button", class: "event-row", title: line.text, onclick: () => onEventClick(index + 1, line.node) },
+        el("span", { class: "seq", text: String(event.sequence ?? "") }),
+        el("span", { class: "time", text: timeText(event.timestamp) }),
+        el("span", { class: "kind " + line.kind, text: line.label }),
+        el("span", { class: "text", text: line.text })));
+      if (ui.openDetail === index + 1) item.append(eventDetail(event));
+      return item;
+    });
+    list.replaceChildren(...rows);
+  }
+  function eventDetail(event) {
+    return el("div", { class: "event-detail" }, block(jsonText(event)));
+  }
+  function onEventClick(index, node) {
+    stopPlaying();
+    const previous = ui.openDetail;
+    ui.openDetail = previous === index ? null : index;
+    for (const item of $("events").children) {
+      const detail = item.querySelector(".event-detail");
+      if (detail) detail.remove();
+      if (Number(item.dataset.index) === ui.openDetail) item.append(eventDetail(ui.record.events[index - 1]));
+    }
+    ui.index = index;
+    if (node && ui.record.events.length) ui.node = node;
+    render();
+  }
+  function updateEvents() {
+    const list = $("events");
+    let current = null;
+    for (const item of list.children) {
+      const index = Number(item.dataset.index);
+      const future = index > ui.index;
+      item.classList.toggle("future", future);
+      item.classList.toggle("current", index === ui.index);
+      item.hidden = ui.hidden.has(item.dataset.kind) || (future && !ui.showFuture);
+      if (index === ui.index) current = item;
+    }
+    if (current && !current.hidden && (ui.playing || ui.follow) && ui.tab === "events") current.scrollIntoView({ block: "nearest" });
+    ui.follow = false;
+  }
+
+  // ---------- tabs ----------
+  function selectTab(name) {
+    ui.tab = name;
+    for (const button of document.querySelectorAll(".tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
+    for (const tab of ["events", "node", "result", "run"]) $("tab-" + tab).hidden = tab !== name;
+    render();
+  }
+
+  function renderTab(state, atEnd) {
+    if (ui.tab === "node") renderNode(state);
+    else if (ui.tab === "result") renderResult(atEnd);
+    else if (ui.tab === "run") renderRun();
+  }
+
+  function candidateOf(id) {
+    const selection = ui.record.selection;
+    const candidates = selection && Array.isArray(selection.candidates) ? selection.candidates : [];
+    return candidates.find((candidate) => candidate && candidate.candidate_id === id) || null;
+  }
+
+  function evidenceFor(ids) {
+    const selection = ui.record.selection;
+    const evidence = selection && Array.isArray(selection.evidence) ? selection.evidence : [];
+    return evidence.filter((item) => item && ids.includes(item.evidence_id));
+  }
+
+  function renderNode(state) {
+    const body = $("tab-node");
+    if (!ui.node) { body.replaceChildren(el("p", { class: "none", text: "点击分支图中的节点查看详情。" })); return; }
+    const node = state.nodes.get(ui.node);
+    if (!node) { body.replaceChildren(el("p", { class: "none", text: `节点 ${ui.node} 在当前回放位置还没有出现。` })); return; }
+    const score = R.nodeScore(node);
+    const parts = [
+      el("h2", { text: "节点" }),
+      fields([
+        ["ID", el("span", { class: "mono", text: node.id })],
+        ["角色", value(node.role)],
+        ["状态", value(node.status)],
+        ["父节点", node.parents.length ? node.parents.join("、") : none("无")],
+        ["分数", score ? `${R.formatNumber(score.value)}（${score.name}）` : "—"],
+        ["评分版本", score ? value(score.version) : none()],
+      ]),
+    ];
+    const mcts = [];
+    if (node.expandedFrom) mcts.push(["扩展自", node.expandedFrom]);
+    if (node.oracleRevision !== null && node.oracleRevision !== undefined) mcts.push(["测试修订", `第 ${node.oracleRevision} 版`]);
+    if (node.failure !== null) mcts.push(["回合失败", el("span", { class: "prose", text: node.failure || "（无原因）" })]);
+    if (mcts.length) parts.push(el("h2", { text: "MCTS" }), fields(mcts));
+    if (node.history.length) {
+      parts.push(el("h2", { text: "状态变化" }), el("table", { class: "list" },
+        el("tr", {}, el("th", { text: "#" }), el("th", { text: "时间" }), el("th", { text: "状态" })),
+        node.history.map((entry) => el("tr", {}, el("td", { text: String(entry.sequence) }), el("td", { text: timeText(entry.timestamp) }), el("td", {}, value(entry.status))))));
+    }
+    if (node.scores.length) {
+      parts.push(el("h2", { text: "评分记录" }), el("table", { class: "list" },
+        el("tr", {}, el("th", { text: "#" }), el("th", { text: "指标" }), el("th", { text: "版本" })),
+        node.scores.map((entry) => el("tr", {},
+          el("td", { text: String(entry.sequence) }),
+          el("td", { text: Object.entries(entry.metrics).map(([name, number]) => `${name}=${R.formatNumber(number)}`).join(", ") || "—" }),
+          el("td", {}, value(entry.version))))));
+    }
+    const candidate = candidateOf(node.id);
+    if (candidate) {
+      parts.push(el("h2", { text: "候选" }), fields([
+        ["状态 ID", value(candidate.state_id)],
+        ["分数", typeof candidate.score === "number" ? R.formatNumber(candidate.score) : "—"],
+      ]));
+      if (candidate.summary) parts.push(collapsible("候选摘要", String(candidate.summary)));
+      const refs = Array.isArray(candidate.evidence_refs) ? candidate.evidence_refs : [];
+      for (const item of evidenceFor(refs.concat(["official:" + node.id]))) parts.push(collapsible(`证据 · ${item.kind || "—"} · ${item.evidence_id}`, String(item.content ?? "")));
+    }
+    const related = node.sequences.filter((sequence, index, all) => all.indexOf(sequence) === index);
+    if (related.length) {
+      parts.push(el("h2", { text: "相关事件" }), el("table", { class: "list" }, related.map((sequence) => {
+        const event = ui.record.events.find((item) => Number(item.sequence) === sequence);
+        const line = event ? R.describe(event) : { label: "—", text: "" };
+        return el("tr", {}, el("td", { text: String(sequence) }), el("td", { text: line.label }), el("td", { text: line.text }));
+      })));
+    }
+    body.replaceChildren(...parts);
+  }
+
+  function diffBlock(text) {
+    const pre = el("pre", { class: "block diff" });
+    for (const line of String(text).split("\n")) {
+      let kind = null;
+      if (/^(diff --git|index |--- |\+\+\+ )/.test(line)) kind = "meta";
+      else if (line.startsWith("@@")) kind = "hunk";
+      else if (line.startsWith("+")) kind = "add";
+      else if (line.startsWith("-")) kind = "del";
+      pre.append(el("span", { class: kind, text: line + "\n" }));
+    }
+    return pre;
+  }
+
+  function renderResult(atEnd) {
+    const record = ui.record;
+    const body = $("tab-result");
+    const parts = [];
+    if (!atEnd) parts.push(el("p", { class: "muted", text: "回放尚未到结尾；以下是运行的最终结果。" }));
+    const result = record.result;
+    const run = record.run || {};
+    parts.push(el("h2", { text: "结果" }), fields([
+      ["状态", value(R.STATUS_TEXT[run.status] || run.status)],
+      ["摘要", value(result ? result.summary : run.summary)],
+      ["停止原因", result && result.stop_reason ? (R.STOP_TEXT[result.stop_reason] || result.stop_reason) : none()],
+      ["选中", value(result && result.selected_candidate_id)],
+      ["限制", result && result.limitations && result.limitations.length ? el("span", { class: "prose", text: result.limitations.join("\n") }) : none("无")],
+    ]));
+    if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: String(record.failure.message ?? "") })]]));
+    const official = R.officialEvaluation(record);
+    if (official) parts.push(el("h2", { text: "官方评测" }), fields([["结论", el("span", { class: "pill " + (official.status === "passed" ? "ok" : official.status === "failed" ? "bad" : ""), text: official.text })], ["候选", value(official.candidate)]]));
+    if (result && result.answer) parts.push(el("h2", { text: "回答" }), el("div", { class: "prose", text: result.answer }));
+    const selection = record.selection;
+    const candidates = selection && Array.isArray(selection.candidates) ? selection.candidates : [];
+    if (candidates.length) {
+      const chosen = selection.selected_candidate_id;
+      parts.push(el("h2", { text: "候选" }), el("table", { class: "list" },
+        el("tr", {}, el("th", { text: "候选" }), el("th", { text: "分数" }), el("th", { text: "评分版本" })),
+        candidates.map((candidate) => el("tr", {
+          class: candidate.candidate_id === chosen ? "selected" : null, "data-node": candidate.candidate_id,
+          onclick: () => { ui.node = candidate.candidate_id; selectTab("node"); },
+        }, el("td", { text: String(candidate.candidate_id ?? "—") }), el("td", { text: typeof candidate.score === "number" ? R.formatNumber(candidate.score) : "—" }), el("td", {}, value(candidate.evaluation_version))))));
+    }
+    const evidence = selection && Array.isArray(selection.evidence) ? selection.evidence : [];
+    if (evidence.length) {
+      parts.push(el("h2", { text: "证据" }));
+      for (const item of evidence) parts.push(collapsible(`${item.kind || "—"} · ${item.evidence_id || "—"}`, String(item.content ?? "")));
+    }
+    parts.push(el("h2", { text: "补丁" }));
+    if (record.patch) parts.push(diffBlock(record.patch));
+    else parts.push(none(record.omitted.some((item) => item.artifact_id === "selected.patch") ? "补丁过大，未放入记录" : "无补丁"));
+    const artifacts = result && Array.isArray(result.artifacts) ? result.artifacts : [];
+    if (artifacts.length || record.omitted.length) {
+      parts.push(el("h2", { text: "产物" }), el("table", { class: "list" },
+        el("tr", {}, el("th", { text: "产物" }), el("th", { text: "类型" }), el("th", { text: "说明" })),
+        artifacts.map((item) => el("tr", {}, el("td", { text: String(item.artifact_id ?? "—") }), el("td", { text: String(item.kind ?? "—") }), el("td", { text: item.media_type || "" }))),
+        record.omitted.map((item) => el("tr", {}, el("td", { text: String(item.artifact_id ?? "—") }), el("td", { text: "未放入记录" }), el("td", { text: `${item.reason ?? ""}${typeof item.bytes === "number" ? " · " + item.bytes.toLocaleString("zh-CN") + " 字节" : ""}` })))));
+    }
+    if (record.cleanup) parts.push(el("h2", { text: "清理" }), block(jsonText(record.cleanup)));
+    body.replaceChildren(...parts);
+  }
+
+  function renderRun() {
+    const record = ui.record;
+    const request = record.request;
+    const run = record.run || {};
+    const parts = [el("h2", { text: "运行" }), fields([
+      ["运行 ID", value(run.run_id)],
+      ["状态", value(R.STATUS_TEXT[run.status] || run.status)],
+      ["后端", value(run.backend)],
+      ["来源会话", run.source_session ? value(run.source_session.session_id) : none("无")],
+      ["导出时间", value(record.exported_at && dateTimeText(record.exported_at))],
+    ])];
+    if (!request) {
+      parts.push(el("h2", { text: "请求" }), none("记录中没有运行请求"));
+    } else {
+      const config = request.config || {};
+      const budget = config.budget || {};
+      const algorithm = config.algorithm || {};
+      const backend = config.backend || {};
+      parts.push(el("h2", { text: "请求" }), fields([
+        ["目标", value(request.goal)],
+        ["代码来源", value(R.codeSourceText(request.code_source))],
+        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none()],
+        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none()],
+        ["费用上限", budget.max_cost_microunits == null ? none("不限") : String(budget.max_cost_microunits)],
+        ["网络策略", value(config.network_policy)],
+        ["后端选择", value(backend.selection === "explicit" ? backend.backend : backend.selection)],
+        ["算法", value([algorithm.namespace, algorithm.version].filter(Boolean).join(" "))],
+      ]));
+      if (request.content) parts.push(collapsible("任务内容", String(request.content), false));
+      if (algorithm.parameters) parts.push(collapsible("算法参数", jsonText(algorithm.parameters), false));
+      if (config.requirements) parts.push(collapsible("执行要求", jsonText(config.requirements), false));
+    }
+    if (record.usage) parts.push(el("h2", { text: "用量" }), block(jsonText(record.usage)));
+    const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "events", "selection", "patch", "cleanup", "omitted"]);
+    const extra = Object.keys(record).filter((key) => !known.has(key));
+    if (extra.length) {
+      parts.push(el("h2", { text: "其他字段" }));
+      for (const key of extra) parts.push(collapsible(key, jsonText(record[key])));
+    }
+    $("tab-run").replaceChildren(...parts);
+  }
+
+  // ---------- replay ----------
+  function renderReplay() {
+    const total = ui.record.events.length;
+    const scrub = $("scrub");
+    scrub.max = String(total);
+    scrub.value = String(ui.index);
+    const event = ui.index > 0 ? ui.record.events[ui.index - 1] : null;
+    $("position").textContent = `${ui.index} / ${total}` + (event ? ` · ${timeText(event.timestamp)}` : "");
+    $("play").textContent = ui.playing ? "❚❚" : "▶";
+    $("play").title = ui.playing ? "暂停（空格）" : "播放（空格）";
+  }
+  function goTo(index, stepped) {
+    const total = ui.record ? ui.record.events.length : 0;
+    ui.index = Math.max(0, Math.min(total, index));
+    ui.stepped = !!stepped;
+    ui.follow = true;
+    render();
+  }
+  function stopPlaying() {
+    ui.playing = false;
+    if (ui.timer) clearTimeout(ui.timer);
+    ui.timer = null;
+  }
+  function tick() {
+    if (!ui.playing) return;
+    if (ui.index >= ui.record.events.length) { stopPlaying(); renderReplay(); return; }
+    goTo(ui.index + 1, true);
+    ui.timer = setTimeout(tick, Number($("speed").value));
+  }
+  function togglePlay() {
+    if (!ui.record) return;
+    if (ui.playing) { stopPlaying(); renderReplay(); return; }
+    if (ui.index >= ui.record.events.length) ui.index = 0;
+    ui.playing = true;
+    tick();
+  }
+
+  // ---------- wiring ----------
+  function wire() {
+    $("file-input").addEventListener("change", (event) => { openFile(event.target.files[0]); event.target.value = ""; });
+    $("dir-input").addEventListener("change", (event) => { openDirectory(Array.from(event.target.files)); event.target.value = ""; });
+    $("dir-select").addEventListener("change", (event) => openGroup(event.target.value));
+    $("run-select").addEventListener("change", (event) => openServerRun(event.target.value));
+    for (const button of document.querySelectorAll(".tabs button")) button.addEventListener("click", () => selectTab(button.dataset.tab));
+    for (const box of document.querySelectorAll("#filters input[data-kind]")) {
+      box.addEventListener("change", () => { if (box.checked) ui.hidden.delete(box.dataset.kind); else ui.hidden.add(box.dataset.kind); updateEvents(); });
+    }
+    $("future-toggle").addEventListener("change", (event) => { ui.showFuture = event.target.checked; updateEvents(); });
+    $("play").addEventListener("click", togglePlay);
+    $("to-start").addEventListener("click", () => { stopPlaying(); goTo(0); });
+    $("to-end").addEventListener("click", () => { stopPlaying(); goTo(Infinity); });
+    $("step-back").addEventListener("click", () => { stopPlaying(); goTo(ui.index - 1); });
+    $("step-forward").addEventListener("click", () => { stopPlaying(); goTo(ui.index + 1, true); });
+    $("scrub").addEventListener("input", (event) => { stopPlaying(); goTo(Number(event.target.value)); });
+    $("zoom-in").addEventListener("click", () => zoom(1.25));
+    $("zoom-out").addEventListener("click", () => zoom(0.8));
+    $("zoom-fit").addEventListener("click", () => { ui.autoFit = true; fit(); applyView(); });
+    $("theme-toggle").addEventListener("click", () => {
+      const dark = document.documentElement.dataset.theme
+        ? document.documentElement.dataset.theme === "dark"
+        : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.dataset.theme = dark ? "light" : "dark";
+      storage("set", "viewer-theme", document.documentElement.dataset.theme);
+    });
+
+    const graph = $("graph");
+    let drag = null;
+    graph.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      drag = { x: event.clientX, y: event.clientY, vx: ui.view.x, vy: ui.view.y, moved: false, id: event.pointerId };
+    });
+    graph.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      const dx = event.clientX - drag.x;
+      const dy = event.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      if (!drag.moved) { drag.moved = true; graph.setPointerCapture(drag.id); graph.classList.add("dragging"); }
+      ui.view.x = drag.vx + dx;
+      ui.view.y = drag.vy + dy;
+      ui.autoFit = false;
+      applyView();
+    });
+    const endDrag = (event) => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      graph.classList.remove("dragging");
+      if (moved) return;
+      const target = event.target.closest && event.target.closest("[data-node]");
+      if (target) { ui.node = target.dataset.node; selectTab("node"); }
+    };
+    graph.addEventListener("pointerup", endDrag);
+    graph.addEventListener("pointercancel", () => { drag = null; graph.classList.remove("dragging"); });
+    graph.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      const box = graph.getBoundingClientRect();
+      zoom(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX - box.left, event.clientY - box.top);
+    }, { passive: false });
+    graph.addEventListener("keydown", (event) => {
+      const target = event.target.closest && event.target.closest("[data-node]");
+      if (target && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); ui.node = target.dataset.node; selectTab("node"); }
+    });
+    window.addEventListener("resize", () => { if (ui.record && ui.autoFit) { fit(); applyView(); } });
+
+    document.addEventListener("keydown", (event) => {
+      if (!ui.record || event.target.closest("input, select, textarea, [data-node]")) return;
+      if (event.key === " ") { event.preventDefault(); togglePlay(); }
+      else if (event.key === "ArrowLeft") { stopPlaying(); goTo(ui.index - 1); }
+      else if (event.key === "ArrowRight") { stopPlaying(); goTo(ui.index + 1, true); }
+    });
+
+    document.addEventListener("dragover", (event) => { event.preventDefault(); $("drop").classList.add("over"); });
+    document.addEventListener("dragleave", (event) => { if (!event.relatedTarget) $("drop").classList.remove("over"); });
+    document.addEventListener("drop", (event) => {
+      event.preventDefault();
+      $("drop").classList.remove("over");
+      const file = event.dataTransfer && event.dataTransfer.files[0];
+      if (file) openFile(file);
+    });
+  }
+
+  // Optional deep link: #run=<id>&tab=<events|node|result|run>&node=<id>
+  function applyHash() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    if (params.get("node")) ui.node = params.get("node");
+    const tab = params.get("tab");
+    if (["events", "node", "result", "run"].includes(tab)) selectTab(tab);
+  }
+  window.addEventListener("hashchange", () => { if (ui.record) applyHash(); });
+
+  const theme = storage("get", "viewer-theme");
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  wire();
+  initServer();
+})();

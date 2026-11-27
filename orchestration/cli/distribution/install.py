@@ -38,7 +38,8 @@ def main():
         subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)
         python = prefix / 'python/bin/python3'
         subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', '--find-links', str(prefix / 'wheelhouse'),
-                        'xgovernor-mcts==0.1.1', 'xgovernor-tasks==0.1.1', 'xgovernor-opencode-host==0.1.1'], check=True)
+                        'xgovernor-mcts==0.1.1', 'xgovernor-tasks==0.1.1', 'xgovernor-opencode-host==0.1.1',
+                        'xgovernor-viewer==0.1.0'], check=True)
         algorithm = prefix / 'algorithms/mcts'
         algorithm.mkdir(parents=True)
         (algorithm / '__main__.py').write_text('from xgovernor_mcts.bridge.managed import main\nmain()\n')
@@ -47,6 +48,7 @@ def main():
         launcher.write_text('#!/bin/sh\nexport PATH=' + shlex.quote(str(prefix / 'python/bin')) + ':"$PATH"\nexec ' +
                             shlex.quote(str(prefix / 'bin/mcts-native')) + ' "$@"\n')
         launcher.chmod(0o755)
+        (prefix / 'runs').mkdir(mode=0o700)
         configuration = json.loads((prefix / 'examples/config.json').read_text())
         configuration.update(runs_dir=str(prefix / 'runs'), algorithms_dir=str(prefix / 'algorithms'),
                              python_executable=str(python), package_directory=str(prefix))

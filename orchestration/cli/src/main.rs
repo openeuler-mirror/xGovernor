@@ -3,6 +3,7 @@ mod start;
 use clap::{Parser, Subcommand};
 use orchestration_contract::run::*;
 use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -39,6 +40,17 @@ enum Action {
     },
     Result {
         run_id: String,
+    },
+    /// Write a portable JSON run record to a new file.
+    Export {
+        run_id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Serve the local run viewer in the foreground.
+    View {
+        #[arg(long)]
+        port: Option<u16>,
     },
     List {
         #[arg(long)]
@@ -120,6 +132,26 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if let Action::View { port } = args.action {
+        let mut command = std::process::Command::new(&config.python_executable);
+        command
+            .args(["-m", "xgovernor_viewer", "serve", "--runs-dir"])
+            .arg(&config.runs_dir)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        if let Some(port) = port {
+            command.arg("--port").arg(port.to_string());
+        }
+        return Err(command.exec().into());
+    }
+    if let Action::Export { run_id, output } = args.action {
+        RunManager::open_read_only(&config.runs_dir)?.export_run(
+            &run_id,
+            &output,
+            config.export_max_bytes,
+        )?;
+        return Ok(());
+    }
     if matches!(args.action, Action::Reap) {
         println!(
             "{}",
@@ -198,7 +230,9 @@ async fn run() -> Result<()> {
             orchestration_run_manager::entry::reconcile_usage(&service.manager, &config, &run_id)
                 .await?,
         )?,
-        Action::Install { .. } | Action::Reap => unreachable!(),
+        Action::Install { .. } | Action::Reap | Action::Export { .. } | Action::View { .. } => {
+            unreachable!()
+        }
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(())

@@ -10,9 +10,11 @@ The backend is injected as an ExecutionBackend; the library does not implement
 a production backend.
 
 SQLite WAL with full synchronous commits is authoritative. Each run has a
-directory containing `config.json`, `state.json`, `usage.json`, `events.jsonl`
-and `result.json`. These projections are repaired from committed records before
-an entry action returns; concurrent projections serialize with database writers.
+directory containing `config.json`, `state.json`, `usage.json`, `events.jsonl`,
+`result.json` and `failure.json`. The failure projection is `null` when no
+failure is recorded. These projections are repaired from committed records
+before an entry action returns; concurrent projections serialize with database
+writers.
 Run IDs are generated locally and never used as caller-controlled filesystem
 paths. The deployment is single-user and its run directory must be private.
 
@@ -183,6 +185,25 @@ repairing JSON projections; the next mutation persists that observation.
 Workers disconnect stdio and start a new session. When launching inside a service
 manager, place the launcher/worker in a persistent unit separate from polling or
 monitoring units: a cgroup-wide stop also kills detached processes in that cgroup.
+
+## Portable run records
+
+`mcts export <run_id> --output run-record.json` repairs the run projections
+and exports a committed snapshot. The JSON document is identified by
+`format: "urn:xgovernor:run-record:1"` and has a UTC `exported_at` timestamp.
+It includes the run summary, start request, usage, result, failure, and events
+in run sequence order, along with the selection, patch text, and cleanup receipt
+when present. Optional fields with no data are `null`. Active runs can be
+exported with their current status.
+
+The `omitted` array records the artifact ID, size in bytes, and reason for
+`workspace.tar` (`binary`) and a patch larger than `export_max_bytes`
+(`size_limit`). Execution recordings and the execution journal stay in the run
+directory. The export is created with mode `0600` and an existing path is
+preserved.
+
+Use [`mcts view`](../cli/README.md#export-and-view-run-records) to browse the
+configured run directory in the loopback viewer or open an exported record.
 
 ## Execution recordings
 
