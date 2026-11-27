@@ -4,6 +4,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+with open('/proc/self/status', encoding='ascii') as status_file:
+    status = dict(line.split(':', 1) for line in status_file if ':' in line)
+if (os.geteuid() != 0
+        or any(int(status[key], 16) != 1 for key in ('CapBnd', 'CapPrm', 'CapEff'))
+        or status['NoNewPrivs'].strip() != '1'
+        or status['Seccomp'].strip() != '2'):
+    raise PermissionError('bootstrap requires only CHOWN with seccomp and no-new-privileges')
+
 workspace = Path(sys.argv[1])
 # Bootstrap deliberately does not recursively change ownership of system trees.
 if workspace == Path('/') or workspace.is_symlink():

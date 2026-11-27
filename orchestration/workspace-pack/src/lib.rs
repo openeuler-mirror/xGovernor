@@ -432,7 +432,7 @@ fn read_file(root: &Path, path: &str) -> Result<Option<(Vec<u8>, Stamp)>> {
     Ok(Some((bytes, stamp)))
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -454,3 +454,87 @@ impl Write for BoundedArchive {
 
 #[cfg(test)]
 mod tests;
+
+/// Validate a transported package against the complete confirmed manifest.
+/// This checks the archive itself, independently of the originating working tree.
+pub fn validate_package(
+    bytes: &[u8],
+    manifest: &Manifest,
+    confirmation: &Confirmation,
+) -> Result<()> {
+    ensure!(
+        bytes.len() as u64 <= MAX_ARCHIVE_BYTES,
+        "archive limit exceeded"
+    );
+    ensure!(
+        manifest.policy == "workspace-v1",
+        "unsupported package policy"
+    );
+    ensure!(
+        digest(&serde_json::to_vec(manifest)?) == confirmation.binding_sha256,
+        "confirmation does not match manifest"
+    );
+    ensure!(
+        digest(bytes) == manifest.archive_sha256 && bytes.len() as u64 == manifest.archive_bytes,
+        "archive does not match manifest"
+    );
+    ensure!(
+        manifest.file_count == manifest.files.len()
+            && manifest.file_count <= MAX_FILES
+            && manifest.content_bytes <= MAX_CONTENT_BYTES,
+        "manifest limits exceeded"
+    );
+    let expected: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    ensure!(
+        expected.len() == manifest.files.len(),
+        "duplicate manifest path"
+    );
+    let mut seen = BTreeSet::new();
+    let mut total = 0u64;
+    let mut archive = tar::Archive::new(bytes);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        ensure!(
+            entry.header().entry_type().is_file(),
+            "nonregular archive member"
+        );
+        let path = entry
+            .path()?
+            .to_str()
+            .context("non-UTF-8 archive path")?
+            .to_owned();
+        ensure!(
+            safe_path(&path) && !sensitive(&path) && seen.insert(path.clone()),
+            "unsafe archive path"
+        );
+        let expected = expected
+            .get(path.as_str())
+            .context("archive file missing from manifest")?;
+        ensure!(
+            entry.size() == expected.bytes && entry.size() <= MAX_FILE_BYTES,
+            "archive file size differs"
+        );
+        ensure!(
+            (entry.header().mode()? & 0o111 != 0) == expected.executable,
+            "archive mode differs"
+        );
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        ensure!(
+            digest(&data) == expected.sha256,
+            "archive file digest differs"
+        );
+        total = total
+            .checked_add(data.len() as u64)
+            .context("content size overflow")?;
+    }
+    ensure!(
+        seen.len() == manifest.file_count && total == manifest.content_bytes,
+        "archive manifest differs"
+    );
+    Ok(())
+}

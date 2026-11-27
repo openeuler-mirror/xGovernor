@@ -21,6 +21,14 @@ references. Closing MCP input only stops this adapter. It does not cancel runs.
 There is no production run client in this package; callers supply one. The test
 client records calls and returns receipts without executing a task.
 
-Messages are newline delimited and capped at 1 MiB. Initialization supports
-protocol revisions 2024-11-05 through 2025-11-25. Local workspace upload is not
-supported by this entry; use tasks with their own code source.
+For a `local_repository` code source, omit `approval.workspace` on the
+first call. The CLI-backed client returns `workspace_confirmation_required`
+with the full upload manifest and `workspace_approval` in
+`structuredContent.result`. Present the manifest, including the provider,
+excluded paths and warnings, to the user. After the user agrees, repeat the
+request with the same start key and copy `workspace_approval` to
+`approval.workspace`. Changes to the contents or upload target require a new
+manifest and confirmation.
+
+Incoming messages are newline delimited and capped at 1 MiB. Initialization
+supports protocol revisions 2024-11-05 through 2025-11-25.

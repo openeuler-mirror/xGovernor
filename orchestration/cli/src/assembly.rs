@@ -107,6 +107,7 @@ pub fn assemble(
 fn grants() -> std::collections::BTreeSet<Capability> {
     [
         Capability::PrepareRoot,
+        Capability::PrepareWorkspacePackage,
         Capability::RenewRunLease,
         Capability::ReclaimRun,
         Capability::ExportWorkspace,
@@ -193,16 +194,15 @@ impl SessionEnvironmentNormalizer for Environment {
         let invalid = || SessionDomainError::InvalidRequest {
             message: "own root provisioning requires backend support".into(),
         };
+        let configured_root = request.deployment.options["provider_options"]["workspace_root"]
+            .as_str()
+            .filter(|root| Path::new(root).is_absolute());
         let root = match &request.workspace {
-            session_contract::WorkspaceSpec::DaemonDefault => "/testbed".to_string(),
-            session_contract::WorkspaceSpec::Git { .. } => request.deployment.options
-                ["provider_options"]["workspace_root"]
-                .as_str()
-                .filter(|root| std::path::Path::new(root).is_absolute())
-                .ok_or_else(invalid)?
-                .to_owned(),
+            session_contract::WorkspaceSpec::DaemonDefault => configured_root.unwrap_or("/testbed"),
+            session_contract::WorkspaceSpec::Git { .. } => configured_root.ok_or_else(invalid)?,
             _ => return Err(invalid()),
-        };
+        }
+        .to_owned();
         let mut options = self.options.clone();
         if let Some(supplied) = request.deployment.options.get("provider_options") {
             let supplied = supplied.as_object().ok_or_else(invalid)?;

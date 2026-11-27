@@ -1,9 +1,14 @@
 use super::*;
 
 pub(super) const BOOTSTRAP: &str = "io.xgovernor.bootstrap";
+pub(super) const BOOTSTRAP_USER: &str = "0:0";
+pub(super) const TOOL_USER: &str = "10001:10001";
 
 pub(super) fn bootstrapped(value: &Value) -> bool {
-    value["Config"]["Labels"][BOOTSTRAP] == "v1"
+    matches!(
+        value["Config"]["Labels"][BOOTSTRAP].as_str(),
+        Some("v1" | "v2")
+    )
 }
 
 impl DockerProvider {
@@ -12,10 +17,10 @@ impl DockerProvider {
         name: &str,
         workspace: &str,
     ) -> Result<(), ProviderControlError> {
-        // Only a trusted provider initialization can exec as root. The container's
-        // default user remains 10001, with no effective/permitted capabilities.
+        // A root container spec lets Docker exec inherit the configured CHOWN.
+        // Tool execs always select the unprivileged user explicitly.
         let probe = self.config.checked(args(&[
-            "exec", "--user", "0:0", "--workdir", "/", name, "/bin/sh", "-c",
+            "exec", "--user", BOOTSTRAP_USER, "--workdir", "/", name, "/bin/sh", "-c",
             "for p in /usr/local/bin/python3 /usr/bin/python3 /opt/miniconda3/bin/python; do if test -x \"$p\" && \"$p\" -I -c 'import sys; assert sys.version_info >= (3, 11)' 2>/dev/null; then printf '%s' \"$p\"; exit 0; fi; done; echo 'Docker bootstrap requires Python 3.11+ in the image' >&2; exit 1",
         ])).await?;
         let python = String::from_utf8(probe.stdout).map_err(transport)?;
@@ -31,11 +36,8 @@ impl DockerProvider {
                 &args(&[
                     "exec",
                     "-i",
-                    // Docker exec --privileged grants capabilities only to this
-                    // trusted initialization process, not to the container or agent.
-                    "--privileged",
                     "--user",
-                    "0:0",
+                    BOOTSTRAP_USER,
                     "--workdir",
                     "/",
                     name,
@@ -45,7 +47,7 @@ impl DockerProvider {
                     include_str!("bootstrap.py"),
                     workspace,
                 ]),
-                Some(include_bytes!("../../../../helper.py").to_vec()),
+                Some(include_bytes!("image/helper.py").to_vec()),
                 300_000,
             )
             .await?;

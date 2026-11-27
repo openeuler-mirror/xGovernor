@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
-use orchestration_contract::execution::ForkRequest;
+use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
@@ -147,6 +147,25 @@ impl RunManager {
         })
     }
 
+    /// Resolve the upload target before reading the repository or requesting consent.
+    pub fn workspace_backend(&self, request: &StartRequest) -> Result<BackendKind> {
+        let kind = select_backend(request, &self.backends)?;
+        if !self.backends.iter().any(|backend| {
+            backend.kind == kind
+                && backend
+                    .capabilities
+                    .capabilities
+                    .contains(&Capability::PrepareWorkspacePackage)
+        }) {
+            return Err(RunError::new(
+                RunErrorCode::WorkspaceUnsupported,
+                "selected backend does not support workspace upload",
+            )
+            .into());
+        }
+        Ok(kind)
+    }
+
     fn start_checked(&self, request: StartRequest) -> Result<StartResponse> {
         if request.start_key.trim().is_empty() || request.goal.trim().is_empty() {
             return Err(RunError::new(
@@ -176,6 +195,25 @@ impl RunManager {
             )
             .into());
         }
+        let local_repository = matches!(&request.code_source, CodeSource::LocalRepository { .. });
+        if let CodeSource::LocalRepository { path } = &request.code_source {
+            let is_digest = |value: &str| {
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            };
+            if !path.is_absolute()
+                || !request.approval.workspace.as_ref().is_some_and(|approval| {
+                    is_digest(&approval.digest)
+                        && is_digest(&approval.manifest_ref)
+                        && request.config.backend == BackendSelection::Explicit(approval.backend)
+                })
+            {
+                return Err(RunError::new(
+                    RunErrorCode::WorkspaceApprovalMismatch,
+                    "absolute repository path and confirmation for the selected backend required",
+                )
+                .into());
+            }
+        }
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing = tx.query_row(
@@ -203,7 +241,11 @@ impl RunManager {
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(error) => return Err(error.into()),
         }
-        let backend = select_backend(&request, &self.backends)?;
+        let backend = if local_repository {
+            self.workspace_backend(&request)?
+        } else {
+            select_backend(&request, &self.backends)?
+        };
         let record = Record {
             summary: RunSummary {
                 run_id: Uuid::new_v4().to_string(),

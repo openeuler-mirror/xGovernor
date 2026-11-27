@@ -122,6 +122,7 @@ impl WireCapability {
             Capability::Diff => Self::Diff,
             Capability::Release => Self::Release,
             Capability::PrepareRoot
+            | Capability::PrepareWorkspacePackage
             | Capability::RenewRunLease
             | Capability::ReclaimRun
             | Capability::ExportWorkspace => return None,

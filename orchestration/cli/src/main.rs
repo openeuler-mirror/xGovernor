@@ -1,4 +1,5 @@
 mod assembly;
+mod start;
 
 use clap::{Parser, Subcommand};
 use orchestration_contract::{
@@ -28,6 +29,9 @@ enum Action {
     Run {
         #[arg(long)]
         request: PathBuf,
+        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
+        #[arg(long)]
+        confirm_workspace: Option<String>,
     },
     Status {
         run_id: String,
@@ -161,7 +165,10 @@ async fn run() -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let value = match args.action {
-        Action::Run { request } => {
+        Action::Run {
+            request,
+            confirm_workspace,
+        } => {
             let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
             if let Some(config) = value["config"].as_object_mut() {
                 config
@@ -169,7 +176,7 @@ async fn run() -> Result<()> {
                     .or_insert_with(|| serde_json::json!({"selection":"auto"}));
             }
             let request: StartRequest = serde_json::from_value(value)?;
-            serde_json::to_value(service.start_run(request)?)?
+            start::run(&service, &config, request, confirm_workspace)?
         }
         Action::Status {
             run_id,
@@ -198,7 +205,7 @@ async fn run() -> Result<()> {
             limit,
         })?)?,
         Action::Mcp => {
-            orchestration_mcp::McpServer::new(service)
+            orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
                     tokio::io::BufReader::new(tokio::io::stdin()),
                     tokio::io::stdout(),

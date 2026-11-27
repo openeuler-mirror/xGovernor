@@ -1,7 +1,7 @@
 # Own execution backend
 
 `OwnBackend` implements `orchestration_contract::execution::ExecutionBackend`
-through the existing `SessionApplication`, `InstanceManager` and E2B provider.
+through the existing `SessionApplication` and `InstanceManager` with a selected provider.
 It does not use session HTTP. The Agent runtime is supplied by the caller;
 the real compatibility fixture uses the installed Pi runtime and worker.
 
@@ -29,6 +29,13 @@ Snapshot metadata expires after 24 hours; call `cleanup` from run reclamation
 to delete platform snapshots and stop execution instances. A process crash
 requires reclamation, not resuming old jobs. Unresolved operations and resource
 identities remain in SQLite; a deadline does not authorize a replacement key.
+
+For Docker, assemble a local provider with snapshots enabled, register its
+manager and `runtime::DockerEnvironment` with the coordinator, and call
+`OwnBackend::open_docker`. Docker requires a preinstalled image reference for
+a Git root. Root preparation verifies the requested commit and removes Git
+metadata before publishing the snapshot. The host should run the provider's
+maintenance and configure its independent expiry sweep.
 
 Mutations are exclusive per branch. Jobs retain their guard until the runtime
 and process supervisor report completion. Cancellation returns `Cancelling`

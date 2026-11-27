@@ -7,6 +7,19 @@ the contract's StartRequest, including exact budget approval and effective
 network policy. It returns after durable acceptance and worker launch; closing
 the entry process leaves the worker running. Repeated starts return the same ID.
 
+For a generic task on a local Git working tree, set
+`"code_source": {"kind": "local_repository", "path": "/path/to/repo"}`
+and use task mode `generic` in the algorithm parameters. E2B receives
+the included files and extracts them at `/home/user/workspace/repo` in
+its `base` template. See the [package rules](../workspace-pack/README.md)
+for exclusions and limits.
+
+With terminal input, `run` displays the manifest and asks for confirmation.
+With redirected input, it returns `workspace_confirmation_required` and the
+manifest as JSON. After reviewing it, repeat the command with
+`--confirm-workspace <workspace_approval.manifest_ref>`. A change to the
+workspace contents or the upload target requires fresh confirmation.
+
 `mcts mcp` serves the same actions over stdio. Without `--config`, the file is
 `~/.config/mcts/config.json`, allowing the OpenCode plugin's `mcts mcp` command
 to use this application directly. No old configuration variables are read.

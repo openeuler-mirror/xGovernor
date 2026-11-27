@@ -18,6 +18,7 @@ sha2 = "0.10.9"
 libc = "0.2"
 platform-agent-opencode = { path = "../../../platform/agents/opencode" }
 orchestration-contract = { path = "../../contract" }
+orchestration-workspace-pack = { path = "../../workspace-pack" }
 session-core = { path = "../../../session/core" }
 platform-sandbox = { path = "../../../platform/sandbox" }
 platform-contracts-operation = { path = "../../../platform/contracts/operation" }

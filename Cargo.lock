@@ -1645,6 +1645,7 @@ dependencies = [
  "libc",
  "orchestration-compat",
  "orchestration-contract",
+ "orchestration-workspace-pack",
  "platform-agent-opencode",
  "platform-agent-pi",
  "platform-contracts-operation",
@@ -1671,6 +1672,7 @@ dependencies = [
  "orchestration-contract",
  "orchestration-mcp",
  "orchestration-run-manager",
+ "orchestration-workspace-pack",
  "platform-agent-opencode",
  "platform-contracts-sandbox",
  "platform-sandbox",
@@ -1727,9 +1729,11 @@ name = "orchestration-run-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "libc",
  "orchestration-contract",
  "orchestration-mcp",
+ "orchestration-workspace-pack",
  "rusqlite",
  "serde",
  "serde_json",

@@ -35,6 +35,10 @@ impl RunAction {
 #[async_trait]
 pub trait RunClient: Send + Sync {
     async fn start(&self, request: StartRequest) -> Result<StartResponse, String>;
+    /// Entry applications may return a workspace confirmation preview before acceptance.
+    async fn start_entry(&self, request: StartRequest) -> Result<Value, String> {
+        self.start(request).await.map(encode)
+    }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
     async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
@@ -75,7 +79,7 @@ impl<C: RunClient> McpServer<C> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xgovernor-mcts", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Confirm budget and expected duration before starting. Results contain artifact references; never apply patches automatically."
+                    "instructions": "Confirm budget and expected duration before starting. If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
                 })
             }
             "ping" => json!({}),
@@ -97,7 +101,7 @@ impl<C: RunClient> McpServer<C> {
                     }};
                 }
                 let response = match action {
-                    RunAction::Start => forward!(start, StartRequest),
+                    RunAction::Start => forward!(start_entry, StartRequest),
                     RunAction::Status => forward!(status, StatusRequest),
                     RunAction::Cancel => forward!(cancel, CancelRequest),
                     RunAction::Result => forward!(result, ResultRequest),
@@ -180,7 +184,7 @@ fn tools() -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Start => (
-                "Start a background run. Confirm budget and expected duration with the user first. Reuse start_key on retry. Returns durable acceptance, not completion. Tasks must supply their code source; local workspace upload is unsupported.",
+                "Start a background run. Confirm budget and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
                 start_schema(),
             ),
             RunAction::List => (

@@ -26,7 +26,8 @@ is separate from execution status.
 Backend registrations contain actual capabilities supplied by each configured
 backend. Auto selection uses ThinkProcess, E2B, Docker, worktree order, chooses
 the first configured backend and then checks admission. Failed admission never
-falls through to another backend. Workspace uploads are unsupported.
+falls through to another backend. Local workspace uploads require the selected
+backend to declare `PrepareWorkspacePackage`.
 
 `network_policy(source, override)` resolves SWE-bench to offline and DeepSWE to
 allow internet; unknown task defaults require an explicit policy. The common
@@ -118,8 +119,14 @@ with image `deepswe/{reference}:latest`, `/testbed`, internet allowed. Deploymen
 can replace these image naming rules. Each `instances.<reference>` supplies
 `repository` and full immutable Git `commit`; missing task data fails preparation.
 The independent task layer will supply these descriptions later. Snapshot
-sources use the backend's `existing-snapshot` template reference. Package upload
-is reserved and unsupported.
+sources use the backend's `existing-snapshot` template reference.
+
+For a `local_repository` source, the entry displays the upload manifest and
+obtains confirmation. MCP callers copy the returned `workspace_approval` to
+`approval.workspace` after the user confirms. The worker rebuilds the package
+from the local checkout and checks its contents and target against the approval
+before preparing the root. A change to either requires a new confirmation.
+See the [CLI](../cli/README.md) and [MCP](../mcp/README.md) guides.
 
 Additional configuration fields are `backends` (kind and assembled driver),
 `lease_ttl_ms` (default 30000, minimum 300), `export_max_bytes` (default 256 MiB),

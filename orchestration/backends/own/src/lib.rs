@@ -1,5 +1,6 @@
-//! E2B execution backend using the existing joint-checkpoint coordinator.
+//! Own execution backend using the existing joint-checkpoint coordinator.
 mod host;
+mod package;
 pub mod runtime;
 mod store;
 
@@ -120,6 +121,33 @@ struct JobRecord {
 /// bootstrap are trusted inputs from run admission, never from algorithm args.
 #[derive(Clone)]
 pub struct OwnBackend(Arc<Inner>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    E2b,
+    Docker,
+}
+
+impl Environment {
+    fn backend_id(self) -> &'static str {
+        match self {
+            Self::E2b => "e2b",
+            Self::Docker => "docker",
+        }
+    }
+
+    fn network_options(self, policy: NetworkPolicy) -> serde_json::Value {
+        match self {
+            Self::E2b => {
+                serde_json::json!({"allow_internet_access": policy == NetworkPolicy::AllowInternet})
+            }
+            Self::Docker if policy == NetworkPolicy::Offline => {
+                serde_json::json!({"network_mode":"none"})
+            }
+            Self::Docker => serde_json::json!({"network_mode":"bridge","isolate_peers":true}),
+        }
+    }
+}
+
 struct Inner {
     app: Arc<SessionApplication>,
     manager: Arc<InstanceManager>,
@@ -128,6 +156,8 @@ struct Inner {
     context: CallContext,
     grants: BTreeSet<Capability>,
     policy: NetworkPolicy,
+    environment: Environment,
+    snapshot_ttl: chrono::Duration,
     llm: Option<session::LlmOverrideRequest>,
     bootstrap: session::SessionExtensions,
     store: store::Store,
@@ -152,10 +182,95 @@ impl OwnBackend {
         bootstrap: session::SessionExtensions,
         lease: session::SessionLeaseClaim,
     ) -> BackendResult<Self> {
-        if matches!(
-            std::env::var("XGOVERNOR_E2B_LENIENT_CLEANUP").as_deref(),
-            Ok("1") | Ok("true")
-        ) {
+        Self::open_for_environment(
+            path,
+            app,
+            manager,
+            repository,
+            owner,
+            context,
+            grants,
+            policy,
+            llm,
+            bootstrap,
+            lease,
+            Environment::E2b,
+            chrono::Duration::hours(24),
+        )
+    }
+
+    /// Admit a run against a host-configured Docker provider and coordinator.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_docker(
+        path: &Path,
+        app: Arc<SessionApplication>,
+        manager: Arc<InstanceManager>,
+        repository: Arc<dyn SessionRepository>,
+        owner: SecurityContext,
+        context: CallContext,
+        grants: BTreeSet<Capability>,
+        policy: NetworkPolicy,
+        llm: Option<session::LlmOverrideRequest>,
+        bootstrap: session::SessionExtensions,
+        lease: session::SessionLeaseClaim,
+        provider: &platform_sandbox::docker::DockerProvider,
+    ) -> BackendResult<Self> {
+        let ttl = provider.snapshot_ttl().ok_or_else(|| {
+            error(
+                ErrorCode::Unsupported,
+                "Docker filesystem snapshots are required",
+            )
+        })?;
+        let ttl = chrono::Duration::from_std(ttl).map_err(internal)?;
+        provider
+            .preflight()
+            .await
+            .map_err(|e| error(ErrorCode::Unsupported, e.to_string()))?;
+        if policy == NetworkPolicy::AllowInternet {
+            provider
+                .preflight_isolated_bridge()
+                .await
+                .map_err(|e| error(ErrorCode::CapabilityDenied, e.to_string()))?;
+        }
+        Self::open_for_environment(
+            path,
+            app,
+            manager,
+            repository,
+            owner,
+            context,
+            grants,
+            policy,
+            llm,
+            bootstrap,
+            lease,
+            Environment::Docker,
+            ttl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_for_environment(
+        path: &Path,
+        app: Arc<SessionApplication>,
+        manager: Arc<InstanceManager>,
+        repository: Arc<dyn SessionRepository>,
+        owner: SecurityContext,
+        context: CallContext,
+        grants: BTreeSet<Capability>,
+        policy: NetworkPolicy,
+        llm: Option<session::LlmOverrideRequest>,
+        bootstrap: session::SessionExtensions,
+        lease: session::SessionLeaseClaim,
+        environment: Environment,
+        snapshot_ttl: chrono::Duration,
+    ) -> BackendResult<Self> {
+        if environment == Environment::E2b
+            && matches!(
+                std::env::var("XGOVERNOR_E2B_LENIENT_CLEANUP").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        {
             return Err(error(
                 ErrorCode::Unsupported,
                 "strict E2B cleanup is required",
@@ -180,7 +295,10 @@ impl OwnBackend {
             ));
         }
         let store = store::Store::open(path)?;
-        let admission = serde_json::json!({"run":context.run_id,"plugin":context.plugin_id,"grants":grants,"network_policy":policy,"owner":owner.owner_ref()});
+        let mut admission = serde_json::json!({"run":context.run_id,"plugin":context.plugin_id,"grants":grants,"network_policy":policy,"owner":owner.owner_ref()});
+        if environment == Environment::Docker {
+            admission["environment"] = serde_json::json!(environment.backend_id());
+        }
         if let Some(old) = store.get::<serde_json::Value>("admission", "run")? {
             if old != admission {
                 return Err(error(
@@ -199,6 +317,8 @@ impl OwnBackend {
             context,
             grants,
             policy,
+            environment,
+            snapshot_ttl,
             llm,
             bootstrap,
             store,
@@ -339,7 +459,7 @@ impl OwnBackend {
             _ => Err(unknown(&op)),
         }
     }
-    /// Register an already-open, run-owned E2B execution instance as the root.
+    /// Register an already-open, run-owned execution instance as the root.
     /// This is an admission/bootstrap action, outside the algorithm interface.
     pub async fn register_root(&self, runtime_id: &str) -> BackendResult<Snapshot> {
         self.check(&self.0.context, Some(Capability::Snapshot))?;
@@ -360,8 +480,43 @@ impl OwnBackend {
             .await
             .map_err(internal)?;
         let backend = self.0.manager.backend_for(runtime_id).map_err(internal)?;
-        if backend.backend_id() != "e2b" {
-            return Err(error(ErrorCode::Unsupported, "own backend requires E2B"));
+        if backend.backend_id() != self.0.environment.backend_id() {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "root uses a different environment",
+            ));
+        }
+        if self.0.environment == Environment::Docker {
+            let instance = self
+                .0
+                .manager
+                .recorded_instance(runtime_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::BranchNotFound,
+                        "Docker instance missing from ledger",
+                    )
+                })?;
+            let isolated = self.0.policy == NetworkPolicy::Offline;
+            let expected = if isolated { "none" } else { "bridge" };
+            if instance.metadata["network_mode"] != expected {
+                return Err(error(
+                    ErrorCode::CapabilityDenied,
+                    "root Docker network differs from run admission",
+                ));
+            }
+            let git = platform_contracts_operation::BackendPath(format!(
+                "{}/.git",
+                record.workspace.root.trim_end_matches('/')
+            ));
+            if backend.files().stat(&git).await.map_err(internal)?.exists {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    "Docker root must omit Git history",
+                ));
+            }
         }
         self.0.store.put(
             "branch",
@@ -404,6 +559,7 @@ impl OwnBackend {
             .heartbeat(&self.0.owner, branch, self.0.lease.clone())
             .await
             .map_err(internal)?;
+        let capture_started = chrono::Utc::now();
         let r = self
             .0
             .app
@@ -418,9 +574,14 @@ impl OwnBackend {
             )
             .await
             .map_err(internal)?;
+        let ttl_start = if self.0.environment == Environment::Docker {
+            capture_started
+        } else {
+            chrono::Utc::now()
+        };
         let state = StateRecord {
             checkpoint: r.checkpoint_id.clone(),
-            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
+            expires_at: (ttl_start + self.0.snapshot_ttl).to_rfc3339(),
         };
         self.0.store.put("state", &r.checkpoint_id, &state)?;
         Ok(Snapshot {
@@ -443,11 +604,44 @@ impl OwnBackend {
                 root: false,
             },
         )?;
-        let restored = self.0.app.load_checkpoint_with_fresh_runtime(&self.0.owner,session::SessionLoadRequest {
-            checkpoint_id:state.checkpoint,runtime_id:Some(branch.into()),conversation_id:Some(branch.into()),sender_id:Some(self.0.owner.principal.clone()),requested_capabilities:Default::default(),
-            deployment:session::DeploymentProfile{options:serde_json::json!({"provider_options":{"allow_internet_access":self.0.policy==NetworkPolicy::AllowInternet}}),..Default::default()},
-            lease:self.0.lease.clone(),llm:self.0.llm.clone(),
-        },(!inherit).then(||self.0.bootstrap.clone())).await;
+        if self.0.environment == Environment::Docker {
+            let checkpoint = self
+                .0
+                .repository
+                .get_checkpoint(&state.checkpoint)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| error(ErrorCode::StateExpired, "snapshot checkpoint missing"))?;
+            if checkpoint.isolation.metadata["backend_id"] != self.0.environment.backend_id() {
+                return Err(error(
+                    ErrorCode::CapabilityDenied,
+                    "snapshot uses a different environment",
+                )
+                .into());
+            }
+        }
+        let options = self.0.environment.network_options(self.0.policy);
+        let restored = self
+            .0
+            .app
+            .load_checkpoint_with_fresh_runtime(
+                &self.0.owner,
+                session::SessionLoadRequest {
+                    checkpoint_id: state.checkpoint,
+                    runtime_id: Some(branch.into()),
+                    conversation_id: Some(branch.into()),
+                    sender_id: Some(self.0.owner.principal.clone()),
+                    requested_capabilities: Default::default(),
+                    deployment: session::DeploymentProfile {
+                        options: serde_json::json!({"provider_options":options}),
+                        ..Default::default()
+                    },
+                    lease: self.0.lease.clone(),
+                    llm: self.0.llm.clone(),
+                },
+                (!inherit).then(|| self.0.bootstrap.clone()),
+            )
+            .await;
         if let Err(error) = restored {
             // A ledger identity is written only after provider load and attach
             // complete. Agent failures additionally need confirmed termination.
@@ -474,11 +668,26 @@ impl OwnBackend {
             if !record.isolation.metadata.is_object() {
                 record.isolation.metadata = serde_json::json!({});
             }
-            record.isolation.metadata["provider_options"] = serde_json::json!({"allow_internet_access": self.0.policy == NetworkPolicy::AllowInternet});
-            record.isolation.network = if self.0.policy == NetworkPolicy::Offline {
-                session_core::NetworkIsolation::Isolated
+            if self.0.environment == Environment::Docker {
+                let stored = &mut record.isolation.metadata["provider_options"];
+                if !stored.is_object() {
+                    *stored = serde_json::json!({});
+                }
+                stored["network_mode"] = options["network_mode"].clone();
+                if let Some(isolate) = options.get("isolate_peers") {
+                    stored["isolate_peers"] = isolate.clone();
+                }
             } else {
-                session_core::NetworkIsolation::None
+                record.isolation.metadata["provider_options"] = options;
+            }
+            record.isolation.network = match (self.0.policy, self.0.environment) {
+                (NetworkPolicy::Offline, _) => session_core::NetworkIsolation::Isolated,
+                (NetworkPolicy::AllowInternet, Environment::Docker) => {
+                    session_core::NetworkIsolation::Restricted
+                }
+                (NetworkPolicy::AllowInternet, Environment::E2b) => {
+                    session_core::NetworkIsolation::None
+                }
             };
             self.0.repository.save(record).await.map_err(internal)?;
         }
@@ -720,7 +929,7 @@ impl OwnBackend {
 #[async_trait]
 impl ExecutionBackend for OwnBackend {
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
+        let mut declaration = BackendCapabilities {
             capabilities: [
                 Capability::PrepareRoot,
                 Capability::RenewRunLease,
@@ -738,12 +947,24 @@ impl ExecutionBackend for OwnBackend {
                 Capability::Release,
             ]
             .into(),
-            network_policies: [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
-            isolation: Isolation::Sandbox,
+            network_policies: match self.0.environment {
+                Environment::E2b => [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
+                Environment::Docker => [self.0.policy].into(),
+            },
+            isolation: match self.0.environment {
+                Environment::E2b => Isolation::Sandbox,
+                Environment::Docker => Isolation::Container,
+            },
             joint_snapshots: true,
             independent_branches: true,
             can_reset_history: true,
+        };
+        if self.supports_workspace_packages() {
+            declaration
+                .capabilities
+                .insert(Capability::PrepareWorkspacePackage);
         }
+        declaration
     }
     async fn prepare_root(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
         self.prepare_root_impl(r).await

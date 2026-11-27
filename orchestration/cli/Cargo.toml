@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 orchestration-contract = { path = "../contract" }
+orchestration-workspace-pack = { path = "../workspace-pack" }
 orchestration-run-manager = { path = "../run-manager" }
 orchestration-backend-own = { path = "../backends/own" }
 platform-sandbox = { path = "../../platform/sandbox" }

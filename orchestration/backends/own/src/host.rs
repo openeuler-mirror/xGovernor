@@ -141,12 +141,15 @@ impl OwnBackend {
                 "absolute normalized working directory required",
             ));
         }
+        if matches!(&r.root.workspace, WorkspaceSource::Package { .. }) {
+            return self.prepare_package(r).await;
+        }
         let b = self.clone();
         let request = r.clone();
         match self.mutation(&r.context, "host.prepare_root", &r, async move {
             let branch = id();
             match &request.root.workspace {
-                WorkspaceSource::Package { .. } => return Err(error(ErrorCode::Unsupported, "workspace packages are unsupported").into()),
+                WorkspaceSource::Package { .. } => unreachable!(),
                 WorkspaceSource::Snapshot { state_id } => {
                     let state = b.state(state_id)?;
                     let checkpoint = b.0.repository.get_checkpoint(&state.checkpoint).await.map_err(internal)?
@@ -161,32 +164,57 @@ impl OwnBackend {
                         || !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
-                    let template = match &request.root.environment {
-                        EnvironmentRef::Template(t) => t.clone(),
-                        EnvironmentRef::Image(image) => b.0.store.get::<String>("image", image)?
-                            .ok_or_else(|| error(ErrorCode::Unsupported, "image must first be built as a registered E2B template"))?,
-                    };
-                    if template.is_empty() { return Err(error(ErrorCode::InvalidParams, "template required").into()); }
+                    let mut options = b.0.environment.network_options(b.0.policy);
+                    options["workspace_root"] = json!(request.root.working_directory);
+                    match b.0.environment {
+                        Environment::E2b => {
+                            let template = match &request.root.environment {
+                                EnvironmentRef::Template(t) => t.clone(),
+                                EnvironmentRef::Image(image) => b.0.store.get::<String>("image", image)?
+                                    .ok_or_else(|| error(ErrorCode::Unsupported, "image must first be built as a registered E2B template"))?,
+                            };
+                            if template.is_empty() { return Err(error(ErrorCode::InvalidParams, "template required").into()); }
+                            options["template_id"] = json!(template);
+                        }
+                        Environment::Docker => {
+                            let EnvironmentRef::Image(image) = &request.root.environment else {
+                                return Err(error(ErrorCode::Unsupported, "Docker requires a local image reference").into());
+                            };
+                            options["image"] = json!(image);
+                            options["bootstrap"] = json!(true);
+                        }
+                    }
                     b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
                     b.0.app.open(&b.0.owner, session::SessionOpenRequest {
                         runtime_id: Some(branch.clone()), runtime_kind: None, conversation_id: branch.clone(), sender_id: b.0.owner.principal.clone(),
                         workspace: session::WorkspaceSpec::Git { url: repository.clone(), reference: Some(commit.clone()), subdirectory: None },
-                        deployment: session::DeploymentProfile { options: json!({"provider_options":{"template_id":template,"workspace_root":request.root.working_directory,"allow_internet_access":b.0.policy == NetworkPolicy::AllowInternet}}), ..Default::default() },
+                        deployment: session::DeploymentProfile { options: json!({"provider_options":options}), ..Default::default() },
                         requested_capabilities: Default::default(), llm: b.0.llm.clone(), ext: b.0.bootstrap.clone(), lease: b.0.lease.clone(),
                     }).await.map_err(internal)?;
                     // An offline template contains the repository and dependencies.
                     // Missing objects fail offline; only an admitted online root may fetch.
                     let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
                     let script = r#"import subprocess,sys
-repo,commit,online=sys.argv[1:]
+repo,commit,online,strip_history=sys.argv[1:]
 def git(*args): return subprocess.run(['git',*args],capture_output=True)
 if git('cat-file','-e',commit+'^{commit}').returncode:
  if online!='true' or git('fetch','--no-tags',repo,commit).returncode: raise SystemExit(2)
 if git('checkout','--detach','--force',commit).returncode: raise SystemExit(3)
 if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): raise SystemExit(4)
+if strip_history == 'true':
+ import os,shutil
+ def fail(error): raise error
+ for parent, dirs, files in os.walk('.', onerror=fail):
+  if '.git' in dirs:
+   dirs.remove('.git')
+   path=os.path.join(parent,'.git')
+   if os.path.islink(path): os.unlink(path)
+   else: shutil.rmtree(path)
+  if '.git' in files: os.unlink(os.path.join(parent,'.git'))
+
 "#;
-                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
-                    if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "template Git commit preparation failed").into()); }
+                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string(), (b.0.environment == Environment::Docker).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
+                    if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into()); }
                 }
             }
             b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;

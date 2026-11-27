@@ -26,6 +26,9 @@ pub struct DockerLimits {
     pub disk_bytes: u64,
     pub reserve_bytes: u64,
     pub monitor_ms: u64,
+    pub resource_ttl_secs: u64,
+    pub snapshot_ttl_secs: u64,
+    pub cgroup_parent: Option<String>,
 }
 impl Default for DockerLimits {
     fn default() -> Self {
@@ -46,6 +49,9 @@ impl Default for DockerLimits {
             disk_bytes: 2 * 1024 * 1024 * 1024,
             reserve_bytes: 5 * 1024 * 1024 * 1024,
             monitor_ms: 5000,
+            resource_ttl_secs: 86_400,
+            snapshot_ttl_secs: 86_400,
+            cgroup_parent: None,
         }
     }
 }
@@ -77,7 +83,9 @@ impl DockerConfig {
         load!(cpus=>"CPUS", memory_mb=>"MEMORY_MB", pids=>"PIDS", max_containers=>"MAX_CONTAINERS",
             timeout_ms=>"TIMEOUT_MS", max_timeout_ms=>"MAX_TIMEOUT_MS", file_bytes=>"FILE_BYTES",
             output_bytes=>"OUTPUT_BYTES", search_entries=>"SEARCH_ENTRIES", disk_bytes=>"DISK_BYTES",
-            reserve_bytes=>"RESERVE_BYTES", monitor_ms=>"MONITOR_MS");
+            reserve_bytes=>"RESERVE_BYTES", monitor_ms=>"MONITOR_MS",
+            resource_ttl_secs=>"RESOURCE_TTL_SECS", snapshot_ttl_secs=>"SNAPSHOT_TTL_SECS");
+        limits.cgroup_parent = std::env::var("XGOVERNOR_DOCKER_CGROUP_PARENT").ok();
         limits.snapshot_enabled = match env("SNAPSHOT_ENABLED", "0").as_str() {
             "0" => false,
             "1" => true,
@@ -142,6 +150,9 @@ impl DockerConfig {
             || l.disk_bytes == 0
             || l.reserve_bytes == 0
             || !(100..=60_000).contains(&l.monitor_ms)
+            || !(1..=604_800).contains(&l.resource_ttl_secs)
+            || !(1..=604_800).contains(&l.snapshot_ttl_secs)
+            || l.cgroup_parent.as_deref().is_some_and(str::is_empty)
         {
             return Err(invalid("invalid Docker resource or operation limits"));
         }
@@ -158,10 +169,11 @@ impl DockerConfig {
             .arg("--host")
             .arg(format!("unix://{}", self.socket))
             .args(args)
-            .env_remove("DOCKER_CONTEXT")
-            .env_remove("DOCKER_HOST")
-            .env_remove("DOCKER_TLS_VERIFY")
-            .env_remove("DOCKER_CERT_PATH")
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

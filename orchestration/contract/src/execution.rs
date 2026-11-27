@@ -45,6 +45,8 @@ impl Isolation {
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     PrepareRoot,
+    /// Accepts confirmed bounded workspace packages in root preparation.
+    PrepareWorkspacePackage,
     RenewRunLease,
     ReclaimRun,
     ExportWorkspace,
@@ -111,10 +113,11 @@ pub enum WorkspaceSource {
     Snapshot {
         state_id: String,
     },
-    /// Reserved for workspace upload; implementations currently reject it.
+    /// Immutable bytes and complete manifest; confirmation binds the manifest.
     Package {
-        digest: String,
-        manifest_ref: String,
+        content_base64: String,
+        manifest: serde_json::Value,
+        confirmation: String,
     },
 }
 

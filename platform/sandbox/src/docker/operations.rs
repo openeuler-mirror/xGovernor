@@ -20,6 +20,7 @@ pub(super) struct DockerBackend {
     workspace: BackendPath,
     home: BackendPath,
     control: Arc<Control>,
+    expires_at_ms: Option<u64>,
 }
 fn failure(message: impl ToString) -> OperationError {
     OperationError::Transport {
@@ -31,12 +32,14 @@ impl DockerBackend {
         config: Arc<DockerConfig>,
         container: String,
         workspace: String,
+        expires_at_ms: Option<u64>,
         control: Arc<Control>,
     ) -> Self {
         Self {
             config,
             container,
             control,
+            expires_at_ms,
             workspace: BackendPath(workspace),
             home: BackendPath("/home/agent".into()),
         }
@@ -44,6 +47,12 @@ impl DockerBackend {
     async fn call(&self, mut request: Value) -> Result<Value, OperationError> {
         let epoch = self.control.generation.load(Ordering::SeqCst);
         let _guard = self.control.gate.lock().await;
+        if self
+            .expires_at_ms
+            .is_some_and(|expiry| super::now_ms() >= expiry)
+        {
+            return Err(failure("Docker environment has expired"));
+        }
         if epoch != self.control.generation.load(Ordering::SeqCst) {
             return Err(failure(
                 "operation belongs to a retired execution generation",
@@ -81,6 +90,8 @@ impl DockerBackend {
         let argv = args(&[
             "exec",
             "-i",
+            "--user",
+            super::TOOL_USER,
             &self.container,
             "/usr/local/bin/python3",
             "-I",

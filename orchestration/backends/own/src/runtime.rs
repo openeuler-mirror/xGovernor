@@ -71,3 +71,71 @@ impl SessionEnvironmentNormalizer for E2bEnvironment {
         })
     }
 }
+
+/// Docker admission for host-selected runtimes. The provider owns image and
+/// container validation, while this normalizer reports the selected boundary.
+pub struct DockerEnvironment;
+#[async_trait::async_trait]
+impl SessionEnvironmentNormalizer for DockerEnvironment {
+    async fn normalize(
+        &self,
+        _ctx: &SecurityContext,
+        request: &session_contract::SessionOpenRequest,
+    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
+        use platform_sandbox::docker::{DockerNetworkMode, DockerProviderOptions};
+
+        if !matches!(
+            request.workspace,
+            session_contract::WorkspaceSpec::DaemonDefault
+                | session_contract::WorkspaceSpec::Git { .. }
+        ) {
+            return Err(SessionDomainError::InvalidRequest {
+                message: "Docker requires an image workspace".into(),
+            });
+        }
+        let options =
+            DockerProviderOptions::parse_host(&request.deployment.options["provider_options"])
+                .map_err(|e| SessionDomainError::InvalidRequest {
+                    message: e.to_string(),
+                })?;
+        let offline = match options.network_mode {
+            DockerNetworkMode::None => true,
+            DockerNetworkMode::Bridge if options.isolate_peers => false,
+            _ => {
+                return Err(SessionDomainError::InvalidRequest {
+                    message: "Docker requires an explicit isolated network mode".into(),
+                })
+            }
+        };
+        Ok(NormalizedSessionEnvironment {
+            workspace: WorkspaceFacts {
+                workspace_id: request.conversation_id.clone(),
+                root: options.workspace_root().into(),
+                access: WorkspaceAccess::ReadWrite,
+                revision: None,
+                metadata: serde_json::Value::Null,
+            },
+            isolation: IsolationFacts {
+                boundary: IsolationBoundary::Container,
+                workspace_access: WorkspaceAccess::ReadWrite,
+                network: if offline {
+                    NetworkIsolation::Isolated
+                } else {
+                    NetworkIsolation::Restricted
+                },
+                metadata: serde_json::json!({"backend_id":"docker"}),
+            },
+            sandbox_capabilities: [
+                SandboxCapability::Exec,
+                SandboxCapability::FileRead,
+                SandboxCapability::FileWrite,
+                SandboxCapability::Snapshot,
+            ]
+            .into_iter()
+            .chain((!offline).then_some(SandboxCapability::Network))
+            .collect(),
+            llm: None,
+            lease: None,
+        })
+    }
+}

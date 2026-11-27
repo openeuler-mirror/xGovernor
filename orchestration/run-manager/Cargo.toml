@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 orchestration-contract = { path = "../contract" }
+orchestration-workspace-pack = { path = "../workspace-pack" }
+base64.workspace = true
 orchestration-mcp = { path = "../mcp" }
 rusqlite.workspace = true
 serde.workspace = true

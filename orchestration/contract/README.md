@@ -48,11 +48,26 @@ isolation. Unsupported requirements are rejected without fallback. Model
 credentials belong to the host/Agent adapter and must not enter branch files,
 conversation state, event payloads or logs.
 
-Run management also uses four host-only capabilities; they are not algorithm
+Run management also uses four host-only operations; they are not algorithm
 RPC methods. `PrepareRoot` accepts an image/template reference, Git repository
 and immutable commit or existing snapshot, working directory, and the recorded
 network policy. It returns an immutable snapshot owned by this run. Workspace
-packages are reserved and currently rejected as Unsupported. Initial task root
+packages carry `content_base64`, the complete structured `manifest`, and
+`confirmation` (SHA-256 of that manifest). `PrepareWorkspacePackage` explicitly
+advertises this source in addition to `PrepareRoot`; backends omitting it must
+reject it as Unsupported. Validate bounded archive bytes, archive digest, every
+manifest file and the confirmation binding before provisioning. The manifest
+contains the selected provider and non-secret configuration fingerprint; the
+entry must revalidate both against current configuration and recheck source
+contents before acceptance. A confirmed package is immutable input, not permission
+to read arbitrary host paths. Upload into operation-owned sandbox staging, use
+the safe extractor to atomically publish a fresh workspace, remove staging on
+success or failure, and return a run-owned immutable snapshot. Never return a
+partial root. Package bytes must not enter durable mutation arguments, logs or
+run records; persist only their digest and manifest/confirmation identity. The
+worker prepares the approved snapshot again from the local repository before
+upload. Archive bytes are held in memory for the operation and discarded when
+consumed. Initial task root
 descriptions live in run-manager configuration (SWE-bench image naming rule,
 `/testbed`, offline; DeepSWE allows internet); an independent task layer will
 supply them later.

@@ -2,12 +2,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_contract::execution::{
     BackendCapabilities, EnvironmentRef, NetworkPolicy, RootDescription, WorkspaceSource,
 };
 use orchestration_contract::run::{
     BackendKind, BackendSelection, CodeSource, RunError, RunErrorCode, StartRequest,
+    WorkspaceApproval,
 };
+use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -261,7 +264,54 @@ fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
     .collect()
 }
 
+const PACKAGE_TEMPLATE: &str = "base";
+const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
+
 impl Configuration {
+    pub fn prepare_local_workspace(
+        &self,
+        path: &Path,
+        kind: BackendKind,
+        policy: NetworkPolicy,
+    ) -> Result<PreparedPack> {
+        let backend = self
+            .backends
+            .iter()
+            .find(|backend| backend.kind == kind)
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::BackendUnavailable,
+                    "workspace backend is not configured",
+                )
+            })?;
+        let e2b = backend
+            .e2b
+            .as_ref()
+            .filter(|_| kind == BackendKind::E2b && backend.driver == "own")
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::WorkspaceUnsupported,
+                    "selected backend does not support workspace upload",
+                )
+            })?;
+        let target = BackendTarget {
+            provider: "e2b".into(),
+            configuration_fingerprint: orchestration_workspace_pack::digest(&serde_json::to_vec(
+                &(
+                    &e2b.api_url,
+                    &e2b.domain,
+                    &e2b.envd_scheme,
+                    &e2b.credential_ref,
+                    PACKAGE_TEMPLATE,
+                    PACKAGE_ROOT,
+                    policy,
+                ),
+            )?),
+        };
+        orchestration_workspace_pack::prepare(path, target)
+            .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
+    }
+
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {
         let (environment, workspace, working_directory) = match &request.code_source {
             CodeSource::Snapshot { state_id } => (
@@ -292,6 +342,49 @@ impl Configuration {
                         commit: source.commit.clone(),
                     },
                     task.working_directory.clone(),
+                )
+            }
+            CodeSource::LocalRepository { path } => {
+                let mismatch = || {
+                    RunError::new(
+                    RunErrorCode::WorkspaceApprovalMismatch,
+                    "workspace contents or upload target changed; review and confirm the new manifest",
+                )
+                };
+                let BackendSelection::Explicit(kind) = request.config.backend else {
+                    return Err(mismatch().into());
+                };
+                let Some(WorkspaceApproval {
+                    backend,
+                    digest,
+                    manifest_ref,
+                }) = &request.approval.workspace
+                else {
+                    return Err(mismatch().into());
+                };
+                if kind != *backend {
+                    return Err(mismatch().into());
+                }
+                let pack =
+                    self.prepare_local_workspace(path, kind, request.config.network_policy)?;
+                let manifest = pack.manifest();
+                if digest != &manifest.archive_sha256 {
+                    return Err(mismatch().into());
+                }
+                let confirmation = Confirmation {
+                    binding_sha256: manifest_ref.clone(),
+                };
+                let bytes = pack
+                    .validated_bytes(&confirmation, &manifest.target)
+                    .map_err(|_| mismatch())?;
+                (
+                    EnvironmentRef::Template(PACKAGE_TEMPLATE.into()),
+                    WorkspaceSource::Package {
+                        content_base64: STANDARD.encode(bytes),
+                        manifest: serde_json::to_value(manifest)?,
+                        confirmation: manifest_ref.clone(),
+                    },
+                    PACKAGE_ROOT.into(),
                 )
             }
             CodeSource::WorkspacePackage { .. } => {

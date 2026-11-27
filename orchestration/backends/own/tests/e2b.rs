@@ -1,8 +1,10 @@
 //! Requires a real E2B account, Pi worker and host-only model credentials.
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_backend_own::runtime::E2bEnvironment;
 use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
+use orchestration_workspace_pack::{prepare, BackendTarget, Confirmation};
 use platform_agent_pi::PiRuntime;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
@@ -87,6 +89,7 @@ async fn execution_interface_on_e2b() {
         serde_json::from_value(json!({"client_id":"own-compat"})).unwrap();
     for case in [
         "opencode_restore",
+        "workspace_package",
         "prepare_root",
         "renew_run_lease",
         "reclaim_run",
@@ -138,6 +141,7 @@ async fn execution_interface_on_e2b() {
             context.clone(),
             [
                 Capability::PrepareRoot,
+                Capability::PrepareWorkspacePackage,
                 Capability::RenewRunLease,
                 Capability::ReclaimRun,
                 Capability::ExportWorkspace,
@@ -169,6 +173,57 @@ async fn execution_interface_on_e2b() {
             })
             .await
             .unwrap();
+        if case == "workspace_package" {
+            let repository = root.join("package-repo");
+            std::fs::create_dir(&repository).unwrap();
+            assert!(std::process::Command::new("git")
+                .arg("init")
+                .arg(&repository)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(repository.join("example.txt"), b"local worktree content\n").unwrap();
+            let target = BackendTarget {
+                provider: "e2b".into(),
+                configuration_fingerprint: "base-template-fixture".into(),
+            };
+            let pack = prepare(&repository, target.clone()).unwrap();
+            let confirmation = Confirmation {
+                binding_sha256: pack.binding_sha256().unwrap(),
+            };
+            let request = PrepareRootRequest {
+                context: MutationContext {
+                    call: context.clone(),
+                    idempotency_key: "prepare-package".into(),
+                },
+                root: RootDescription {
+                    environment: EnvironmentRef::Template("base".into()),
+                    workspace: WorkspaceSource::Package {
+                        content_base64: STANDARD
+                            .encode(pack.validated_bytes(&confirmation, &target).unwrap()),
+                        manifest: serde_json::to_value(pack.manifest()).unwrap(),
+                        confirmation: confirmation.binding_sha256,
+                    },
+                    working_directory: "/home/user/workspace/repo".into(),
+                    network_policy: NetworkPolicy::Offline,
+                },
+            };
+            let owned = backend.clone();
+            let result = tokio::spawn(async move {
+                compat::workspace_package(
+                    &owned,
+                    request,
+                    "example.txt",
+                    "bG9jYWwgd29ya3RyZWUgY29udGVudAo=",
+                )
+                .await;
+            })
+            .await;
+            backend.cleanup().await.unwrap();
+            result.unwrap();
+            println!("compatibility case {case}: passed");
+            continue;
+        }
         if std::env::var("OWN_SWE_TEMPLATE").is_err() {
             app.open(&owner,serde_json::from_value(json!({"runtime_id":source,"conversation_id":source,"sender_id":"own-compat","llm":if case == "opencode_restore" { Some(source_llm) } else { case_llm },"ext":bootstrap,"lease":lease})).unwrap()).await.unwrap();
         }
