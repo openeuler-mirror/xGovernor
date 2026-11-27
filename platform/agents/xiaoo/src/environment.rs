@@ -1,4 +1,4 @@
-use crate::{invalid, Model, Settings, DOCKER_BACKEND_ID, E2B_BACKEND_ID, LOCAL_BACKEND_ID};
+use crate::{invalid, Settings, DOCKER_BACKEND_ID, E2B_BACKEND_ID, LOCAL_BACKEND_ID};
 use platform_agent_support::{
     ExecutionEnvironment, ExecutionEnvironmentNormalizer, ExecutionEnvironmentRequest,
     IsolationBoundary, IsolationFacts, NetworkIsolation, RuntimeHostError, SandboxCapability,
@@ -47,13 +47,7 @@ impl XiaooEnvironment {
         &self,
         request: &ExecutionEnvironmentRequest<'_>,
     ) -> Result<ExecutionEnvironment, RuntimeHostError> {
-        if request.llm.and_then(|llm| llm.api_key.as_ref()).is_some() {
-            return Err(RuntimeHostError::InvalidRequest {
-                message: "xiaoO rejects inline api_key; use ext.xiaoo.api_key_env".into(),
-            });
-        }
         let ext = Settings::read(request.ext)?;
-        let llm = Model::resolve(&ext, request.llm, None)?;
         if ext.tools_enabled != Some(false) && ext.backend_id == LOCAL_BACKEND_ID {
             return Err(invalid("local xiaoO sessions require tools_enabled=false"));
         }
@@ -186,7 +180,7 @@ impl XiaooEnvironment {
                 metadata: json!({"backend_id": ext.backend_id, "controller_boundary":"host"}),
             },
             sandbox_capabilities: sandbox,
-            llm: Some(llm.descriptor()),
+            llm: None,
         })
     }
 }

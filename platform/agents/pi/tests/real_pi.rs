@@ -2,9 +2,9 @@
 #[allow(dead_code)]
 mod support;
 use axum::{routing::post, Router};
-use platform_contracts_agent::LlmOverrideRequest;
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeEvent, RuntimeStartRequest, RuntimeTurnRequest,
+    AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel, RuntimeError,
+    RuntimeEvent, RuntimeStartRequest, RuntimeTurnRequest,
 };
 use serde_json::json;
 use std::sync::{
@@ -13,10 +13,22 @@ use std::sync::{
 };
 use std::time::Duration;
 
-fn model(base: &str) -> LlmOverrideRequest {
-    serde_json::from_value(json!({"provider":"test-provider","model":"test-model","api_base":base,
-        "api":"openai-completions","api_key":"test-secret",
-        "capabilities":{"reasoning":false,"input":["text"],"context_window":8192,"max_tokens":1024}})).unwrap()
+fn model(base: &str) -> ResolvedModel {
+    ResolvedModel {
+        profile: "test".into(),
+        revision: 1,
+        provider: "test-provider".into(),
+        model: "test-model".into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: base.into(),
+        credential: ModelCredential::new(b"test-secret".to_vec()),
+        capabilities: Some(
+            serde_json::from_value(json!({
+                "reasoning": false, "input": ["text"], "context_window": 8192, "max_tokens": 1024
+            }))
+            .unwrap(),
+        ),
+    }
 }
 fn ext() -> session_contract::SessionExtensions {
     support::pi_runtime_ext()
@@ -62,13 +74,16 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
     )
     .unwrap();
     let runtime = real_pi_runtime();
+    let binding =
+        DeploymentBinding::from_description(Some(&model(&base)), "local", None, &json!({}));
     let start = RuntimeStartRequest {
         runtime_id: "real-model".into(),
         conversation_id: "real".into(),
         sender_id: "test".into(),
         workspace: support::workspace_facts(root),
         state: None,
-        llm: Some(model(&base)),
+        model: Some(model(&base)),
+        binding: binding.clone(),
         ext: ext(),
     };
     runtime.probe_llm(&start).await.unwrap();
@@ -82,16 +97,19 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
     let models: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join(".pi-agent/models.json")).unwrap()).unwrap();
     assert_eq!(
-        models["providers"]["test-provider"]["models"][0]["contextWindow"],
-        8192
+        models["providers"]["test-provider"]["models"][0]["id"],
+        "test-model"
     );
     assert!(!models.to_string().contains("test-secret"));
-    let turn = |llm| RuntimeTurnRequest {
+    let active = runtime.describe_llm("real-model").await.unwrap().unwrap();
+    assert_eq!(active.capabilities.unwrap().context_window, Some(8192));
+    let turn = |model| RuntimeTurnRequest {
         runtime_id: "real-model".into(),
         turn_id: uuid::Uuid::new_v4().to_string(),
         text: "Reply OK".into(),
         entry: Default::default(),
-        llm,
+        model,
+        binding: binding.clone(),
         reasoning_effort: None,
         ext: Default::default(),
     };
@@ -111,26 +129,16 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
     .await
     .unwrap();
     assert!(completed);
+    let active = runtime.describe_llm("real-model").await.unwrap().unwrap();
+    assert_eq!(active.capabilities.unwrap().max_tokens, Some(512));
     let checkpoint = runtime.export_checkpoint_state("real-model").await.unwrap();
     let before = calls.load(Ordering::SeqCst);
-    let bad: LlmOverrideRequest = serde_json::from_value(
-        json!({"provider":"openai","model":"gpt-4o","api":"anthropic-messages"}),
-    )
-    .unwrap();
-    let mut events = runtime.submit_turn(turn(Some(bad))).await.unwrap();
-    let failed = tokio::time::timeout(Duration::from_secs(20), async {
-        while let Some(event) = events.recv().await {
-            match event {
-                RuntimeEvent::Failed { .. } => return true,
-                RuntimeEvent::Completed { .. } => return false,
-                _ => {}
-            }
-        }
-        false
-    })
-    .await
-    .unwrap();
-    assert!(failed, "invalid switch must fail before prompting");
+    let mut bad = turn(Some(model(&base)));
+    bad.binding.deployment_digest.clear();
+    assert!(matches!(
+        runtime.submit_turn(bad).await,
+        Err(RuntimeError::Conflict { .. })
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), before);
     runtime.stop("real-model").await.unwrap();
     for id in ["real-fork", "real-restore"] {
@@ -142,7 +150,8 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
                     sender_id: "test".into(),
                     workspace: support::workspace_facts(root),
                     state: Some(checkpoint.clone()),
-                    llm: None,
+                    model: Some(model(&base)),
+                    binding: binding.clone(),
                     ext: ext(),
                 },
                 support::runtime_context(root).await,
@@ -151,11 +160,10 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
             .unwrap();
         let state = runtime.export_state(id).await.unwrap();
         let dir = std::path::Path::new(state.state["pi_session_dir"].as_str().unwrap());
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join(".xgovernor-llm.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved["api"], "openai-completions");
-        assert_eq!(saved["capabilities"]["max_tokens"], 512);
+        assert!(!dir.join(".xgovernor-llm.json").exists());
+        let restored = runtime.describe_llm(id).await.unwrap().unwrap();
+        assert_eq!(restored.api, Some(LlmApi::OpenaiCompletions));
+        assert_eq!(restored.capabilities.unwrap().max_tokens, Some(1024));
         runtime.stop(id).await.unwrap();
     }
     server.abort();
@@ -179,22 +187,20 @@ async fn rejected_probe_allocates_no_sandbox_and_redacts_provider_errors() {
     let workspace = tempfile::TempDir::new().unwrap();
     let managers = support::build_managers();
     let manager = managers["local"].clone();
-    let app = support::application_with_runtime(
-        real_pi_runtime(),
-        managers,
-        Arc::new(support::MemoryRepository::default()),
-        workspace.path().to_str().unwrap().into(),
-    );
-    let request = serde_json::from_value(
-        json!({"conversation_id":"test","sender_id":"test","llm":model(&base),"ext":ext()}),
-    )
-    .unwrap();
-    let error = app
-        .open(&session_core::SecurityContext::new("test"), request)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("authentication"), "{error}");
-    assert!(!error.to_string().contains("test-secret"));
+    let request = RuntimeStartRequest {
+        runtime_id: "probe".into(),
+        conversation_id: "test".into(),
+        sender_id: "test".into(),
+        workspace: support::workspace_facts(workspace.path().to_str().unwrap()),
+        state: None,
+        model: Some(model(&base)),
+        binding: Default::default(),
+        ext: ext(),
+    };
+    let error = real_pi_runtime().probe_llm(&request).await.unwrap_err();
+    let message = format!("{error:?}");
+    assert!(message.contains("authentication"), "{message}");
+    assert!(!message.contains("test-secret"));
     assert_eq!(manager.global_active_count(), 0);
     server.abort();
 }

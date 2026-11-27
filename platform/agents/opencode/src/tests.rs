@@ -1,6 +1,6 @@
 use super::*;
 use futures_util::FutureExt;
-use platform_contracts_agent::LlmOverrideRequest;
+use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
 use platform_contracts_operation::capability::filesystem::ReadBytesRequest;
 use platform_contracts_sandbox::*;
 use platform_sandbox::{e2b::E2bProvider, OperationAttach};
@@ -240,13 +240,17 @@ fn request(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest
             metadata: Value::Null,
         },
         state,
-        llm: Some(LlmOverrideRequest {
-            provider: Some("openai-compatible".into()),
-            model: Some(std::env::var("DEEPSEEK_LLM_MODEL").unwrap()),
-            api_base: Some(std::env::var("XGOVERNOR_LLM_API_BASE").unwrap()),
-            api_key_env: Some("MODEL_API_KEY".into()),
-            ..Default::default()
+        model: Some(ResolvedModel {
+            profile: "test".into(),
+            revision: 1,
+            provider: "openai-compatible".into(),
+            model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
+            api: LlmApi::OpenaiCompletions,
+            api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
+            capabilities: None,
+            credential: ModelCredential::new(std::env::var("MODEL_API_KEY").unwrap().into_bytes()),
         }),
+        binding: Default::default(),
         ext: Default::default(),
     }
 }
@@ -270,7 +274,7 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
         let marker=s.root.path().join("host-only.txt");
         tokio::fs::write(&marker,"host-private-marker").await?;
         let text=format!("Use each of these six tools exactly once in this order: write path probe.txt content before; read path probe.txt; edit path probe.txt oldString before newString after; glob pattern probe.txt; grep pattern after path .; shell command `printf sandbox-ok; test ! -e {}; test -z \"$MODEL_API_KEY$E2B_API_KEY$XG_OPERATION_TOKEN$OPENCODE_PASSWORD\"` . No other tools. Then reply routing-done.",marker.display());
-        let mut rx=checked(runtime.submit_turn(RuntimeTurnRequest {runtime_id:"source".into(),turn_id:"source-turn".into(),text,entry:Default::default(),llm:None,reasoning_effort:None,ext:Default::default()}).await)?;
+        let mut rx=checked(runtime.submit_turn(RuntimeTurnRequest {runtime_id:"source".into(),turn_id:"source-turn".into(),text,entry:Default::default(),model:None,binding:Default::default(),reasoning_effort:None,ext:Default::default()}).await)?;
         let mut seen=BTreeSet::new();let mut log=String::new();let mut complete=false;
         while let Some(event)=rx.recv().await {
             log.push_str(&serde_json::to_string(&event)?);
@@ -426,7 +430,8 @@ async fn controlled_active_plugins_and_model_tools() -> TestResult {
                 turn_id: "catalog".into(),
                 text: "Reply boundary-ok without using tools.".into(),
                 entry: Default::default(),
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 reasoning_effort: None,
                 ext: Default::default(),
             })
@@ -499,7 +504,7 @@ async fn turn_step_limit_completes_with_usage() -> TestResult {
         let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "bounded".into(), turn_id: "bounded-turn".into(),
             text: "Use shell to run `printf step` exactly once per model step. Repeat 100 times, making a separate tool call each time and waiting for its result. Start with the first shell call now. Do not read files or inspect the environment.".into(),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut terminal = None;
         let mut tools = 0;
@@ -590,7 +595,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "timed".into(), turn_id: "timed-turn".into(),
             text: format!("Use shell with workdir {0} to execute `printf timeout-kept > {0}/candidate.txt; sleep 110` with timeout 120000. Repeat this five times, making separate tool calls and waiting for each result. Do not do any other work or stop early.", dir.path().display()),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut terminal = None;
         while let Some(event) = rx.recv().await {
@@ -656,7 +661,7 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         let mut events = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "restored".into(), turn_id: "restored-turn".into(),
             text: format!("Use shell with workdir {} to run `printf restored-ok`, then reply done. No other tools.",dir.path().display()),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut tool = false; let mut completed = false;
         while let Some(event) = events.recv().await {

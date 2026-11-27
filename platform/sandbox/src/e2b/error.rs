@@ -110,6 +110,17 @@ impl E2bFailure {
         failure
     }
 
+    pub(super) fn from_connect_end(error: &serde_json::Value) -> Self {
+        let mut failure = Self::retryable_protocol("e2b process stream ended with an error");
+        if let Ok(body) = E2bError::deserialize(error) {
+            if let Some(code) = body.allowed_code() {
+                failure.message.push_str("; code=");
+                failure.message.push_str(code);
+            }
+        }
+        failure
+    }
+
     fn from_status(context: &str, status: StatusCode) -> Self {
         let mut message = format!("{context} failed with HTTP {status}");
         if status.is_redirection() {

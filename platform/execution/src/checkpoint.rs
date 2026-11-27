@@ -252,6 +252,16 @@ pub async fn restore_instance(
     provider_options: serde_json::Value,
     request: RuntimeStartRequest,
 ) -> Result<(), RestoreInstanceError> {
+    if let Some(state) = request
+        .state
+        .as_ref()
+        .filter(|state| request.binding.version != 0 && !state.state.is_null())
+    {
+        runtime
+            .verify_restore_state(&request.runtime_id, state, &request.binding)
+            .await
+            .map_err(RestoreInstanceError::Runtime)?;
+    }
     let backend = manager
         .load_instance_from_snapshot(
             request.runtime_id.clone(),

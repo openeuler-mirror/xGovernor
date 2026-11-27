@@ -42,24 +42,13 @@ pub(crate) struct PiWorkerConfig {
     pub runtime_id: String,
     pub executable: PathBuf,
     pub extension_dir: PathBuf,
+    pub node_bin: Option<PathBuf>,
     pub session_dir: PathBuf,
     pub resume_session_file: Option<PathBuf>,
     pub bridge_url: String,
     pub bridge_token: String,
     pub workspace_root: String,
     pub llm: Option<PiLlmConfig>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct PiWorkerRequest {
-    #[serde(flatten)]
-    pub(super) request: WorkerRequest,
-    #[serde(
-        default,
-        rename = "resolved_model",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(super) llm: Option<PiLlmConfig>,
 }
 
 struct ActiveTurn {
@@ -105,7 +94,11 @@ pub(crate) async fn spawn_worker_process(
             message: format!("could not prepare private Pi process directory: {error}"),
         })?;
     let mut command = Command::new(worker_executable);
-    isolate_pi_process(&mut command, &process_dir);
+    isolate_pi_process(&mut command, &process_dir, config.node_bin.as_deref()).map_err(
+        |error| RuntimeHostError::Unavailable {
+            message: error.to_string(),
+        },
+    )?;
     command
         .arg("--pi-worker")
         .env(CONFIG_ENV, config_json)
@@ -215,7 +208,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let PiWorkerRequest { request, llm } = match serde_json::from_str(&line) {
+        let request = match serde_json::from_str(&line) {
             Ok(request) => request,
             Err(_) => {
                 let _ = response_tx.send(WorkerResponse::Error {
@@ -228,7 +221,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
             }
         };
         let shutdown = matches!(request, WorkerRequest::Shutdown);
-        if let Err(error) = handle_worker_request(&native, request, llm).await {
+        if let Err(error) = handle_worker_request(&native, request).await {
             emit_error(&native, error);
         }
         if shutdown {
@@ -285,17 +278,46 @@ async fn create_private_process_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn isolate_pi_process(command: &mut Command, directory: &Path) {
+fn isolate_pi_process(
+    command: &mut Command,
+    directory: &Path,
+    node_bin: Option<&Path>,
+) -> std::io::Result<()> {
+    let path = std::env::join_paths(node_bin.into_iter().chain([
+        Path::new("/usr/local/bin"),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ]))
+    .map_err(std::io::Error::other)?;
     command
         .env_clear()
         .current_dir(directory)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", path)
         .env("HOME", directory)
         .env("XDG_CONFIG_HOME", directory)
         .env("XDG_CACHE_HOME", directory)
         .env("XDG_DATA_HOME", directory)
         .env("XDG_STATE_HOME", directory)
         .env("PI_OFFLINE", "1");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn isolated_launcher_finds_the_pinned_user_node() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let user_bin = tempfile::tempdir().unwrap();
+    let node = user_bin.path().join("node");
+    std::fs::write(&node, "#!/bin/sh\nprintf '%s' pinned-node\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new("/usr/bin/env");
+    command.arg("node");
+    isolate_pi_process(&mut command, home.path(), Some(user_bin.path())).unwrap();
+    let output = command.output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"pinned-node");
 }
 
 async fn spawn_native_pi(
@@ -313,7 +335,12 @@ async fn spawn_native_pi(
         .map_err(|_| "could not determine Pi model control address".to_string())?;
     let token = Uuid::new_v4().to_string();
     let mut command = Command::new(&config.executable);
-    isolate_pi_process(&mut command, &config.session_dir.join(PROCESS_DIRECTORY));
+    isolate_pi_process(
+        &mut command,
+        &config.session_dir.join(PROCESS_DIRECTORY),
+        config.node_bin.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     command
         .args(NO_DISCOVERY_FLAGS)
         .arg("--mode")
@@ -386,7 +413,6 @@ async fn spawn_native_pi(
 async fn handle_worker_request(
     native: &Arc<NativePi>,
     request: WorkerRequest,
-    llm: Option<PiLlmConfig>,
 ) -> Result<(), RuntimeError> {
     let request_runtime_id = match &request {
         WorkerRequest::SubmitTurn(request) => Some(request.runtime_id.as_str()),
@@ -451,14 +477,6 @@ async fn handle_worker_request(
                         retryable: true,
                     }
                 })?;
-            }
-            if let Some(config) = llm.as_ref() {
-                configure_instance_llm(native, config)
-                    .await
-                    .map_err(|message| RuntimeError::WorkerUnavailable {
-                        message,
-                        retryable: true,
-                    })?;
             }
             let mut active = native.active_turn.lock().await;
             if let Some(existing) = active.as_ref() {
@@ -976,6 +994,7 @@ async fn handle_settled(native: &NativePi, message: &Value) {
 pub(crate) async fn probe_llm(
     executable: &Path,
     extension_dir: &Path,
+    node_bin: Option<&Path>,
     config: &PiLlmConfig,
 ) -> Result<(), RuntimeError> {
     let setup_error = |_| RuntimeError::InvalidRequest {
@@ -984,7 +1003,7 @@ pub(crate) async fn probe_llm(
     };
     let dir = tempfile::tempdir().map_err(setup_error)?;
     let mut command = Command::new(executable);
-    isolate_pi_process(&mut command, dir.path());
+    isolate_pi_process(&mut command, dir.path(), node_bin).map_err(setup_error)?;
     command
         .args(["--mode", "rpc", "--no-session", "--no-tools"])
         .args(NO_DISCOVERY_FLAGS)
@@ -998,6 +1017,16 @@ pub(crate) async fn probe_llm(
     configure_pi_launch(&mut command, dir.path(), Some(config), false)
         .await
         .map_err(super::RuntimeError::from)?;
+    let mut input = config.clone();
+    input.api_key = None;
+    let input_path = dir.path().join("model.json");
+    super::private_write(
+        &input_path,
+        &serde_json::to_vec(&input).expect("Pi model config serializes"),
+    )
+    .await
+    .map_err(super::RuntimeError::from)?;
+    command.env("XGOVERNOR_PI_LLM_CONFIG", input_path);
     let mut child = command.spawn().map_err(setup_error)?;
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let result = timeout(Duration::from_secs(60), async {

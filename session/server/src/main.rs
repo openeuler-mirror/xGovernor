@@ -86,7 +86,10 @@ fn new_docker_recovery_error(
     last_error.as_ref()
 }
 
-fn build_e2b_instance_manager(db_path: &Path) -> Arc<InstanceManager> {
+fn build_e2b_instance_manager(
+    db_path: &Path,
+    deployment: &SessionDeployment,
+) -> Arc<InstanceManager> {
     let config = InstanceManagerConfig::new(configured_sandbox_limit(
         "XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL",
         DEFAULT_MAX_SANDBOXES_GLOBAL,
@@ -95,14 +98,22 @@ fn build_e2b_instance_manager(db_path: &Path) -> Arc<InstanceManager> {
         max_sandboxes_global = config.max_sandboxes_global,
         "configured E2B sandbox limits"
     );
-    let provider = Arc::new(E2bProvider::new());
-    Arc::new(InstanceManager::new(
-        provider.clone(),
-        provider,
-        open_provider_ledger(db_path, "e2b"),
-        ProviderKind("e2b".into()),
-        config,
-    ))
+    let deployments = deployment.provider_deployments("e2b");
+    let cleanup_options = deployments
+        .first()
+        .map(|entry| entry.options.clone())
+        .unwrap_or(serde_json::Value::Null);
+    let provider = Arc::new(E2bProvider::new().with_cleanup_options(cleanup_options));
+    Arc::new(
+        InstanceManager::new(
+            provider.clone(),
+            provider,
+            open_provider_ledger(db_path, "e2b"),
+            ProviderKind("e2b".into()),
+            config,
+        )
+        .with_deployments(deployments),
+    )
 }
 
 /// Reconciles `manager` against its ledger (`InstanceManager::reconcile` —
@@ -421,7 +432,7 @@ async fn main() {
         && std::env::var("E2B_API_URL").is_ok_and(|url| is_https_endpoint(&url))
         && std::env::var("E2B_API_KEY").is_ok_and(|key| !key.trim().is_empty());
     let _e2b_retry_loop = if e2b_configured {
-        let e2b_manager = build_e2b_instance_manager(&db_path);
+        let e2b_manager = build_e2b_instance_manager(&db_path, &deployment);
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
         runtime_managers.insert("e2b".to_string(), e2b_manager);
         Some(retry_loop)
@@ -445,13 +456,16 @@ async fn main() {
         let image = config.image.clone();
         let provider = Arc::new(DockerProvider::new(config).expect("invalid Docker provider"));
         let preflight = provider.preflight().await;
-        let manager = Arc::new(InstanceManager::new(
-            provider.clone(),
-            provider.clone(),
-            open_provider_ledger(&db_path, "docker"),
-            ProviderKind("docker".into()),
-            InstanceManagerConfig::new(max),
-        ));
+        let manager = Arc::new(
+            InstanceManager::new(
+                provider.clone(),
+                provider.clone(),
+                open_provider_ledger(&db_path, "docker"),
+                ProviderKind("docker".into()),
+                InstanceManagerConfig::new(max),
+            )
+            .with_deployments(deployment.provider_deployments("docker")),
+        );
         let reconciliation = manager.reconcile().await;
         let mut last_error = None;
         if let Some(error) =
@@ -466,10 +480,9 @@ async fn main() {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let result = async {
                     provider.preflight().await?;
-                    provider.maintenance().await?;
                     recovering.reconcile().await?;
                     provider
-                        .cleanup_unbound(&recovering.ledger_instance_ids().await?)
+                        .maintain_instances(recovering.verified_instances().await?)
                         .await?;
                     Ok::<(), ProviderControlError>(())
                 }
@@ -555,6 +568,7 @@ async fn main() {
         eprintln!("refusing to start: invalid runtime registry: {error}");
         std::process::exit(1);
     })
+    .with_deployment_policy(deployment.clone())
     .with_lease_table(lease_table.clone());
     let snapshot_recovery = application.clone();
     let _snapshot_recovery = tokio::spawn(async move {
@@ -602,6 +616,7 @@ async fn main() {
 
     let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
     let state = SessionHttpState::with_deployment(application, deployment)
+        .with_provider_ledger(open_provider_ledger(&db_path, "quarantine"))
         .with_stream_entry_ttl(stream_entry_ttl);
     let state = configured_hosted_runs(state, &db_path).unwrap_or_else(|error| {
         eprintln!("refusing to start hosted run service: {error}");

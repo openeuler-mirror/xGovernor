@@ -8,7 +8,7 @@ use orchestration_contract::{
     run::{BackendKind, RunError, RunErrorCode},
 };
 use platform_agent_opencode::OpenCodeRuntime;
-use platform_contracts_agent::LlmOverrideRequest;
+use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{
     docker::{DockerConfig, DockerProvider},
@@ -58,17 +58,21 @@ pub(super) async fn assemble(
             executable.display(),
         ).into());
     }
-    // The runtime resolves the host-only credential reference when it opens an instance.
-    let llm = LlmOverrideRequest {
-        provider: Some(model.provider.clone()),
-        model: Some(model.model.clone()),
-        api_base: Some(model.api_base.clone()),
-        api_key_env: Some(credential_environment(
-            &model.credential_ref,
-            "MCTS_OWN_MODEL_KEY",
-            resolve_files,
-        )?),
-        ..Default::default()
+    let llm = if resolve_files {
+        Some(ResolvedModel {
+            profile: model_name.clone(),
+            revision: 1,
+            provider: model.provider.clone(),
+            model: model.model.clone(),
+            api_base: model.api_base.clone(),
+            api: LlmApi::OpenaiCompletions,
+            capabilities: None,
+            credential: ModelCredential::new(
+                resolve_credential(&model.credential_ref)?.into_bytes(),
+            ),
+        })
+    } else {
+        None
     };
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
@@ -110,7 +114,7 @@ pub(super) async fn assemble(
             context,
             grants(true),
             policy,
-            Some(llm),
+            llm,
             Default::default(),
         )?;
         if resolve_files {
@@ -160,7 +164,7 @@ pub(super) async fn assemble(
             context,
             grants(false),
             policy,
-            Some(llm),
+            llm,
             Default::default(),
             &provider,
         )

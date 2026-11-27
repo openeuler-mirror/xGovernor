@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-contracts-agent = { path = "../contracts/agent" }
 platform-contracts-sandbox = { path = "../contracts/sandbox" }
 platform-contracts-operation = { path = "../contracts/operation" }
 async-trait.workspace = true

@@ -19,7 +19,7 @@ use orchestration_contract::{
     run::*,
 };
 use serde_json::Value;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 /// Probe actual configured capabilities before accepting a run or offering upload consent.
 pub async fn admitted_service(
@@ -151,6 +151,9 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
     let Some(request) = manager.try_claim(run_id)? else {
         return Ok(());
     };
+    if crate::worker::settle_zero_cost_budget(manager, run_id, &request)? {
+        return Ok(());
+    }
     let initialized = async {
         let upload = workspace::worker_upload(config, &request)?;
         let provider = open_run_backend(
@@ -223,7 +226,7 @@ pub async fn reconcile_usage(
     crate::worker::reconcile_interrupted_usage(manager, config, provider, run_id).await
 }
 
-fn lock_backend(directory: &Path) -> Result<File> {
+fn lock_backend(directory: &Path) -> Result<orchestration_backend_own::RunLock> {
     Ok(orchestration_backend_own::lock_run(directory)?
         .ok_or("run is locked by its worker or recovery process")?)
 }

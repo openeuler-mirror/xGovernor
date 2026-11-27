@@ -58,7 +58,6 @@ pub(crate) fn retained_options(options: &Value) -> Value {
         "auto_resume",
         "autoResume",
         "isolate_peers",
-        "bootstrap",
         "offline",
     ] {
         if options[key].is_boolean() {

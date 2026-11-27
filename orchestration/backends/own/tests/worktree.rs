@@ -445,7 +445,7 @@ fn assemble(
     network: NetworkPolicy,
     context: CallContext,
     agent: Arc<dyn AgentRuntime>,
-    llm: Option<LlmOverrideRequest>,
+    llm: Option<ResolvedModel>,
 ) -> (OwnBackend, Arc<WorktreeProvider>) {
     let provider = Arc::new(
         WorktreeProvider::open(WorktreeConfig {
@@ -942,12 +942,19 @@ async fn swe_search_on_worktree() {
     };
     let model = &config.models["solver"];
     let agent = Arc::new(OpenCodeRuntime::new(input("OPENCODE_EXECUTABLE")));
-    let llm = LlmOverrideRequest {
-        provider: Some(model.provider.clone()),
-        model: Some(model.model.clone()),
-        api_base: Some(model.api_base.clone()),
-        api_key_env: Some(model.credential_ref.strip_prefix("env:").unwrap().into()),
-        ..Default::default()
+    let llm = ResolvedModel {
+        profile: "solver".into(),
+        revision: 1,
+        provider: model.provider.clone(),
+        model: model.model.clone(),
+        api_base: model.api_base.clone(),
+        api: LlmApi::OpenaiCompletions,
+        capabilities: None,
+        credential: ModelCredential::new(
+            std::env::var(model.credential_ref.strip_prefix("env:").unwrap())
+                .unwrap()
+                .into_bytes(),
+        ),
     };
     let deployment = WorktreeDeployment {
         container_isolated: true,

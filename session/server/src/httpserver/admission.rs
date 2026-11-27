@@ -1,4 +1,4 @@
-use super::deployment::{profile_unavailable, unavailable, valid_profile, SessionDeployment};
+use super::deployment::{profile_unavailable, valid_profile, SessionDeployment};
 use super::json::{decode, invalid_fields};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -41,19 +41,17 @@ pub(super) fn take_model(request: &mut Value) -> Result<Option<String>, SessionW
     if !valid_profile(&choice.profile) {
         return Err(invalid_fields());
     }
+    fields.insert("llm".into(), serde_json::json!({"profile": choice.profile}));
     Ok(Some(choice.profile))
 }
 
-/// A selected profile cannot be used until the adapter accepts a resolved model.
+/// Validate a selected profile for slash-command admission.
 pub(super) fn check_model(
     deployment: &SessionDeployment,
     profile: Option<&str>,
 ) -> Result<(), SessionWireError> {
     if let Some(name) = profile {
-        let _model = deployment.resolve_model(name)?;
-        return Err(unavailable(
-            "Configured session model is temporarily unavailable.",
-        ));
+        deployment.resolve_model(name)?;
     }
     Ok(())
 }
@@ -252,15 +250,17 @@ pub(super) fn open(
             if let Some(timeout_secs) = options.timeout_secs {
                 internal["timeout_secs"] = timeout_secs.into();
             }
-            request.deployment.options = serde_json::json!({"provider_options": internal});
+            request.deployment.options =
+                serde_json::json!({"template": template, "provider_options": internal});
         }
         Some(value) if value.as_str() == Some("docker") => {
             if options.is_some() {
                 return Err(deployment_only("provider_options"));
             }
-            let template = deployment.docker_template(template.as_deref())?;
+            let selected = deployment.docker_template(template.as_deref())?;
             request.deployment.options = serde_json::json!({
-                "provider_options": template.provider_options()
+                "template": template,
+                "provider_options": selected.provider_options()
             });
         }
         None if template.is_none() && options.is_none() => {}
@@ -293,7 +293,7 @@ mod tests {
         requested["deployment"] = json!({"options":{"provider_options":{"timeout":120}}});
         let (admitted, profile) = open(requested.clone(), &deployment).unwrap();
         assert_eq!(profile.as_deref(), Some("solver"));
-        assert!(admitted.llm.is_none());
+        assert_eq!(admitted.llm.unwrap().profile, "solver");
         assert_eq!(
             admitted.deployment.options["provider_options"],
             json!({"template_id":"alternate","timeout_secs":120})

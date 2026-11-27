@@ -20,7 +20,8 @@ fn request(
         sender_id: "test".into(),
         workspace: support::workspace_facts(root),
         state,
-        llm: None,
+        model: None,
+        binding: Default::default(),
         ext: support::pi_runtime_ext(),
     }
 }
@@ -313,21 +314,26 @@ async fn inline_checkpoint_credential_survives_source_removal_until_explicit_del
     let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
         .unwrap()
         .with_pi_installation(support::fake_pi_path(), support::extension_dir());
-    let mut open = request("source", root, None);
-    open.llm = Some(platform_contracts_agent::LlmOverrideRequest {
-        provider: Some("openai".into()),
-        model: Some("checkpoint-test-model".into()),
-        api_base: None,
-        api: None,
-        capabilities: None,
-        api_key_env: None,
-        api_key: Some("synthetic-checkpoint-key".into()),
-    });
     runtime
-        .start(open, support::runtime_context(root).await)
+        .start(
+            request("source", root, None),
+            support::runtime_context(root).await,
+        )
         .await
         .unwrap();
     let source = session_dir(&runtime.export_state("source").await.unwrap());
+    // Seed state written by the standalone runtime before deployment bindings.
+    std::fs::write(
+        source.join(".xgovernor-llm.json"),
+        json!({
+            "provider": "openai",
+            "model": "checkpoint-test-model",
+            "apiKey": "synthetic-checkpoint-key",
+            "credentialSource": "request"
+        })
+        .to_string(),
+    )
+    .unwrap();
     std::fs::write(source.join("session.jsonl"), history("committed")).unwrap();
     let checkpoint = runtime.export_checkpoint_state("source").await.unwrap();
     assert!(!serde_json::to_string(&checkpoint)

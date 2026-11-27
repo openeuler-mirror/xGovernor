@@ -217,7 +217,27 @@ pub async fn execute(
     let Some(request) = manager.try_claim(run_id)? else {
         return Ok(());
     };
+    if settle_zero_cost_budget(manager, run_id, &request)? {
+        return Ok(());
+    }
     execute_claimed(manager, config, backend, run_id, request, None).await
+}
+
+pub(crate) fn settle_zero_cost_budget(
+    manager: &RunManager,
+    run_id: &str,
+    request: &StartRequest,
+) -> Result<bool> {
+    if request.config.budget.max_cost_microunits != Some(0) {
+        return Ok(false);
+    }
+    manager.finish(
+        run_id,
+        RunStatus::Failed,
+        CleanupStatus::Complete,
+        Some(stopped_result("budget_exhausted")),
+    )?;
+    Ok(true)
 }
 
 pub(crate) async fn execute_claimed(
@@ -228,14 +248,6 @@ pub(crate) async fn execute_claimed(
     request: StartRequest,
     root: Option<RootDescription>,
 ) -> Result<()> {
-    if request.config.budget.max_cost_microunits == Some(0) {
-        return manager.finish(
-            run_id,
-            RunStatus::Failed,
-            CleanupStatus::Complete,
-            Some(stopped_result("budget_exhausted")),
-        );
-    }
     let directory = manager.run_directory(run_id)?;
     let mut backend = backend;
     let recording = if config.record_execution {
@@ -2177,10 +2189,8 @@ read()
         Ok(())
     }
 
-    #[tokio::test]
-    async fn event_validator_uses_installed_module_in_isolated_mode() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let virtualenv = root.path().join("venv");
+    fn test_python_site(root: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
+        let virtualenv = root.join("venv");
         assert!(std::process::Command::new("python3")
             .args(["-m", "venv", "--without-pip"])
             .arg(&virtualenv)
@@ -2196,6 +2206,13 @@ read()
             .output()?;
         assert!(site.status.success());
         let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
+        Ok((python, site))
+    }
+
+    #[tokio::test]
+    async fn event_validator_uses_installed_module_in_isolated_mode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (python, site) = test_python_site(root.path())?;
         let bridge = site.join("xgovernor_mcts/bridge");
         std::fs::create_dir_all(&bridge)?;
         std::fs::write(
@@ -2214,8 +2231,8 @@ read()
         validator.validate(&json!({})).await
     }
 
-    #[test]
-    fn rejects_unenforceable_monetary_budget_at_acceptance() {
+    #[tokio::test]
+    async fn admits_zero_but_rejects_unenforceable_monetary_budgets() {
         let directory = tempfile::tempdir().unwrap();
         let manager = RunManager::open(
             directory.path(),
@@ -2235,10 +2252,24 @@ read()
         assert!(error.message.contains("token and time limits"));
         request.config.budget.max_cost_microunits = Some(0);
         request.approval.budget = request.config.budget.clone();
-        assert_eq!(
-            manager.start_run(request).unwrap().status,
-            RunStatus::Accepted
-        );
+        let accepted = manager.start_run(request).unwrap();
+        assert_eq!(accepted.status, RunStatus::Accepted);
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+        }))
+        .unwrap();
+        let run_id = accepted.run_id;
+        execute(&manager, &config, Arc::new(TestBackend::default()), &run_id)
+            .await
+            .unwrap();
+        assert!(!manager
+            .run_directory(&run_id)
+            .unwrap()
+            .join("execution.json")
+            .exists());
+        let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
+        assert_eq!(terminal.run.cleanup, CleanupStatus::Complete);
+        assert_eq!(terminal.result.unwrap().stop_reason, "budget_exhausted");
     }
 
     #[tokio::test]
@@ -2320,26 +2351,14 @@ read()
 
     #[tokio::test]
     async fn delivery_timeout_preserves_selection_and_published_patch() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
-        symlink(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tasks"),
-            directory.path().join("xgovernor_tasks"),
-        )
-        .unwrap();
-        symlink(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
-            directory.path().join("xgovernor_sdk"),
-        )
-        .unwrap();
-        let python = directory.path().join("python");
-        std::fs::write(
-            &python,
-            "#!/bin/sh\nexport PYTHONPATH=\"$(dirname \"$0\")\" PYTHONDONTWRITEBYTECODE=1\nexec python3 \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (python, site) = test_python_site(directory.path()).unwrap();
+        let orchestration = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (source, package) in [("tasks", "xgovernor_tasks"), ("sdk", "xgovernor_sdk")] {
+            symlink(orchestration.join(source), site.join(package)).unwrap();
+        }
         let backend = Arc::new(TestBackend::default());
         let manager = RunManager::open(
             directory.path(),

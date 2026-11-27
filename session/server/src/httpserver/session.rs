@@ -8,6 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use platform_contracts_sandbox::ProviderKind;
+use platform_sandbox::{quota::InstanceManager, ProviderInstanceLedger};
 use serde::Deserialize;
 use serde_json::Value;
 use session_contract::{
@@ -65,6 +67,7 @@ struct StreamEntry {
 pub struct SessionHttpState {
     application: SessionApplication,
     deployment: Arc<SessionDeployment>,
+    provider_ledger: Option<Arc<dyn ProviderInstanceLedger>>,
     stream_entry_ttl: Duration,
     streams: Arc<Mutex<HashMap<String, HashMap<String, StreamEntry>>>>,
     pub(super) hosted_runs: Option<Arc<crate::run_entry::SessionRunApplication>>,
@@ -83,6 +86,7 @@ impl SessionHttpState {
         Self {
             application,
             deployment,
+            provider_ledger: None,
             stream_entry_ttl: DEFAULT_STREAM_ENTRY_TTL,
             streams: Arc::new(Mutex::new(HashMap::new())),
             hosted_runs: None,
@@ -108,6 +112,11 @@ impl SessionHttpState {
     pub fn with_stream_entry_ttl(mut self, ttl: Duration) -> Self {
         assert!(!ttl.is_zero(), "stream entry TTL must be positive");
         self.stream_entry_ttl = ttl;
+        self
+    }
+
+    pub fn with_provider_ledger(mut self, ledger: Arc<dyn ProviderInstanceLedger>) -> Self {
+        self.provider_ledger = Some(ledger);
         self
     }
 
@@ -217,7 +226,44 @@ pub fn session_router(state: Arc<SessionHttpState>) -> Router {
             state.clone(),
             require_deployment,
         ))
+        .route(
+            "/api/v1/provider-instances/quarantined",
+            get(list_quarantined_instances),
+        )
         .with_state(state)
+}
+
+async fn list_quarantined_instances(State(state): State<Arc<SessionHttpState>>) -> Response {
+    let items = if let Some(ledger) = &state.provider_ledger {
+        let mut items = Vec::new();
+        for backend in ["docker", "e2b", "local"] {
+            let kind = ProviderKind(backend.into());
+            let deployments = state.deployment.provider_deployments(backend);
+            let result =
+                InstanceManager::quarantined_in_ledger(ledger.as_ref(), &kind, &deployments).await;
+            match result {
+                Ok(entries) => items.extend(
+                    entries
+                        .into_iter()
+                        .map(|(runtime, instance)| (backend.to_owned(), runtime, instance)),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read quarantined provider instances");
+                    return session_error(unavailable("Provider instance ledger is unavailable."));
+                }
+            }
+        }
+        items.sort_unstable();
+        Ok(items)
+    } else {
+        state.application.quarantined_provider_instances().await
+    };
+    match items {
+        Ok(items) => Json(serde_json::json!({"instances": items.into_iter().map(|(backend, runtime_id, instance_id)| {
+            serde_json::json!({"backend":backend,"runtime_id":runtime_id,"instance_id":instance_id})
+        }).collect::<Vec<_>>()})).into_response(),
+        Err(error) => session_error(project_session_error(error)),
+    }
 }
 
 async fn require_deployment(
@@ -269,13 +315,10 @@ async fn open_session(
     Extension(ctx): Extension<SecurityContext>,
     SessionJson(body): SessionJson<Value>,
 ) -> Response {
-    let (request, profile) = match admission::open(body, &state.deployment) {
+    let (request, _) = match admission::open(body, &state.deployment) {
         Ok(input) => input,
         Err(error) => return session_error(error),
     };
-    if let Err(error) = admission::check_model(&state.deployment, profile.as_deref()) {
-        return session_error(error);
-    }
     match state.application.open(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => session_error(project_session_error(error)),
@@ -371,7 +414,9 @@ async fn submit_turn(
             .map_err(project_session_error)?;
         let options =
             crate::run_entry::SlashOptions::from_turn(&request).map_err(|_| invalid_fields())?;
-        admission::check_model(&state.deployment, profile.as_deref())?;
+        if leading_xg_go_goal(&request.text).is_some() {
+            admission::check_model(&state.deployment, profile.as_deref())?;
+        }
         Ok((request, options))
     })();
     let (request, options) = match validated {
@@ -551,10 +596,9 @@ async fn load_checkpoint(
 ) -> Response {
     let mut body = body;
     let checked = (|| {
-        let profile = admission::take_model(&mut body)?;
+        admission::take_model(&mut body)?;
         admission::check_restore_options(&body)?;
         let request: SessionLoadRequest = decode(body)?;
-        admission::check_model(&state.deployment, profile.as_deref())?;
         Ok(request)
     })();
     let request: SessionLoadRequest = match checked {

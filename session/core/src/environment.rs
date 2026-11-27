@@ -1,5 +1,4 @@
 use crate::application::map_runtime_error;
-use crate::runtime_types::runtime_llm_override;
 use crate::{
     NormalizedSessionEnvironment, SecurityContext, SessionDomainError, SessionEnvironmentNormalizer,
 };
@@ -49,7 +48,6 @@ impl<N: ExecutionEnvironmentNormalizer> SessionEnvironmentNormalizer for Session
                 subdirectory: subdirectory.clone(),
             },
         };
-        let llm = request.llm.as_ref().map(runtime_llm_override);
         let options = &request.deployment.options["provider_options"];
         // Workspace normalization uses the root and network policy. Image
         // admission belongs to the deployment catalog and provider.
@@ -68,7 +66,6 @@ impl<N: ExecutionEnvironmentNormalizer> SessionEnvironmentNormalizer for Session
                 workspace,
                 provider_options: options,
                 ext: &request.ext,
-                llm: llm.as_ref(),
             })
             .map_err(map_runtime_error)?;
         Ok(NormalizedSessionEnvironment {

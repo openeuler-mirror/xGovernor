@@ -32,13 +32,18 @@ async fn execution_interface_on_docker() {
     let runtime = Arc::new(OpenCodeRuntime::new(
         std::env::var_os("OPENCODE_EXECUTABLE").unwrap(),
     ));
-    let llm: platform_contracts_agent::LlmOverrideRequest = serde_json::from_value(json!({
-        "provider":"deepseek",
-        "model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
-        "api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
-        "api_key_env":"MODEL_API_KEY"
-    }))
-    .unwrap();
+    let llm = platform_contracts_agent::ResolvedModel {
+        profile: "solver".into(),
+        revision: 1,
+        provider: "deepseek".into(),
+        model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
+        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
+        api: platform_contracts_agent::LlmApi::OpenaiCompletions,
+        capabilities: None,
+        credential: platform_contracts_agent::ModelCredential::new(
+            std::env::var("MODEL_API_KEY").unwrap().into_bytes(),
+        ),
+    };
     for case in [
         "prepare_root",
         "renew_run_lease",

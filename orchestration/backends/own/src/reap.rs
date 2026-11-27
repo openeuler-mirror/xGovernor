@@ -22,8 +22,18 @@ use std::{
 };
 
 /// The worker and external reaper serialize on the same run-local file.
-/// Keep the descriptor open for the whole worker or recovery attempt.
-pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
+pub struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A concurrent fork can inherit this description until exec closes
+        // its descriptor. Release the lock when the guarded operation ends.
+        // SAFETY: the descriptor belongs to this guard and is still open.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub fn lock_run(directory: &Path) -> io::Result<Option<RunLock>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -34,7 +44,7 @@ pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
         .open(directory.join("execution.lock"))?;
     // SAFETY: the file descriptor remains open for the lifetime of the guard.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+        return Ok(Some(RunLock(file)));
     }
     let error = io::Error::last_os_error();
     if error.kind() == io::ErrorKind::WouldBlock {
@@ -309,6 +319,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn releasing_run_lock_does_not_wait_for_inherited_descriptor() {
+        let root = Scratch(std::env::temp_dir().join(id()));
+        fs::create_dir(&root.0).unwrap();
+        let guard = lock_run(&root.0).unwrap().unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(lock_run(&root.0).unwrap().is_none());
+        drop(guard);
+        let next = lock_run(&root.0).unwrap().unwrap();
+        drop(inherited);
+        assert!(lock_run(&root.0).unwrap().is_none());
+        drop(next);
     }
 
     #[tokio::test]

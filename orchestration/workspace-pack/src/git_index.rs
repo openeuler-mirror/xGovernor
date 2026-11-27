@@ -1,7 +1,7 @@
 //! Give Git a private view of the index, file names and repository ignore rules.
 //! Git never opens the original repository's config, hooks or working tree.
 use super::{root::entries, *};
-use std::{fs, io};
+use std::{fs, io, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
@@ -16,7 +16,9 @@ pub(super) fn snapshot(root: &Root) -> Result<TempDir> {
         Some(git) => (git.try_clone()?, git),
         None => worktree_metadata(root)?,
     };
-    let view = tempfile::tempdir()?;
+    let view = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let metadata = view.path().join(".git");
     fs::create_dir_all(metadata.join("objects"))?;
     fs::create_dir_all(metadata.join("refs"))?;

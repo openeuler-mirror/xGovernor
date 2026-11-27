@@ -1,4 +1,5 @@
 use crate::{ActiveLedgerEntry, OperationAttach, ProviderInstanceLedger};
+use platform_contracts_agent::{verify_binding, BindingMismatch, DeploymentBinding};
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
     BackendId, ProviderCapability, ProviderControlError, ProviderCreateRequest,
@@ -114,12 +115,22 @@ struct PendingRelease {
 
 /// The unified orchestration component `docs/protocol_boundaries.md`
 /// describes as "manager" — see the module doc for what it absorbs and adds.
+/// Trusted provider deployment settings selected by the session host.
+#[derive(Clone)]
+pub struct ProviderDeployment {
+    pub binding: DeploymentBinding,
+    pub options: Value,
+}
+
+pub const PROVIDER_BINDING: &str = "xgovernor_binding";
+
 pub struct InstanceManager {
     lifecycle: Arc<dyn ProviderLifecycle>,
     attach: Arc<dyn OperationAttach>,
     ledger: Arc<dyn ProviderInstanceLedger>,
     kind: ProviderKind,
     config: InstanceManagerConfig,
+    deployments: Option<Vec<ProviderDeployment>>,
     instances: Mutex<HashMap<String, BoundInstance>>,
     quota: Mutex<QuotaState>,
     restore_errors: Mutex<HashMap<String, ProviderControlError>>,
@@ -149,6 +160,7 @@ impl InstanceManager {
             ledger,
             kind,
             config,
+            deployments: None,
             instances: Mutex::new(HashMap::new()),
             quota: Mutex::new(QuotaState::default()),
             restore_errors: Mutex::new(HashMap::new()),
@@ -156,6 +168,112 @@ impl InstanceManager {
             admission,
             pending_release: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn with_deployments(mut self, deployments: Vec<ProviderDeployment>) -> Self {
+        self.deployments = Some(deployments);
+        self
+    }
+
+    fn binding_conflict() -> ProviderControlError {
+        ProviderControlError::Conflict {
+            message: BindingMismatch.to_string(),
+        }
+    }
+
+    fn current_deployment(
+        &self,
+        value: &Value,
+    ) -> Result<Option<&ProviderDeployment>, ProviderControlError> {
+        let Some(deployments) = self.deployments.as_ref() else {
+            return Ok(None);
+        };
+        Self::match_deployment(deployments, value).map(Some)
+    }
+
+    fn match_deployment<'a>(
+        deployments: &'a [ProviderDeployment],
+        value: &Value,
+    ) -> Result<&'a ProviderDeployment, ProviderControlError> {
+        let stored = serde_json::from_value::<DeploymentBinding>(value.clone())
+            .map_err(|_| Self::binding_conflict())?;
+        deployments
+            .iter()
+            .find(|entry| verify_binding(Some(&stored), &entry.binding).is_ok())
+            .ok_or_else(Self::binding_conflict)
+    }
+
+    fn verify_instance(&self, instance: &ProviderInstance) -> Result<(), ProviderControlError> {
+        if let Some(deployments) = &self.deployments {
+            Self::verify_instance_deployment(instance, deployments)?;
+        }
+        Ok(())
+    }
+
+    fn verify_instance_deployment(
+        instance: &ProviderInstance,
+        deployments: &[ProviderDeployment],
+    ) -> Result<(), ProviderControlError> {
+        if instance.metadata.get("bootstrap").is_some() {
+            return Err(Self::binding_conflict());
+        }
+        let current = Self::match_deployment(deployments, &instance.metadata[PROVIDER_BINDING])?;
+        if current.binding.backend == "docker"
+            && ["network_mode", "workspace_root"]
+                .iter()
+                .any(|field| instance.metadata[*field] != current.options[*field])
+        {
+            return Err(Self::binding_conflict());
+        }
+        Ok(())
+    }
+
+    fn identify_provisioning(
+        &self,
+        options: Value,
+    ) -> Result<(Value, Option<DeploymentBinding>), ProviderControlError> {
+        let Some(deployment) = self.current_deployment(&options[PROVIDER_BINDING])? else {
+            return Ok((options, None));
+        };
+        let mut trusted = deployment.options.clone();
+        if let Some(timeout) = options.get("timeout_secs").filter(|_| self.kind.0 == "e2b") {
+            trusted["timeout_secs"] = timeout.clone();
+        }
+        if let Some(metadata) = options.get("metadata").filter(|_| self.kind.0 == "e2b") {
+            trusted["metadata"] = metadata.clone();
+        }
+        if let Some(workspace) = options
+            .get("workspace_root")
+            .filter(|_| self.kind.0 == "e2b")
+        {
+            trusted["workspace_root"] = workspace.clone();
+        }
+        Ok((trusted, Some(deployment.binding.clone())))
+    }
+
+    /// Inspect deployment mismatches using only the local ledger.
+    pub async fn quarantined(&self) -> Result<Vec<(String, String)>, ProviderControlError> {
+        match &self.deployments {
+            Some(deployments) => {
+                Self::quarantined_in_ledger(self.ledger.as_ref(), &self.kind, deployments).await
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Include records for a provider which may no longer be enabled.
+    pub async fn quarantined_in_ledger(
+        ledger: &dyn ProviderInstanceLedger,
+        kind: &ProviderKind,
+        deployments: &[ProviderDeployment],
+    ) -> Result<Vec<(String, String)>, ProviderControlError> {
+        Ok(ledger
+            .list_active(kind)
+            .await?
+            .into_iter()
+            .filter(|entry| Self::verify_instance_deployment(&entry.instance, deployments).is_err())
+            .map(|entry| (entry.runtime_id, entry.instance.instance_id.0))
+            .collect())
     }
 
     pub fn max_sandboxes_global(&self) -> usize {
@@ -281,6 +399,9 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<(), ProviderControlError> {
+        if self.deployments.is_some() {
+            self.recorded_instance(runtime_id).await?;
+        }
         self.ledger.record_deleted(runtime_id).await
     }
 
@@ -592,8 +713,12 @@ impl InstanceManager {
                 ),
             });
         }
+        let (provider_options, binding) = self.identify_provisioning(provider_options)?;
+        if self.deployments.is_some() && self.recorded_instance(runtime_id).await?.is_some() {
+            return Err(Self::binding_conflict());
+        }
         self.reserve_instance(runtime_id, &owner_ref).await?;
-        let instance = match self
+        let mut instance = match self
             .lifecycle
             .load(ProviderLoadRequest {
                 backend_id: backend_id.clone(),
@@ -612,6 +737,9 @@ impl InstanceManager {
                 return Err(e);
             }
         };
+        if let Some(binding) = binding {
+            instance.metadata[PROVIDER_BINDING] = serde_json::json!(binding);
+        }
         self.register_provisioned(runtime_id, &owner_ref, instance)
             .await
     }
@@ -637,9 +765,13 @@ impl InstanceManager {
             });
         }
 
+        let (provider_options, binding) = self.identify_provisioning(provider_options)?;
+        if self.deployments.is_some() && self.recorded_instance(runtime_id).await?.is_some() {
+            return Err(Self::binding_conflict());
+        }
         self.reserve_instance(runtime_id, &owner_ref).await?;
 
-        let instance = match self
+        let mut instance = match self
             .create_with_retry(runtime_id, backend_id, owner_ref.clone(), provider_options)
             .await
         {
@@ -650,6 +782,9 @@ impl InstanceManager {
             }
         };
 
+        if let Some(binding) = binding {
+            instance.metadata[PROVIDER_BINDING] = serde_json::json!(binding);
+        }
         self.register_provisioned(runtime_id, &owner_ref, instance)
             .await
     }
@@ -660,6 +795,7 @@ impl InstanceManager {
         owner_ref: &str,
         instance: ProviderInstance,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        self.verify_instance(&instance)?;
         if let Err(error) = self
             .ledger
             .record_created(runtime_id, owner_ref, &instance)
@@ -708,7 +844,14 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
-        self.ledger.recorded_instance(&self.kind, runtime_id).await
+        let record = self
+            .ledger
+            .recorded_instance(&self.kind, runtime_id)
+            .await?;
+        if let Some(instance) = &record {
+            self.verify_instance(instance)?;
+        }
+        Ok(record)
     }
 
     /// Find a restore whose response was lost, without retiring its identity.
@@ -729,6 +872,11 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        if self.deployments.is_some() {
+            if let Some(instance) = self.recorded_instance(runtime_id).await? {
+                return Ok(Some(instance));
+            }
+        }
         self.pending_correlated_instance(
             "xgovernor_create_request",
             &format!("create:{runtime_id}"),
@@ -877,6 +1025,7 @@ impl InstanceManager {
     }
 
     async fn delete_instance(&self, record: &BoundInstance) -> Result<(), ProviderControlError> {
+        self.verify_instance(&record.instance)?;
         self.lifecycle
             .delete(ProviderDeleteRequest {
                 backend_id: record.instance.backend_id.clone(),
@@ -1029,6 +1178,17 @@ impl InstanceManager {
             .collect())
     }
 
+    pub async fn verified_instances(&self) -> Result<Vec<ProviderInstance>, ProviderControlError> {
+        Ok(self
+            .ledger
+            .list_active(&self.kind)
+            .await?
+            .into_iter()
+            .map(|entry| entry.instance)
+            .filter(|instance| self.verify_instance(instance).is_ok())
+            .collect())
+    }
+
     pub async fn reconcile(&self) -> Result<ReconcileOutcome, ProviderControlError> {
         let active = self.ledger.list_active(&self.kind).await?;
 
@@ -1037,6 +1197,13 @@ impl InstanceManager {
 
         let mut unavailable = None;
         for entry in active {
+            if let Err(error) = self.verify_instance(&entry.instance) {
+                self.restore_errors
+                    .lock()
+                    .unwrap()
+                    .insert(entry.runtime_id, error);
+                continue;
+            }
             let registered = self
                 .instances
                 .lock()
@@ -1163,6 +1330,7 @@ impl InstanceManager {
             return Ok(());
         };
 
+        self.verify_instance(&entry.instance)?;
         self.reclaim_provisioned_instance(entry.instance.backend_id, entry.instance.instance_id)
             .await?;
 

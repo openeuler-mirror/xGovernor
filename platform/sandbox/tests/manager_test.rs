@@ -242,6 +242,7 @@ impl OperationBackend for FakeBackend {
 }
 
 struct FakeAttach {
+    calls: AtomicU32,
     fail: AtomicBool,
     missing: AtomicBool,
 }
@@ -249,6 +250,7 @@ struct FakeAttach {
 impl FakeAttach {
     fn new() -> Self {
         Self {
+            calls: AtomicU32::new(0),
             fail: AtomicBool::new(false),
             missing: AtomicBool::new(false),
         }
@@ -261,6 +263,7 @@ impl OperationAttach for FakeAttach {
         &self,
         instance: &ProviderInstance,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         if self.missing.load(Ordering::SeqCst) {
             return Err(ProviderControlError::NotFound {
                 resource_ref: instance.instance_id.0.clone(),
@@ -1046,6 +1049,78 @@ async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone
 
     let _ = std::fs::remove_dir_all(&workspace);
     let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[tokio::test]
+async fn startup_keeps_unbound_instances_without_provider_actions() {
+    use platform_contracts_agent::DeploymentBinding;
+    use platform_sandbox::quota::{ProviderDeployment, PROVIDER_BINDING};
+    use serde_json::json;
+
+    let lifecycle = Arc::new(FakeLifecycle::new());
+    let attach = Arc::new(FakeAttach::new());
+    let ledger = Arc::new(FakeLedger::default());
+    let description = json!({"kind":"fake"});
+    let binding = DeploymentBinding::from_description(None, "fake", Some("main"), &description);
+    let different =
+        DeploymentBinding::from_description(None, "fake", Some("retired"), &description);
+    for (id, binding) in [
+        ("legacy", None),
+        ("retired", Some(&different)),
+        ("current", Some(&binding)),
+    ] {
+        let mut instance = lifecycle.instance(id.into());
+        if let Some(binding) = binding {
+            instance.metadata[PROVIDER_BINDING] = json!(binding);
+        }
+        ledger.rows.lock().unwrap().insert(
+            id.into(),
+            ActiveLedgerEntry {
+                runtime_id: id.into(),
+                owner_ref: "owner".into(),
+                instance,
+            },
+        );
+    }
+    let manager = InstanceManager::new(
+        lifecycle.clone(),
+        attach.clone(),
+        ledger.clone(),
+        ProviderKind("fake".into()),
+        InstanceManagerConfig::new(10),
+    )
+    .with_deployments(vec![ProviderDeployment {
+        binding,
+        options: json!({}),
+    }]);
+    let outcome = manager.reconcile().await.unwrap();
+    assert_eq!(outcome.confirmed.len(), 1);
+    assert_eq!(outcome.confirmed[0].runtime_id, "current");
+    assert_eq!(attach.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(manager.quarantined().await.unwrap().len(), 2);
+    assert_eq!(
+        InstanceManager::quarantined_in_ledger(ledger.as_ref(), &ProviderKind("fake".into()), &[])
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    for id in ["legacy", "retired"] {
+        assert!(matches!(
+            manager.backend_for(id),
+            Err(ProviderControlError::Conflict { .. })
+        ));
+        assert!(matches!(
+            manager.destroy_by_runtime_id(id).await,
+            Err(ProviderControlError::Conflict { .. })
+        ));
+        assert!(matches!(
+            manager.confirm_instance_absent(id).await,
+            Err(ProviderControlError::Conflict { .. })
+        ));
+    }
+    assert_eq!(lifecycle.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.rows.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

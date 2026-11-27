@@ -11,6 +11,58 @@ pub(super) fn bootstrapped(value: &Value) -> bool {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn bootstrap_executes_only_the_image_script_without_stdin() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cli = scratch.path().join("docker");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+case "$*" in
+    *"/bin/sh -c"*) printf /usr/bin/python3 ;;
+    *)
+        printf '%s\n' "$*" >> "${0%/*}/calls"
+        wc -c >> "${0%/*}/bytes"
+        case "$*" in *"missing"*) echo "initializer missing" >&2; exit 2;; esac
+        ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let provider = DockerProvider::new(DockerConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            socket: "/var/run/docker.sock".into(),
+            deployment: "test".into(),
+            image: "test".into(),
+            limits: Default::default(),
+            state_dir: scratch.path().join("state"),
+        })
+        .unwrap();
+        provider
+            .bootstrap_container("valid", "/testbed")
+            .await
+            .unwrap();
+        assert!(provider
+            .bootstrap_container("missing", "/testbed")
+            .await
+            .is_err());
+        let calls = std::fs::read_to_string(scratch.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert!(calls.lines().all(|line| line
+            .ends_with("/usr/bin/python3 -I /usr/local/lib/xgovernor/bootstrap.py /testbed")));
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("bytes")).unwrap(),
+            "0\n0\n"
+        );
+    }
+}
+
 impl DockerProvider {
     pub(super) async fn bootstrap_container(
         &self,
@@ -35,7 +87,6 @@ impl DockerProvider {
             .run(
                 &args(&[
                     "exec",
-                    "-i",
                     "--user",
                     BOOTSTRAP_USER,
                     "--workdir",
@@ -43,11 +94,10 @@ impl DockerProvider {
                     name,
                     &python,
                     "-I",
-                    "-c",
-                    include_str!("bootstrap.py"),
+                    "/usr/local/lib/xgovernor/bootstrap.py",
                     workspace,
                 ]),
-                Some(include_bytes!("image/helper.py").to_vec()),
+                None,
                 300_000,
             )
             .await?;

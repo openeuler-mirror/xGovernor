@@ -1,13 +1,18 @@
 """The local service reads run directories read-only and only by listed run ID."""
 
 import http.client
+import io
 import json
 import os
+import pty
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -136,6 +141,17 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", self.launch_path)[0], 401)
         print(f"Concurrent exchange statuses: {statuses}")
 
+    def test_request_handling_never_logs_the_launch_credential(self):
+        secret = self.server.access_token
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.sign_in()
+            self.assertEqual(self.request("GET", self.launch_path)[0], 401)
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+                connection.sendall(f"GET {self.launch_path} HTTP/9.9\r\n\r\n".encode())
+                self.assertIn(b"505", connection.recv(1024))
+        self.assertNotIn(secret, stderr.getvalue())
+
     def test_checks_host_origin_and_method_before_serving(self):
         self.sign_in()
         host = ("Host", f"127.0.0.1:{self.port}")
@@ -187,6 +203,37 @@ class ServerTest(unittest.TestCase):
                      f"/api/runs/{RUN}/events.jsonl", "/state.json"):
             self.assertEqual(self.get(path)[0], 404, path)
         self.assertEqual(self.get(f"/api/runs/{RUN}?after=-1")[0], 400)
+
+
+class TerminalOwnershipTest(unittest.TestCase):
+    @unittest.skipUnless(os.geteuid() == 0, "requires changing PTY ownership")
+    def test_foreign_tty_prevents_both_entrypoints_from_listening(self):
+        with tempfile.TemporaryDirectory() as directory, closing(socket.socket()) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            port = str(occupied.getsockname()[1])
+            commands = [
+                [sys.executable, "-I", "-m", "xgovernor_viewer", "serve", "--runs-dir", directory],
+            ]
+            if cli := os.environ.get("XG_VIEWER_TEST_CLI"):
+                commands.append([cli, "view"])
+            for command in commands:
+                with self.subTest(command=command[0]):
+                    master, terminal = pty.openpty()
+                    try:
+                        os.fchown(terminal, 65534, -1)
+                        self.assertTrue(os.isatty(terminal))
+                        self.assertNotEqual(os.fstat(terminal).st_uid, os.geteuid())
+                        result = subprocess.run(
+                            command + ["--port", port],
+                            stdout=terminal, stderr=subprocess.PIPE, timeout=5, check=False,
+                        )
+                    finally:
+                        os.close(terminal)
+                        os.close(master)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"terminal owned by the current user", result.stderr)
+                    self.assertNotIn(b"Address already in use", result.stderr)
 
 
 if __name__ == "__main__":

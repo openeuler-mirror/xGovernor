@@ -320,17 +320,28 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
     } else {
         here.join("algorithms")
     };
+    let venv = scratch.path().join("venv");
+    assert!(Command::new("python3")
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .status()
+        .unwrap()
+        .success());
+    let python = venv.join("bin/python3");
+    let site = Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .unwrap();
+    assert!(site.status.success());
+    let site = PathBuf::from(std::str::from_utf8(&site.stdout).unwrap().trim());
     let orchestration = here.join("../..").canonicalize().unwrap();
     for (source, package) in [("tasks", "xgovernor_tasks"), ("sdk", "xgovernor_sdk")] {
-        symlink(orchestration.join(source), scratch.path().join(package)).unwrap();
+        symlink(orchestration.join(source), site.join(package)).unwrap();
     }
-    let python = scratch.path().join("python");
-    fs::write(
-        &python,
-        "#!/bin/sh\nexport PYTHONPATH=\"$(dirname \"$0\")\" PYTHONDONTWRITEBYTECODE=1\nexec python3 \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
     let configuration: Configuration = serde_json::from_value(json!({
         "runs_dir": runs, "algorithms_dir": algorithms, "models": {}, "python_executable": python,
         "record_execution": scenario == "normal" && !changed, "job_timeout_ms": 200000,

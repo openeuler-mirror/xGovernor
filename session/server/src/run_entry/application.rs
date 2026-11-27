@@ -224,6 +224,8 @@ impl SessionRunApplication {
                 "approved budget must match the requested budget".into(),
             ));
         }
+        orchestration_run_manager::config::check_request_cost(&self.entry.config, &request)
+            .map_err(|error| EntryError::BadRequest(error.to_string()))?;
         request.source_session = Some(source);
         let key = request.start_key.clone();
         let id = format!(
@@ -323,6 +325,12 @@ impl SessionRunApplication {
         let checkpoint = job.checkpoint_id();
         if let Some(receipt) = self.entry.resume(&job.runtime_id, &checkpoint, &job.id)? {
             job.receipt = Some(receipt);
+            return Ok(());
+        }
+        if let Err(error) =
+            orchestration_run_manager::config::check_request_cost(&self.entry.config, &job.request)
+        {
+            job.rejection = Some(error.to_string());
             return Ok(());
         }
         match self

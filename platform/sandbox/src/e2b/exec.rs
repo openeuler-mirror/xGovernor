@@ -519,7 +519,7 @@ impl StartStreamCollector {
                     // envd repeats normal nonzero exit metadata in end.error.
                     // A matching exit report is process metadata, not stderr data.
                     if reported_exit.is_none() || reported_exit != self.exit_code {
-                        self.stderr.extend(error.as_bytes());
+                        self.stderr.extend(b"E2B reported a process error");
                     }
                 }
                 self.completed = true;
@@ -733,9 +733,7 @@ fn parse_end_stream_payload(payload: &[u8]) -> Result<(), E2bFailure> {
         return Ok(());
     };
     if let Some(error) = value.get("error").filter(|value| !value.is_null()) {
-        return Err(E2bFailure::retryable_protocol(format!(
-            "e2b process stream ended with error: {error}"
-        )));
+        return Err(E2bFailure::from_connect_end(error));
     }
     Ok(())
 }
@@ -894,6 +892,23 @@ mod tests {
     }
 
     #[test]
+    fn projects_end_errors_without_exposing_provider_text() {
+        let end = br#"{"error":{"code":"unavailable","message":"synthetic-secret","details":[{"value":"synthetic-secret"}]}}"#;
+        let mut bytes = connect_envelope(end);
+        bytes[0] = 2;
+        let error = parse_start_stream(&bytes).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "transport error: e2b process stream ended with an error; code=unavailable"
+        );
+
+        let exit = br#"{"event":{"end":{"exitCode":1,"error":"synthetic-secret"}}}"#;
+        let output = parse_start_stream(&connect_envelope(exit)).unwrap();
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(output.stderr, b"E2B reported a process error");
+    }
+
+    #[test]
     fn parses_frames_split_at_every_chunk_boundary() {
         let stdout = base64::engine::general_purpose::STANDARD.encode("split output");
         let event = format!(r#"{{"event":{{"data":{{"stdout":"{stdout}"}}}}}}"#);
@@ -1013,20 +1028,20 @@ mod tests {
     }
 
     #[test]
-    fn nonmatching_end_errors_are_preserved() {
+    fn nonmatching_end_errors_are_projected() {
         for error in ["permission denied", "exit status 8", "diagnostic 7"] {
             let end = format!(r#"{{"event":{{"end":{{"exitCode":7,"error":"{error}"}}}}}}"#);
             let parsed = parse_start_stream(&framed_payloads(&[end.as_bytes()])).unwrap();
-            assert_eq!(parsed.stderr, error.as_bytes());
+            assert_eq!(parsed.stderr, b"E2B reported a process error");
             assert_eq!(parsed.exit_code, Some(7));
         }
     }
 
     #[test]
-    fn unknown_exit_retains_end_error() {
+    fn unknown_exit_projects_end_error() {
         let end = br#"{"event":{"end":{"error":"exit status 7"}}}"#;
         let parsed = parse_start_stream(&framed_payloads(&[end])).unwrap();
-        assert_eq!(parsed.stderr, b"exit status 7");
+        assert_eq!(parsed.stderr, b"E2B reported a process error");
         assert_eq!(parsed.exit_code, None);
     }
 }

@@ -1221,6 +1221,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "libc",
  "platform-agent-support",
  "platform-contracts-agent",
  "platform-contracts-operation",
@@ -1283,6 +1284,7 @@ dependencies = [
  "platform-contracts-operation",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
@@ -1332,6 +1334,7 @@ dependencies = [
  "glob",
  "hyper",
  "libc",
+ "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
  "rand 0.8.7",

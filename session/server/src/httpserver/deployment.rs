@@ -1,8 +1,13 @@
 use super::json::UniqueJson;
-use platform_contracts_agent::{LlmApi, LlmCapabilities};
+use platform_contracts_agent::{
+    DeploymentBinding, LlmApi, LlmCapabilities, ModelCredential, ResolvedModel,
+};
 use platform_sandbox::docker::DockerProviderOptions;
+use platform_sandbox::quota::ProviderDeployment;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use session_contract::SessionWireError;
+use session_core::{SessionDeploymentPolicy, SessionDomainError};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -82,6 +87,95 @@ impl SessionDeployment {
         catalog.templates.get(name).ok_or_else(profile_unavailable)
     }
 
+    fn backend(
+        &self,
+        backend: &str,
+        template: Option<&str>,
+    ) -> Result<(String, Value, Value), SessionWireError> {
+        match backend {
+            "e2b" => {
+                let template = self.e2b_template(template)?;
+                let api_url = std::env::var("E2B_API_URL")
+                    .ok()
+                    .filter(|value| is_https_endpoint(value))
+                    .ok_or_else(|| unavailable("Configure an HTTPS E2B API endpoint."))?;
+                let domain = std::env::var("E2B_DOMAIN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "e2b.app".into());
+                let domain = domain.trim().trim_end_matches('.');
+                let scheme = std::env::var("E2B_ENVD_SCHEME")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "https".into());
+                let scheme = scheme.trim().to_ascii_lowercase();
+                if domain.is_empty()
+                    || domain.contains(['/', '?', '#', '@'])
+                    || !matches!(scheme.as_str(), "https" | "http")
+                {
+                    return Err(unavailable("Configure a valid E2B data-plane endpoint."));
+                }
+                Ok((
+                    template.into(),
+                    json!({"kind":backend,"api_url":api_url,"domain":domain,
+                           "envd_scheme":scheme,"template_id":template}),
+                    json!({"api_base":api_url,"domain":domain,"envd_scheme":scheme,
+                           "template_id":template,"allow_internet_access":true}),
+                ))
+            }
+            "docker" => {
+                let selected = self.docker_template(template)?;
+                let options = selected.provider_options();
+                let mut description = options.clone();
+                description["kind"] = json!(backend);
+                Ok((
+                    template.expect("Docker template name is required").into(),
+                    description,
+                    options,
+                ))
+            }
+            _ => Err(profile_unavailable()),
+        }
+    }
+
+    pub fn provider_deployments(&self, backend: &str) -> Vec<ProviderDeployment> {
+        let names: Vec<&str> = match backend {
+            "e2b" => self
+                .templates
+                .as_ref()
+                .ok()
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
+            "docker" => self
+                .docker_templates
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .into_iter()
+                .flat_map(|catalog| catalog.templates.keys())
+                .map(String::as_str)
+                .collect(),
+            _ => Vec::new(),
+        };
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let (name, description, options) = self.backend(backend, Some(name)).ok()?;
+                Some(ProviderDeployment {
+                    binding: DeploymentBinding::from_description(
+                        None,
+                        backend,
+                        Some(&name),
+                        &description,
+                    ),
+                    options,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn require_models(&self) -> Result<(), SessionWireError> {
         self.model_configuration_error()
             .map_or(Ok(()), |message| Err(unavailable(message)))
@@ -127,6 +221,52 @@ impl SessionDeployment {
                 )]),
             })),
         }
+    }
+}
+
+impl SessionDeploymentPolicy for SessionDeployment {
+    fn resolve_model(&self, profile: &str) -> Result<ResolvedModel, SessionDomainError> {
+        match SessionDeployment::resolve_model(self, profile) {
+            Ok(model) => Ok(model),
+            Err(SessionWireError::InvalidRequest { message }) => {
+                Err(SessionDomainError::InvalidRequest { message })
+            }
+            Err(_) => Err(SessionDomainError::Unavailable {
+                message: "Configured session model is temporarily unavailable.".into(),
+            }),
+        }
+    }
+
+    fn binding(
+        &self,
+        backend: &str,
+        template: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<DeploymentBinding, SessionDomainError> {
+        let (name, description, _) =
+            self.backend(backend, template)
+                .map_err(|_| SessionDomainError::Unavailable {
+                    message: "Session backend deployment unavailable".into(),
+                })?;
+        let model = profile
+            .map(|profile| {
+                self.models
+                    .as_ref()
+                    .ok()
+                    .and_then(|catalog| catalog.models.get(profile))
+                    .map(|entry| entry.describe(profile, ModelCredential::new(Vec::new())))
+                    .ok_or_else(|| SessionDomainError::InvalidRequest {
+                        message: "Requested session profile is not available for this session."
+                            .into(),
+                    })
+            })
+            .transpose()?;
+        Ok(DeploymentBinding::from_description(
+            model.as_ref(),
+            backend,
+            Some(&name),
+            &description,
+        ))
     }
 }
 
@@ -292,6 +432,19 @@ impl ModelEntry {
                     .is_some_and(|path| Path::new(path).is_absolute()))
     }
 
+    fn describe(&self, name: &str, credential: ModelCredential) -> ResolvedModel {
+        ResolvedModel {
+            profile: name.into(),
+            revision: self.revision,
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            api: self.api,
+            api_base: self.api_base.clone(),
+            capabilities: self.capabilities.clone(),
+            credential,
+        }
+    }
+
     fn credential(&self) -> Option<ModelCredential> {
         let secret = match self.credential_ref.split_once(':')? {
             ("env", name) => std::env::var(name).ok()?,
@@ -310,7 +463,7 @@ impl ModelEntry {
             erase(&mut bytes[len..]);
             bytes.truncate(len);
         }
-        Some(ModelCredential(bytes))
+        Some(ModelCredential::new(bytes))
     }
 }
 
@@ -380,42 +533,7 @@ impl ModelCatalog {
         let credential = entry.credential().ok_or_else(|| {
             unavailable("Configure the credential referenced by the selected session model.")
         })?;
-        Ok(ResolvedModel {
-            profile: name.into(),
-            revision: entry.revision,
-            provider: entry.provider.clone(),
-            model: entry.model.clone(),
-            api: entry.api,
-            api_base: entry.api_base.clone(),
-            capabilities: entry.capabilities.clone(),
-            credential,
-        })
-    }
-}
-
-#[allow(dead_code)]
-pub(super) struct ResolvedModel {
-    pub profile: String,
-    pub revision: u32,
-    pub provider: String,
-    pub model: String,
-    pub api: LlmApi,
-    pub api_base: String,
-    pub capabilities: Option<LlmCapabilities>,
-    pub credential: ModelCredential,
-}
-
-pub(super) struct ModelCredential(Vec<u8>);
-
-impl std::fmt::Debug for ModelCredential {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("[REDACTED]")
-    }
-}
-
-impl Drop for ModelCredential {
-    fn drop(&mut self) {
-        erase(&mut self.0);
+        Ok(entry.describe(name, credential))
     }
 }
 
@@ -478,7 +596,7 @@ mod tests {
         assert_eq!(model.api, LlmApi::OpenaiResponses);
         assert_eq!(model.api_base, "https://models.invalid/v1");
         assert_eq!(model.capabilities.unwrap().max_tokens, Some(32));
-        assert_eq!(model.credential.0, b"synthetic-key");
+        assert_eq!(model.credential.as_bytes(), b"synthetic-key");
         assert_eq!(format!("{:?}", model.credential), "[REDACTED]");
 
         let symlink_path = dir.path().join("linked.json");

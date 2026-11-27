@@ -1,6 +1,6 @@
 use crate::{
-    DeploymentProfile, IsolationState, LlmOverrideRequest, ResolvedLlmDescriptor,
-    SessionCapabilities, SessionCapabilityRequest, SessionExtensions, WorkspaceSpec,
+    DeploymentProfile, IsolationState, ResolvedLlmDescriptor, SessionCapabilities,
+    SessionCapabilityRequest, SessionExtensions, SessionModelSelection, WorkspaceSpec,
     WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ pub struct SessionOpenRequest {
     /// Transient, request-only model configuration consumed while the runtime
     /// is opened. Secrets must not be projected into responses or persisted.
     #[serde(default)]
-    pub llm: Option<LlmOverrideRequest>,
+    pub llm: Option<SessionModelSelection>,
     /// Runtime-specific bootstrap input, keyed by runtime namespace (for
     /// example `ext.xiaoo`). This remains opaque to the core protocol.
     #[serde(default)]
@@ -75,7 +75,7 @@ pub struct SessionLoadRequest {
     #[serde(default)]
     pub lease: SessionLeaseClaim,
     #[serde(default)]
-    pub llm: Option<LlmOverrideRequest>,
+    pub llm: Option<SessionModelSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,11 +186,7 @@ mod tests {
         let request: SessionOpenRequest = serde_json::from_value(json!({
             "conversation_id": "conversation-1",
             "sender_id": "sender-1",
-            "llm": {
-                "provider": "openai",
-                "model": "gpt",
-                "api_key": "secret"
-            },
+            "llm": {"profile": "solver"},
             "ext": {
                 "xiaoo": {
                     "skills": ["/opt/company/skills"],
@@ -201,7 +197,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(request.llm.unwrap().api_key.as_deref(), Some("secret"));
+        assert_eq!(request.llm.unwrap().profile, "solver");
         assert_eq!(request.ext["xiaoo"]["runtime_profile_id"], "plan");
     }
 

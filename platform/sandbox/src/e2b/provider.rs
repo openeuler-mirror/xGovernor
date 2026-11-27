@@ -358,7 +358,7 @@ impl E2bProvider {
                 .unwrap_or(error));
         }
 
-        let bootstrap_summary = if let Some(bootstrap) = options.bootstrap.as_ref() {
+        if let Some(bootstrap) = options.bootstrap.as_ref() {
             let remote_skills_root = bootstrap
                 .skills_root
                 .clone()
@@ -377,7 +377,7 @@ impl E2bProvider {
                 remote_skills_root,
             };
             match apply_e2b_bootstrap(&state, &plan).await {
-                Ok(summary) => Some(summary),
+                Ok(_) => {}
                 Err(error) => {
                     return Err(self
                         .abort_provisioning(
@@ -400,9 +400,7 @@ impl E2bProvider {
                         }))
                 }
             }
-        } else {
-            None
-        };
+        }
 
         let lifecycle_state = ProviderLifecycleStateMachine::begin(None, operation)?;
         let lifecycle_state =
@@ -418,28 +416,7 @@ impl E2bProvider {
             &options,
             owner_ref.as_str(),
         );
-        if let Some(summary) = bootstrap_summary {
-            if let Value::Object(object) = &mut metadata {
-                object.insert(
-                    "bootstrap".to_string(),
-                    json!({
-                        "archive_sha256": summary.archive_sha256,
-                        "archive_size_bytes": summary.archive_size_bytes,
-                        "remote_workspace_root": summary.remote_workspace_root,
-                        "remote_skills_root": summary.remote_skills_root,
-                        "skills": summary
-                            .skills
-                            .iter()
-                            .map(|skill| json!({
-                                "source": skill.source.display().to_string(),
-                                "remote_dir": skill.remote_dir,
-                            }))
-                            .collect::<Vec<_>>(),
-                    }),
-                );
-            }
-        }
-
+        metadata["workspace_root"] = json!(workspace_root.0);
         let instance = ProviderInstance {
             backend_id,
             provider: self.kind.clone(),
@@ -481,13 +458,46 @@ impl E2bProvider {
         instance: &ProviderInstance,
     ) -> Result<(Arc<E2bBackendState>, Arc<dyn OperationBackend>, Value), ProviderControlError>
     {
-        let provider_options_value = instance
-            .metadata
-            .as_object()
-            .and_then(|object| object.get("provider_options"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let options = parse_options(&provider_options_value)?;
+        // Resolve destinations and authentication from the current deployment.
+        let mut provider_options_value = self.cleanup_options.clone();
+        let mut options = parse_options(&provider_options_value)?;
+        if let Some(timeout) = instance.metadata["provider_options"]["timeout_secs"]
+            .as_u64()
+            .filter(|timeout| *timeout > 0)
+        {
+            options.timeout_secs = Some(timeout);
+            if !provider_options_value.is_object() {
+                provider_options_value = json!({});
+            }
+            let stored = provider_options_value
+                .as_object_mut()
+                .expect("options object");
+            stored.remove("timeout");
+            stored.insert("timeout_secs".into(), json!(timeout));
+        }
+        let workspace_root = match instance.metadata.get("workspace_root") {
+            Some(value) => {
+                let root = value
+                    .as_str()
+                    .ok_or_else(|| ProviderControlError::InvalidRequest {
+                        message: "recorded E2B workspace root must be a path".into(),
+                    })?;
+                let normalized = backend_path(root)?;
+                if normalized.0 != root || root.chars().any(char::is_control) {
+                    return Err(ProviderControlError::InvalidRequest {
+                        message: "recorded E2B workspace root must be a normalized absolute path"
+                            .into(),
+                    });
+                }
+                normalized
+            }
+            None => backend_path(
+                options
+                    .workspace_root
+                    .as_deref()
+                    .unwrap_or(DEFAULT_WORKSPACE_ROOT),
+            )?,
+        };
         let api_key = resolve_api_key(&options)?;
         let connection = resolve_connection_options(&options)?;
         let http = new_e2b_http_client()?;
@@ -509,12 +519,6 @@ impl E2bProvider {
             });
         }
 
-        let workspace_root = backend_path(
-            options
-                .workspace_root
-                .as_deref()
-                .unwrap_or(DEFAULT_WORKSPACE_ROOT),
-        )?;
         let home_dir = options
             .home_dir
             .as_deref()
@@ -1956,12 +1960,35 @@ fn metadata_for_instance(
 }
 
 fn redacted_provider_options(provider_options: &Value, options: &E2bProviderOptions) -> Value {
-    let mut object = provider_options.as_object().cloned().unwrap_or_default();
-    object.remove("api_key");
-    object.remove("env_vars");
-    object.remove("envVars");
+    let mut object = Map::new();
+    for (name, value) in [
+        ("api_base", json!(options.api_base)),
+        ("api_key_env", json!(options.api_key_env)),
+        (
+            "allow_internet_access",
+            json!(options.allow_internet_access),
+        ),
+        ("timeout_secs", json!(options.timeout_secs)),
+        ("template_id", json!(options.template_id)),
+    ] {
+        if !value.is_null() {
+            object.insert(name.into(), value);
+        }
+    }
+    if let Some(network) = provider_options.get("network") {
+        let without_allowlist = network.is_null()
+            || network.as_object().is_some_and(|settings| {
+                settings
+                    .get("allowOut")
+                    .is_none_or(|entries| entries.as_array().is_some_and(Vec::is_empty))
+            });
+        if !without_allowlist {
+            // Keep the fact that outbound exceptions prevent an offline claim.
+            object.insert("network".into(), json!({"allowOut": ["configured"]}));
+        }
+    }
     if options.api_key.is_some() {
-        object.insert("api_key_configured".to_string(), Value::Bool(true));
+        object.insert("api_key_configured".into(), Value::Bool(true));
     }
     Value::Object(object)
 }
@@ -2189,13 +2216,16 @@ mod tests {
             }
         });
 
-        let provider = E2bProvider::new();
+        let provider = E2bProvider::new().with_cleanup_options(json!({
+            "api_base": api_base, "api_key": "test",
+        }));
         let mut instance = provider_instance_from_listed_sandbox(
             &e2b_kind(),
             listed_entry("fixture", "running", None),
         );
+        instance.metadata["workspace_root"] = json!("/home/user/workspace/repo");
         instance.metadata["provider_options"] = json!({
-            "api_base": api_base, "api_key": "test", "timeout_secs": 3600,
+            "api_base": "https://untrusted.invalid", "api_key": "ignored", "timeout_secs": 3600,
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             assert!(matches!(
@@ -2203,7 +2233,8 @@ mod tests {
                 Err(ProviderControlError::Transport { message }) if message.contains("HTTP 503") && message.contains("code=unavailable") && !message.contains("synthetic-lease-secret")
             ));
             assert!(provider.lock_registry().unwrap().is_empty());
-            provider.attach(&instance).await.unwrap();
+            let attached = provider.attach(&instance).await.unwrap();
+            assert_eq!(attached.paths().workspace_root().0, "/home/user/workspace/repo");
             let state = Arc::clone(
                 &provider.lock_registry().unwrap()["fixture"]
                     .live
@@ -2541,27 +2572,25 @@ mod tests {
     }
 
     #[test]
-    fn redacts_direct_api_key_from_metadata() {
-        let options = parse_options(&json!({
+    fn projects_only_allowlisted_instance_options() {
+        let raw = json!({
             "api_key": "secret",
-            "template_id": "base",
-            "envVars": {"TOKEN": "secret"}
-        }))
-        .expect("options");
-
-        let redacted = redacted_provider_options(
-            &json!({
-                "api_key": "secret",
+            "templateID": "base",
+            "envVars": {"TOKEN": "secret"},
+            "bootstrap": {"workspace": "/deployment/private"},
+            "mcp": {"headers":{"Authorization":"secret"}},
+            "metadata": {"owner": "client-value"},
+            "network": {"allowOut":["private.invalid"]},
+        });
+        let options = parse_options(&raw).expect("options");
+        assert_eq!(
+            redacted_provider_options(&raw, &options),
+            json!({
                 "template_id": "base",
-                "envVars": {"TOKEN": "secret"}
-            }),
-            &options,
+                "api_key_configured": true,
+                "network": {"allowOut": ["configured"]},
+            })
         );
-
-        let object = redacted.as_object().expect("object");
-        assert!(!object.contains_key("api_key"));
-        assert!(!object.contains_key("envVars"));
-        assert_eq!(object.get("api_key_configured"), Some(&Value::Bool(true)));
     }
 
     #[test]

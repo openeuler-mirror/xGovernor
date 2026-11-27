@@ -212,7 +212,8 @@ impl OwnBackend {
             sender_id: self.0.owner.clone(),
             workspace,
             state: None,
-            llm: self.0.llm.clone(),
+            model: self.0.llm.clone(),
+            binding: Default::default(),
             ext: self.0.bootstrap.clone(),
         }
     }
@@ -270,7 +271,7 @@ impl OwnBackend {
         branch: &str,
         root: &str,
         selection: Value,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
     ) -> BackendResult<()> {
         let _run = self.0.run_gate.read().await;
         self.provision_root_inner(branch, root, selection, llm)
@@ -285,19 +286,12 @@ impl OwnBackend {
         branch: &str,
         root: &str,
         selection: Value,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
     ) -> Result<(), MutationFailure> {
         self.require_live()?;
-        if llm.as_ref().is_some_and(|config| config.api_key.is_some()) {
-            return Err(error(
-                ErrorCode::InvalidParams,
-                "use host environment model credentials",
-            )
-            .into());
-        }
         self.0
             .runtime
-            .validate_llm_config(llm.as_ref())
+            .validate_model(llm.as_ref())
             .map_err(runtime_failure)?;
         let branch_gate = self.branch_lock(branch);
         let _branch = branch_gate.lock().await;
@@ -328,7 +322,7 @@ impl OwnBackend {
             metadata: Value::Null,
         };
         let mut request = self.branch_start(branch, workspace.clone());
-        request.llm = llm;
+        request.model = llm;
         self.0
             .runtime
             .probe_llm(&request)
@@ -625,7 +619,7 @@ impl OwnBackend {
             .map_err(runtime_failure)?;
         self.0
             .runtime
-            .validate_llm_config(self.0.llm.as_ref())
+            .validate_model(self.0.llm.as_ref())
             .map_err(runtime_failure)?;
         let mut workspace = manifest.workspace;
         workspace.workspace_id = branch.into();

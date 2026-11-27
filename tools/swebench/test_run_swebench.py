@@ -92,16 +92,30 @@ class InputTests(unittest.TestCase):
 
 
 class ImageTests(unittest.TestCase):
-    def test_agent_uses_official_image_without_building(self):
+    def test_agent_builds_local_initialization_layer_from_pinned_image(self):
         instance = runner.Runner.__new__(runner.Runner)
+        instance.args = types.SimpleNamespace(prepare_timeout=60)
         instance.ensure_image = Mock(return_value="sha256:official")
-        instance.docker_cmd = Mock(side_effect=AssertionError("unexpected Docker mutation"))
+        instance.docker_cmd = Mock(return_value=types.SimpleNamespace(
+            stdout='[{"Id":"sha256:prepared"}]'))
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             spec = types.SimpleNamespace(instance_image_key="swebench/official:latest")
-            self.assertEqual(instance.agent_image(spec, {}, folder), "sha256:official")
+            with instance.agent_image(spec, folder) as prepared:
+                self.assertEqual(prepared, "sha256:prepared")
+                context = folder / "agent-image"
+                self.assertEqual({p.name for p in context.iterdir()},
+                                 {"Dockerfile", "bootstrap.py", "helper.py"})
+                tag, image, source_id, base = instance.docker_cmd.call_args_list[0].args
+                self.assertEqual((tag, image, source_id), ("image", "tag", "sha256:official"))
+                self.assertIn(f"FROM {base}\n", (context / "Dockerfile").read_text())
+                build = instance.docker_cmd.call_args_list[1].args
+                self.assertEqual(build[:4], ("build", "--pull=false", "--network=none", "--tag"))
+                self.assertEqual(build[-1], str(context))
             instance.ensure_image.assert_called_once_with("swebench/official:latest", folder)
-            self.assertEqual(list(folder.iterdir()), [])
+            self.assertEqual(instance.docker_cmd.call_args_list[2].args, ("image", "inspect", build[4]))
+            self.assertEqual([call.args for call in instance.docker_cmd.call_args_list[3:]],
+                             [("image", "rm", build[4]), ("image", "rm", base)])
 
 
 class BatchTests(unittest.TestCase):
@@ -122,9 +136,10 @@ class BatchTests(unittest.TestCase):
             def docker_cmd(self, *args, **kwargs):
                 return None
 
-            def agent_image(self, spec, row, folder):
+            @contextlib.contextmanager
+            def agent_image(self, spec, folder):
                 (folder / "image-pull.log").write_text("pull output")
-                return "image"
+                yield "image"
 
             def run_agent(self, row, image, folder):
                 (folder / "trace.jsonl").write_text('{"message":{"role":"user","content":"issue"}}\n')
@@ -304,7 +319,11 @@ class AgentLifecycleTests(unittest.TestCase):
             if path == "/sessions/open":
                 return {"runtime_id": "runtime-test"}
             if path == "/sessions/exec":
-                stdout = "a" * 40 + "\n" if "rev-parse" in payload["command"][-1] else "diff --git a/new b/new\n"
+                shell = payload["command"][-1]
+                if shell == "id -u; id -g":
+                    stdout = "10001\n10001\n"
+                else:
+                    stdout = "a" * 40 + "\n" if "rev-parse" in shell else "diff --git a/new b/new\n"
                 return {"stdout": stdout, "exit_code": 0, "timed_out": False}
             if path == "/sessions/turns":
                 return {"turn_id": "turn-test"}
@@ -313,7 +332,7 @@ class AgentLifecycleTests(unittest.TestCase):
         def docker(*args, **kwargs):
             if args[0] == "inspect":
                 return types.SimpleNamespace(stdout=json.dumps([{"HostConfig": {"NetworkMode": network},
-                    "Config": {"User": "10001:10001", "WorkingDir": workspace}, "Mounts": []}]))
+                    "Config": {"User": "0:0", "WorkingDir": workspace}, "Mounts": []}]))
             return types.SimpleNamespace(stdout="container-test\n" if "-q" in args else "")
 
         def export(*args):

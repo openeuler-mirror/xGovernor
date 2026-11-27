@@ -19,6 +19,9 @@ platform-contracts-agent = { path = "../../contracts/agent" }
 reqwest.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }
 session-contract = { path = "../../../session/contract" }

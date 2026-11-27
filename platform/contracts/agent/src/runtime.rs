@@ -22,17 +22,11 @@ pub trait AgentRuntime: Send + Sync {
     fn runtime_kind(&self) -> &str;
     fn capabilities(&self) -> BTreeSet<RuntimeCapability>;
 
-    /// Validate optional model features before provider-side effects. Runtimes
-    /// must opt in rather than silently ignore protocol/capability declarations.
-    fn validate_llm_config(
-        &self,
-        config: Option<&crate::LlmOverrideRequest>,
-    ) -> Result<(), RuntimeError> {
-        if config.is_some_and(|config| config.api.is_some() || config.capabilities.is_some()) {
-            return Err(RuntimeError::InvalidRequest {
-                code: "unsupported_llm_configuration".into(),
-                message: "This runtime does not support model protocol or capability overrides"
-                    .into(),
+    /// Validate a deployment-resolved model before allocating execution resources.
+    fn validate_model(&self, model: Option<&crate::ResolvedModel>) -> Result<(), RuntimeError> {
+        if model.is_some() {
+            return Err(RuntimeError::UnsupportedCapability {
+                capability: "model_profile".into(),
             });
         }
         Ok(())
@@ -43,6 +37,16 @@ pub trait AgentRuntime: Send + Sync {
         _context: &RuntimeCapabilityContext,
     ) -> BTreeSet<RuntimeCapability> {
         self.capabilities()
+    }
+
+    /// Validate adapter-owned recovery state before acquiring the provider.
+    async fn verify_restore_state(
+        &self,
+        _runtime_id: &str,
+        _snapshot: &RuntimeStateSnapshot,
+        _binding: &crate::DeploymentBinding,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
     }
 
     async fn start(

@@ -22,9 +22,10 @@ mod support;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
-    AgentRuntime, LlmOverrideRequest, RuntimeCancelRequest, RuntimeError, RuntimeEvent,
-    RuntimeInteractionAnswer, RuntimeInteractionRequest as RuntimeInteractionInput,
-    RuntimeStartRequest, RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput,
+    AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel, RuntimeCancelRequest,
+    RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
+    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
+    RuntimeTurnRequest as RuntimeTurnInput,
 };
 use serde_json::{json, Value};
 use session_contract::{
@@ -40,138 +41,116 @@ use support::{
 };
 use tempfile::TempDir;
 
-fn llm(provider: &str, model: &str, api_key: &str) -> LlmOverrideRequest {
-    LlmOverrideRequest {
-        api: None,
+fn model(provider: &str, name: &str, key: &str) -> ResolvedModel {
+    ResolvedModel {
+        profile: name.into(),
+        revision: 1,
+        provider: provider.into(),
+        model: name.into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: "https://llm.example.test/v1".into(),
         capabilities: None,
-        provider: Some(provider.into()),
-        model: Some(model.into()),
-        api_base: None,
-        api_key_env: None,
-        api_key: Some(api_key.into()),
+        credential: ModelCredential::new(key.as_bytes().to_vec()),
     }
 }
 
 #[tokio::test]
-async fn llm_selection_is_wired_into_pi_start_and_turn_requests() {
-    let workspace = TempDir::new().expect("tempdir");
+async fn deployment_model_switch_registers_only_after_verifying_binding() {
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path().to_str().unwrap();
     let runtime = new_pi_runtime();
-    assert!(runtime
-        .capabilities()
-        .contains(&platform_contracts_agent::RuntimeCapability::ModelOverride));
-
+    let model = |profile: &str| ResolvedModel {
+        profile: profile.into(),
+        revision: 1,
+        provider: "gateway".into(),
+        model: profile.into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: format!("https://{profile}.example.test/v1"),
+        capabilities: None,
+        credential: ModelCredential::new(format!("{profile}-key").into_bytes()),
+    };
+    let default = model("default");
+    let binding = DeploymentBinding::from_description(Some(&default), "local", None, &json!({}));
     runtime
         .start(
             RuntimeStartRequest {
-                runtime_id: "runtime-llm".into(),
-                conversation_id: "conversation-llm".into(),
-                sender_id: "sender-llm".into(),
-                workspace: workspace_facts(workspace.path().to_str().unwrap()),
+                runtime_id: "bound-pi".into(),
+                conversation_id: "conversation".into(),
+                sender_id: "sender".into(),
+                workspace: workspace_facts(root),
                 state: None,
-                llm: Some(llm("openai", "gpt-4.1-mini", "open-key")),
+                model: Some(default),
+                binding: binding.clone(),
                 ext: pi_runtime_ext(),
             },
-            support::runtime_context(workspace.path().to_str().unwrap()).await,
+            support::runtime_context(root).await,
         )
         .await
-        .expect("start must accept a caller-selected provider/model");
-
-    let mut events = runtime
-        .submit_turn(RuntimeTurnInput {
-            runtime_id: "runtime-llm".into(),
-            turn_id: "turn-llm".into(),
-            text: "/xgovernor-model untrusted-conversation-text".into(),
-            entry: Default::default(),
-            llm: Some(llm("anthropic", "claude-test-model", "anthropic-key")),
-            reasoning_effort: None,
-            ext: Default::default(),
-        })
-        .await
-        .expect("turn must switch to the caller-selected provider/model");
+        .unwrap();
+    let state = runtime.export_state("bound-pi").await.unwrap();
+    let session_dir = std::path::Path::new(state.state["pi_session_dir"].as_str().unwrap());
+    let command_log = session_dir
+        .parent()
+        .unwrap()
+        .join("fake_pi_commands.ndjson");
+    let registrations = || {
+        std::fs::read_to_string(&command_log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["type"] == "register_model")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(state.state["binding"], json!(binding));
+    assert!(!session_dir.join(".xgovernor-llm.json").exists());
+    let request = RuntimeTurnInput {
+        runtime_id: "bound-pi".into(),
+        turn_id: "turn-bound".into(),
+        text: "/xgovernor-model untrusted-conversation-text".into(),
+        entry: Default::default(),
+        model: Some(model("alternate")),
+        binding: binding.clone(),
+        reasoning_effort: None,
+        ext: Default::default(),
+    };
+    let mut mismatched = request.clone();
+    mismatched.binding.deployment_digest = "different".into();
+    assert!(matches!(
+        runtime.submit_turn(mismatched).await,
+        Err(RuntimeError::Conflict { .. })
+    ));
+    assert_eq!(registrations().len(), 1);
+    let mut events = runtime.submit_turn(request).await.unwrap();
     while let Some(event) = events.recv().await {
-        if matches!(
-            event,
-            RuntimeEvent::Completed { .. } | RuntimeEvent::Failed { .. }
-        ) {
+        assert!(!matches!(event, RuntimeEvent::Failed { .. }));
+        if matches!(event, RuntimeEvent::Completed { .. }) {
             break;
         }
     }
-
-    let state = runtime
-        .export_state("runtime-llm")
-        .await
-        .expect("runtime state must be exportable");
-    let session_dir = std::path::PathBuf::from(
-        state
-            .state
-            .get("pi_session_dir")
-            .and_then(Value::as_str)
-            .expect("runtime state must carry its pi session directory"),
-    );
-    let launch_args: Vec<String> = serde_json::from_slice(
-        &std::fs::read(session_dir.join("fake_pi_launch_args.json")).expect("launch args"),
+    let observed = registrations();
+    assert_eq!(observed.len(), 2);
+    assert_ne!(observed[0]["pid"], observed[1]["pid"]);
+    assert_eq!(observed[0]["baseUrl"], "https://default.example.test/v1");
+    assert_eq!(observed[1]["baseUrl"], "https://alternate.example.test/v1");
+    assert!(observed.iter().all(|entry| entry["hasKey"] == true));
+    let args: Vec<String> = serde_json::from_slice(
+        &std::fs::read(session_dir.join("fake_pi_launch_args.json")).unwrap(),
     )
-    .expect("launch args JSON");
-    let flag_value = |flag: &str| {
-        launch_args
-            .iter()
-            .position(|arg| arg == flag)
-            .and_then(|index| launch_args.get(index + 1))
-            .map(String::as_str)
-    };
-    assert_eq!(flag_value("--provider"), Some("openai"));
-    assert_eq!(flag_value("--model"), Some("gpt-4.1-mini"));
-    assert_eq!(flag_value("--api-key"), None);
-    assert!(!launch_args.iter().any(|arg| arg == "open-key"));
-
-    let commands: Vec<Value> = std::fs::read_to_string(
-        session_dir
-            .parent()
-            .expect("the session dir has a parent")
-            .join("fake_pi_commands.ndjson"),
-    )
-    .expect("command log")
-    .lines()
-    .map(|line| serde_json::from_str(line).expect("command JSON"))
-    .collect();
-    assert_eq!(commands[0]["type"], "get_state");
-    assert_eq!(
-        commands[2]["provider"], "openai",
-        "startup selects the resolved model"
-    );
-    let commands = &commands[3..];
-    assert_eq!(commands[0]["type"], "register_model");
-    assert_eq!(commands[0]["provider"], "anthropic");
-    assert_eq!(commands[0]["model"], "claude-test-model");
-    assert_eq!(commands.len(), 3);
-    assert_eq!(
-        commands[1].get("type").and_then(Value::as_str),
-        Some("set_model")
-    );
-    assert_eq!(
-        commands[1].get("provider").and_then(Value::as_str),
-        Some("anthropic")
-    );
-    assert_eq!(
-        commands[1].get("modelId").and_then(Value::as_str),
-        Some("claude-test-model")
-    );
-    assert_eq!(
-        commands[2].get("message").and_then(Value::as_str),
-        Some("/xgovernor-model untrusted-conversation-text")
-    );
-
-    let persisted: Value = serde_json::from_slice(
-        &std::fs::read(session_dir.join(".xgovernor-llm.json")).expect("persisted llm config"),
-    )
-    .expect("persisted llm JSON");
-    assert_eq!(persisted["provider"], "anthropic");
-    assert_eq!(persisted["model"], "claude-test-model");
-    runtime.stop("runtime-llm").await.ok();
+    .unwrap();
+    assert!(!args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--api-key" | "alternate-key" | "default-key")));
+    let commands = std::fs::read_to_string(command_log).unwrap();
+    assert!(commands
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|command| command["type"] == "prompt"
+            && command["message"] == "/xgovernor-model untrusted-conversation-text"));
+    runtime.stop("bound-pi").await.unwrap();
 }
 
 #[tokio::test]
-async fn llm_override_requires_explicit_provider_and_model() {
+async fn resolved_model_requires_explicit_provider_and_model() {
     let workspace = TempDir::new().expect("tempdir");
     let runtime = new_pi_runtime();
     let error = runtime
@@ -182,12 +161,8 @@ async fn llm_override_requires_explicit_provider_and_model() {
                 sender_id: "sender".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: Some(LlmOverrideRequest {
-                    api: None,
-                    capabilities: None,
-                    model: Some("some-model".into()),
-                    ..Default::default()
-                }),
+                model: Some(model("", "some-model", "gateway-key")),
+                binding: Default::default(),
                 ext: pi_runtime_ext(),
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -209,15 +184,8 @@ async fn api_base_creates_a_session_isolated_openai_compatible_provider() {
                 sender_id: "sender".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: Some(LlmOverrideRequest {
-                    api: None,
-                    capabilities: None,
-                    provider: Some("my-gateway".into()),
-                    model: Some("my-model".into()),
-                    api_base: Some("https://llm.example.test/v1".into()),
-                    api_key: Some("gateway-key".into()),
-                    api_key_env: None,
-                }),
+                model: Some(model("my-gateway", "my-model", "gateway-key")),
+                binding: Default::default(),
                 ext: pi_runtime_ext(),
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -454,7 +422,8 @@ async fn submit_turn_returns_without_waiting_for_the_turn_to_finish() {
             turn_id: "turn-1".into(),
             text: "hello".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -490,7 +459,8 @@ async fn native_pi_crash_is_reported_as_worker_unavailable() {
             turn_id: "turn-1".into(),
             text: "trigger-worker-crash".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -528,7 +498,8 @@ async fn native_extension_error_without_settled_fails_the_turn_and_retires_the_w
         turn_id: id.into(),
         text: text.into(),
         entry: Default::default(),
-        llm: None,
+        model: None,
+        binding: Default::default(),
         reasoning_effort: None,
         ext: Default::default(),
     };
@@ -583,7 +554,8 @@ async fn turn_context_write_failure_is_terminal_and_recoverable() {
         turn_id: id.into(),
         text: "hello".into(),
         entry: Default::default(),
-        llm: None,
+        model: None,
+        binding: Default::default(),
         reasoning_effort: None,
         ext: Default::default(),
     };
@@ -627,7 +599,8 @@ async fn cancel_interrupts_a_real_pi_turn_before_its_natural_completion() {
             turn_id: "turn-1".into(),
             text: "hello".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -687,7 +660,8 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
             sender_id: "sender-1".into(),
             workspace: workspace_facts(workspace.path().to_str().unwrap()),
             state: None,
-            llm: None,
+            model: None,
+            binding: Default::default(),
             ext: pi_runtime_ext(),
         },
     )
@@ -728,7 +702,8 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
             turn_id: "turn-hung".into(),
             text: "trigger-hung-turn".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -787,7 +762,8 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
             turn_id: "turn-after-restart".into(),
             text: "hello after restart".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -849,7 +825,8 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
             turn_id: "turn-1".into(),
             text: "trigger-interaction".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: Default::default(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -930,7 +907,8 @@ async fn start_rejects_a_malformed_executable_ext_payload() {
                 sender_id: "sender-x".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 ext,
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -957,7 +935,8 @@ async fn start_rejects_a_missing_or_empty_backend_id() {
                 sender_id: "sender-x".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 ext: Default::default(),
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -978,7 +957,8 @@ async fn start_rejects_a_missing_or_empty_backend_id() {
                 sender_id: "sender-y".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 ext,
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -1009,7 +989,8 @@ async fn start_uses_the_injected_backend_without_resolving_a_provider_registry()
                 sender_id: "sender-z".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 ext,
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -1059,7 +1040,8 @@ async fn native_pi_exit_during_startup_does_not_publish_a_ready_runtime() {
                 sender_id: "test".into(),
                 workspace: workspace_facts(workspace.path().to_str().unwrap()),
                 state: None,
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 ext,
             },
             support::runtime_context(workspace.path().to_str().unwrap()).await,
@@ -1079,15 +1061,77 @@ async fn native_pi_exit_during_startup_does_not_publish_a_ready_runtime() {
 
 #[tokio::test]
 async fn session_descriptor_tracks_confirmed_model_protocol_and_capabilities() {
-    use session_core::SessionRepository;
+    use platform_contracts_agent::LlmCapabilities;
+    use platform_sandbox::quota::ProviderDeployment;
+    use session_core::{SessionDeploymentPolicy, SessionDomainError, SessionRepository};
+
+    struct Models;
+
+    impl SessionDeploymentPolicy for Models {
+        fn resolve_model(&self, profile: &str) -> Result<ResolvedModel, SessionDomainError> {
+            let (api, max_tokens) = match profile {
+                "default" => (LlmApi::OpenaiResponses, 1024),
+                "alternate" => (LlmApi::AnthropicMessages, 512),
+                _ => {
+                    return Err(SessionDomainError::InvalidRequest {
+                        message: "Unknown test model".into(),
+                    });
+                }
+            };
+            Ok(ResolvedModel {
+                profile: profile.into(),
+                revision: 1,
+                provider: "gateway".into(),
+                model: format!("{profile}-model"),
+                api,
+                api_base: "https://unused.example.test/v1".into(),
+                capabilities: Some(LlmCapabilities {
+                    context_window: Some(8192),
+                    max_tokens: Some(max_tokens),
+                    ..Default::default()
+                }),
+                credential: ModelCredential::new(b"test-credential".to_vec()),
+            })
+        }
+
+        fn binding(
+            &self,
+            backend: &str,
+            template: Option<&str>,
+            profile: Option<&str>,
+        ) -> Result<DeploymentBinding, SessionDomainError> {
+            let model = profile
+                .map(|profile| self.resolve_model(profile))
+                .transpose()?;
+            Ok(DeploymentBinding::from_description(
+                model.as_ref(),
+                backend,
+                template,
+                &json!({"kind":backend}),
+            ))
+        }
+    }
+
     let workspace = TempDir::new().unwrap();
-    let (app, repository) = application(workspace.path().to_str().unwrap().into());
-    let ctx = SecurityContext::new("test");
-    let config = json!({"provider":"gateway","model":"custom-model","api_base":"http://unused.test/v1",
-        "api":"openai-responses","capabilities":{"context_window":8192,"max_tokens":1024}});
-    let request: SessionOpenRequest = serde_json::from_value(
-        json!({"conversation_id":"test","sender_id":"test","llm":config,"ext":pi_runtime_ext()}),
+    let root = workspace.path().to_str().unwrap();
+    let repository = Arc::new(MemoryRepository::default());
+    let app = application_with_runtime(
+        new_pi_runtime(),
+        support::build_managers_with_deployment(Some(ProviderDeployment {
+            binding: Models.binding(LOCAL_BACKEND_ID, None, None).unwrap(),
+            options: json!({"workspace_root":root}),
+        })),
+        repository.clone(),
+        root.into(),
     )
+    .with_deployment_policy(Arc::new(Models));
+    let ctx = SecurityContext::new("test");
+    let request: SessionOpenRequest = serde_json::from_value(json!({
+        "conversation_id":"test",
+        "sender_id":"test",
+        "llm":{"profile":"default"},
+        "ext":pi_runtime_ext()
+    }))
     .unwrap();
     app.open(&ctx, request).await.unwrap();
     let record = repository.get("runtime-1").await.unwrap().unwrap();
@@ -1095,14 +1139,13 @@ async fn session_descriptor_tracks_confirmed_model_protocol_and_capabilities() {
         record.llm.as_ref().unwrap().api,
         Some(session_contract::LlmApi::OpenaiResponses)
     );
-    let mut changed = config;
-    changed["api"] = json!("anthropic-messages");
-    changed["capabilities"]["max_tokens"] = json!(512);
     let mut submission = app
         .submit_turn(
             &ctx,
-            serde_json::from_value(json!({"runtime_id":"runtime-1","text":"hello","llm":changed}))
-                .unwrap(),
+            serde_json::from_value(json!({
+                "runtime_id":"runtime-1", "text":"hello", "llm":{"profile":"alternate"}
+            }))
+            .unwrap(),
         )
         .await
         .unwrap();

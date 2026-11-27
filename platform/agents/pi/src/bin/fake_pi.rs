@@ -86,6 +86,9 @@ fn start_model_control() {
                 "type": "register_model",
                 "provider": model["provider"],
                 "model": model["model"],
+                "baseUrl": model["apiBase"],
+                "hasKey": model["apiKey"].is_string(),
+                "pid": std::process::id(),
             }));
             stream.write_all(&[1]).unwrap();
             frame.clear();
@@ -95,6 +98,12 @@ fn start_model_control() {
 
 fn main() {
     if std::env::var_os("XGOVERNOR_PI_PROBE").is_some() {
+        let path = std::env::var_os("XGOVERNOR_PI_LLM_CONFIG").unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(config["model"].is_string());
+        assert!(config["apiKey"].is_null());
+        assert!(std::env::var_os("XGOVERNOR_PI_MODEL_API_KEY").is_some());
         emit(serde_json::json!({"type":"xgovernor_probe","success":true}));
         return;
     }

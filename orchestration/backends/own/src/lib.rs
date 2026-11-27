@@ -6,7 +6,7 @@ mod package;
 pub use package::WorkspaceUpload;
 mod reap;
 pub use borrowed_root::{borrowed_root_ready, BorrowedRoot};
-pub use reap::lock_run;
+pub use reap::{lock_run, RunLock};
 mod runtime;
 mod store;
 
@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::{
-    AgentRuntime, LlmOverrideRequest, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
+    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
     RuntimeTurnRequest, RuntimeUsage,
 };
 use platform_contracts_operation::capability::filesystem::{
@@ -146,7 +146,7 @@ impl Environment {
 struct WorktreeSource {
     provider: Arc<WorktreeProvider>,
     repository: String,
-    _execution_lock: std::fs::File,
+    _execution_lock: RunLock,
 }
 
 struct Inner {
@@ -162,7 +162,7 @@ struct Inner {
     borrowed_root: OnceLock<BorrowedRoot>,
     workspace_upload: OnceLock<WorkspaceUpload>,
     worktree: Option<WorktreeSource>,
-    llm: Option<LlmOverrideRequest>,
+    llm: Option<ResolvedModel>,
     bootstrap: RuntimeExtensions,
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -183,7 +183,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
     ) -> BackendResult<Self> {
         let backend = Self::open_for_environment(
@@ -216,7 +216,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         provider: &platform_sandbox::docker::DockerProvider,
     ) -> BackendResult<Self> {
@@ -266,7 +266,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         provider: Arc<WorktreeProvider>,
         repository: String,
@@ -326,7 +326,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         environment: Environment,
         snapshot_ttl: chrono::Duration,
@@ -341,12 +341,6 @@ impl OwnBackend {
             return Err(error(
                 ErrorCode::Unsupported,
                 "strict E2B cleanup is required",
-            ));
-        }
-        if llm.as_ref().is_some_and(|llm| llm.api_key.is_some()) {
-            return Err(error(
-                ErrorCode::InvalidParams,
-                "use host environment model credentials",
             ));
         }
         if owner.is_empty() || context.run_id.is_empty() || context.plugin_id.is_empty() {
@@ -1139,7 +1133,7 @@ impl ExecutionBackend for OwnBackend {
             b.0.store.put("job", &job, &record)?;
             let input = RuntimeTurnRequest {
                 runtime_id: request.branch_id.clone(), turn_id: job.clone(),
-                text: request.input, entry: Default::default(), llm: None,
+                text: request.input, entry: Default::default(), model: None, binding: Default::default(),
                 reasoning_effort: None, ext: Default::default(),
             };
             let mut events = execution::submit_turn_with_budget(

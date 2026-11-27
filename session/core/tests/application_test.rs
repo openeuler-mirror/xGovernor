@@ -886,7 +886,9 @@ async fn capability_gate_rejects_before_runtime_submission() {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
                 entry: Default::default(),
-                llm: Some(Default::default()),
+                llm: Some(::session_contract::SessionModelSelection {
+                    profile: "solver".into(),
+                }),
                 reasoning_effort: None,
                 client_request_id: None,
                 ext: Default::default(),

@@ -48,7 +48,7 @@ impl Drop for ModelCredential {
 }
 
 /// Persisted names and versions identifying the deployment that owns a resource.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentBinding {
     pub version: u32,
@@ -57,6 +57,40 @@ pub struct DeploymentBinding {
     pub backend: String,
     pub template: Option<String>,
     pub deployment_digest: String,
+}
+
+impl DeploymentBinding {
+    pub fn from_description(
+        model: Option<&ResolvedModel>,
+        backend: &str,
+        template: Option<&str>,
+        backend_description: &serde_json::Value,
+    ) -> Self {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let model_description = model.map(|entry| {
+            json!({
+                "profile": entry.profile,
+                "revision": entry.revision,
+                "provider": entry.provider,
+                "model": entry.model,
+                "api": entry.api,
+                "api_base": entry.api_base,
+            })
+        });
+        let mut description = json!({"model": model_description, "backend": backend_description});
+        description.sort_all_objects();
+        let canonical = serde_json::to_vec(&description).expect("JSON values are serializable");
+        Self {
+            version: 1,
+            model_profile: model.map(|entry| entry.profile.clone()),
+            model_revision: model.map(|entry| entry.revision),
+            backend: backend.into(),
+            template: template.map(str::to_owned),
+            deployment_digest: format!("{:x}", Sha256::digest(canonical)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

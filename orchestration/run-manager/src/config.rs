@@ -198,6 +198,20 @@ pub(crate) fn validate_cost_budget(request: &StartRequest, kind: BackendKind) ->
     Ok(())
 }
 
+/// Check monetary admission without assembling the backend.
+pub fn check_request_cost(config: &Configuration, request: &StartRequest) -> Result<()> {
+    if request
+        .config
+        .budget
+        .max_cost_microunits
+        .is_some_and(|limit| limit > 0)
+    {
+        let backend = configured_backend(config, &request.config.backend)?;
+        validate_cost_budget(request, backend.kind)?;
+    }
+    Ok(())
+}
+
 /// Resolve the configured backend before performing live admission checks.
 pub fn configured_backend<'a>(
     config: &'a Configuration,

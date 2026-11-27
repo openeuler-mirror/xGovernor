@@ -1222,7 +1222,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let config = directory.path().join("config.json");
     std::fs::write(
         &config,
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{},"backends":[{"kind":"e2b","driver":"own"}]}"#,
     )
     .unwrap();
     let router = || {
@@ -1293,6 +1293,15 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     };
     assert_eq!(count(), 0);
     slash["ext"]["xg_go"]["approval"] = json!({"budget":repo_config["budget"]});
+    let mut costly = slash.clone();
+    costly["ext"]["xg_go"]["approval"]["budget"]["max_cost_microunits"] = json!(1);
+    costly["ext"]["xg_go"]["config"]["budget"]["max_cost_microunits"] = json!(1);
+    let (status, rejected) = send(first.clone(), turns, costly).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert!(rejected.to_string().contains("monetary budget"));
+    // No durable preparation means there is nothing for the snapshot worker to claim.
+    assert_eq!(count(), 0);
+
     let mut retired = slash.clone();
     retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});
     let (status, retired_preview) = send(first.clone(), turns, retired).await;

@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn algorithm(script: &str, input: Option<&str>) -> String {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../algorithms/mcts");
-    let setup = "import sys,types,json\np=types.ModuleType('xgovernor_mcts');p.__path__=[sys.argv[1]];sys.modules[p.__name__]=p\n";
+    let orchestration = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let setup = "import sys,types,json\nfor name, path in zip(('xgovernor_mcts', 'xgovernor_sdk'), sys.argv[1:]):\n    package = types.ModuleType(name)\n    package.__path__ = [path]\n    sys.modules[name] = package\n";
     let mut child = Command::new("python3")
         .arg("-c")
         .arg(format!("{setup}{script}"))
-        .arg(directory)
+        .arg(orchestration.join("algorithms/mcts"))
+        .arg(orchestration.join("sdk"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -22,8 +22,9 @@ pub use platform_contracts_agent as runtime_protocol;
 
 pub use application::{
     CheckpointListEntry, CheckpointListPage, Clock, NormalizedSessionEnvironment,
-    RuntimeIdGenerator, RuntimeRegistration, SessionApplication, SessionEnvironmentNormalizer,
-    SessionListPage, SessionRepository, SessionSubmission, TurnIdGenerator,
+    RuntimeIdGenerator, RuntimeRegistration, SessionApplication, SessionDeploymentPolicy,
+    SessionEnvironmentNormalizer, SessionListPage, SessionRepository, SessionSubmission,
+    TurnIdGenerator,
 };
 pub use domain::*;
 pub use environment::SessionEnvironment;

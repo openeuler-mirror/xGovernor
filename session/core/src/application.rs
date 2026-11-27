@@ -2,7 +2,7 @@ use crate::provider_options::{
     has_credential, missing_e2b_restore_option, record_options, retain_in_metadata,
     retained_options, uses_inline_e2b_key,
 };
-use crate::runtime_types::{project_runtime_event, runtime_answer, runtime_llm_override};
+use crate::runtime_types::{project_runtime_event, runtime_answer};
 use crate::{
     project_session, project_session_summary, CheckpointLineage, EffectiveCapabilities,
     IsolationFacts, LeaseCheckFailure, OpaqueRuntimeState, RuntimeCapability, SecurityContext,
@@ -11,9 +11,10 @@ use crate::{
 };
 use base64::Engine;
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext,
-    RuntimeFailure, RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
-    RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput,
+    verify_binding, AgentRuntime, BindingMismatch, DeploymentBinding, ResolvedModel,
+    RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext, RuntimeFailure,
+    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
+    RuntimeTurnRequest as RuntimeTurnInput,
 };
 use platform_contracts_operation::capability::{
     exec::ExecRequest,
@@ -25,7 +26,7 @@ use platform_execution::{
     self as execution, CaptureCheckpointError, OperationGuard, QuiescentCheckpointError,
     StartInstanceError, SubmitTurnError, TurnGate,
 };
-use platform_sandbox::quota::InstanceManager;
+use platform_sandbox::quota::{InstanceManager, PROVIDER_BINDING};
 use session_contract::{
     SessionCheckpointDeleteRequest, SessionCheckpointDeleteResult, SessionCheckpointListResponse,
     SessionCheckpointRequest, SessionCheckpointResult, SessionCheckpointSummary,
@@ -91,6 +92,9 @@ fn map_provider_error(
                 scope: scope.into(),
                 limit: max as u32,
             }
+        }
+        platform_contracts_sandbox::ProviderControlError::Conflict { message } => {
+            SessionDomainError::Conflict { message }
         }
         error => SessionDomainError::Unavailable {
             message: error.to_string(),
@@ -209,6 +213,11 @@ fn provider_options(
 ) -> serde_json::Value {
     // Workspace admission belongs to the normalizer, never the options blob.
     options["workspace_root"] = serde_json::json!(workspace.root);
+    if provider_id != "docker" || !options["bootstrap"].is_boolean() {
+        if let Some(options) = options.as_object_mut() {
+            options.remove("bootstrap");
+        }
+    }
     if provider_id == "e2b" {
         if options.get("allow_internet_access").is_none()
             && options.get("allowInternetAccess").is_none()
@@ -340,8 +349,27 @@ fn creation_rejected(error: &platform_contracts_sandbox::ProviderControlError) -
     ) || matches!(error, platform_contracts_sandbox::ProviderControlError::ProviderFailure { details, .. } if details["creation_rejected"] == true)
 }
 
+/// The deployment catalog used by a session host.
+pub trait SessionDeploymentPolicy: Send + Sync {
+    fn resolve_model(&self, profile: &str) -> Result<ResolvedModel, SessionDomainError>;
+
+    fn binding(
+        &self,
+        backend: &str,
+        template: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<DeploymentBinding, SessionDomainError>;
+}
+
+fn binding_conflict() -> SessionDomainError {
+    SessionDomainError::Conflict {
+        message: BindingMismatch.to_string(),
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionApplication {
+    deployment: Option<Arc<dyn SessionDeploymentPolicy>>,
     runtimes: Arc<BTreeMap<String, RuntimeRegistration>>,
     default_runtime_kind: Arc<str>,
     records: Arc<dyn SessionRepository>,
@@ -418,6 +446,7 @@ impl SessionApplication {
             });
         }
         Ok(Self {
+            deployment: None,
             runtimes: Arc::new(runtimes),
             default_runtime_kind: Arc::from(default_runtime_kind),
             records,
@@ -432,6 +461,166 @@ impl SessionApplication {
             active_intents: Default::default(),
             snapshot_publication: Default::default(),
         })
+    }
+
+    pub fn with_deployment_policy(mut self, deployment: Arc<dyn SessionDeploymentPolicy>) -> Self {
+        self.deployment = Some(deployment);
+        self
+    }
+
+    fn verified_binding(
+        &self,
+        value: &serde_json::Value,
+    ) -> Result<Option<DeploymentBinding>, SessionDomainError> {
+        let Some(policy) = &self.deployment else {
+            return Ok(None);
+        };
+        let stored = serde_json::from_value::<DeploymentBinding>(value.clone())
+            .map_err(|_| binding_conflict())?;
+        let current = policy
+            .binding(
+                &stored.backend,
+                stored.template.as_deref(),
+                stored.model_profile.as_deref(),
+            )
+            .map_err(|_| binding_conflict())?;
+        verify_binding(Some(&stored), &current).map_err(|_| binding_conflict())?;
+        Ok(Some(current))
+    }
+
+    fn resolve_model(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<Option<ResolvedModel>, SessionDomainError> {
+        profile
+            .map(|profile| {
+                self.deployment
+                    .as_ref()
+                    .ok_or_else(|| SessionDomainError::Unavailable {
+                        message: "Session model deployment unavailable".into(),
+                    })?
+                    .resolve_model(profile)
+            })
+            .transpose()
+    }
+
+    fn verify_runtime_binding(
+        &self,
+        metadata: &serde_json::Value,
+        runtime_state: &OpaqueRuntimeState,
+    ) -> Result<Option<DeploymentBinding>, SessionDomainError> {
+        let Some(binding) = self.verified_binding(&metadata["binding"])? else {
+            return Ok(None);
+        };
+        if metadata.get("bootstrap").is_some()
+            || metadata["provider_options"].get("bootstrap").is_some()
+        {
+            return Err(binding_conflict());
+        }
+        if matches!(runtime_state.runtime_kind.as_str(), "pi" | "xiaoo")
+            && !runtime_state.state.is_null()
+        {
+            let stored =
+                serde_json::from_value::<DeploymentBinding>(runtime_state.state["binding"].clone())
+                    .ok();
+            verify_binding(stored.as_ref(), &binding).map_err(|_| binding_conflict())?;
+            let state = &runtime_state.state;
+            let legacy = match runtime_state.runtime_kind.as_str() {
+                "pi" => {
+                    ["executable", "extension_dir"]
+                        .iter()
+                        .any(|field| !state[*field].is_null())
+                        || ["llm_config", "llm_config_ref"]
+                            .iter()
+                            .any(|field| !state["checkpoint"][*field].is_null())
+                }
+                "xiaoo" => {
+                    !state["model"].is_null()
+                        || state["options"]["alternate_models"]
+                            .as_object()
+                            .is_some_and(|models| !models.is_empty())
+                }
+                _ => false,
+            };
+            if legacy {
+                return Err(binding_conflict());
+            }
+        }
+        Ok(Some(binding))
+    }
+
+    fn restore_model(
+        &self,
+        metadata: &serde_json::Value,
+        runtime_state: &OpaqueRuntimeState,
+    ) -> Result<(DeploymentBinding, Option<ResolvedModel>), SessionDomainError> {
+        let Some(binding) = self.verify_runtime_binding(metadata, runtime_state)? else {
+            return Ok((DeploymentBinding::default(), None));
+        };
+        let model = self.resolve_model(binding.model_profile.as_deref())?;
+        Ok((binding, model))
+    }
+
+    async fn verify_session_provider(
+        &self,
+        record: &SessionRecord,
+        binding: &DeploymentBinding,
+    ) -> Result<(), SessionDomainError> {
+        let Some(policy) = &self.deployment else {
+            return Ok(());
+        };
+        let registration = self.registration_for_record(record)?;
+        let (backend, manager) = provider_for_isolation(registration, &record.isolation)
+            .map_err(|_| binding_conflict())?;
+        if binding.backend != backend {
+            return Err(binding_conflict());
+        }
+        if !record.runtime.state.is_null() {
+            registration
+                .runtime
+                .verify_restore_state(&record.runtime_id, &record.runtime, binding)
+                .await
+                .map_err(map_runtime_error)?;
+        }
+        if let Some(instance) = manager
+            .recorded_instance(&record.runtime_id)
+            .await
+            .map_err(map_provider_error)?
+        {
+            let expected = policy.binding(&binding.backend, binding.template.as_deref(), None)?;
+            let stored = serde_json::from_value(instance.metadata[PROVIDER_BINDING].clone()).ok();
+            verify_binding(stored.as_ref(), &expected).map_err(|_| binding_conflict())?;
+        }
+        Ok(())
+    }
+
+    fn bind_provider_options(
+        &self,
+        options: &mut serde_json::Value,
+        binding: &serde_json::Value,
+    ) -> Result<(), SessionDomainError> {
+        if let (Some(policy), Some(binding)) = (&self.deployment, self.verified_binding(binding)?) {
+            let provider_binding =
+                policy.binding(&binding.backend, binding.template.as_deref(), None)?;
+            options[PROVIDER_BINDING] = serde_json::json!(provider_binding);
+        }
+        Ok(())
+    }
+
+    pub async fn quarantined_provider_instances(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, SessionDomainError> {
+        let mut entries = std::collections::BTreeSet::new();
+        for registration in self.runtimes.values() {
+            for (backend, manager) in registration.providers.iter() {
+                for (runtime, instance) in
+                    manager.quarantined().await.map_err(map_provider_error)?
+                {
+                    entries.insert((backend.clone(), runtime, instance));
+                }
+            }
+        }
+        Ok(entries.into_iter().collect())
     }
 
     fn claim_intent(&self, id: &str) -> Option<IntentGuard> {
@@ -533,6 +722,13 @@ impl SessionApplication {
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::validate_runtime_id(&runtime_id)?;
         if let Some(mut record) = self.records.get(&runtime_id).await? {
+            let binding =
+                self.verify_runtime_binding(&record.isolation.metadata, &record.runtime)?;
+            if let (Some(choice), Some(binding)) = (&request.llm, binding.as_ref()) {
+                if binding.model_profile.as_deref() != Some(choice.profile.as_str()) {
+                    return Err(binding_conflict());
+                }
+            }
             if let Some(requested_kind) = request.runtime_kind.as_deref() {
                 if requested_kind != record.runtime.runtime_kind {
                     return Err(SessionDomainError::Conflict {
@@ -560,10 +756,8 @@ impl SessionApplication {
             .unwrap_or(&self.default_runtime_kind);
         let registration = self.registration(runtime_kind)?;
         let runtime = Arc::clone(&registration.runtime);
-        let runtime_llm = request.llm.as_ref().map(runtime_llm_override);
-        runtime
-            .validate_llm_config(runtime_llm.as_ref())
-            .map_err(map_runtime_error)?;
+        let profile = request.llm.as_ref().map(|choice| choice.profile.as_str());
+        let model = self.resolve_model(profile)?;
         let mut normalized = registration.environment.normalize(ctx, &request).await?;
         let request_options = request.deployment.options.get("provider_options");
         if let Some(options) = request_options {
@@ -614,17 +808,29 @@ impl SessionApplication {
             }
         }
 
+        let (provider_id, manager) = provider_for_request(registration, &request)?;
+        let mut binding = DeploymentBinding::default();
+        if let Some(policy) = &self.deployment {
+            let template = request.deployment.options["template"].as_str();
+            binding = policy.binding(&provider_id, template, profile)?;
+            normalized.isolation.metadata["binding"] = serde_json::json!(binding);
+        }
+
         // LLM connectivity probe: abort the session open *before* the sandbox
         // is provisioned so a misconfigured endpoint (wrong URL, bad key,
         // unreachable host, unknown model) surfaces as an immediate error
         // rather than a silent failure mid-turn.
+        runtime
+            .validate_model(model.as_ref())
+            .map_err(map_runtime_error)?;
         let start_request = RuntimeStartRequest {
             runtime_id: runtime_id.clone(),
             conversation_id: request.conversation_id.clone(),
             sender_id: request.sender_id.clone(),
             workspace: normalized.workspace.clone(),
             state: None,
-            llm: runtime_llm,
+            model,
+            binding,
             ext: request.ext.clone(),
         };
         if let Err(error) = runtime
@@ -636,7 +842,6 @@ impl SessionApplication {
         }
 
         let now = self.clock.now_ms();
-        let (provider_id, manager) = provider_for_request(registration, &request)?;
         let create_intent = format!("create:{runtime_id}");
         let _intent_guard =
             self.claim_intent(&create_intent)
@@ -650,12 +855,13 @@ impl SessionApplication {
             }),
             &provider_id,
         );
+        self.bind_provider_options(&mut options, &normalized.isolation.metadata["binding"])?;
         if provider_id == "e2b" {
             if !options["metadata"].is_object() {
                 options["metadata"] = serde_json::json!({});
             }
             options["metadata"]["xgovernor_create_request"] = serde_json::json!(create_intent);
-            self.records.save_operation_intent(&create_intent, serde_json::json!({"kind":"create","provider":provider_id,"runtime_kind":runtime.runtime_kind(),"target":runtime_id,"created_at_ms":self.clock.now_ms()})).await?;
+            self.records.save_operation_intent(&create_intent, serde_json::json!({"kind":"create","provider":provider_id,"runtime_kind":runtime.runtime_kind(),"target":runtime_id,"created_at_ms":self.clock.now_ms(),"binding":normalized.isolation.metadata["binding"]})).await?;
         }
         match execution::start_instance(
             runtime.as_ref(),
@@ -801,16 +1007,7 @@ impl SessionApplication {
         let record = self.require_session(ctx, &request.runtime_id).await?;
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
-        let runtime_llm = request.llm.as_ref().map(runtime_llm_override);
-        runtime
-            .validate_llm_config(runtime_llm.as_ref())
-            .map_err(map_runtime_error)?;
         let controlled = runtime.runtime_kind() == "xiaoo";
-        if !controlled {
-            self.ensure_runtime_attached(ctx, &record).await?;
-        }
-        self.check_lease_holder(&request.runtime_id, &request.lease)
-            .await?;
         if request.llm.is_some()
             && !record
                 .capabilities
@@ -827,6 +1024,21 @@ impl SessionApplication {
         {
             return Err(unsupported_runtime_capability("reasoning_control"));
         }
+        let (binding, default_model) =
+            self.restore_model(&record.isolation.metadata, &record.runtime)?;
+        let model = if let Some(choice) = &request.llm {
+            self.resolve_model(Some(&choice.profile))?
+        } else {
+            default_model
+        };
+        runtime
+            .validate_model(model.as_ref())
+            .map_err(map_runtime_error)?;
+        if !controlled {
+            self.ensure_runtime_attached(ctx, &record).await?;
+        }
+        self.check_lease_holder(&request.runtime_id, &request.lease)
+            .await?;
         let runtime_id = request.runtime_id.clone();
         if let Some(generation) = generation {
             self.authorize_hosted_run(ctx, &runtime_id, generation, &request.lease)
@@ -863,7 +1075,8 @@ impl SessionApplication {
                 message_id: request.entry.message_id,
                 reply_to_message_id: request.entry.reply_to_message_id,
             },
-            llm: runtime_llm,
+            model,
+            binding,
             reasoning_effort: request.reasoning_effort,
             ext: request.ext,
         };
@@ -1811,6 +2024,7 @@ impl SessionApplication {
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: checkpoint_id.into(),
             })?;
+        self.verify_runtime_binding(&checkpoint.isolation.metadata, &checkpoint.runtime_state)?;
         let registration = self.registration_for_record(&session)?;
         let (provider_id, manager) = provider_for_isolation(registration, &session.isolation)?;
         let source: crate::E2bCheckpointSource = serde_json::from_value(
@@ -1944,6 +2158,7 @@ impl SessionApplication {
                 })?;
         if let Some((generation, _)) = hosted {
             if let Some(prior) = self.records.get_checkpoint(&checkpoint_id).await? {
+                self.verify_runtime_binding(&prior.isolation.metadata, &prior.runtime_state)?;
                 if prior.source_runtime_id != request.runtime_id
                     || prior.owner_ref != ctx.owner_ref()
                     || prior.created_at_ms < generation
@@ -1971,7 +2186,7 @@ impl SessionApplication {
                 });
             }
         }
-        let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"checkpoint","runtime_kind":record.runtime.runtime_kind,"provider":provider_id,"source":request.runtime_id,"checkpoint":checkpoint_id,"snapshot_request_id":checkpoint_id});
+        let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"checkpoint","runtime_kind":record.runtime.runtime_kind,"provider":provider_id,"source":request.runtime_id,"checkpoint":checkpoint_id,"snapshot_request_id":checkpoint_id,"binding":record.isolation.metadata["binding"]});
         self.records
             .save_operation_intent(&checkpoint_id, intent.clone())
             .await?;
@@ -2155,34 +2370,6 @@ impl SessionApplication {
         fresh_runtime: Option<session_contract::SessionExtensions>,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
         let _transaction = self.snapshot_transactions.read().await;
-        let resolved_llm = request.llm.as_ref().and_then(|llm| {
-            let provider = llm.provider.as_deref()?.trim();
-            let model = llm.model.as_deref()?.trim();
-            if provider.is_empty() || model.is_empty() {
-                return None;
-            }
-            Some(crate::ResolvedLlm {
-                provider: provider.to_string(),
-                model: model.to_string(),
-                api_base: llm.api_base.clone(),
-                api: llm.api,
-                capabilities: llm.capabilities.clone(),
-                credential_source: llm
-                    .api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|key| !key.is_empty())
-                    .map(|_| "request".to_string())
-                    .or_else(|| {
-                        llm.api_key_env
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(|name| format!("env:{name}"))
-                    })
-                    .unwrap_or_else(|| "runtime_default".to_string()),
-            })
-        });
         let runtime_id = request
             .runtime_id
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
@@ -2201,9 +2388,24 @@ impl SessionApplication {
         }
         let registration = self.registration(&checkpoint.runtime_state.runtime_kind)?;
         let runtime = Arc::clone(&registration.runtime);
-        let runtime_llm = request.llm.as_ref().map(runtime_llm_override);
+        let (binding, model) =
+            self.restore_model(&checkpoint.isolation.metadata, &checkpoint.runtime_state)?;
+        if fresh_runtime.is_some()
+            && binding.version != 0
+            && !checkpoint.runtime_state.state.is_null()
+        {
+            runtime
+                .verify_restore_state(&runtime_id, &checkpoint.runtime_state, &binding)
+                .await
+                .map_err(map_runtime_error)?;
+        }
+        if request.llm.as_ref().is_some_and(|selection| {
+            binding.model_profile.as_deref() != Some(selection.profile.as_str())
+        }) {
+            return Err(binding_conflict());
+        }
         runtime
-            .validate_llm_config(runtime_llm.as_ref())
+            .validate_model(model.as_ref())
             .map_err(map_runtime_error)?;
         let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
         let request_options = &request.deployment.options["provider_options"];
@@ -2227,30 +2429,28 @@ impl SessionApplication {
                 });
             }
         }
-        let retained = retained_options(&checkpoint.isolation.metadata["provider_options"]);
-        let mut isolation_options =
-            provider_options(&checkpoint.workspace, retained.clone(), &provider_id);
+        let mut options = retained_options(&checkpoint.isolation.metadata["provider_options"]);
         if let Some(request_options) = request_options.as_object() {
-            isolation_options
-                .as_object_mut()
-                .unwrap()
-                .extend(request_options.clone());
-            let mut options = retained;
             options
                 .as_object_mut()
-                .unwrap()
+                .expect("retained provider options are an object")
                 .extend(request_options.clone());
             record_options(&mut checkpoint.isolation.metadata, &options);
         } else {
             retain_in_metadata(&mut checkpoint.isolation.metadata);
         }
+        let mut isolation_options = provider_options(&checkpoint.workspace, options, &provider_id);
+        self.bind_provider_options(
+            &mut isolation_options,
+            &checkpoint.isolation.metadata["binding"],
+        )?;
         let intent_id = format!("load:{runtime_id}");
         let _intent_guard =
             self.claim_intent(&intent_id)
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "restore is being reconciled".into(),
                 })?;
-        self.records.save_operation_intent(&intent_id,serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"load","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"target":runtime_id})).await?;
+        self.records.save_operation_intent(&intent_id,serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"load","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"target":runtime_id,"binding":checkpoint.isolation.metadata["binding"]})).await?;
         let restored = execution::restore_instance(
             runtime.as_ref(),
             &manager,
@@ -2279,7 +2479,8 @@ impl SessionApplication {
                 state: fresh_runtime
                     .is_none()
                     .then(|| checkpoint.runtime_state.clone()),
-                llm: runtime_llm,
+                model,
+                binding,
                 ext: fresh_runtime.unwrap_or_default(),
             },
         )
@@ -2323,7 +2524,7 @@ impl SessionApplication {
             isolation: checkpoint.isolation,
             capabilities: checkpoint.capabilities,
             runtime: durable_state,
-            llm: runtime_llm.or(resolved_llm),
+            llm: runtime_llm,
             lease: None,
             lineage: Some(CheckpointLineage {
                 parent_runtime_id: None,
@@ -2424,6 +2625,7 @@ impl SessionApplication {
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: request.checkpoint_id.clone(),
             })?;
+        self.verify_runtime_binding(&checkpoint.isolation.metadata, &checkpoint.runtime_state)?;
         // External resources first, metadata last. If provider/archive
         // cleanup fails, keeping the SQLite row makes the operation
         // discoverable and retryable rather than silently orphaning it.
@@ -2435,7 +2637,7 @@ impl SessionApplication {
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "deletion is being reconciled".into(),
                 })?;
-        self.records.save_operation_intent(&intent_id,serde_json::json!({"kind":"delete","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"checkpoint":request.checkpoint_id,"snapshot":checkpoint.provider_snapshot_id,"history":checkpoint.runtime_state})).await?;
+        self.records.save_operation_intent(&intent_id,serde_json::json!({"kind":"delete","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"checkpoint":request.checkpoint_id,"snapshot":checkpoint.provider_snapshot_id,"history":checkpoint.runtime_state,"binding":checkpoint.isolation.metadata["binding"]})).await?;
         manager
             .delete_snapshot(
                 platform_contracts_sandbox::BackendId(provider_id),
@@ -2487,6 +2689,7 @@ impl SessionApplication {
                 capability: "state_export".into(),
             });
         }
+        let (binding, model) = self.restore_model(&parent.isolation.metadata, &parent.runtime)?;
         self.ensure_runtime_attached(ctx, &parent).await?;
         self.refresh_docker_snapshot_capabilities(&mut parent)
             .await?;
@@ -2539,7 +2742,7 @@ impl SessionApplication {
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "fork is being reconciled".into(),
                 })?;
-        let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"fork","provider":provider_id,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot_request_id":intent_id});
+        let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"fork","provider":provider_id,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot_request_id":intent_id,"binding":parent.isolation.metadata["binding"]});
         self.records
             .save_operation_intent(&intent_id, intent.clone())
             .await?;
@@ -2604,24 +2807,27 @@ impl SessionApplication {
         self.records
             .save_operation_intent(&intent_id, intent)
             .await?;
+        let mut options = provider_options(
+            &parent.workspace,
+            retained_options(&parent.isolation.metadata["provider_options"]),
+            &provider_id,
+        );
+        self.bind_provider_options(&mut options, &parent.isolation.metadata["binding"])?;
         let restored = execution::restore_instance(
             runtime.as_ref(),
             &manager,
             platform_contracts_sandbox::BackendId(provider_id.clone()),
             ctx.owner_ref(),
             snapshot.snapshot_id.clone(),
-            provider_options(
-                &parent.workspace,
-                retained_options(&parent.isolation.metadata["provider_options"]),
-                &provider_id,
-            ),
+            options,
             RuntimeStartRequest {
                 runtime_id: runtime_id.clone(),
                 conversation_id: conversation_id.clone(),
                 sender_id: sender_id.clone(),
                 workspace: parent.workspace.clone(),
                 state: Some(exported.clone()),
-                llm: None,
+                model,
+                binding,
                 ext: Default::default(),
             },
         )
@@ -2764,6 +2970,11 @@ impl SessionApplication {
                 .ok_or_else(|| SessionDomainError::NotFound {
                     runtime_id: runtime_id.into(),
                 })?;
+        if let Some(binding) =
+            self.verify_runtime_binding(&record.isolation.metadata, &record.runtime)?
+        {
+            self.verify_session_provider(&record, &binding).await?;
+        }
         Ok(record)
     }
 
@@ -2843,8 +3054,10 @@ impl SessionApplication {
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
         Self::validate_runtime_id(&record.runtime_id)?;
+        let (binding, model) = self.restore_model(&record.isolation.metadata, &record.runtime)?;
         let registration = self.registration_for_record(record)?;
         let runtime = Arc::clone(&registration.runtime);
+        self.verify_session_provider(record, &binding).await?;
         match runtime
             .check_alive(&record.runtime_id)
             .await
@@ -2901,11 +3114,8 @@ impl SessionApplication {
                     sender_id: record.sender_id.clone(),
                     workspace: record.workspace.clone(),
                     state: Some(record.runtime.clone()),
-                    // `RuntimeStartRequest.llm` is a caller-supplied *override*
-                    // hint (`LlmOverrideRequest`), not the already-resolved
-                    // `record.llm: Option<ResolvedLlm>` — a replay has no fresh
-                    // override to offer, same as `fork_impl`'s `llm: None`.
-                    llm: None,
+                    model,
+                    binding,
                     ext: Default::default(),
                 },
                 context.clone(),
@@ -2995,6 +3205,9 @@ impl SessionApplication {
         };
         let mut first_error = None;
         for (id, mut body) in self.records.operation_intents().await? {
+            if self.verified_binding(&body["binding"]).is_err() {
+                continue;
+            }
             let Some(_intent_guard) = self.claim_intent(&id) else {
                 continue;
             };
@@ -3002,6 +3215,10 @@ impl SessionApplication {
                 continue;
             }
             if let Err(error) = self.reconcile_snapshot_intent(&id, &body).await {
+                if matches!(&error, SessionDomainError::Conflict { message } if *message == BindingMismatch.to_string())
+                {
+                    continue;
+                }
                 if let Some((_, persisted)) = self
                     .records
                     .operation_intents()
@@ -3050,6 +3267,24 @@ impl SessionApplication {
                 message: "snapshot provider unavailable".into(),
             }
         })?;
+        if self.deployment.is_some() {
+            for key in ["source", "target"] {
+                if let Some(runtime_id) = body[key].as_str() {
+                    if let Some(record) = self.records.get(runtime_id).await? {
+                        self.verify_runtime_binding(&record.isolation.metadata, &record.runtime)?;
+                    }
+                    manager
+                        .recorded_instance(runtime_id)
+                        .await
+                        .map_err(map_provider_error)?;
+                }
+            }
+            if let Some(checkpoint_id) = body["checkpoint"].as_str() {
+                if let Some(record) = self.records.get_checkpoint(checkpoint_id).await? {
+                    self.verify_runtime_binding(&record.isolation.metadata, &record.runtime_state)?;
+                }
+            }
+        }
         let published = if body["kind"] == "delete" {
             false
         } else if let Some(checkpoint) = body["checkpoint"].as_str() {

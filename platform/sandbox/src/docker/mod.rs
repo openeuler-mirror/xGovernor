@@ -267,9 +267,19 @@ impl DockerProvider {
 
     /// Called by the assembly layer every monitor interval. Never touches another deployment.
     pub async fn maintenance(&self) -> Result<(), ProviderControlError> {
+        let instances = self.list_instances().await?;
+        self.maintain_instances(instances).await?;
+        self.reconcile_snapshots().await
+    }
+
+    /// Apply maintenance to instances already verified against the deployment.
+    pub async fn maintain_instances(
+        &self,
+        instances: Vec<ProviderInstance>,
+    ) -> Result<(), ProviderControlError> {
         let low_disk = self.config.free_bytes().await? < self.config.limits.reserve_bytes;
-        self.reclaim_expired_containers().await?;
-        for instance in self.list_instances().await? {
+        let instances = self.reclaim_expired_containers(instances).await?;
+        for instance in instances {
             let id = &instance.instance_id.0;
             let control = self.control(id)?;
             let state = control.state()?;
@@ -314,18 +324,28 @@ impl DockerProvider {
                 control.recover().await?;
             }
         }
-        self.reconcile_snapshots().await?;
         Ok(())
     }
 
-    async fn reclaim_expired_containers(&self) -> Result<(), ProviderControlError> {
+    async fn reclaim_expired_containers(
+        &self,
+        instances: Vec<ProviderInstance>,
+    ) -> Result<Vec<ProviderInstance>, ProviderControlError> {
         let _creation = self.creation_lock.lock().await;
-        for instance in self.list_instances().await? {
-            let Some(name) = instance.metadata["container_name"].as_str() else {
-                continue;
-            };
-            let name = name.trim_start_matches('/');
-            let Some(intent) = self.journal.expired_container_intent(&instance, name)? else {
+        let mut remaining = Vec::with_capacity(instances.len());
+        for instance in instances {
+            let expired = instance.metadata["container_name"]
+                .as_str()
+                .map(|name| {
+                    let name = name.trim_start_matches('/');
+                    self.journal
+                        .expired_container_intent(&instance, name)
+                        .map(|intent| intent.map(|intent| (name.to_owned(), intent)))
+                })
+                .transpose()?
+                .flatten();
+            let Some((name, intent)) = expired else {
+                remaining.push(instance);
                 continue;
             };
             self.delete(ProviderDeleteRequest {
@@ -336,9 +356,9 @@ impl DockerProvider {
                 correlation: Value::Null,
             })
             .await?;
-            self.journal.close_expired_container(name, &intent)?;
+            self.journal.close_expired_container(&name, &intent)?;
         }
-        Ok(())
+        Ok(remaining)
     }
 
     /// Only reclaim an old, journalled create if the authoritative provider ledger

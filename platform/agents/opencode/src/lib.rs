@@ -505,7 +505,7 @@ impl OpenCodeRuntime {
         context: RuntimeExecutionContext,
         plugin_source: &str,
     ) -> Result<Arc<Session>, RuntimeError> {
-        self.validate_llm_config(request.llm.as_ref())?;
+        self.validate_model(request.model.as_ref())?;
         let limits: TurnLimits = serde_json::from_value(
             request
                 .ext
@@ -517,25 +517,20 @@ impl OpenCodeRuntime {
         if limits.steps == 0 || limits.output_tokens == 0 || limits.turn_timeout_s == 0 {
             return Err(invalid("OpenCode turn limits must be positive"));
         }
-        let llm = request
-            .llm
+        let selected = request
+            .model
             .as_ref()
             .ok_or_else(|| invalid("Explicit model configuration is required"))?;
-        let model = llm
-            .model
-            .clone()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("Model is required"))?;
-        let key = llm
-            .api_key
-            .clone()
-            .or_else(|| llm.api_key_env.as_ref().and_then(|k| std::env::var(k).ok()))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("Model credential is required"))?;
-        let base = llm
-            .api_base
-            .clone()
-            .ok_or_else(|| invalid("Model endpoint is required"))?;
+        let provider = selected.provider.clone();
+        let model = selected.model.clone();
+        let base = selected.api_base.clone();
+        let key = selected
+            .credential
+            .as_str()
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("Model credential is required"))?
+            .to_owned();
         let parsed = reqwest::Url::parse(&base).map_err(|_| invalid("Invalid model endpoint"))?;
         if !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()
@@ -670,7 +665,7 @@ impl OpenCodeRuntime {
             poisoned: std::sync::atomic::AtomicBool::new(false),
             cancellation: Mutex::new(()),
             turn_timeout: Duration::from_secs(limits.turn_timeout_s.into()),
-            model: json!({"provider":llm.provider.clone().unwrap_or_else(||"openai-compatible".into()),"model":model,"api_base":base}),
+            model: json!({"provider":provider,"model":model,"api_base":base}),
         });
         let result=async {
             session.wait_ready().await?;
@@ -951,6 +946,23 @@ fn cleanup_failure_message(
 }
 #[async_trait]
 impl AgentRuntime for OpenCodeRuntime {
+    fn validate_model(
+        &self,
+        model: Option<&platform_contracts_agent::ResolvedModel>,
+    ) -> Result<(), RuntimeError> {
+        if model.is_some_and(|model| {
+            model.api != platform_contracts_agent::LlmApi::OpenaiCompletions
+                || model.capabilities.is_some()
+                || model.model.is_empty()
+                || model.credential.as_bytes().is_empty()
+        }) {
+            return Err(invalid(
+                "Unsupported OpenCode model protocol, capabilities or credential",
+            ));
+        }
+        Ok(())
+    }
+
     fn runtime_kind(&self) -> &str {
         "opencode"
     }
@@ -1014,7 +1026,7 @@ impl AgentRuntime for OpenCodeRuntime {
         &self,
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        if request.llm.is_some() || request.reasoning_effort.is_some() {
+        if request.model.is_some() || request.reasoning_effort.is_some() {
             return Err(invalid(
                 "Model and reasoning overrides are not supported during a turn",
             ));

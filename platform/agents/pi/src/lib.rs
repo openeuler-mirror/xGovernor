@@ -24,12 +24,11 @@ use platform_contracts_agent::{
     RuntimeTurnRequest as RuntimeTurnInput,
 };
 use platform_contracts_agent::{
-    LlmOverrideRequest, RuntimeExtensions, RuntimeInteractionAnswer, RuntimeTurnOutcome,
-    RuntimeUsage,
-};
-use platform_contracts_agent::{
     ResolvedLlmDescriptor, RuntimeError, RuntimeStateSnapshot, RuntimeWorkspace,
     RuntimeWorkspaceAccess,
+};
+use platform_contracts_agent::{
+    RuntimeExtensions, RuntimeInteractionAnswer, RuntimeTurnOutcome, RuntimeUsage,
 };
 use platform_contracts_operation::capability::exec::ExecRequest;
 use platform_contracts_operation::OperationBackend;
@@ -57,6 +56,7 @@ use uuid::Uuid;
 pub const EXT_NAMESPACE: &str = "runtime_pi";
 
 pub const PI_EXECUTABLE_ENV: &str = "XGOVERNOR_PI_EXECUTABLE";
+pub const PI_NODE_ENV: &str = "XGOVERNOR_PI_NODE";
 pub const PI_EXTENSION_DIR_ENV: &str = "XGOVERNOR_PI_EXTENSION_DIR";
 
 const DEFAULT_PI_EXECUTABLE: &str = "pi";
@@ -196,6 +196,42 @@ fn deployment_path(name: &str) -> std::io::Result<Option<PathBuf>> {
     Ok(path)
 }
 
+fn installed_node() -> std::io::Result<Option<tempfile::TempDir>> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let configured = deployment_path(PI_NODE_ENV)?;
+    let node = match configured {
+        Some(path) if executable(&path) => path,
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "XGOVERNOR_PI_NODE must identify an executable file",
+            ))
+        }
+        None => match std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| {
+                std::env::split_paths(&paths)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join("node"))
+                    .collect::<Vec<_>>()
+            })
+            .find(|path| executable(path))
+        {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+    };
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    std::os::unix::fs::symlink(node.canonicalize()?, directory.path().join("node"))?;
+    Ok(Some(directory))
+}
+
 fn installed_extension_dir(executable: &Path) -> std::io::Result<PathBuf> {
     executable
         .parent()
@@ -245,73 +281,35 @@ impl std::fmt::Debug for PiLlmConfig {
 }
 
 impl PiLlmConfig {
-    fn resolve(request: &LlmOverrideRequest) -> Result<Self, RuntimeHostError> {
-        let required = |name: &str, value: &Option<String>| {
-            value
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| RuntimeHostError::InvalidRequest {
-                    message: format!("pi llm.{name} is required when an llm override is supplied"),
-                })
-        };
-        if let Some(capabilities) = &request.capabilities {
+    fn from_deployment(
+        model: &platform_contracts_agent::ResolvedModel,
+    ) -> Result<Self, RuntimeHostError> {
+        if model.provider.trim().is_empty() || model.model.trim().is_empty() {
+            return Err(RuntimeHostError::InvalidRequest {
+                message: "Pi model provider and name are required".into(),
+            });
+        }
+        if let Some(capabilities) = &model.capabilities {
             capabilities
                 .validate()
                 .map_err(|message| RuntimeHostError::InvalidRequest { message })?;
         }
-        let provider = required("provider", &request.provider)?;
-        let model = required("model", &request.model)?;
-        let api_base = request
-            .api_base
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-
-        let (api_key, credential_source) = if let Some(key) = request
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            (Some(key.to_string()), "request".to_string())
-        } else if let Some(name) = request
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            let key = std::env::var(name).map_err(|_| RuntimeHostError::InvalidRequest {
-                message: format!(
-                    "pi llm.api_key_env references unset environment variable '{name}'"
-                ),
+        let key = model
+            .credential
+            .as_str()
+            .ok()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| RuntimeHostError::InvalidRequest {
+                message: "Invalid deployment model credential".into(),
             })?;
-            if key.trim().is_empty() {
-                return Err(RuntimeHostError::InvalidRequest {
-                    message: format!(
-                        "pi llm.api_key_env references empty environment variable '{name}'"
-                    ),
-                });
-            }
-            (Some(key), format!("env:{name}"))
-        } else {
-            (None, "runtime_default".to_string())
-        };
-
         Ok(Self {
-            provider,
-            model,
-            api: request.api.or_else(|| {
-                api_base
-                    .as_ref()
-                    .map(|_| platform_contracts_agent::LlmApi::OpenaiCompletions)
-            }),
-            capabilities: request.capabilities.clone(),
-            api_base,
-            api_key,
-            credential_source,
+            provider: model.provider.clone(),
+            model: model.model.clone(),
+            api: Some(model.api),
+            capabilities: model.capabilities.clone(),
+            api_base: Some(model.api_base.clone()),
+            api_key: Some(key.to_owned()),
+            credential_source: "deployment".into(),
         })
     }
 
@@ -325,12 +323,6 @@ impl PiLlmConfig {
             credential_source: self.credential_source.clone(),
         }
     }
-}
-
-fn resolve_llm(
-    request: Option<&LlmOverrideRequest>,
-) -> Result<Option<PiLlmConfig>, RuntimeHostError> {
-    request.map(PiLlmConfig::resolve).transpose()
 }
 
 async fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), RuntimeHostError> {
@@ -352,10 +344,19 @@ async fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), Runti
     file.write_all(bytes).await.map_err(error)
 }
 
+fn deployment_model(
+    model: Option<&platform_contracts_agent::ResolvedModel>,
+) -> Result<Option<PiLlmConfig>, RuntimeHostError> {
+    model.map(PiLlmConfig::from_deployment).transpose()
+}
+
 async fn persist_llm_config(
     session_dir: &std::path::Path,
     config: &PiLlmConfig,
 ) -> Result<(), RuntimeHostError> {
+    if config.credential_source == "deployment" {
+        return Ok(());
+    }
     let mut stored = config.clone();
     if stored.credential_source.starts_with("env:") {
         stored.api_key = None;
@@ -448,10 +449,12 @@ async fn configure_pi_launch(
     persist_llm_config(session_dir, config).await?;
     // Private bootstrap input for the shared extension model resolver. Environment
     // credentials stay out of this file and are supplied through the child env.
-    command.env(
-        "XGOVERNOR_PI_LLM_CONFIG",
-        session_dir.join(PI_LLM_STATE_FILE),
-    );
+    if config.credential_source != "deployment" {
+        command.env(
+            "XGOVERNOR_PI_LLM_CONFIG",
+            session_dir.join(PI_LLM_STATE_FILE),
+        );
+    }
     Ok(())
 }
 
@@ -472,6 +475,8 @@ struct GitWorkspaceMetadata {
 ///
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PiPersistedState {
+    #[serde(default)]
+    binding: Option<platform_contracts_agent::DeploymentBinding>,
     backend_id: String,
     /// Absolute path of the per-`runtime_id` `--session-dir` this instance's
     /// `pi` process was (or, on restore, will be) spawned with.
@@ -501,6 +506,20 @@ struct PiCheckpoint {
 /// closed on any version it doesn't recognize (`platform/docs/pi_session_restore_plan.md`
 /// §1.1) rather than guessing at a shape it was never told about.
 const PI_PERSISTED_STATE_SCHEMA_VERSION: u32 = 2;
+
+fn verify_pi_binding(
+    stored: Option<&platform_contracts_agent::DeploymentBinding>,
+    current: &platform_contracts_agent::DeploymentBinding,
+) -> Result<(), RuntimeHostError> {
+    if stored.is_some() || current.version != 0 {
+        platform_contracts_agent::verify_binding(stored, current).map_err(|error| {
+            RuntimeHostError::Conflict {
+                message: error.to_string(),
+            }
+        })?;
+    }
+    Ok(())
+}
 
 impl PiPersistedState {
     fn into_opaque(self) -> RuntimeStateSnapshot {
@@ -749,7 +768,6 @@ impl PiEnvironment {
         if ext.backend_id == DOCKER_BACKEND_ID && self.docker_snapshots {
             capabilities.insert(SandboxCapability::Snapshot);
         }
-        let llm = resolve_llm(request.llm)?.map(|config| config.descriptor());
 
         Ok(ExecutionEnvironment {
             workspace: RuntimeWorkspace {
@@ -770,7 +788,7 @@ impl PiEnvironment {
                 }),
             },
             sandbox_capabilities: capabilities,
-            llm,
+            llm: None,
         })
     }
 }
@@ -838,6 +856,7 @@ struct PiInstance {
     /// a restart — see [`PiPersistedState`]. Immutable snapshot taken at
     /// `start()` time; `export_state()` just clones and re-wraps it.
     persisted_state: PiPersistedState,
+    launch_model: Option<PiLlmConfig>,
     /// Latest turn id whose forwarding task reached a terminal state (or
     /// whose event stream closed). Retaining the value, instead of using a
     /// bare `Notify`, means the cancel watchdog cannot miss a finish that
@@ -856,6 +875,7 @@ pub struct PiRuntime {
     worker_executable: PathBuf,
     pi_executable: PathBuf,
     extension_dir: PathBuf,
+    node_bin: Option<tempfile::TempDir>,
     /// Cooperative `cancel` grace before the worker is force-killed.
     cancel_grace: Duration,
     /// Serializes lazy restarts (and `stop`) so a restarted worker cannot be
@@ -906,6 +926,7 @@ impl PiRuntime {
             worker_executable,
             pi_executable,
             extension_dir,
+            node_bin: installed_node()?,
             cancel_grace: DEFAULT_CANCEL_GRACE,
             lifecycle: Mutex::new(()),
         })
@@ -948,16 +969,21 @@ impl PiRuntime {
     async fn ensure_live_instance(
         &self,
         runtime_id: &str,
+        binding: &platform_contracts_agent::DeploymentBinding,
+        selected: Option<&PiLlmConfig>,
     ) -> Result<Arc<PiInstance>, RuntimeHostError> {
+        let managed = binding.version == 1 || selected.is_some();
         let stale = self.instance_for(runtime_id).await?;
-        if stale.is_alive().await {
+        verify_pi_binding(stale.persisted_state.binding.as_ref(), binding)?;
+        if (!managed || stale.launch_model.as_ref() == selected) && stale.is_alive().await {
             return Ok(stale);
         }
 
         let _guard = self.lifecycle.lock().await;
         // Re-check: another request may have restarted it before we got here.
         let stale = self.instance_for(runtime_id).await?;
-        if stale.is_alive().await {
+        verify_pi_binding(stale.persisted_state.binding.as_ref(), binding)?;
+        if (!managed || stale.launch_model.as_ref() == selected) && stale.is_alive().await {
             return Ok(stale);
         }
         if stale.current_turn.lock().await.is_some() {
@@ -968,7 +994,8 @@ impl PiRuntime {
                 message: format!("runtime '{runtime_id}' still has an active turn"),
             });
         }
-        self.restart_instance(runtime_id, stale).await
+        self.restart_instance(runtime_id, stale, managed.then_some(selected))
+            .await
     }
 
     /// Reaps `stale` and starts a fresh worker on the same backend/session
@@ -979,9 +1006,13 @@ impl PiRuntime {
         &self,
         runtime_id: &str,
         stale: Arc<PiInstance>,
+        selection: Option<Option<&PiLlmConfig>>,
     ) -> Result<Arc<PiInstance>, RuntimeHostError> {
         let persisted = stale.persisted_state.clone();
         let session_dir = self.live_session_dir(runtime_id, &persisted).await?;
+        if persisted.binding.is_some() {
+            Self::verify_live_model_state(&session_dir).await?;
+        }
         let backend = Arc::clone(&stale.backend);
         if stale.pgid > 0 {
             // Also reaps a nested `pi` orphaned by an earlier SIGKILL of the
@@ -1002,7 +1033,17 @@ impl PiRuntime {
 
         process_reaper::clear_worker_pgid(&session_dir).await;
         let resume_session_file = self.restart_session_file(&session_dir).await?;
-        let llm = load_llm_config(&session_dir).await?;
+        let llm = match selection {
+            Some(selection) => selection.cloned(),
+            None if stale
+                .launch_model
+                .as_ref()
+                .is_some_and(|config| config.credential_source == "deployment") =>
+            {
+                stale.launch_model.clone()
+            }
+            None => load_llm_config(&session_dir).await?,
+        };
         let workspace_root = backend.paths().workspace_root().clone();
         let bridge_token = Uuid::new_v4().to_string();
         let activity = Arc::new(tokio::sync::RwLock::new(()));
@@ -1017,12 +1058,13 @@ impl PiRuntime {
             runtime_id: runtime_id.to_string(),
             executable: self.pi_executable.clone(),
             extension_dir: self.extension_dir.clone(),
+            node_bin: self.node_bin.as_ref().map(|dir| dir.path().to_owned()),
             session_dir: session_dir.clone(),
             resume_session_file,
             bridge_url: self.bridge.base_url(),
             bridge_token: bridge_token.clone(),
             workspace_root: workspace_root.0.clone(),
-            llm,
+            llm: llm.clone(),
         };
         let (child, stdin, stdout) =
             match worker::spawn_worker_process(&self.worker_executable, &worker_config).await {
@@ -1049,6 +1091,7 @@ impl PiRuntime {
             pgid,
             bridge_token,
             persisted_state: persisted,
+            launch_model: llm,
             turn_finished,
             force_killed_turn: Mutex::new(None),
         });
@@ -1117,6 +1160,7 @@ impl PiRuntime {
 
         write_role(&session_dir, &ext.role).await?;
         let persisted_state = PiPersistedState {
+            binding: (request.binding.version == 1).then(|| request.binding.clone()),
             backend_id: ext.backend_id.clone(),
             pi_session_dir: session_dir.to_string_lossy().into_owned(),
             runtime_id: Some(request.runtime_id.clone()),
@@ -1146,6 +1190,15 @@ impl PiRuntime {
         .await
     }
 
+    async fn verify_live_model_state(dir: &Path) -> Result<(), RuntimeHostError> {
+        match tokio::fs::symlink_metadata(dir.join(PI_LLM_STATE_FILE)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(RuntimeHostError::Conflict {
+                message: platform_contracts_agent::BindingMismatch.to_string(),
+            }),
+        }
+    }
+
     /// Restoration branch of `start()` (`request.state == Some(..)`,
     /// `platform/docs/pi_session_restore_plan.md` §1.2): reuses an existing sandbox —
     /// still tracked by its `InstanceManager`'s post-`reconcile()` registry —
@@ -1163,6 +1216,16 @@ impl PiRuntime {
         backend: Arc<dyn OperationBackend>,
     ) -> Result<PreparedStart, RuntimeHostError> {
         let mut state = PiPersistedState::from_opaque(opaque_state)?;
+        verify_pi_binding(state.binding.as_ref(), &request.binding)?;
+        if state.binding.is_some()
+            && state.checkpoint.as_ref().is_some_and(|checkpoint| {
+                checkpoint.llm_config.is_some() || checkpoint.llm_config_ref.is_some()
+            })
+        {
+            return Err(RuntimeHostError::Conflict {
+                message: platform_contracts_agent::BindingMismatch.to_string(),
+            });
+        }
 
         let (session_dir, resume_session_file) = if let Some(snapshot) = state.checkpoint.take() {
             // Each load/fork owns a distinct copy of the checkpoint history.
@@ -1181,13 +1244,13 @@ impl PiRuntime {
                     None
                 };
                 if let Some(reference) = snapshot.llm_config_ref.as_ref() {
-                    let path = self.checkpoint_credential_path(reference)?;
-                    let bytes =
-                        tokio::fs::read(path)
-                            .await
-                            .map_err(|e| RuntimeHostError::Unavailable {
-                                message: format!("checkpoint credential unavailable: {e}"),
-                            })?;
+                    let bytes = session_directory::checkpoint_credentials::read(
+                        &self.pi_session_root,
+                        reference,
+                    )
+                    .map_err(|_| RuntimeHostError::Conflict {
+                        message: "checkpoint credential unavailable".into(),
+                    })?;
                     let config: PiLlmConfig = serde_json::from_slice(&bytes).map_err(|e| {
                         RuntimeHostError::InvalidRequest {
                             message: e.to_string(),
@@ -1220,6 +1283,9 @@ impl PiRuntime {
             }
         } else {
             let dir = self.live_session_dir(&request.runtime_id, &state).await?;
+            if state.binding.is_some() {
+                Self::verify_live_model_state(&dir).await?;
+            }
             process_reaper::reap_orphan_worker_group(&dir).await?;
             let history = session_file::latest_complete_turn_file_repairing_crash_tail(&dir)
                 .map_err(|error| RuntimeHostError::Unavailable {
@@ -1255,14 +1321,10 @@ struct PreparedStart {
 async fn send_worker_request(
     instance: &PiInstance,
     request: WorkerRequest,
-    llm: Option<PiLlmConfig>,
 ) -> Result<(), RuntimeHostError> {
-    let mut line =
-        serde_json::to_string(&worker::PiWorkerRequest { request, llm }).map_err(|_| {
-            RuntimeHostError::Internal {
-                message: "failed to encode Pi worker request".into(),
-            }
-        })?;
+    let mut line = serde_json::to_string(&request).map_err(|_| RuntimeHostError::Internal {
+        message: "failed to encode Pi worker request".into(),
+    })?;
     line.push('\n');
     let mut stdin = instance.stdin.lock().await;
     stdin
@@ -1472,6 +1534,17 @@ async fn read_worker_turn(
 
 #[async_trait]
 impl AgentRuntime for PiRuntime {
+    fn validate_model(
+        &self,
+        model: Option<&platform_contracts_agent::ResolvedModel>,
+    ) -> Result<(), RuntimeError> {
+        model
+            .map(PiLlmConfig::from_deployment)
+            .transpose()
+            .map(|_| ())
+            .map_err(Into::into)
+    }
+
     fn runtime_kind(&self) -> &str {
         "pi"
     }
@@ -1501,20 +1574,36 @@ impl AgentRuntime for PiRuntime {
             .map_err(RuntimeError::from)
     }
 
-    fn validate_llm_config(&self, config: Option<&LlmOverrideRequest>) -> Result<(), RuntimeError> {
-        resolve_llm(config).map(|_| ()).map_err(RuntimeError::from)
+    async fn verify_restore_state(
+        &self,
+        runtime_id: &str,
+        snapshot: &RuntimeStateSnapshot,
+        binding: &platform_contracts_agent::DeploymentBinding,
+    ) -> Result<(), RuntimeError> {
+        let state = PiPersistedState::from_opaque(snapshot)?;
+        verify_pi_binding(state.binding.as_ref(), binding)?;
+        if state.checkpoint.is_none() {
+            let dir = self.live_session_dir(runtime_id, &state).await?;
+            Self::verify_live_model_state(&dir).await?;
+        }
+        Ok(())
     }
 
     async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
         if let Some(value) = request.ext.get(EXT_NAMESPACE) {
             reject_launch_overrides(value).map_err(RuntimeError::from)?;
         }
-        let Some(override_req) = request.llm.as_ref() else {
+        let Some(config) = deployment_model(request.model.as_ref())? else {
             return Ok(());
         };
-        let config = PiLlmConfig::resolve(override_req).map_err(RuntimeError::from)?;
         read_pi_runtime_ext(&request.ext).map_err(RuntimeError::from)?;
-        worker::probe_llm(&self.pi_executable, &self.extension_dir, &config).await
+        worker::probe_llm(
+            &self.pi_executable,
+            &self.extension_dir,
+            self.node_bin.as_ref().map(|dir| dir.path()),
+            &config,
+        )
+        .await
     }
 
     async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError> {
@@ -1587,6 +1676,14 @@ impl AgentRuntime for PiRuntime {
             .instance_for(runtime_id)
             .await
             .map_err(RuntimeError::from)?;
+        if instance.persisted_state.binding.is_some()
+            || instance
+                .launch_model
+                .as_ref()
+                .is_some_and(|config| config.credential_source == "deployment")
+        {
+            return Ok(instance.launch_model.as_ref().map(PiLlmConfig::descriptor));
+        }
         let config = load_llm_config(std::path::Path::new(
             &instance.persisted_state.pi_session_dir,
         ))
@@ -1664,7 +1761,11 @@ impl AgentRuntime for PiRuntime {
                 }
             };
         let role = read_role(&dir).await.map_err(RuntimeError::from)?;
-        let mut llm_config = load_llm_config(&dir).await.map_err(RuntimeError::from)?;
+        let mut llm_config = if state.binding.is_some() {
+            None
+        } else {
+            load_llm_config(&dir).await.map_err(RuntimeError::from)?
+        };
         if let Some(config) = llm_config.as_mut() {
             if config.credential_source.starts_with("env:") {
                 config.api_key = None;
@@ -1676,34 +1777,12 @@ impl AgentRuntime for PiRuntime {
         {
             // Keep credentials out of opaque state/SQLite. The immutable private
             // sidecar survives source-session cleanup and is deleted with the checkpoint.
-            let credential_dir = self.pi_session_root.join(".checkpoint-credentials");
-            std::fs::create_dir_all(&credential_dir).map_err(|e| RuntimeError::Internal {
-                message: e.to_string(),
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&credential_dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| RuntimeError::Internal {
-                    message: e.to_string(),
-                })?;
-            }
             let id = format!("{}.json", Uuid::new_v4());
-            let path = credential_dir.join(&id);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(path).map_err(|e| RuntimeError::Internal {
-                message: e.to_string(),
-            })?;
-            use std::io::Write;
-            file.write_all(&serde_json::to_vec(&config).expect("LLM config serializes"))
-                .map_err(|e| RuntimeError::Internal {
-                    message: e.to_string(),
+            let bytes = serde_json::to_vec(&config).expect("LLM config serializes");
+            session_directory::checkpoint_credentials::write(&self.pi_session_root, &id, &bytes)
+                .map_err(|_| RuntimeError::Conflict {
+                    code: "conflict".into(),
+                    message: "checkpoint credential directory unavailable".into(),
                 })?;
             Some(id)
         } else {
@@ -1730,10 +1809,10 @@ impl AgentRuntime for PiRuntime {
             .checkpoint
             .and_then(|snapshot| snapshot.llm_config_ref)
         {
-            let path = self
-                .checkpoint_credential_path(&reference)
-                .map_err(RuntimeError::from)?;
-            match tokio::fs::remove_file(path).await {
+            match session_directory::checkpoint_credentials::delete(
+                &self.pi_session_root,
+                &reference,
+            ) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -1748,18 +1827,6 @@ impl AgentRuntime for PiRuntime {
 }
 
 impl PiRuntime {
-    fn checkpoint_credential_path(&self, reference: &str) -> Result<PathBuf, RuntimeHostError> {
-        if reference.contains('/') || reference.contains('\\') || !reference.ends_with(".json") {
-            return Err(RuntimeHostError::InvalidRequest {
-                message: "invalid checkpoint credential reference".into(),
-            });
-        }
-        Ok(self
-            .pi_session_root
-            .join(".checkpoint-credentials")
-            .join(reference))
-    }
-
     async fn start_inner(
         &self,
         request: RuntimeStartRequest,
@@ -1784,7 +1851,7 @@ impl PiRuntime {
 
         // Validate request-supplied model configuration before provisioning a
         // sandbox. A malformed llm block must have no provider-side effects.
-        let requested_llm = resolve_llm(request.llm.as_ref())?;
+        let requested_llm = deployment_model(request.model.as_ref())?;
         let created_branch = request
             .state
             .as_ref()
@@ -1807,6 +1874,7 @@ impl PiRuntime {
         } = plan;
         let llm = match requested_llm {
             Some(config) => Some(config),
+            None if request.binding.version == 1 => None,
             None => load_llm_config(&session_dir).await?,
         };
 
@@ -1824,12 +1892,13 @@ impl PiRuntime {
             runtime_id: request.runtime_id.clone(),
             executable: self.pi_executable.clone(),
             extension_dir: self.extension_dir.clone(),
+            node_bin: self.node_bin.as_ref().map(|dir| dir.path().to_owned()),
             session_dir: session_dir.clone(),
             resume_session_file,
             bridge_url: self.bridge.base_url(),
             bridge_token: bridge_token.clone(),
             workspace_root: workspace_root.0.clone(),
-            llm,
+            llm: llm.clone(),
         };
         let (child, stdin, stdout) =
             match worker::spawn_worker_process(&self.worker_executable, &worker_config).await {
@@ -1860,6 +1929,7 @@ impl PiRuntime {
             pgid,
             bridge_token,
             persisted_state,
+            launch_model: llm,
             turn_finished,
             force_killed_turn: Mutex::new(None),
         });
@@ -1882,7 +1952,7 @@ impl PiRuntime {
                 runtime_id: runtime_id.to_string(),
             });
         };
-        let _ = send_worker_request(&instance, WorkerRequest::Shutdown, None).await;
+        let _ = send_worker_request(&instance, WorkerRequest::Shutdown).await;
         {
             let mut child = instance.child.lock().await;
             // Let the worker reap native Pi before closing its RPC pipes. Killing
@@ -1919,10 +1989,10 @@ impl PiRuntime {
 
     async fn submit_turn_inner(
         &self,
-        mut input: RuntimeTurnInput,
+        input: RuntimeTurnInput,
     ) -> Result<RuntimeEventReceiver, RuntimeHostError> {
         // Resolve before sending control to a worker with no host environment.
-        let llm = resolve_llm(input.llm.take().as_ref())?;
+        let llm = deployment_model(input.model.as_ref())?;
         if let Some(value) = input.ext.get(EXT_NAMESPACE) {
             reject_launch_overrides(value)?;
             let role: PiRoleConfig = serde_json::from_value(value.clone()).map_err(|e| {
@@ -1932,7 +2002,9 @@ impl PiRuntime {
             })?;
             role.validate()?;
         }
-        let instance = self.ensure_live_instance(&input.runtime_id).await?;
+        let instance = self
+            .ensure_live_instance(&input.runtime_id, &input.binding, llm.as_ref())
+            .await?;
         *instance.force_killed_turn.lock().await = None;
         let (tx, rx) = mpsc::channel(32);
 
@@ -1959,7 +2031,7 @@ impl PiRuntime {
             });
         }
         if let Err(error) =
-            send_worker_request(&instance, WorkerRequest::SubmitTurn(input.clone()), llm).await
+            send_worker_request(&instance, WorkerRequest::SubmitTurn(input.clone())).await
         {
             let _ = instance.backend.finish_turn(&input.turn_id).await;
             instance.current_turn.lock().await.take();
@@ -1995,7 +2067,7 @@ impl PiRuntime {
                 })?
         };
         map_answer_to_pi_value(&method, &input.answer)?;
-        send_worker_request(&instance, WorkerRequest::AnswerInteraction(input), None).await
+        send_worker_request(&instance, WorkerRequest::AnswerInteraction(input)).await
     }
 
     async fn cancel_inner(
@@ -2031,7 +2103,6 @@ impl PiRuntime {
                 runtime_id: runtime_id.into(),
                 turn_id: Some(selected.clone()),
             }),
-            None,
         )
         .await;
         let cancelled = instance

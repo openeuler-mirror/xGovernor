@@ -1,5 +1,5 @@
 use platform_contracts_agent::{
-    LlmOverrideRequest, ResolvedLlmDescriptor, RuntimeError, RuntimeExtensions, RuntimeWorkspace,
+    ResolvedLlmDescriptor, RuntimeError, RuntimeExtensions, RuntimeWorkspace,
     RuntimeWorkspaceAccess,
 };
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,6 @@ pub struct ExecutionEnvironmentRequest<'a> {
     pub workspace: WorkspaceSource,
     pub provider_options: &'a Value,
     pub ext: &'a RuntimeExtensions,
-    pub llm: Option<&'a LlmOverrideRequest>,
 }
 
 pub struct ExecutionEnvironment {

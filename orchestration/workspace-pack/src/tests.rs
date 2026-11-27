@@ -52,6 +52,13 @@ fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
         (&main, &["tracked.txt"][..]),
         (&linked, &["tracked.txt", "untracked.txt"][..]),
     ] {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::open(allowed.path(), repo, None)?;
+        let mirror = crate::git_index::snapshot(&root)?;
+        assert_eq!(
+            mirror.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
         let pack = prepare_scoped(allowed.path(), repo, None, target())?;
         let files: Vec<_> = pack
             .manifest()

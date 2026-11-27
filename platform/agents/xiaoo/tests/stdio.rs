@@ -28,13 +28,20 @@ const SCRIPT: &str = r#"#!/usr/bin/python3
 import json, os, sys, tomllib, urllib.request
 assert sys.argv[1:3] == ["acp", "--config"] and len(sys.argv) == 4
 assert os.path.isabs(sys.argv[3])
-assert os.environ["XGOVERNOR_ACP_MODEL_KEY"] == "fixture-model-secret"
-assert "XGOVERNOR_XIAOO_FIXTURE_KEY" not in os.environ
+assert [key for key in os.environ if key.startswith("XGOVERNOR_ACP_MODEL_KEY")] == ["XGOVERNOR_ACP_MODEL_KEY"]
 session = f"session-{os.getpid()}"
 config = tomllib.load(open(sys.argv[3], "rb"))
 coding = config["delegation"]["exclusive_writer"]
 interactive = False
 model = config["default_model"]
+assert set(config["models"]) == {model}
+selected = config["models"][model]
+expected_key = "fixture-model-secret"
+if selected["provider"] == "openai":
+    name = selected["model"]
+    assert selected["api_base"] == f"https://{name}.models.invalid/v1"
+    expected_key = f"{name}-{expected_key}"
+assert os.environ["XGOVERNOR_ACP_MODEL_KEY"] == expected_key
 reasoning = "default"
 profile = "org.openeuler.xiaoo/acp"
 history = []
@@ -156,6 +163,28 @@ for line in sys.stdin:
     send(id=req["id"], result=result)
 "#;
 
+fn resolved_model(name: &str) -> ResolvedModel {
+    ResolvedModel {
+        profile: name.into(),
+        revision: 1,
+        provider: "openai-compatible".into(),
+        model: name.into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: "http://127.0.0.1:1/v1/chat/completions".into(),
+        capabilities: None,
+        credential: ModelCredential::new(KEY.as_bytes().to_vec()),
+    }
+}
+
+fn test_binding() -> DeploymentBinding {
+    DeploymentBinding::from_description(
+        Some(&resolved_model("scripted")),
+        "local",
+        None,
+        &json!({"kind":"local"}),
+    )
+}
+
 fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
     RuntimeStartRequest {
         runtime_id: id.into(),
@@ -169,13 +198,8 @@ fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
             metadata: Value::Null,
         },
         state,
-        llm: Some(LlmOverrideRequest {
-            provider: Some("openai-compatible".into()),
-            model: Some("scripted".into()),
-            api_base: Some("http://127.0.0.1:1/v1/chat/completions".into()),
-            api_key_env: Some("XGOVERNOR_XIAOO_FIXTURE_KEY".into()),
-            ..Default::default()
-        }),
+        model: Some(resolved_model("scripted")),
+        binding: test_binding(),
         ext: [("xiaoo".into(), json!({"tools_enabled":false}))].into(),
     }
 }
@@ -187,7 +211,8 @@ async fn turn(runtime: &XiaooRuntime, id: &str, input: &str) -> (String, Runtime
             turn_id: input.into(),
             text: input.into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: test_binding(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -226,7 +251,6 @@ async fn turn(runtime: &XiaooRuntime, id: &str, input: &str) -> (String, Runtime
 
 #[tokio::test]
 async fn stdio_turn_cancel_and_independent_restores() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let context = || RuntimeExecutionContext {
         operation_backend: platform_sandbox::local::local_backend(
@@ -308,7 +332,8 @@ async fn stdio_turn_cancel_and_independent_restores() {
             turn_id: "foreign".into(),
             text: format!("foreign-session:{a}"),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: test_binding(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -334,7 +359,6 @@ async fn stdio_turn_cancel_and_independent_restores() {
 
 #[tokio::test]
 async fn rejects_old_build_even_with_the_current_preview_version() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture_build(
@@ -359,7 +383,6 @@ async fn rejects_old_build_even_with_the_current_preview_version() {
 
 #[tokio::test]
 async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
@@ -381,7 +404,8 @@ async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
             turn_id: "split".into(),
             text: "fragmented reply".into(),
             entry: Default::default(),
-            llm: None,
+            model: None,
+            binding: test_binding(),
             reasoning_effort: None,
             ext: Default::default(),
         })
@@ -405,7 +429,16 @@ async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
 }
 
 fn request(runtime: &str, text: &str) -> RuntimeTurnRequest {
-    serde_json::from_value(json!({"runtime_id":runtime,"turn_id":text,"text":text})).unwrap()
+    RuntimeTurnRequest {
+        runtime_id: runtime.into(),
+        turn_id: text.into(),
+        text: text.into(),
+        entry: Default::default(),
+        model: None,
+        binding: test_binding(),
+        reasoning_effort: None,
+        ext: Default::default(),
+    }
 }
 
 async fn terminal_output(mut events: RuntimeEventReceiver) -> (String, RuntimeEvent) {
@@ -484,7 +517,6 @@ fn coding_fixture(root: &Path) -> RuntimeExecutionContext {
 
 #[tokio::test]
 async fn form_waits_for_the_matching_answer_only_when_enabled() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
@@ -569,7 +601,6 @@ async fn form_waits_for_the_matching_answer_only_when_enabled() {
 
 #[tokio::test]
 async fn message_tools_narrow_the_role_without_mutating_it() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
@@ -614,7 +645,6 @@ async fn message_tools_narrow_the_role_without_mutating_it() {
 
 #[tokio::test]
 async fn selected_model_and_turn_reasoning_follow_the_approved_profile_across_restore() {
-    std::env::set_var("XGOVERNOR_XIAOO_FIXTURE_KEY", KEY);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
@@ -633,29 +663,27 @@ async fn selected_model_and_turn_reasoning_follow_the_approved_profile_across_re
         "xiaoo".into(),
         json!({
             "tools_enabled":false,
-            "model_profiles":{"alternate":{"llm":{"model":"other"},
-              "reasoning":{"reasoning_efforts":["default","high"]}}}
+            "reasoning":{"reasoning_efforts":["default","high"]}
         }),
     );
     runtime.start(spec, context()).await.unwrap();
     let mut change = request("model", "settings");
-    change.llm = Some(LlmOverrideRequest {
-        model: Some("unapproved".into()),
-        ..Default::default()
-    });
-    assert!(matches!(runtime.submit_turn(change.clone()).await,
-        Err(RuntimeError::UnsupportedCapability { capability }) if capability == "model_override"));
-    change.llm.as_mut().unwrap().model = Some("other".into());
+    change.model = Some(resolved_model("other"));
+    let mut unbound = change.clone();
+    unbound.binding.deployment_digest.clear();
+    assert!(matches!(
+        runtime.submit_turn(unbound).await,
+        Err(RuntimeError::Conflict { .. })
+    ));
     change.reasoning_effort = Some("high".into());
     let (output, terminal) = terminal_output(runtime.submit_turn(change).await.unwrap()).await;
     assert_eq!(output, "other/high");
     assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
     let state = runtime.export_state("model").await.unwrap();
-    assert_eq!(state.state["conversation"]["modelProfile"], "alternate");
+    assert_eq!(state.state["conversation"]["modelProfile"], "active");
     let (output, _) = turn(&runtime, "model", "settings").await;
     assert_eq!(output, "other/default");
-    let mut restore = start("restored", Some(state));
-    restore.llm = None;
+    let restore = start("restored", Some(state));
     runtime.start(restore, context()).await.unwrap();
     assert_eq!(
         runtime
@@ -664,12 +692,87 @@ async fn selected_model_and_turn_reasoning_follow_the_approved_profile_across_re
             .unwrap()
             .unwrap()
             .model,
-        "other"
+        "scripted"
     );
     let (output, _) = turn(&runtime, "restored", "settings").await;
-    assert_eq!(output, "other/default");
+    assert_eq!(output, "scripted/default");
     runtime.stop("restored").await.unwrap();
     runtime.stop("model").await.unwrap();
+}
+
+#[tokio::test]
+async fn deployment_model_switch_imports_history_with_one_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("xiaoo");
+    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    let runtime = XiaooRuntime::with_executable(binary);
+    let context = || RuntimeExecutionContext {
+        operation_backend: platform_sandbox::local::local_backend(
+            dir.path().into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    };
+    let model = |name: &str| ResolvedModel {
+        profile: name.into(),
+        revision: 1,
+        provider: "openai".into(),
+        model: name.into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: format!("https://{name}.models.invalid/v1"),
+        capabilities: None,
+        credential: ModelCredential::new(format!("{name}-{KEY}").into_bytes()),
+    };
+    let original = model("solver");
+    let binding = DeploymentBinding::from_description(
+        Some(&original),
+        "docker",
+        Some("isolated"),
+        &json!({"kind":"docker"}),
+    );
+    let mut request_start = start("managed", None);
+    request_start
+        .ext
+        .insert("xiaoo".into(), json!({"tools_enabled":false}));
+    request_start.model = Some(original.clone());
+    request_start.binding = binding.clone();
+    runtime
+        .start(request_start.clone(), context())
+        .await
+        .unwrap();
+    let mut first = request("managed", "model history");
+    first.binding = binding.clone();
+    let (_, terminal) = terminal_output(runtime.submit_turn(first).await.unwrap()).await;
+    assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
+    let mut selected = request("managed", "settings");
+    selected.model = Some(model("other"));
+    selected.binding = binding.clone();
+    let (output, terminal) = terminal_output(runtime.submit_turn(selected).await.unwrap()).await;
+    assert_eq!(output, "other/default");
+    assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
+    let snapshot = runtime.export_state("managed").await.unwrap();
+    assert_eq!(snapshot.state["binding"], json!(binding));
+    assert_eq!(
+        snapshot.state["conversation"]["messages"][0]["blocks"][0]["text"],
+        "model history"
+    );
+    assert!(snapshot.state.get("model").is_none());
+    assert!(!snapshot.state.to_string().contains(KEY));
+    runtime.stop("managed").await.unwrap();
+    request_start.state = Some(snapshot);
+    runtime.start(request_start, context()).await.unwrap();
+    assert_eq!(
+        runtime
+            .describe_llm("managed")
+            .await
+            .unwrap()
+            .unwrap()
+            .model,
+        "solver"
+    );
+    runtime.stop("managed").await.unwrap();
 }
 
 #[tokio::test]

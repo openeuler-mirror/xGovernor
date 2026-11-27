@@ -225,10 +225,35 @@ class Runner:
             self.docker_cmd("pull", image, log_path=folder / "image-pull.log", timeout=self.args.prepare_timeout)
         return json.loads(self.docker_cmd("image", "inspect", image).stdout)[0]["Id"]
 
-    def agent_image(self, spec, row, folder):
-        # Pin the official image by content ID; initialization only changes the
-        # disposable container writable layer, never creates a derived image.
-        return self.ensure_image(spec.instance_image_key, folder)
+    @contextlib.contextmanager
+    def agent_image(self, spec, folder):
+        image_id = self.ensure_image(spec.instance_image_key, folder)
+        suffix = uuid.uuid4().hex
+        base_tag = f"xgovernor-swe-base:{suffix}"
+        agent_tag = f"xgovernor-swe-agent:{suffix}"
+        context = folder / "agent-image"
+        context.mkdir()
+        image_sources = REPO / "platform/sandbox/src/docker/image"
+        for name in ("bootstrap.py", "helper.py"):
+            target = context / name
+            shutil.copyfile(image_sources / name, target)
+            target.chmod(0o555)
+        (context / "Dockerfile").write_text(
+            f"FROM {base_tag}\n"
+            "COPY --chown=0:0 bootstrap.py helper.py /usr/local/lib/xgovernor/\n"
+        )
+        try:
+            self.docker_cmd("image", "tag", image_id, base_tag)
+            self.docker_cmd("build", "--pull=false", "--network=none", "--tag", agent_tag,
+                            str(context), log_path=folder / "agent-image.log",
+                            timeout=self.args.prepare_timeout)
+            inspected = self.docker_cmd("image", "inspect", agent_tag)
+            yield json.loads(inspected.stdout)[0]["Id"]
+        finally:
+            # A failed cleanup can leave a container referencing the image.
+            # Remove the run-local tags without forcing deletion of that container.
+            for tag in (agent_tag, base_tag):
+                self.docker_cmd("image", "rm", tag, check=False, timeout=30)
 
     def export_trace(self, state, rid, folder):
         files = list((state / "pi-sessions" / rid).glob("*.jsonl")) if rid else []
@@ -329,10 +354,10 @@ class Runner:
                 raise RuntimeError("Cannot identify exactly one task container")
             inspected = json.loads(self.docker_cmd("inspect", ids[0]).stdout)[0]
             verified = {"container_id": ids[0], "network_mode": inspected["HostConfig"]["NetworkMode"],
-                        "mounts": inspected["Mounts"], "user": inspected["Config"]["User"],
+                        "mounts": inspected["Mounts"], "bootstrap_user": inspected["Config"]["User"],
                         "workspace_root": inspected["Config"].get("WorkingDir")}
             save(folder / "container.json", verified)
-            if verified["network_mode"] != "none" or verified["mounts"] or verified["user"] != "10001:10001" or verified["workspace_root"] != "/testbed":
+            if verified["network_mode"] != "none" or verified["mounts"] or verified["bootstrap_user"] != "0:0" or verified["workspace_root"] != "/testbed":
                 raise RuntimeError("Container isolation verification failed; refusing to submit a prompt")
             def execute(shell):
                 result = api("/sessions/exec", {"runtime_id": rid, "command": ["bash", "-c", shell],
@@ -340,6 +365,8 @@ class Runner:
                 if result.get("exit_code") != 0 or result.get("timed_out"):
                     raise RuntimeError(f"Sandbox command failed: {result}")
                 return result["stdout"]
+            if execute("id -u; id -g").splitlines() != ["10001", "10001"]:
+                raise RuntimeError("Sandbox operations must run as UID and GID 10001")
             execute(f"cd /testbed && git reset --hard {shlex.quote(row['base_commit'])} && git clean -fd")
             baseline = execute("cd /testbed && git rev-parse HEAD && git status --porcelain")
             if baseline.strip() != row["base_commit"]:
@@ -556,8 +583,8 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
             try:
                 spec = make_test_spec(row, namespace="swebench", arch=args.arch)
                 if args.mode == "run":
-                    image = runner.agent_image(spec, row, folder)
-                    prediction = runner.run_agent(row, image, folder)
+                    with runner.agent_image(spec, folder) as image:
+                        prediction = runner.run_agent(row, image, folder)
                 else:
                     prediction = predictions.get(iid) or {"instance_id": iid, "model_name_or_path": args.mode,
                         "model_patch": args.patch.read_text() if args.patch else ""}
