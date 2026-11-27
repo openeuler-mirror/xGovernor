@@ -1,10 +1,10 @@
 # xGovernor
 
-[English](./README.md) | [中文](./README.zh-CN.md)
+[English](README.md) | [中文](README.zh-CN.md)
 
 A session control plane ("governor") for heterogeneous AI agent runtimes.
 
-[License](./License)
+[License](License)
 [Rust](https://www.rust-lang.org/)
 [Version]()
 
@@ -20,57 +20,57 @@ xGovernor is a server-side control plane that opens, governs, and observes **age
 
 ```
           Client (TUI / CLI / channel)
-              │  HTTP + SSE                 ← session-protocol (wire contract)
+              │  HTTP + SSE                 ← session-contract (wire contract)
               ▼
    ┌───────────────────────────────────────────┐
    │  xgovernor-server                          │  transport adapter (axum)
    │  admin 127.0.0.1:8787 / tenant :8788      │
-   │  SessionApplication                       │  ← crates/core: domain records,
+   │  SessionApplication                       │  ← session/core: domain records,
    │  · environment normalization              │     capability gates, projections,
    │  · lease table / orphan reaper            │     lease & reaper
    └───────┬───────────────────────────┬───────┘
            │ shared worker NDJSON        │ provider SPI
            ▼                             ▼
    pi-worker → pi --mode rpc      InstanceManager (local / e2b)
-   + TS extension (tools)         ← crates/manager: per-owner quota,
+   + TS extension (tools)         ← platform/sandbox/src/quota: per-owner quota,
            │  tool calls, local HTTP               global ceiling, idempotent
            │  bridge (per-session token)          create, compensating delete,
            ▼                                      pending-release retry
    ┌──────────── Bridge ────────────┐             startup reconcile
-   │  operation-protocol forwarding │
+   │  platform-contracts-operation forwarding │
    └──────────────┬─────────────────┘
                   ▼
          sandbox (host dir / E2B remote VM)
 ```
 
-How a real turn flows today (verified end-to-end on 2026-08 with pi 0.84.2 + DeepSeek + E2B): the client opens a session via the session API; the server spawns a per-session `pi-worker` and talks to it through the same `agent-runtime-protocol` NDJSON envelope used by xiaoO. The worker owns the nested `pi --mode rpc` process and translates Pi's native JSON-RPC events. Pi loads the TypeScript extension in `apps/runtime-pi/extension`, which routes its seven built-in tools (read/write/edit/bash/ls/find/grep) over a local HTTP bridge into the sandbox selected by `ext.runtime_pi.backend_id` — a host directory (`local`) or a remote E2B VM (`e2b`). Worker and Pi control processes stay on the daemon host; only tool *execution* crosses into the sandbox. Multiple sessions remain independent: separate workers, Pi processes, bridge tokens, and sandboxes.
+How a real turn flows today (verified end-to-end on 2026-08 with pi 0.84.2 + DeepSeek + E2B): the client opens a session via the session API; the server spawns a per-session `pi-worker` and talks to it through the same `platform-contracts-agent` NDJSON envelope used by xiaoO. The worker owns the nested `pi --mode rpc` process and translates Pi's native JSON-RPC events. Pi loads the TypeScript extension in `platform/agents/pi/extension`, which routes its seven built-in tools (read/write/edit/bash/ls/find/grep) over a local HTTP bridge into the sandbox selected by `ext.runtime_pi.backend_id` — a host directory (`local`) or a remote E2B VM (`e2b`). Worker and Pi control processes stay on the daemon host; only tool *execution* crosses into the sandbox. Multiple sessions remain independent: separate workers, Pi processes, bridge tokens, and sandboxes.
 
 The system is organized around explicit boundaries, each owned by a contract crate:
 
 | Crate / App | Contract |
 |---|---|
-| `crates/session-protocol` | Client ↔ daemon HTTP/SSE wire contract. Runtime-neutral core vocabulary (open / turn / events / interaction / operation / errors) plus namespaced `ext` bags for runtime-specific payloads. |
-| `crates/provider-protocol` | Manager ↔ sandbox-provider lifecycle contract. Opaque `owner_ref` instead of business identity, neutral lifecycle reasons, and a pure state machine as the executable spec. |
-| `crates/operation-protocol` | The operation plane (exec / filesystem / search) available once a provider instance is attached — the in-process counterpart to `provider-protocol`. |
-| `crates/core` | Domain + application layer: `SessionApplication`, session records with **opaque runtime state**, multi-runtime registration through `AgentRuntime`, lease table, orphan reaper, admission gates, wire projections. |
-| `crates/backend` | Provider implementations used by `InstanceManager`: local directory sandbox, E2B remote sandbox, SQLite provider-instance ledger. |
-| `crates/manager` | `InstanceManager`: unified provider-instance orchestration — per-owner quota + global ceiling, per-runtime_id create idempotency, attach-failure compensating delete, delete-failure pending-release retry queue, create-path semaphore admission with backoff, startup reconcile against the ledger. |
+| `crates/session-contract` | Client ↔ daemon HTTP/SSE wire contract. Runtime-neutral core vocabulary (open / turn / events / interaction / operation / errors) plus namespaced `ext` bags for runtime-specific payloads. |
+| `crates/platform-contracts-sandbox` | Manager ↔ sandbox-provider lifecycle contract. Opaque `owner_ref` instead of business identity, neutral lifecycle reasons, and a pure state machine as the executable spec. |
+| `crates/platform-contracts-operation` | The operation plane (exec / filesystem / search) available once a provider instance is attached — the in-process counterpart to `platform-contracts-sandbox`. |
+| `session/core` | Domain + application layer: `SessionApplication`, session records with **opaque runtime state**, multi-runtime registration through `AgentRuntime`, lease table, orphan reaper, admission gates, wire projections. |
+| `platform/sandbox` | Provider implementations used by `InstanceManager`: local directory sandbox, E2B remote sandbox, SQLite provider-instance ledger. |
+| `platform/sandbox/src/quota` | `InstanceManager`: unified provider-instance orchestration — per-owner quota + global ceiling, per-runtime_id create idempotency, attach-failure compensating delete, delete-failure pending-release retry queue, create-path semaphore admission with backoff, startup reconcile against the ledger. |
 | `apps/runtime-mock` | A mock `AgentRuntime` over **real** local and E2B providers (dispatched by `ext.runtime_mock.backend_id`) — proves the full plumbing, including in-sandbox `git clone` for git workspaces, without pretending to be an LLM. |
-| `apps/runtime-pi` | The **real** Pi runtime and worker: the runtime supervises a per-session worker over shared NDJSON; the worker owns Pi's native RPC process; tools route through the bridge into `local` / `e2b`. |
-| `apps/runtime-xiaoo` | The xiaoO `AgentRuntime` and worker: xiaoO tools execute through the same host-injected operation backend and Local/E2B provider boundary. |
-| `apps/server` | The runnable daemon (`xgovernor-server`): two listeners (admin loopback + tenant), HTTP/SSE transport, SQLite session repository, assembly. |
+| `platform/agents/pi` | The **real** Pi runtime and worker: the runtime supervises a per-session worker over shared NDJSON; the worker owns Pi's native RPC process; tools route through the bridge into `local` / `e2b`. |
+| `platform/agents/xiaoo` | The xiaoO `AgentRuntime` and worker: xiaoO tools execute through the same host-injected operation backend and Local/E2B provider boundary. |
+| `session/server` | The runnable daemon (`xgovernor-server`): two listeners (admin loopback + tenant), HTTP/SSE transport, SQLite session repository, assembly. |
 
 Design rules that hold everywhere: the wire core stays runtime-neutral (any single runtime's concept lives in `ext`); runtime internal state is quarantined as an opaque, versioned blob; capabilities come in two families (sandbox vs runtime) and gate requests before they reach a runtime; every error leaves through one projected wire vocabulary; on the tenant surface, sessions are only admitted with a git workspace (https) and a sandboxed provider — fail-closed.
 
-The full normative specification lives in [docs/protocol_boundaries.md](./docs/protocol_boundaries.md).
+The full normative specification lives in [docs/protocol_boundaries.md](docs/protocol_boundaries.md).
 
 ## Status
 
-Honest edition: the control plane **closed loop is proven against the real thing** — HTTP `open` → `turn` → a real pi subprocess → tool execution in a real E2B sandbox → normalized SSE events, verified end-to-end three times (2026-08-15 single-session walkthrough in [apps/runtime-pi/demo/easydemo.md](./apps/runtime-pi/demo/easydemo.md); 2026-08-17 two independent pi agents running in parallel in [apps/runtime-pi/demo/mult_agent_demo.md](./apps/runtime-pi/demo/mult_agent_demo.md); 2026-08-17 `kill -9` restart + lazy session restoration on the same `runtime_id`, same document §10.5). The workspace carries 250+ tests, all green, including dependency-policy and boundary-vocabulary guards on the protocol crates.
+Honest edition: the control plane **closed loop is proven against the real thing** — HTTP `open` → `turn` → a real pi subprocess → tool execution in a real E2B sandbox → normalized SSE events, verified end-to-end three times (2026-08-15 single-session walkthrough in [platform/docs/pi_walkthrough.md](platform/docs/pi_walkthrough.md); 2026-08-17 two independent pi agents running in parallel in [platform/docs/pi_parallel_walkthrough.md](platform/docs/pi_parallel_walkthrough.md); 2026-08-17 `kill -9` restart + lazy session restoration on the same `runtime_id`, same document §10.5). The workspace carries 250+ tests, all green, including dependency-policy and boundary-vocabulary guards on the protocol crates.
 
 What ships today:
 
-- **Real Pi runtime** (`apps/runtime-pi`) — per-session worker + nested `pi --mode rpc` + bridge extension; tool execution lands in a real sandbox, never the daemon host filesystem.
+- **Real Pi runtime** (`platform/agents/pi`) — per-session worker + nested `pi --mode rpc` + bridge extension; tool execution lands in a real sandbox, never the daemon host filesystem.
 - **Two sandbox providers** — `local` (host directory) and `e2b` (remote VM, optional via `E2B_API_KEY`), behind the same provider SPI and quota plumbing; `InstanceManager` gives per-owner quota (default 20), a global ceiling (default 1024), create idempotency, compensating deletes, and a pending-release retry queue.
 - **Durable state** — SQLite session repository + provider-instance ledger in one WAL-mode file (`~/.xgovernor/xgovernor.db`, override with `XGOVERNOR_DATA_DIR`); startup reconcile re-attaches to surviving sandboxes after a restart, and pi sessions get **lazy restoration**: the per-session state needed to re-spawn `pi` is persisted into the opaque `SessionRecord.runtime` slot at open, so after a daemon restart the same `runtime_id` transparently resumes its conversation (verified end-to-end with `kill -9` on 2026-08-17, see the demo's §10.5).
 - **Two listening surfaces** — loopback-only admin (`XGOVERNOR_BIND_ADDR`) and tenant (`XGOVERNOR_TENANT_BIND_ADDR`); both require tokens at startup; tenant sessions are admitted only as git-workspace + sandboxed-provider (`e2b`), with https-only URL hygiene.
@@ -83,7 +83,7 @@ Honest gaps (see Roadmap): the operation plane is not yet exposed as HTTP routes
 | Component | Version | Notes |
 |---|---|---|
 | Rust toolchain | **≥ 1.74** (edition 2021) | developed and verified with rustc/cargo **1.94.0**; non-test code needs ≥ 1.70 (`Option::is_some_and`), the test suite additionally uses `std::io::Error::other` (1.74+) |
-| pi | **≥ 0.84.2** | `npm install -g @earendil-works/pi-coding-agent`; the bridge extension (`apps/runtime-pi/extension`) declares `peerDependencies: ^0.84.2` and type-checks against exactly 0.84.2; the full pipeline is verified end-to-end on pi **0.84.2** |
+| pi | **≥ 0.84.2** | `npm install -g @earendil-works/pi-coding-agent`; the bridge extension (`platform/agents/pi/extension`) declares `peerDependencies: ^0.84.2` and type-checks against exactly 0.84.2; the full pipeline is verified end-to-end on pi **0.84.2** |
 | Node.js | **≥ 22.19.0** | only needed to `npm install` / typecheck the TS bridge extension; the `pi` binary itself (Bun-compiled) loads and runs the extension |
 | E2B | no SDK dependency | the e2b provider is a self-contained reqwest client against the E2B REST API (`api.e2b.dev` + the sandbox's envd HTTP); requires `E2B_API_KEY` at runtime |
 | LLM | any provider/model pi supports | selected per session through `llm`; the daemon does not require a fixed LLM key at startup |
@@ -95,7 +95,7 @@ Key Rust dependencies (workspace-pinned): tokio ≥ 1.35, axum 0.7, rusqlite 0.3
 ## Quick start
 
 ```bash
-cargo run -p xgovernor-server
+cargo run -p session-server
 ```
 
 | Environment variable | Default | Meaning |
@@ -122,7 +122,7 @@ cargo run -p xgovernor-server
 | `E2B_DOMAIN` | `e2b.app` | Sandbox hostname suffix, without a URL scheme; a port is allowed |
 | `E2B_ENVD_SCHEME` | `https` | Sandbox envd URL scheme (`http` or `https`) |
 
-Credentials and roles live in a `tenants.toml` file (`docs/tenancy_design.md` §4), loaded at startup and hot-reloaded on `SIGHUP` — no restart needed to rotate tokens or add a tenant:
+Credentials and roles live in a `tenants.toml` file (`session/docs/tenancy_design.md` §4), loaded at startup and hot-reloaded on `SIGHUP` — no restart needed to rotate tokens or add a tenant:
 
 ```toml
 [admin]
@@ -144,7 +144,7 @@ Changes through `POST /api/v1/admin/tenants` and `PATCH /api/v1/admin/tenants/{t
 
 Environment variables configure backend defaults and shared totals at startup; restart the server to change them. The local/E2B sandbox variables accept integers from 1 to 4294967295; invalid values reject startup for the enabled backend. Docker validates its own configuration separately.
 
-Minimal working configuration and a full single-session walkthrough are in [apps/runtime-pi/demo/easydemo.md](./apps/runtime-pi/demo/easydemo.md) (§2–§9). The one-line shape of it:
+Minimal working configuration and a full single-session walkthrough are in [platform/docs/pi_walkthrough.md](platform/docs/pi_walkthrough.md) (§2–§9). The one-line shape of it:
 
 ```bash
 export XGOVERNOR_TENANT_BIND_ADDR=127.0.0.1:8788
@@ -158,7 +158,7 @@ tenant_id = "demo-tenant"
 tokens = ["demo-tenant-token"]
 EOF
 export E2B_API_KEY=e2b_...
-cargo run -p xgovernor-server
+cargo run -p session-server
 ```
 
 Open a pi session (every pi session must declare `ext.runtime_pi.backend_id` — `local` or `e2b`):
@@ -190,7 +190,7 @@ curl -N localhost:8787/api/v1/sessions/<runtime_id>/turns/<turn_id>/events \
 # → SSE: output_delta, tool_activity (begin/end) ... turn_completed | turn_failed
 ```
 
-To see two pi agents running in parallel (repo analysis + live web lookup, independent sandboxes), run [apps/runtime-pi/demo/multi_agent_demo.sh](./apps/runtime-pi/demo/multi_agent_demo.sh).
+To see two pi agents running in parallel (repo analysis + live web lookup, independent sandboxes), run [parallel walkthrough](platform/docs/pi_parallel_walkthrough.md).
 
 ### API surface
 
@@ -222,20 +222,20 @@ To see two pi agents running in parallel (repo analysis + live web lookup, indep
 cargo test --workspace
 ```
 
-The protocol crates are self-guarding: a dependency-policy test pins `session-protocol`'s dependency closure to `serde`/`serde_json`/`thiserror`, and boundary-vocabulary tests fail the build if business identity leaks into the provider contract or implementation vocabulary leaks into the wire contract. Treat any diff in protocol-crate JSON shapes as a wire change and review it as such. `apps/runtime-pi`'s contract tests drive a fake `pi` binary against the real adapter; the live demos additionally require `pi` on `PATH`, an LLM key, and optionally `E2B_API_KEY`.
+The protocol crates are self-guarding: a dependency-policy test pins `session-contract`'s dependency closure to `serde`/`serde_json`/`thiserror`, and boundary-vocabulary tests fail the build if business identity leaks into the provider contract or implementation vocabulary leaks into the wire contract. Treat any diff in protocol-crate JSON shapes as a wire change and review it as such. `platform/agents/pi`'s contract tests drive a fake `pi` binary against the real adapter; the live demos additionally require `pi` on `PATH`, an LLM key, and optionally `E2B_API_KEY`.
 
 ## Documentation
 
 | Document | What it covers |
 |---|---|
-| [docs/protocol_boundaries.md](./docs/protocol_boundaries.md) | Current protocol scopes, Application/provider/runtime responsibilities, state and capability rules |
+| [docs/protocol_boundaries.md](docs/protocol_boundaries.md) | Current protocol scopes, Application/provider/runtime responsibilities, state and capability rules |
 | [docs/session_orchestration_skeleton.md](./docs/session_orchestration_skeleton.md) | How the shipped orchestration works: minimal closed loop, lease table, orphan reaper (Components A/B/C) |
-| [docs/http_api.md](./docs/http_api.md) | Wire reference: every route, request/response shape, SSE event vocabulary, error codes |
-| [docs/agent_runtime_guide.md](./docs/agent_runtime_guide.md) | How to attach a new agent runtime: protocol obligations, worker RPC, state, capabilities, checklist |
-| [docs/tenancy_design.md](./docs/tenancy_design.md) | Multi-tenancy design: identity chain, the admin/tenant trust axiom, git-only sandboxed workspaces, quotas |
-| [apps/runtime-pi/demo/easydemo.md](./apps/runtime-pi/demo/easydemo.md) | Single-session end-to-end demo: real `pi --mode rpc` + DeepSeek + E2B, verified run log, `kill -9` restart + lazy restoration (§10.5), known pitfalls |
-| [apps/runtime-pi/demo/mult_agent_demo.md](./apps/runtime-pi/demo/mult_agent_demo.md) | Two-agent parallel demo: independent pi sessions (repo analysis + live web lookup), isolation model, how to read the results |
+| [session/docs/http_api.md](session/docs/http_api.md) | Wire reference: every route, request/response shape, SSE event vocabulary, error codes |
+| [platform/docs/agent_runtime_guide.md](platform/docs/agent_runtime_guide.md) | How to attach a new agent runtime: protocol obligations, worker RPC, state, capabilities, checklist |
+| [session/docs/tenancy_design.md](session/docs/tenancy_design.md) | Multi-tenancy design: identity chain, the admin/tenant trust axiom, git-only sandboxed workspaces, quotas |
+| [platform/docs/pi_walkthrough.md](platform/docs/pi_walkthrough.md) | Single-session end-to-end demo: real `pi --mode rpc` + DeepSeek + E2B, verified run log, `kill -9` restart + lazy restoration (§10.5), known pitfalls |
+| [platform/docs/pi_parallel_walkthrough.md](platform/docs/pi_parallel_walkthrough.md) | Two-agent parallel demo: independent pi sessions (repo analysis + live web lookup), isolation model, how to read the results |
 
 ## License
 
-[MulanPSL-2.0](./License)
+[MulanPSL-2.0](License)

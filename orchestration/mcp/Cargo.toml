@@ -1,5 +1,5 @@
 [package]
-name = "xgovernor-mcp"
+name = "orchestration-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

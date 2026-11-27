@@ -1,6 +1,6 @@
 # Run MCP adapter
 
-`xgovernor-mcp` exposes `mcts_start`, `mcts_status`, `mcts_cancel`, `mcts_result`
+`orchestration-mcp` exposes `mcts_start`, `mcts_status`, `mcts_cancel`, `mcts_result`
 and `mcts_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
 The CLI's `mcts mcp` entry constructs `McpServer::new(client)` and calls
 `serve` with buffered stdin and stdout. Diagnostic output belongs on stderr.

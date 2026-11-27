@@ -42,18 +42,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-runtime-protocol"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "operation-protocol",
- "serde",
- "serde_json",
- "session-protocol",
- "tokio",
-]
-
-[[package]]
 name = "agent-types"
 version = "0.1.0"
 source = "git+https://gitcode.com/openeuler/xiaoO.git?rev=b4d52e8b09b691bac024c2fe864150cbc22804c0#b4d52e8b09b691bac024c2fe864150cbc22804c0"
@@ -258,31 +246,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "backend"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "futures",
- "glob",
- "libc",
- "operation-protocol",
- "provider-protocol",
- "rand 0.8.7",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1650,17 +1613,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
-name = "operation-protocol"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
 name = "operation_backend"
 version = "0.1.0"
 source = "git+https://gitcode.com/openeuler/xiaoO.git?rev=b4d52e8b09b691bac024c2fe864150cbc22804c0#b4d52e8b09b691bac024c2fe864150cbc22804c0"
@@ -1688,26 +1640,25 @@ name = "orchestration-backend-own"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "backend",
  "base64",
  "chrono",
  "libc",
- "operation-protocol",
  "orchestration-compat",
  "orchestration-contract",
- "provider-protocol",
+ "platform-agent-opencode",
+ "platform-agent-pi",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
  "rusqlite",
  "serde",
  "serde_json",
- "session-protocol",
+ "session-contract",
+ "session-core",
  "sha2",
  "similar",
  "tokio",
  "uuid",
- "xgovernor-core",
- "xgovernor-manager",
- "xgovernor-runtime-opencode",
- "xgovernor-runtime-pi",
 ]
 
 [[package]]
@@ -1715,22 +1666,21 @@ name = "orchestration-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "backend",
  "clap",
  "orchestration-backend-own",
  "orchestration-contract",
+ "orchestration-mcp",
  "orchestration-run-manager",
- "provider-protocol",
+ "platform-agent-opencode",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
  "rusqlite",
  "serde_json",
- "session-protocol",
+ "session-contract",
+ "session-core",
  "tempfile",
  "tokio",
  "uuid",
- "xgovernor-core",
- "xgovernor-manager",
- "xgovernor-mcp",
- "xgovernor-runtime-opencode",
 ]
 
 [[package]]
@@ -1761,19 +1711,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "orchestration-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "orchestration-contract",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "orchestration-run-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "libc",
  "orchestration-contract",
+ "orchestration-mcp",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "uuid",
- "xgovernor-mcp",
 ]
 
 [[package]]
@@ -1884,6 +1846,137 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
+name = "platform-agent-opencode"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "platform-agent-pi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "session-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "platform-agent-xiaoo"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-types",
+ "async-trait",
+ "base64",
+ "compact",
+ "llm-client",
+ "platform-agent-pi",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "prompt",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "session-core",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tool",
+ "tracing",
+ "uuid",
+ "xiaoo-api",
+ "xiaoo-core",
+]
+
+[[package]]
+name = "platform-contracts-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "platform-contracts-operation",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "tokio",
+]
+
+[[package]]
+name = "platform-contracts-operation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "platform-contracts-sandbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "platform-sandbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "futures",
+ "glob",
+ "libc",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "rand 0.8.7",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1945,16 +2038,6 @@ dependencies = [
  "agent-types",
  "async-trait",
  "serde_json",
-]
-
-[[package]]
-name = "provider-protocol"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2510,12 +2593,69 @@ dependencies = [
 ]
 
 [[package]]
-name = "session-protocol"
+name = "session-contract"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "session-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "libc",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "session-server"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "axum",
+ "base64",
+ "dirs",
+ "futures-util",
+ "http-body-util",
+ "mcts-plugin-host",
+ "platform-agent-pi",
+ "platform-agent-xiaoo",
+ "platform-contracts-agent",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "rand 0.8.7",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "session-contract",
+ "session-core",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3627,167 +3767,6 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix",
-]
-
-[[package]]
-name = "xgovernor-core"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-protocol",
- "async-trait",
- "backend",
- "base64",
- "libc",
- "operation-protocol",
- "provider-protocol",
- "rusqlite",
- "serde",
- "serde_json",
- "session-protocol",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "xgovernor-manager",
-]
-
-[[package]]
-name = "xgovernor-manager"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "backend",
- "operation-protocol",
- "provider-protocol",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "xgovernor-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "orchestration-contract",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "xgovernor-runtime-opencode"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-protocol",
- "async-trait",
- "axum",
- "backend",
- "futures-util",
- "operation-protocol",
- "provider-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "session-protocol",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "xgovernor-runtime-pi"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-protocol",
- "async-trait",
- "axum",
- "backend",
- "base64",
- "operation-protocol",
- "provider-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "session-protocol",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
- "xgovernor-core",
- "xgovernor-manager",
-]
-
-[[package]]
-name = "xgovernor-runtime-xiaoo"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "agent-runtime-protocol",
- "agent-types",
- "async-trait",
- "backend",
- "base64",
- "compact",
- "llm-client",
- "operation-protocol",
- "prompt",
- "provider-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "session-protocol",
- "tempfile",
- "tokio",
- "tokio-util",
- "tool",
- "tracing",
- "uuid",
- "xgovernor-core",
- "xgovernor-manager",
- "xgovernor-runtime-pi",
- "xiaoo-api",
- "xiaoo-core",
-]
-
-[[package]]
-name = "xgovernor-server"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-protocol",
- "arc-swap",
- "async-trait",
- "axum",
- "backend",
- "base64",
- "dirs",
- "futures-util",
- "http-body-util",
- "mcts-plugin-host",
- "provider-protocol",
- "rand 0.8.7",
- "reqwest",
- "serde",
- "serde_json",
- "session-protocol",
- "tempfile",
- "tokio",
- "tokio-stream",
- "toml",
- "tower",
- "tower-http 0.5.2",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "uuid",
- "xgovernor-core",
- "xgovernor-manager",
- "xgovernor-runtime-pi",
- "xgovernor-runtime-xiaoo",
 ]
 
 [[package]]

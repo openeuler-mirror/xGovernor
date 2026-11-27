@@ -12,16 +12,15 @@ path = "src/main.rs"
 orchestration-contract = { path = "../contract" }
 orchestration-run-manager = { path = "../run-manager" }
 orchestration-backend-own = { path = "../backends/own" }
-backend = { path = "../../crates/backend" }
-xgovernor-core = { path = "../../crates/core" }
-xgovernor-manager = { path = "../../crates/manager" }
-xgovernor-runtime-opencode = { path = "../../apps/runtime-opencode" }
-provider-protocol = { path = "../../crates/protocol/provider" }
-session-protocol = { path = "../../crates/protocol/session" }
+platform-sandbox = { path = "../../platform/sandbox" }
+session-core = { path = "../../session/core" }
+platform-agent-opencode = { path = "../../platform/agents/opencode" }
+platform-contracts-sandbox = { path = "../../platform/contracts/sandbox" }
+session-contract = { path = "../../session/contract" }
 async-trait.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
-xgovernor-mcp = { path = "../mcp" }
+orchestration-mcp = { path = "../mcp" }
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-std"] }

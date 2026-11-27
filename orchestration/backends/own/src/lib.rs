@@ -4,10 +4,12 @@ pub mod runtime;
 mod store;
 
 use async_trait::async_trait;
-use backend::execution::{OperationExecutionExt, OPERATION_CONTEXT};
 use orchestration_contract::execution::*;
+use platform_sandbox::execution::{OperationExecutionExt, OPERATION_CONTEXT};
+use platform_sandbox::quota::InstanceManager;
 use serde::{Deserialize, Serialize};
-use session_protocol as session;
+use session_contract as session;
+use session_core::{SecurityContext, SessionApplication, SessionRepository};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -17,8 +19,6 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
-use xgovernor_core::{SecurityContext, SessionApplication, SessionRepository};
-use xgovernor_manager::InstanceManager;
 
 pub(crate) fn error(code: ErrorCode, message: impl Into<String>) -> BackendError {
     BackendError::Rejected {
@@ -60,10 +60,10 @@ impl MutationFailure {
 }
 
 fn classify_restore_error(
-    error: xgovernor_core::SessionDomainError,
+    error: session_core::SessionDomainError,
     identity_known: bool,
 ) -> MutationFailure {
-    use xgovernor_core::SessionDomainError as E;
+    use session_core::SessionDomainError as E;
     let code = match &error {
         E::InvalidRequest { .. } => ErrorCode::InvalidParams,
         E::NotFound { .. } => ErrorCode::BranchNotFound,
@@ -478,9 +478,9 @@ impl OwnBackend {
             }
             record.isolation.metadata["provider_options"] = serde_json::json!({"allow_internet_access": self.0.policy == NetworkPolicy::AllowInternet});
             record.isolation.network = if self.0.policy == NetworkPolicy::Offline {
-                xgovernor_core::NetworkIsolation::Isolated
+                session_core::NetworkIsolation::Isolated
             } else {
-                xgovernor_core::NetworkIsolation::None
+                session_core::NetworkIsolation::None
             };
             self.0.repository.save(record).await.map_err(internal)?;
         }
@@ -1003,7 +1003,7 @@ impl ExecutionBackend for OwnBackend {
                     let _guard = guard;
                     let result = OPERATION_CONTEXT
                         .scope(
-                            operation_protocol::OperationContext {
+                            platform_contracts_operation::OperationContext {
                                 turn_id: job_id.clone(),
                                 operation_id: job_id.clone(),
                             },
@@ -1184,7 +1184,7 @@ impl OwnBackend {
         // Enumerate actual filesystem contents, including untracked files. The
         // immutable base is restored separately; git HEAD is never a substitute.
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
-        let result=backend.exec().exec(operation_protocol::capability::exec::ExecRequest{command:"python3".into(),args:vec!["-c".into(),r#"import os,json,base64,stat
+        let result=backend.exec().exec(platform_contracts_operation::capability::exec::ExecRequest{command:"python3".into(),args:vec!["-c".into(),r#"import os,json,base64,stat
 root='.'; result={}; total=0
 for parent,dirs,files in os.walk(root,followlinks=False):
  dirs[:]=[d for d in dirs if d!='.git']
@@ -1238,35 +1238,35 @@ fn usage_counts(usage: session::SessionUsageReport) -> BTreeMap<String, u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xgovernor_core::SessionDomainError;
+    use session_core::SessionDomainError;
 
     #[tokio::test]
     async fn restore_failures_keep_definite_results_and_reconcile_uncertain_calls() {
-        use backend::{e2b::E2bProvider, SqliteProviderInstanceLedger};
+        use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
         struct Ids;
-        impl xgovernor_core::Clock for Ids {
+        impl session_core::Clock for Ids {
             fn now_ms(&self) -> u64 {
                 1
             }
         }
-        impl xgovernor_core::RuntimeIdGenerator for Ids {
+        impl session_core::RuntimeIdGenerator for Ids {
             fn next_runtime_id(&self) -> String {
                 id()
             }
         }
-        impl xgovernor_core::TurnIdGenerator for Ids {
+        impl session_core::TurnIdGenerator for Ids {
             fn next_turn_id(&self) -> String {
                 id()
             }
         }
-        let repo = Arc::new(xgovernor_core::SqliteSessionRepository::open_in_memory().unwrap());
+        let repo = Arc::new(session_core::SqliteSessionRepository::open_in_memory().unwrap());
         let provider = Arc::new(E2bProvider::new());
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider,
             Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
-            provider_protocol::ProviderKind("e2b".into()),
-            xgovernor_manager::InstanceManagerConfig::new(1, 1),
+            platform_contracts_sandbox::ProviderKind("e2b".into()),
+            platform_sandbox::quota::InstanceManagerConfig::new(1, 1),
         ));
         let app = Arc::new(
             SessionApplication::with_runtime_registry(

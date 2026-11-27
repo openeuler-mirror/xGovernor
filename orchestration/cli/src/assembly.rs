@@ -1,15 +1,15 @@
 //! Native backend assembly. Admission and worker instances use backend declarations.
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use backend::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use orchestration_backend_own::OwnBackend;
 use orchestration_contract::{execution::*, run::BackendKind};
 use orchestration_run_manager::{config::*, Result};
+use platform_agent_opencode::OpenCodeRuntime;
+use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
+use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use serde_json::json;
-use session_protocol::{LlmOverrideRequest, SessionOpenRequest};
-use xgovernor_core::*;
-use xgovernor_manager::{InstanceManager, InstanceManagerConfig};
-use xgovernor_runtime_opencode::OpenCodeRuntime;
+use session_contract::{LlmOverrideRequest, SessionOpenRequest};
+use session_core::*;
 
 pub fn assemble(
     descriptor: &BackendDescriptor,
@@ -62,7 +62,7 @@ pub fn assemble(
         Arc::new(SqliteProviderInstanceLedger::open(
             &directory.join("platform.sqlite"),
         )?),
-        provider_protocol::ProviderKind("e2b".into()),
+        platform_contracts_sandbox::ProviderKind("e2b".into()),
         InstanceManagerConfig::new(6, 6),
     ));
     let leases = Arc::new(SessionLeaseTable::default());
@@ -195,8 +195,8 @@ impl SessionEnvironmentNormalizer for Environment {
             message: "own root provisioning requires backend support".into(),
         };
         let root = match &request.workspace {
-            session_protocol::WorkspaceSpec::DaemonDefault => "/testbed".to_string(),
-            session_protocol::WorkspaceSpec::Git { .. } => request.deployment.options
+            session_contract::WorkspaceSpec::DaemonDefault => "/testbed".to_string(),
+            session_contract::WorkspaceSpec::Git { .. } => request.deployment.options
                 ["provider_options"]["workspace_root"]
                 .as_str()
                 .filter(|root| std::path::Path::new(root).is_absolute())

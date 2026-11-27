@@ -1,5 +1,5 @@
 use super::*;
-use operation_protocol::{
+use platform_contracts_operation::{
     capability::{exec::ExecRequest as OperationExecRequest, export::ExportFileRequest},
     BackendPath,
 };

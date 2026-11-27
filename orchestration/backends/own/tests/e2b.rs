@@ -1,14 +1,14 @@
 //! Requires a real E2B account, Pi worker and host-only model credentials.
-use backend::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use orchestration_backend_own::runtime::E2bEnvironment;
 use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
+use platform_agent_pi::PiRuntime;
+use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
+use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use serde_json::json;
+use session_core::*;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use xgovernor_core::*;
-use xgovernor_manager::{InstanceManager, InstanceManagerConfig};
-use xgovernor_runtime_pi::PiRuntime;
 struct Ids;
 impl TurnIdGenerator for Ids {
     fn next_turn_id(&self) -> String {
@@ -42,7 +42,7 @@ async fn execution_interface_on_e2b() {
         provider.clone(),
         provider,
         Arc::new(SqliteProviderInstanceLedger::open(&db).unwrap()),
-        provider_protocol::ProviderKind("e2b".into()),
+        platform_contracts_sandbox::ProviderKind("e2b".into()),
         InstanceManagerConfig::new(6, 6),
     ));
     let runtime = Arc::new(
@@ -81,9 +81,9 @@ async fn execution_interface_on_e2b() {
         .with_lease_table(leases),
     );
     let owner = SecurityContext::admin("own-compat");
-    let llm:session_protocol::LlmOverrideRequest=serde_json::from_value(json!({"provider":"deepseek","model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),"api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),"api":"openai-completions","api_key_env":"MODEL_API_KEY","capabilities":{"reasoning":false,"input":["text"],"context_window":32000,"max_tokens":256}})).unwrap();
-    let bootstrap:session_protocol::SessionExtensions=serde_json::from_value(json!({"runtime_pi":{"backend_id":"e2b","executable":"/usr/local/bin/pi","tools_enabled":false,"discovery":{"extensions":false,"skills":false,"context_files":false}}})).unwrap();
-    let lease: session_protocol::SessionLeaseClaim =
+    let llm:session_contract::LlmOverrideRequest=serde_json::from_value(json!({"provider":"deepseek","model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),"api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),"api":"openai-completions","api_key_env":"MODEL_API_KEY","capabilities":{"reasoning":false,"input":["text"],"context_window":32000,"max_tokens":256}})).unwrap();
+    let bootstrap:session_contract::SessionExtensions=serde_json::from_value(json!({"runtime_pi":{"backend_id":"e2b","executable":"/usr/local/bin/pi","tools_enabled":false,"discovery":{"extensions":false,"skills":false,"context_files":false}}})).unwrap();
+    let lease: session_contract::SessionLeaseClaim =
         serde_json::from_value(json!({"client_id":"own-compat"})).unwrap();
     for case in [
         "opencode_restore",
@@ -233,8 +233,8 @@ async fn execution_interface_on_e2b() {
             let mut events = seed.events.unwrap();
             loop {
                 match events.recv().await.unwrap() {
-                    session_protocol::SessionEvent::TurnCompleted { .. } => break,
-                    session_protocol::SessionEvent::TurnFailed { error, .. } => panic!("{error:?}"),
+                    session_contract::SessionEvent::TurnCompleted { .. } => break,
+                    session_contract::SessionEvent::TurnFailed { error, .. } => panic!("{error:?}"),
                     _ => {}
                 }
             }

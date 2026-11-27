@@ -7,13 +7,13 @@
 ```text
 HTTP/SSE client
     |
-session-protocol
+session-contract
     |
-SessionApplication (xgovernor-core)
+SessionApplication (session-core)
     |-- AgentRuntime
     |-- InstanceManager
-    |     |-- ProviderLifecycle (provider-protocol)
-    |     |-- OperationAttach -> OperationBackend (operation-protocol)
+    |     |-- ProviderLifecycle (platform-contracts-sandbox)
+    |     |-- OperationAttach -> OperationBackend (platform-contracts-operation)
     |-- SessionEnvironmentNormalizer
 ```
 
@@ -21,13 +21,13 @@ SessionApplication (xgovernor-core)
 
 ## 协议 crate
 
-### `session-protocol`
+### `session-contract`
 
 这是 daemon 与 HTTP/SSE 客户端之间的 wire contract，包含 session open、turn、interaction、cancel、close、checkpoint、load、fork 的请求、响应、错误和事件。
 
 它不依赖 provider、operation 或 runtime 实现。runtime 专有配置通过 `ext` 命名空间传递；核心字段保持 runtime 中立。
 
-### `agent-runtime-protocol`
+### `platform-contracts-agent`
 
 这是 host 与 agent runtime 之间的 runtime contract。`AgentRuntime` 负责：
 
@@ -36,15 +36,15 @@ SessionApplication (xgovernor-core)
 - `export_state`、`load_state`
 - runtime capability 声明和标准化 runtime event
 
-`RuntimeExecutionContext` 只包含 host 注入的 `Arc<dyn operation_protocol::OperationBackend>`。它不包含 provider kind、`InstanceManager`、provider snapshot 或 checkpoint API。
+`RuntimeExecutionContext` 只包含 host 注入的 `Arc<dyn platform_contracts_operation::OperationBackend>`。它不包含 provider kind、`InstanceManager`、provider snapshot 或 checkpoint API。
 
 worker 的 NDJSON 控制消息 (`WorkerRequest` / `WorkerResponse`) 也是 runtime protocol 的内部公共合同。worker 崩溃统一映射为 `RuntimeError::WorkerUnavailable`。
 
-### `provider-protocol`
+### `platform-contracts-sandbox`
 
 这是 `InstanceManager` 与基础设施 provider 之间的控制面合同：create、load、pause、checkpoint、delete、inspect 及 provider capability。它不认识 session、runtime 或具体 agent。
 
-### `operation-protocol`
+### `platform-contracts-operation`
 
 这是 provider 实例启动后提供给 runtime 的操作面 trait，包含 exec、filesystem、search、path、export 和 permission 能力。它不负责 provider 生命周期，也不负责 runtime 生命周期。
 

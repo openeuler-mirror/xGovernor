@@ -1,0 +1,30 @@
+[package]
+name = "platform-agent-pi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["sync", "process", "io-util", "io-std", "rt", "net"] }
+axum.workspace = true
+base64.workspace = true
+uuid.workspace = true
+session-contract = { path = "../../../session/contract" }
+platform-contracts-sandbox = { path = "../../contracts/sandbox" }
+platform-contracts-operation = { path = "../../contracts/operation" }
+platform-contracts-agent = { path = "../../contracts/agent" }
+platform-sandbox = { path = "../../sandbox" }
+session-core = { path = "../../../session/core" }
+reqwest.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[[bin]]
+name = "pi-worker"
+path = "src/worker_main.rs"

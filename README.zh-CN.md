@@ -1,10 +1,10 @@
 # xGovernor
 
-[English](./README.md) | [中文](./README.zh-CN.md)
+[English](README.md) | [中文](README.zh-CN.md)
 
 xGovernor是一款面向生产、易于使用的多Agent控制面，提供兼容不同异构Agent Runtime 和热插拔各类沙箱后端、插件的灵活能力。
 
-[License](./License) · [Rust](https://www.rust-lang.org/) · [Version]()
+[License](License) · [Rust](https://www.rust-lang.org/) · [Version]()
 
 ## 安装
 
@@ -24,7 +24,7 @@ pi --version
 桥接扩展的依赖（Node.js >= 22.19.0）：
 
 ```bash
-cd apps/runtime-pi/extension && npm install
+cd platform/agents/pi/extension && npm install
 ```
 
 **3. LLM 配置**在创建 session 时传入；server 启动不需要绑定 DeepSeek 或其他 LLM key。
@@ -73,7 +73,7 @@ tokens = ["demo-admin-token"]
 tenant_id = "demo-tenant"
 tokens = ["demo-tenant-token"]
 EOF
-cargo run -p xgovernor-server
+cargo run -p session-server
 ```
 
 
@@ -124,7 +124,7 @@ curl -N localhost:8787/api/v1/sessions/<runtime_id>/turns/<turn_id>/events \
   -H 'Authorization: Bearer demo-admin-token'
 ```
 
-看到 `turn_completed` 即跑通。更完整的走查（e2b 远程沙箱、多 agent 并行、`kill -9` 重启复原）见 [apps/runtime-pi/demo/easydemo.md](./apps/runtime-pi/demo/easydemo.md) 和 [apps/runtime-pi/demo/mult_agent_demo.md](./apps/runtime-pi/demo/mult_agent_demo.md)。
+看到 `turn_completed` 即跑通。更完整的走查（e2b 远程沙箱、多 agent 并行、`kill -9` 重启复原）见 [platform/docs/pi_walkthrough.md](platform/docs/pi_walkthrough.md) 和 [platform/docs/pi_parallel_walkthrough.md](platform/docs/pi_parallel_walkthrough.md)。
 
 ### tenant 面（普通租户用自己的 token）
 
@@ -187,4 +187,4 @@ cargo test --workspace
 
 ## 许可证
 
-[MulanPSL-2.0](./License)
+[MulanPSL-2.0](License)
