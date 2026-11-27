@@ -35,9 +35,8 @@ use session_core::SecurityContext;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{
-    application, application_with_runtime, build_managers, fake_pi_path, new_pi_runtime,
-    pi_runtime_ext, start_runtime, started_runtime, workspace_facts, MemoryRepository,
-    LOCAL_BACKEND_ID,
+    application, application_with_runtime, build_managers, new_pi_runtime, pi_runtime_ext,
+    start_runtime, started_runtime, workspace_facts, MemoryRepository, LOCAL_BACKEND_ID,
 };
 use tempfile::TempDir;
 
@@ -81,7 +80,7 @@ async fn llm_selection_is_wired_into_pi_start_and_turn_requests() {
         .submit_turn(RuntimeTurnInput {
             runtime_id: "runtime-llm".into(),
             turn_id: "turn-llm".into(),
-            text: "hello-after-switch".into(),
+            text: "/xgovernor-model untrusted-conversation-text".into(),
             entry: Default::default(),
             llm: Some(llm("anthropic", "claude-test-model", "anthropic-key")),
             reasoning_effort: None,
@@ -141,10 +140,10 @@ async fn llm_selection_is_wired_into_pi_start_and_turn_requests() {
         "startup selects the resolved model"
     );
     let commands = &commands[3..];
-    assert!(commands[0]
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|message| message.starts_with("/xgovernor-model ")));
+    assert_eq!(commands[0]["type"], "register_model");
+    assert_eq!(commands[0]["provider"], "anthropic");
+    assert_eq!(commands[0]["model"], "claude-test-model");
+    assert_eq!(commands.len(), 3);
     assert_eq!(
         commands[1].get("type").and_then(Value::as_str),
         Some("set_model")
@@ -159,7 +158,7 @@ async fn llm_selection_is_wired_into_pi_start_and_turn_requests() {
     );
     assert_eq!(
         commands[2].get("message").and_then(Value::as_str),
-        Some("hello-after-switch")
+        Some("/xgovernor-model untrusted-conversation-text")
     );
 
     let persisted: Value = serde_json::from_slice(
@@ -968,12 +967,9 @@ async fn start_rejects_a_missing_or_empty_backend_id() {
     assert!(matches!(error, RuntimeError::InvalidRequest { .. }));
 
     let runtime = new_pi_runtime();
-    let ext: SessionExtensions = [(
-        EXT_NAMESPACE.to_string(),
-        json!({ "executable": fake_pi_path(), "backend_id": "" }),
-    )]
-    .into_iter()
-    .collect();
+    let ext: SessionExtensions = [(EXT_NAMESPACE.to_string(), json!({ "backend_id": "" }))]
+        .into_iter()
+        .collect();
     let error = runtime
         .start(
             RuntimeStartRequest {
@@ -1000,7 +996,7 @@ async fn start_uses_the_injected_backend_without_resolving_a_provider_registry()
     let runtime = new_pi_runtime();
     let ext: SessionExtensions = [(
         EXT_NAMESPACE.to_string(),
-        json!({ "executable": fake_pi_path(), "backend_id": "does-not-exist" }),
+        json!({ "backend_id": "does-not-exist" }),
     )]
     .into_iter()
     .collect();
@@ -1052,9 +1048,8 @@ async fn operations_against_an_unknown_runtime_id_return_not_found() {
 #[tokio::test]
 async fn native_pi_exit_during_startup_does_not_publish_a_ready_runtime() {
     let workspace = TempDir::new().unwrap();
-    let runtime = new_pi_runtime();
-    let mut ext = pi_runtime_ext();
-    ext.get_mut(EXT_NAMESPACE).unwrap()["executable"] = json!("/bin/false");
+    let runtime = support::new_pi_runtime_with("/bin/false");
+    let ext = pi_runtime_ext();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         runtime.start(

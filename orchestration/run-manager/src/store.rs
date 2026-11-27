@@ -341,12 +341,19 @@ impl RunManager {
     /// create resources. An accepted run whose worker never claims is interrupted
     /// after the launch grace period; first implementation never resumes it.
     pub fn claim(&self, run_id: &str) -> Result<StartRequest> {
+        self.try_claim(run_id)?
+            .ok_or_else(|| "run cannot be claimed in its current state".into())
+    }
+
+    pub(crate) fn try_claim(&self, run_id: &str) -> Result<Option<StartRequest>> {
         self.update(run_id, |tx, record| {
-            if !matches!(
-                record.summary.status,
-                RunStatus::Accepted | RunStatus::Cancelling
-            ) {
-                return Err("run cannot be claimed in its current state".into());
+            if record.owner.is_some()
+                || !matches!(
+                    record.summary.status,
+                    RunStatus::Accepted | RunStatus::Cancelling
+                )
+            {
+                return Ok(None);
             }
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
             record.started_ms = Some(now_ms());
@@ -355,7 +362,7 @@ impl RunManager {
             }
             record.summary.summary = "worker running".into();
             append_lifecycle(tx, record)?;
-            Ok(record.request.clone())
+            Ok(Some(record.request.clone()))
         })
     }
 
@@ -654,6 +661,28 @@ impl RunManager {
     pub fn run_directory(&self, run_id: &str) -> Result<PathBuf> {
         self.request(run_id)?;
         Ok(self.root.join(run_id))
+    }
+
+    pub(crate) fn fail_initialization(
+        &self,
+        run_id: &str,
+        code: &str,
+        message: String,
+    ) -> Result<()> {
+        self.update(run_id, |tx, record| {
+            require_owner(record)?;
+            if terminal(record.summary.status) {
+                return Ok(());
+            }
+            record.summary.status = RunStatus::Failed;
+            record.summary.cleanup = CleanupStatus::Complete;
+            record.summary.summary = message.clone();
+            record.failure = Some(orchestration_contract::execution::Failure {
+                code: code.into(),
+                message,
+            });
+            append_lifecycle(tx, record)
+        })
     }
 
     pub fn fail(&self, run_id: &str, message: String) -> Result<()> {

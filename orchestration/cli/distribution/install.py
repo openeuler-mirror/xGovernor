@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -63,6 +64,10 @@ def main():
         config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         credentials.mkdir(mode=0o700)
         credentials_created = True
+        approval_key = credentials / 'workspace-approval.key'
+        with open(approval_key, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+            stream.write(secrets.token_bytes(32))
+        configuration['workspace_approval_key_ref'] = f'file:{approval_key}'
         credential_settings = [
             *configuration['models'].values(),
             *(backend['e2b'] for backend in configuration['backends'] if 'e2b' in backend),

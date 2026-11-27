@@ -1,6 +1,7 @@
 """Command line: ``python -m xgovernor_viewer serve --runs-dir DIR [--port N]``."""
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -16,14 +17,15 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     if not arguments.runs_dir.is_dir():
         parser.error(f"runs directory does not exist: {arguments.runs_dir}")
-    server = make_server(arguments.runs_dir, arguments.port)
-    print(f"http://127.0.0.1:{server.server_address[1]}/", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    output = sys.stdout.fileno()
+    if not os.isatty(output) or os.fstat(output).st_uid != os.geteuid():
+        parser.error("viewer requires standard output on a terminal owned by the current user")
+    with make_server(arguments.runs_dir, arguments.port) as server:
+        try:
+            print(f"{server.origin}/?access={server.access_token}", flush=True)
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
     return 0
 
 

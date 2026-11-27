@@ -24,6 +24,11 @@ pub struct Configuration {
     pub python_executable: PathBuf,
     #[serde(default)]
     pub swebench_python: Option<PathBuf>,
+    #[serde(default)]
+    pub zsoft_tasks_dir: Option<PathBuf>,
+    /// Private signing key for local workspace approvals (file:/absolute/path).
+    #[serde(default)]
+    pub workspace_approval_key_ref: Option<String>,
     pub models: BTreeMap<String, ModelDescriptor>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
@@ -71,7 +76,10 @@ impl Configuration {
         {
             config.python_executable = parent.join(&config.python_executable);
         }
-        if let Some(directory) = &mut config.package_directory {
+        for directory in [&mut config.package_directory, &mut config.zsoft_tasks_dir]
+            .into_iter()
+            .flatten()
+        {
             if directory.is_relative() {
                 *directory = parent.join(&directory);
             }
@@ -92,6 +100,36 @@ impl Configuration {
             _ => 30_000,
         };
         remaining_ms.min(limit).max(1)
+    }
+
+    pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
+        let algorithm = &request.config.algorithm;
+        let zsoft_source =
+            matches!(&request.code_source, CodeSource::Task { task, .. } if task == "zsoft");
+        let zsoft_mode = algorithm.namespace == "mcts"
+            && algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task["mode"].as_str())
+                == Some("zsoft");
+        if !zsoft_source && !zsoft_mode {
+            return Ok(None);
+        }
+        let directory = self.zsoft_tasks_dir.as_ref().ok_or_else(|| {
+            RunError::new(
+                RunErrorCode::InvalidRequest,
+                "ZSoft requires zsoft_tasks_dir in the xg-go configuration",
+            )
+        })?;
+        let invalid = |_| {
+            RunError::new(
+                RunErrorCode::InvalidRequest,
+                "zsoft_tasks_dir must point to a readable ZSoft tasks directory",
+            )
+        };
+        let directory = directory.canonicalize().map_err(invalid)?;
+        std::fs::read_dir(&directory).map_err(invalid)?;
+        Ok(Some(directory))
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -120,6 +158,7 @@ pub fn select_backend(
     backends: &[BackendRegistration],
 ) -> Result<BackendKind> {
     let selected = preferred_backend(&request.config.backend, backends, |backend| backend.kind)?;
+    validate_cost_budget(request, selected.kind)?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
     if !needs.capabilities.is_subset(&caps.capabilities)
@@ -138,6 +177,25 @@ pub fn select_backend(
         .into());
     }
     Ok(selected.kind)
+}
+
+pub(crate) fn validate_cost_budget(request: &StartRequest, kind: BackendKind) -> Result<()> {
+    // Zero stops the run before backend preparation and requires no cost accounting.
+    if request
+        .config
+        .budget
+        .max_cost_microunits
+        .is_some_and(|limit| limit > 0)
+    {
+        return Err(RunError::new(
+            RunErrorCode::CapabilityMismatch,
+            format!(
+                "selected {kind:?} backend cannot enforce a monetary budget: cost accounting is unavailable. Use token and time limits instead"
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Resolve the configured backend before performing live admission checks.
@@ -313,10 +371,12 @@ fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
     .collect()
 }
 
-const PACKAGE_TEMPLATE: &str = "base";
-const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
+pub(crate) const PACKAGE_TEMPLATE: &str = "base";
+pub(crate) const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
 
 impl Configuration {
+    /// Prepare a content fixture for an injected execution backend. Live uploads
+    /// use the signed approval path in entry.
     pub fn prepare_local_workspace(
         &self,
         path: &Path,

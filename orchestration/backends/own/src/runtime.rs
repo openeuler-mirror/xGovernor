@@ -151,7 +151,7 @@ impl OwnBackend {
         })
     }
 
-    fn provider_options(&self, root: &str, selection: &Value) -> BackendResult<Value> {
+    pub(super) fn provider_options(&self, root: &str, selection: &Value) -> BackendResult<Value> {
         let path = Path::new(root);
         if !path.is_absolute()
             || path

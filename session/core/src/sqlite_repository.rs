@@ -267,10 +267,11 @@ impl SessionRepository for SqliteSessionRepository {
         result.map_err(|error| internal_error(format!("sqlite get failed: {error}")))
     }
 
-    async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
+    async fn save(&self, mut record: SessionRecord) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let workspace_json = json_encode(&record.workspace)?;
+            crate::provider_options::retain_in_metadata(&mut record.isolation.metadata);
             let isolation_json = json_encode(&record.isolation)?;
             let capabilities_json = json_encode(&record.capabilities)?;
             let runtime_json = json_encode(&record.runtime)?;
@@ -484,10 +485,11 @@ impl SessionRepository for SqliteSessionRepository {
     }
     async fn save_checkpoint(
         &self,
-        record: crate::CheckpointRecord,
+        mut record: crate::CheckpointRecord,
     ) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            crate::provider_options::retain_in_metadata(&mut record.isolation.metadata);
             let runtime_json = json_encode(&record.runtime_state)?; let workspace_json = json_encode(&record.workspace)?; let isolation_json = json_encode(&record.isolation)?; let capabilities_json = json_encode(&record.capabilities)?;
             let conn = conn.lock().map_err(|_| "sqlite session repository lock poisoned".to_string())?;
             conn.execute("INSERT INTO checkpoints (checkpoint_id,source_runtime_id,provider_snapshot_id,runtime_json,workspace_json,isolation_json,capabilities_json,owner_ref,tenant_id,created_by,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![record.checkpoint_id,record.source_runtime_id,record.provider_snapshot_id,runtime_json,workspace_json,isolation_json,capabilities_json,record.owner_ref,record.tenant_id,record.created_by,record.created_at_ms as i64]).map_err(|e| e.to_string())?; Ok(())

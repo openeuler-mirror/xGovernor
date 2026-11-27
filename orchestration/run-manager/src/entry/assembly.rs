@@ -17,7 +17,7 @@ use platform_sandbox::{
 };
 use serde_json::json;
 
-pub async fn assemble(
+pub(super) async fn assemble(
     descriptor: &BackendDescriptor,
     config: &Configuration,
     directory: &Path,
@@ -25,6 +25,7 @@ pub async fn assemble(
     policy: NetworkPolicy,
     resolve_files: bool,
     borrowed: Option<orchestration_backend_own::BorrowedRoot>,
+    upload: Option<&super::workspace::Upload>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
@@ -78,7 +79,10 @@ pub async fn assemble(
     let owner = OWN_BACKEND_OWNER.into();
     let store = directory.join("backend.sqlite");
     let (own, manager) = if let Some(e2b) = &descriptor.e2b {
-        let options = e2b_provider_options(e2b, resolve_files)?;
+        let options = match upload {
+            Some(upload) => upload.provider_options.clone(),
+            None => e2b_provider_options(e2b, resolve_files)?,
+        };
         let maximum = match std::env::var("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL") {
             Ok(value) => value
                 .parse::<u32>()
@@ -174,6 +178,9 @@ pub async fn assemble(
         }
         (own, manager)
     };
+    if let Some(upload) = upload {
+        own.accept_workspace_upload(upload.expected.clone())?;
+    }
     if resolve_files {
         manager.spawn_retry_loop();
     }
@@ -339,6 +346,17 @@ pub(super) fn read_credential_file(path: &Path) -> Result<String> {
         return Err("credential file is empty".into());
     }
     Ok(value.to_owned())
+}
+
+pub(super) fn resolve_credential(reference: &str) -> Result<String> {
+    if let Some(file) = reference.strip_prefix("file:") {
+        return read_credential_file(Path::new(file));
+    }
+    let name = credential_environment(reference, "", false)?;
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "configured E2B credential is unavailable".into())
 }
 
 fn credential_environment(

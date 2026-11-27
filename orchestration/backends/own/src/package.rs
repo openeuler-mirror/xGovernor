@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_workspace_pack::{
-    validate_package, Confirmation, Manifest, EXTRACT_SCRIPT, MAX_ARCHIVE_BYTES,
+    validate_package, BackendTarget, Confirmation, Manifest, EXTRACT_SCRIPT, MAX_ARCHIVE_BYTES,
 };
 use platform_contracts_operation::{
     capability::{
@@ -13,10 +13,39 @@ use serde_json::json;
 
 use super::*;
 
+/// Trusted, worker-verified authorization for one local workspace package.
+#[derive(Clone)]
+pub struct WorkspaceUpload {
+    pub api_base: String,
+    pub domain: String,
+    pub envd_scheme: String,
+    pub template: String,
+    pub working_directory: String,
+    pub policy: NetworkPolicy,
+    pub target: BackendTarget,
+    pub archive_sha256: String,
+    pub manifest_sha256: String,
+}
+
 impl OwnBackend {
     pub(super) fn supports_workspace_packages(&self) -> bool {
         self.0.environment == Environment::E2b
             && self.0.grants.contains(&Capability::PrepareWorkspacePackage)
+    }
+
+    pub fn accept_workspace_upload(&self, upload: WorkspaceUpload) -> BackendResult<()> {
+        if !self.supports_workspace_packages() {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "workspace package preparation is unavailable",
+            ));
+        }
+        self.0.workspace_upload.set(upload).map_err(|_| {
+            error(
+                ErrorCode::InvalidParams,
+                "workspace upload authorization is already set",
+            )
+        })
     }
 
     pub(super) async fn prepare_package(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
@@ -40,12 +69,34 @@ impl OwnBackend {
                 "workspace package does not match its confirmed manifest",
             )
         };
-        if content_base64.len() as u64 > MAX_ARCHIVE_BYTES.div_ceil(3) * 4 {
+        let expected = self.0.workspace_upload.get().ok_or_else(invalid)?;
+        let EnvironmentRef::Template(template) = r.root.environment else {
+            return Err(invalid());
+        };
+        let selection = json!({"template_id": template});
+        let options = self.provider_options(&r.root.working_directory, &selection)?;
+        if template != expected.template
+            || r.root.working_directory != expected.working_directory
+            || r.root.network_policy != expected.policy
+            || options["template_id"].as_str() != Some(expected.template.as_str())
+            || options["workspace_root"].as_str() != Some(expected.working_directory.as_str())
+            || options["api_base"].as_str() != Some(expected.api_base.as_str())
+            || options["domain"].as_str() != Some(expected.domain.as_str())
+            || options["envd_scheme"].as_str() != Some(expected.envd_scheme.as_str())
+            || options["allow_internet_access"].as_bool()
+                != Some(expected.policy == NetworkPolicy::AllowInternet)
+            || !options["network"].is_null()
+            || options["api_key"]
+                .as_str()
+                .is_none_or(|key| key.trim().is_empty())
+            || confirmation != expected.manifest_sha256
+            || content_base64.len() as u64 > MAX_ARCHIVE_BYTES.div_ceil(3) * 4
+        {
             return Err(invalid());
         }
         let archive = STANDARD.decode(content_base64).map_err(|_| invalid())?;
         let manifest: Manifest = serde_json::from_value(manifest).map_err(|_| invalid())?;
-        if manifest.target.provider != "e2b" || manifest.target.configuration_fingerprint.is_empty()
+        if manifest.target != expected.target || manifest.archive_sha256 != expected.archive_sha256
         {
             return Err(invalid());
         }
@@ -53,15 +104,6 @@ impl OwnBackend {
             binding_sha256: confirmation,
         };
         validate_package(&archive, &manifest, &confirmation).map_err(|_| invalid())?;
-        let EnvironmentRef::Template(template) = r.root.environment else {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "workspace packages require a template",
-            ));
-        };
-        if template.trim().is_empty() {
-            return Err(error(ErrorCode::InvalidParams, "template required"));
-        }
 
         // Keep only identifiers and digests in the mutation journal.
         let arguments = json!({
@@ -79,13 +121,8 @@ impl OwnBackend {
             .mutation(&r.context, "host.prepare_root", &arguments, async move {
                 let branch = id();
                 let root = r.root.working_directory;
-                b.provision_root_inner(
-                    &branch,
-                    &root,
-                    json!({"template_id": template}),
-                    b.0.llm.clone(),
-                )
-                .await?;
+                b.provision_root_inner(&branch, &root, selection, b.0.llm.clone())
+                    .await?;
 
                 if let Err(failure) = b
                     .upload_package(&branch, &root, archive, manifest.archive_sha256, timeout)

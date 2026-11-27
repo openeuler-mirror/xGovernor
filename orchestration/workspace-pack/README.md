@@ -1,12 +1,22 @@
 # Workspace packages
 
-`orchestration-workspace-pack` prepares a bounded snapshot of a Git working tree on Unix. It is a library; callers supply the repository root and a `BackendTarget` identifying the provider and its non-secret configuration fingerprint. It does not upload files or start runs.
+`orchestration-workspace-pack` prepares a bounded snapshot of a Git working tree on Linux. It is a library; callers supply the repository root and a `BackendTarget` identifying the provider and its non-secret configuration fingerprint. It does not upload files or start runs.
 
-`prepare` includes tracked files' current contents and nonignored untracked files. It omits Git history and `.git`, preserves executable bits, and emits an uncompressed tar. Deleted tracked files are reported as omitted. Git must be installed; paths must be UTF-8 and representable in USTAR. Unsupported paths fail preparation, without returning a partial package.
+`prepare` includes tracked files' current contents and nonignored untracked files. It omits Git history and `.git`, preserves executable bits, and emits an uncompressed tar. Deleted tracked files are reported as omitted. Git must be installed. Inventory supports SHA-1 and SHA-256 indexes. It uses the repository index,
+`.git/info/exclude` and working-tree `.gitignore` rules in a private temporary
+directory. It does not use host-wide Git configuration or excludes. Paths
+must be UTF-8 and representable in USTAR. Unsupported paths fail preparation, without returning a partial package.
 
 The immutable `PreparedPack` owns its archive in memory. `manifest()` exposes structured file records, byte totals, excluded paths with reasons, warnings, target and archive SHA-256. Present the complete manifest, including exclusions and the fact that a remote provider receives the code. Only after explicit consent, store `Confirmation { binding_sha256: pack.binding_sha256()? }`. This digest binds the complete manifest, archive SHA-256 and target. It is a content binding, not an authentication token or a consent UI.
 
 Immediately before sending, call `validated_bytes(&confirmation, &target)` and upload the returned byte slice directly. A changed target, manifest, archive or working tree invalidates confirmation. Repackage and ask again; do not automatically accept changes. Writers must stop during packaging and confirmation: before/after scans and descriptor metadata checks detect ordinary changes but cannot guarantee an atomic repository-wide snapshot against an adversarial writer. Dropping the package releases its memory; the caller owns any copies it makes.
+
+For a deployment-scoped upload, use `prepare_scoped` with an absolute allowed
+root and repository path. Save the returned `RootIdentity` with the preview
+and pass it back on confirmation and in the worker. Both directories must
+have the same device and inode before inventory and content reads begin. For
+a linked Git worktree, choose an allowed root that contains both the checkout
+and its Git administration directories.
 
 ## Rules and bounds
 

@@ -1,3 +1,7 @@
+use crate::provider_options::{
+    has_credential, missing_e2b_restore_option, record_options, retain_in_metadata,
+    retained_options, uses_inline_e2b_key,
+};
 use crate::runtime_types::{project_runtime_event, runtime_answer, runtime_llm_override};
 use crate::{
     project_session, project_session_summary, CheckpointLineage, EffectiveCapabilities,
@@ -200,19 +204,15 @@ fn provider_for_isolation(
 
 fn provider_options(
     workspace: &WorkspaceFacts,
-    isolation: &IsolationFacts,
+    mut options: serde_json::Value,
     provider_id: &str,
 ) -> serde_json::Value {
-    let mut options = isolation
-        .metadata
-        .get("provider_options")
-        .cloned()
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({}));
     // Workspace admission belongs to the normalizer, never the options blob.
     options["workspace_root"] = serde_json::json!(workspace.root);
     if provider_id == "e2b" {
-        if options.get("allow_internet_access").is_none() {
+        if options.get("allow_internet_access").is_none()
+            && options.get("allowInternetAccess").is_none()
+        {
             options["allow_internet_access"] = serde_json::json!(true);
         }
     }
@@ -531,7 +531,7 @@ impl SessionApplication {
             .runtime_id
             .clone()
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
-        Self::require_non_empty_runtime_id(&runtime_id)?;
+        Self::validate_runtime_id(&runtime_id)?;
         if let Some(mut record) = self.records.get(&runtime_id).await? {
             if let Some(requested_kind) = request.runtime_kind.as_deref() {
                 if requested_kind != record.runtime.runtime_kind {
@@ -565,16 +565,16 @@ impl SessionApplication {
             .validate_llm_config(runtime_llm.as_ref())
             .map_err(map_runtime_error)?;
         let mut normalized = registration.environment.normalize(ctx, &request).await?;
-        if let Some(options) = request.deployment.options.get("provider_options") {
+        let request_options = request.deployment.options.get("provider_options");
+        if let Some(options) = request_options {
             if !options.is_object() {
                 return Err(SessionDomainError::InvalidRequest {
                     message: "deployment.options.provider_options must be an object".into(),
                 });
             }
-            if !normalized.isolation.metadata.is_object() {
-                normalized.isolation.metadata = serde_json::json!({});
-            }
-            normalized.isolation.metadata["provider_options"] = options.clone();
+            record_options(&mut normalized.isolation.metadata, options);
+        } else {
+            retain_in_metadata(&mut normalized.isolation.metadata);
         }
 
         let mut runtime_wire_capabilities: std::collections::BTreeSet<_> = runtime
@@ -643,8 +643,13 @@ impl SessionApplication {
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "creation is being reconciled".into(),
                 })?;
-        let mut options =
-            provider_options(&normalized.workspace, &normalized.isolation, &provider_id);
+        let mut options = provider_options(
+            &normalized.workspace,
+            request_options.cloned().unwrap_or_else(|| {
+                retained_options(&normalized.isolation.metadata["provider_options"])
+            }),
+            &provider_id,
+        );
         if provider_id == "e2b" {
             if !options["metadata"].is_object() {
                 options["metadata"] = serde_json::json!({});
@@ -2083,7 +2088,12 @@ impl SessionApplication {
                         &instance,
                         &provider_snapshot,
                         &ctx.owner_ref(),
-                        &record.isolation.metadata["provider_options"],
+                        uses_inline_e2b_key(&record.isolation.metadata)
+                            || missing_e2b_restore_option(
+                                &record.isolation.metadata,
+                                &serde_json::Value::Null,
+                            )
+                            .is_some(),
                     )
                 })
             {
@@ -2176,6 +2186,7 @@ impl SessionApplication {
         let runtime_id = request
             .runtime_id
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
+        Self::validate_runtime_id(&runtime_id)?;
         let _deployment = request.deployment.clone();
         let _requested_capabilities = request.requested_capabilities.clone();
         let mut checkpoint = self
@@ -2195,6 +2206,44 @@ impl SessionApplication {
             .validate_llm_config(runtime_llm.as_ref())
             .map_err(map_runtime_error)?;
         let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
+        let request_options = &request.deployment.options["provider_options"];
+        if provider_id == "e2b"
+            && uses_inline_e2b_key(&checkpoint.isolation.metadata)
+            && !has_credential(request_options, "api_key")
+            && !has_credential(request_options, "api_key_env")
+        {
+            return Err(SessionDomainError::InvalidRequest {
+                message: "loading this E2B checkpoint requires api_key or api_key_env".into(),
+            });
+        }
+        if provider_id == "e2b" {
+            if let Some(option) =
+                missing_e2b_restore_option(&checkpoint.isolation.metadata, request_options)
+            {
+                return Err(SessionDomainError::InvalidRequest {
+                    message: format!(
+                        "loading this E2B checkpoint requires provider option {option}"
+                    ),
+                });
+            }
+        }
+        let retained = retained_options(&checkpoint.isolation.metadata["provider_options"]);
+        let mut isolation_options =
+            provider_options(&checkpoint.workspace, retained.clone(), &provider_id);
+        if let Some(request_options) = request_options.as_object() {
+            isolation_options
+                .as_object_mut()
+                .unwrap()
+                .extend(request_options.clone());
+            let mut options = retained;
+            options
+                .as_object_mut()
+                .unwrap()
+                .extend(request_options.clone());
+            record_options(&mut checkpoint.isolation.metadata, &options);
+        } else {
+            retain_in_metadata(&mut checkpoint.isolation.metadata);
+        }
         let intent_id = format!("load:{runtime_id}");
         let _intent_guard =
             self.claim_intent(&intent_id)
@@ -2202,18 +2251,6 @@ impl SessionApplication {
                     message: "restore is being reconciled".into(),
                 })?;
         self.records.save_operation_intent(&intent_id,serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"load","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"target":runtime_id})).await?;
-        let mut isolation_options =
-            provider_options(&checkpoint.workspace, &checkpoint.isolation, &provider_id);
-        if let Some(request_options) = request
-            .deployment
-            .options
-            .get("provider_options")
-            .and_then(|value| value.as_object())
-        {
-            for (key, value) in request_options {
-                isolation_options[key] = value.clone();
-            }
-        }
         let restored = execution::restore_instance(
             runtime.as_ref(),
             &manager,
@@ -2428,6 +2465,11 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionForkRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let runtime_id = request
+            .runtime_id
+            .clone()
+            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
+        Self::validate_runtime_id(&runtime_id)?;
         let _transaction = self.snapshot_transactions.write().await;
         let mut parent = self
             .require_session(ctx, &request.parent_runtime_id)
@@ -2465,10 +2507,6 @@ impl SessionApplication {
             });
         }
 
-        let runtime_id = request
-            .runtime_id
-            .clone()
-            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         let conversation_id = request
             .conversation_id
             .clone()
@@ -2479,13 +2517,28 @@ impl SessionApplication {
             .unwrap_or_else(|| parent.sender_id.clone());
         let now = self.clock.now_ms();
 
+        let (provider_id, manager) = provider_for_isolation(registration, &parent.isolation)?;
+        if provider_id == "e2b" && uses_inline_e2b_key(&parent.isolation.metadata) {
+            return Err(SessionDomainError::InvalidRequest {
+                message: "fork requires an E2B environment credential; create a checkpoint and supply credentials when loading it".into(),
+            });
+        }
+        if provider_id == "e2b" {
+            if let Some(option) =
+                missing_e2b_restore_option(&parent.isolation.metadata, &serde_json::Value::Null)
+            {
+                return Err(SessionDomainError::InvalidRequest {
+                    message: format!("create a checkpoint and supply E2B provider option {option} when loading it"),
+                });
+            }
+        }
+        retain_in_metadata(&mut parent.isolation.metadata);
         let intent_id = format!("fork:{runtime_id}");
         let _intent_guard =
             self.claim_intent(&intent_id)
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "fork is being reconciled".into(),
                 })?;
-        let (provider_id, manager) = provider_for_isolation(registration, &parent.isolation)?;
         let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"fork","provider":provider_id,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot_request_id":intent_id});
         self.records
             .save_operation_intent(&intent_id, intent.clone())
@@ -2557,7 +2610,11 @@ impl SessionApplication {
             platform_contracts_sandbox::BackendId(provider_id.clone()),
             ctx.owner_ref(),
             snapshot.snapshot_id.clone(),
-            provider_options(&parent.workspace, &parent.isolation, &provider_id),
+            provider_options(
+                &parent.workspace,
+                retained_options(&parent.isolation.metadata["provider_options"]),
+                &provider_id,
+            ),
             RuntimeStartRequest {
                 runtime_id: runtime_id.clone(),
                 conversation_id: conversation_id.clone(),
@@ -2679,11 +2736,16 @@ impl SessionApplication {
             .map_err(|failure| lease_check_failure_to_domain_error(runtime_id, failure))
     }
 
-    /// Empty runtime IDs cannot identify a session.
-    fn require_non_empty_runtime_id(runtime_id: &str) -> Result<(), SessionDomainError> {
-        if runtime_id.is_empty() {
+    pub fn validate_runtime_id(runtime_id: &str) -> Result<(), SessionDomainError> {
+        if runtime_id.is_empty()
+            || runtime_id.len() > 128
+            || runtime_id.starts_with('.')
+            || !runtime_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
             return Err(SessionDomainError::InvalidRequest {
-                message: "runtime_id must not be empty".to_string(),
+                message: "runtime_id must be 1–128 ASCII letters, digits, dots, underscores or hyphens and must not start with a dot".into(),
             });
         }
         Ok(())
@@ -2694,7 +2756,7 @@ impl SessionApplication {
         _ctx: &SecurityContext,
         runtime_id: &str,
     ) -> Result<SessionRecord, SessionDomainError> {
-        Self::require_non_empty_runtime_id(runtime_id)?;
+        Self::validate_runtime_id(runtime_id)?;
         let record =
             self.records
                 .get(runtime_id)
@@ -2780,6 +2842,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
+        Self::validate_runtime_id(&record.runtime_id)?;
         let registration = self.registration_for_record(record)?;
         let runtime = Arc::clone(&registration.runtime);
         match runtime

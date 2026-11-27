@@ -6,7 +6,10 @@
 //! [`router::create_router`], and the actual session handlers live in
 //! [`session`]. This keeps route composition separate from wire handlers.
 
+mod admission;
 pub mod auth;
+pub mod deployment;
+mod json;
 pub mod mcts_context;
 pub mod response;
 pub mod router;

@@ -1,11 +1,11 @@
 use super::{
-    configure_pi_launch, extract_usage, map_answer_to_pi_value, read_role, resolve_llm, write_role,
-    PiLlmConfig, PiRoleConfig, DIALOG_METHODS, EXT_NAMESPACE, PI_ROLE_FILE,
+    configure_pi_launch, extract_usage, map_answer_to_pi_value, read_role, write_role, PiLlmConfig,
+    PiRoleConfig, DIALOG_METHODS, EXT_NAMESPACE, PI_ROLE_FILE,
 };
 use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{
-    decode_worker_request, encode_worker_response, RuntimeError, RuntimeEvent, RuntimeFailure,
-    WorkerRequest, WorkerResponse,
+    encode_worker_response, RuntimeError, RuntimeEvent, RuntimeFailure, WorkerRequest,
+    WorkerResponse,
 };
 use platform_contracts_agent::{
     RuntimeInteractionOption, RuntimeToolActivityPhase, RuntimeToolActivityStatus,
@@ -14,30 +14,52 @@ use platform_contracts_agent::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
 const CONFIG_ENV: &str = "XGOVERNOR_PI_WORKER_CONFIG";
+const MODEL_CONTROL_PORT: &str = "XGOVERNOR_PI_MODEL_CONTROL_PORT";
+const MODEL_CONTROL_TOKEN: &str = "XGOVERNOR_PI_MODEL_CONTROL_TOKEN";
+const PROCESS_DIRECTORY: &str = ".pi-process";
 const RPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const NO_DISCOVERY_FLAGS: [&str; 5] = [
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PiWorkerConfig {
     pub runtime_id: String,
-    pub executable: String,
-    pub extension_dir: String,
+    pub executable: PathBuf,
+    pub extension_dir: PathBuf,
     pub session_dir: PathBuf,
     pub resume_session_file: Option<PathBuf>,
     pub bridge_url: String,
     pub bridge_token: String,
     pub workspace_root: String,
-    pub use_workspace_cwd: bool,
     pub llm: Option<PiLlmConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PiWorkerRequest {
+    #[serde(flatten)]
+    pub(super) request: WorkerRequest,
+    #[serde(
+        default,
+        rename = "resolved_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) llm: Option<PiLlmConfig>,
 }
 
 struct ActiveTurn {
@@ -63,6 +85,7 @@ struct NativePi {
     child: Mutex<Child>,
     active_turn: Mutex<Option<ActiveTurn>>,
     pending_responses: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    model_control: Mutex<TcpStream>,
     responses: mpsc::UnboundedSender<WorkerResponse>,
     session_dir: PathBuf,
 }
@@ -75,7 +98,14 @@ pub(crate) async fn spawn_worker_process(
         serde_json::to_string(config).map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to serialize Pi worker config: {error}"),
         })?;
+    let process_dir = config.session_dir.join(PROCESS_DIRECTORY);
+    create_private_process_dir(&process_dir)
+        .await
+        .map_err(|error| RuntimeHostError::Unavailable {
+            message: format!("could not prepare private Pi process directory: {error}"),
+        })?;
     let mut command = Command::new(worker_executable);
+    isolate_pi_process(&mut command, &process_dir);
     command
         .arg("--pi-worker")
         .env(CONFIG_ENV, config_json)
@@ -185,20 +215,20 @@ pub async fn run_worker_from_env() -> Result<(), String> {
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let request = match decode_worker_request(&line) {
+        let PiWorkerRequest { request, llm } = match serde_json::from_str(&line) {
             Ok(request) => request,
-            Err(error) => {
+            Err(_) => {
                 let _ = response_tx.send(WorkerResponse::Error {
                     error: RuntimeError::InvalidRequest {
                         code: "invalid_worker_request".into(),
-                        message: error.to_string(),
+                        message: "invalid Pi worker request".into(),
                     },
                 });
                 continue;
             }
         };
         let shutdown = matches!(request, WorkerRequest::Shutdown);
-        if let Err(error) = handle_worker_request(&native, request).await {
+        if let Err(error) = handle_worker_request(&native, request, llm).await {
             emit_error(&native, error);
         }
         if shutdown {
@@ -233,23 +263,67 @@ async fn write_responses(
     Ok(())
 }
 
+async fn create_private_process_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(path).await {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = tokio::fs::symlink_metadata(path).await?;
+    let private = metadata.is_dir();
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::PermissionsExt as _;
+        private && metadata.permissions().mode() & 0o077 == 0
+    };
+    if !private {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn isolate_pi_process(command: &mut Command, directory: &Path) {
+    command
+        .env_clear()
+        .current_dir(directory)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", directory)
+        .env("XDG_CONFIG_HOME", directory)
+        .env("XDG_CACHE_HOME", directory)
+        .env("XDG_DATA_HOME", directory)
+        .env("XDG_STATE_HOME", directory)
+        .env("PI_OFFLINE", "1");
+}
+
 async fn spawn_native_pi(
     config: &PiWorkerConfig,
     responses: mpsc::UnboundedSender<WorkerResponse>,
 ) -> Result<Arc<NativePi>, String> {
-    let mut command = Command::new(&config.executable);
     read_role(&config.session_dir)
         .await
-        .map_err(|e| e.to_string())?
-        .discovery
-        .configure(&mut command);
+        .map_err(|error| error.to_string())?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|_| "could not open Pi model control channel".to_string())?;
+    let address = listener
+        .local_addr()
+        .map_err(|_| "could not determine Pi model control address".to_string())?;
+    let token = Uuid::new_v4().to_string();
+    let mut command = Command::new(&config.executable);
+    isolate_pi_process(&mut command, &config.session_dir.join(PROCESS_DIRECTORY));
     command
+        .args(NO_DISCOVERY_FLAGS)
         .arg("--mode")
         .arg("rpc")
         .arg("-e")
-        .arg(&config.extension_dir)
+        .arg(config.extension_dir.join("index.ts"))
         .arg("--session-dir")
         .arg(&config.session_dir)
+        .env(MODEL_CONTROL_PORT, address.port().to_string())
+        .env(MODEL_CONTROL_TOKEN, &token)
         .env("XGOVERNOR_BRIDGE_URL", &config.bridge_url)
         .env("XGOVERNOR_BRIDGE_TOKEN", &config.bridge_token)
         .env("XGOVERNOR_WORKSPACE_ROOT", &config.workspace_root)
@@ -257,9 +331,6 @@ async fn spawn_native_pi(
             "XGOVERNOR_PI_ROLE_FILE",
             config.session_dir.join(PI_ROLE_FILE),
         );
-    if config.use_workspace_cwd {
-        command.current_dir(&config.workspace_root);
-    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -274,16 +345,39 @@ async fn spawn_native_pi(
     let mut child = command.spawn().map_err(|error| {
         format!(
             "failed to spawn Pi executable '{}': {error}",
-            config.executable
+            config.executable.display()
         )
     })?;
+    // Tokio closes the child's owned stdin when wait starts. The protocol
+    // needs the pipe after control authentication wins the race.
     let stdin = child.stdin.take().expect("Pi stdin was piped");
+    let connect_control = timeout(RPC_RESPONSE_TIMEOUT, async {
+        loop {
+            let (mut stream, _) = listener.accept().await.ok()?;
+            let mut received = [0; 36];
+            let matched = timeout(Duration::from_millis(500), stream.read_exact(&mut received))
+                .await
+                .is_ok_and(|result| result.is_ok())
+                && received.as_slice() == token.as_bytes();
+            if matched {
+                return Some(stream);
+            }
+        }
+    });
+    let model_control = tokio::select! {
+        stream = connect_control => stream
+            .ok()
+            .flatten()
+            .ok_or_else(|| "Pi extension did not establish its model control channel".to_string())?,
+        _ = child.wait() => return Err("Pi exited before establishing its model control channel".into()),
+    };
     Ok(Arc::new(NativePi {
         runtime_id: config.runtime_id.clone(),
         stdin: Mutex::new(stdin),
         child: Mutex::new(child),
         active_turn: Mutex::new(None),
         pending_responses: Mutex::new(HashMap::new()),
+        model_control: Mutex::new(model_control),
         responses,
         session_dir: config.session_dir.clone(),
     }))
@@ -292,6 +386,7 @@ async fn spawn_native_pi(
 async fn handle_worker_request(
     native: &Arc<NativePi>,
     request: WorkerRequest,
+    llm: Option<PiLlmConfig>,
 ) -> Result<(), RuntimeError> {
     let request_runtime_id = match &request {
         WorkerRequest::SubmitTurn(request) => Some(request.runtime_id.as_str()),
@@ -313,7 +408,7 @@ async fn handle_worker_request(
     match request {
         WorkerRequest::SubmitTurn(request) => {
             if let Some(value) = request.ext.get(EXT_NAMESPACE) {
-                super::validate_turn_policy(value).map_err(super::RuntimeError::from)?;
+                super::reject_launch_overrides(value).map_err(super::RuntimeError::from)?;
             }
             let context_path = native.session_dir.join("xgovernor-turn.json");
             let pending = context_path.with_extension("pending");
@@ -357,20 +452,13 @@ async fn handle_worker_request(
                     }
                 })?;
             }
-            if let Some(llm) = request.llm.as_ref() {
-                if let Some(config) =
-                    resolve_llm(Some(llm)).map_err(|error| RuntimeError::InvalidRequest {
-                        code: "pi_model_configuration".into(),
-                        message: error.to_string(),
-                    })?
-                {
-                    configure_instance_llm(native, &config)
-                        .await
-                        .map_err(|message| RuntimeError::InvalidRequest {
-                            code: "pi_model_configuration".into(),
-                            message,
-                        })?;
-                }
+            if let Some(config) = llm.as_ref() {
+                configure_instance_llm(native, config)
+                    .await
+                    .map_err(|message| RuntimeError::WorkerUnavailable {
+                        message,
+                        retryable: true,
+                    })?;
             }
             let mut active = native.active_turn.lock().await;
             if let Some(existing) = active.as_ref() {
@@ -517,18 +605,23 @@ async fn write_native_for_response(native: &NativePi, command: Value) -> Result<
 }
 
 async fn configure_instance_llm(native: &NativePi, config: &PiLlmConfig) -> Result<(), String> {
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(config).expect("PiLlmConfig always serializes"));
-    write_native_for_response(
-        native,
-        json!({
-            "id": format!("xgovernor-model-{}", Uuid::new_v4()),
-            "type": "prompt",
-            "message": format!("/{} {encoded}", super::PI_MODEL_COMMAND),
-        }),
-    )
-    .await?;
+    let mut frame = serde_json::to_vec(config).expect("PiLlmConfig always serializes");
+    frame.push(b'\n');
+    timeout(RPC_RESPONSE_TIMEOUT, async {
+        let mut socket = native.model_control.lock().await;
+        socket.write_all(&frame).await?;
+        socket.read_u8().await
+    })
+    .await
+    .map_err(|_| "Pi model control deadline elapsed".to_string())?
+    .map_err(|_| "Pi model control channel closed".to_string())
+    .and_then(|status| {
+        if status == 1 {
+            Ok(())
+        } else {
+            Err("Pi extension rejected the resolved model".to_string())
+        }
+    })?;
     write_native_for_response(
         native,
         json!({
@@ -880,29 +973,23 @@ async fn handle_settled(native: &NativePi, message: &Value) {
 
 /// Use the same Pi provider implementation as real turns, without loading
 /// workspace resources, bridge tools or creating business conversation history.
-pub(crate) async fn probe_llm(executable: &str, config: &PiLlmConfig) -> Result<(), RuntimeError> {
+pub(crate) async fn probe_llm(
+    executable: &Path,
+    extension_dir: &Path,
+    config: &PiLlmConfig,
+) -> Result<(), RuntimeError> {
     let setup_error = |_| RuntimeError::InvalidRequest {
         code: "llm_config".into(),
         message: "Failed to start isolated Pi model probe".into(),
     };
     let dir = tempfile::tempdir().map_err(setup_error)?;
     let mut command = Command::new(executable);
+    isolate_pi_process(&mut command, dir.path());
     command
-        .args([
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--no-extensions",
-            "--no-skills",
-            "--no-context-files",
-            "--no-prompt-templates",
-            "--no-themes",
-            "--no-tools",
-        ])
+        .args(["--mode", "rpc", "--no-session", "--no-tools"])
+        .args(NO_DISCOVERY_FLAGS)
         .arg("-e")
-        .arg(std::path::Path::new(super::DEFAULT_EXTENSION_DIR).join("probe.ts"))
-        .current_dir(dir.path())
-        .env("PI_OFFLINE", "1")
+        .arg(extension_dir.join("probe.ts"))
         .env("XGOVERNOR_PI_PROBE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

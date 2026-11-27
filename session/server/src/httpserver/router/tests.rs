@@ -141,7 +141,7 @@ fn test_application() -> SessionApplication {
 }
 
 fn test_state() -> SessionHttpState {
-    SessionHttpState::new(test_application())
+    SessionHttpState::for_test(test_application())
 }
 
 #[tokio::test(start_paused = true)]

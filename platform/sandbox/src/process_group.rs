@@ -223,20 +223,6 @@ impl Drop for ProcessGroupCleanupGuard {
     fn drop(&mut self) {}
 }
 
-/// Test serialization lock for the global `ACTIVE_PGIDS` registry.
-///
-/// `kill_all_process_groups()` clears the entire shared set and signals every
-/// registered pgid, which would clobber real child processes spawned by other
-/// concurrent tests (e.g. the bubblewrap exec tests). Tests that touch the
-/// global registry acquire this lock so they never run in parallel with each
-/// other.
-#[cfg(test)]
-pub(crate) fn process_group_test_lock() -> &'static Mutex<()> {
-    use std::sync::OnceLock;
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,7 +230,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_register_unregister_pgid() {
-        let _guard = process_group_test_lock().lock().unwrap();
         register_pgid(12345);
         {
             if let Ok(set) = ACTIVE_PGIDS.lock() {
@@ -262,21 +247,38 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_kill_all_process_groups() {
-        let _guard = process_group_test_lock().lock().unwrap();
-        register_pgid(11111);
-        register_pgid(22222);
-        {
-            if let Ok(set) = ACTIVE_PGIDS.lock() {
-                assert!(set.contains(&11111));
-                assert!(set.contains(&22222));
-            }
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::Command;
+
+        // Exercise the process-wide cleanup in a separate test process.
+        const CLEANUP_CHILD: &str = "XGOVERNOR_PROCESS_GROUP_CLEANUP_CHILD";
+        if std::env::var_os(CLEANUP_CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_group::tests::test_kill_all_process_groups",
+                ])
+                .env(CLEANUP_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
         }
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 10"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        register_pgid(child.id() as i32);
         kill_all_process_groups();
-        {
-            if let Ok(set) = ACTIVE_PGIDS.lock() {
-                assert!(set.is_empty());
-            }
-        }
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(ACTIVE_PGIDS.lock().unwrap().is_empty());
     }
 
     #[test]

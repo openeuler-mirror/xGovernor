@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::{path::Path, process::Command};
+use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path, process::Command};
 
 #[test]
 fn workspace_confirmation_expires_when_contents_change() {
@@ -29,12 +29,26 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
     std::fs::write(repository.join("source.txt"), "original\n").unwrap();
     std::fs::create_dir_all(root.join("algorithms/mcts")).unwrap();
     std::fs::write(root.join("algorithms/mcts/__main__.py"), "").unwrap();
+    for (name, value) in [
+        ("approval.key", &[42; 32][..]),
+        ("e2b.key", b"synthetic-e2b-key"),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(name))
+            .unwrap()
+            .write_all(value)
+            .unwrap();
+    }
     let mut config = json!({
         "runs_dir": "runs", "algorithms_dir": "algorithms",
+        "workspace_approval_key_ref": format!("file:{}", root.join("approval.key").display()),
         "models":{"solver":{"provider":"test","model":"test","api_base":"https://example.invalid","credential_ref":"env:MODEL"}},
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-            "credential_ref":"env:E2B_API_KEY","timeout_secs":30,"opencode_executable":"/bin/true"
+            "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30,"opencode_executable":"/bin/true"
         }}]
     });
     let request = json!({
@@ -51,6 +65,7 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         std::fs::write(root.join("config.json"), config.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .current_dir(root)
+            .env_remove("XG_GO_WORKSPACE_ROOTS")
             .args([
                 "--config",
                 "config.json",

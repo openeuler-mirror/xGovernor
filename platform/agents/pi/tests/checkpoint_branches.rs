@@ -31,32 +31,67 @@ fn history(text: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn policies_survive_checkpoint_fork_and_restore() {
-    use platform_contracts_agent::AgentRuntime;
-    let workspace = tempfile::TempDir::new().unwrap();
+async fn native_pi_launch_is_isolated_when_opening_forking_and_restoring() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = TempDir::new().unwrap();
+    let sessions = TempDir::new().unwrap();
     let root = workspace.path().to_str().unwrap();
-    let runtime = support::new_pi_runtime();
+    let worker = sessions.path().join("worker");
+    std::fs::write(
+        &worker,
+        format!(
+            r#"#!/bin/sh
+export XGOVERNOR_BEARER_TOKEN=synthetic-parent-token
+exec '{}' "$@"
+"#,
+            support::pi_worker_path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), worker)
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let mut start = request("policy-source", root, None);
     start.ext.get_mut("runtime_pi").unwrap()["tool_policy"] =
         json!({"allow":["read","grep"],"deny":["grep"]});
-    start.ext.get_mut("runtime_pi").unwrap()["discovery"] =
-        json!({"extensions":false,"skills":false,"context_files":false});
-    runtime
-        .start(start, support::runtime_context(root).await)
-        .await
-        .unwrap();
+    let backend = support::runtime_context(root).await;
+    for (field, value) in [
+        ("discovery", json!(null)),
+        ("executable", json!("/bin/false")),
+        ("extension_dir", json!(root)),
+    ] {
+        let mut rejected = start.clone();
+        rejected.ext.get_mut("runtime_pi").unwrap()[field] = value;
+        assert!(matches!(
+            runtime.start(rejected, backend.clone()).await,
+            Err(RuntimeError::InvalidRequest { message, .. }) if message.contains(field)
+        ));
+        assert!(!sessions.path().join("policy-source").exists());
+    }
+    runtime.start(start, backend).await.unwrap();
     let state = runtime.export_state("policy-source").await.unwrap();
     let dir = std::path::Path::new(state.state["pi_session_dir"].as_str().unwrap());
+    let mut legacy = state.clone();
+    legacy.state["executable"] = json!("/bin/false");
+    assert!(matches!(
+        runtime
+            .start(
+                request("legacy-pi", root, Some(legacy)),
+                support::runtime_context(root).await,
+            )
+            .await,
+        Err(RuntimeError::Conflict { .. })
+    ));
     std::fs::write(dir.join("history.jsonl"), history("source")).unwrap();
     let checkpoint = runtime
         .export_checkpoint_state("policy-source")
         .await
         .unwrap();
-    assert_eq!(
-        checkpoint.state["checkpoint"]["role"]["discovery"]["skills"],
-        false
-    );
+    assert_isolated_launch(dir);
     for id in ["policy-fork", "policy-restore"] {
         runtime
             .start(
@@ -71,15 +106,44 @@ async fn policies_survive_checkpoint_fork_and_restore() {
             serde_json::from_slice(&std::fs::read(branch_dir.join("xgovernor-role.json")).unwrap())
                 .unwrap();
         assert_eq!(role, checkpoint.state["checkpoint"]["role"]);
-        let args = std::fs::read_to_string(branch_dir.join("fake_pi_launch_args.json")).unwrap();
-        assert!(
-            args.contains("--no-extensions")
-                && args.contains("--no-skills")
-                && args.contains("--no-context-files")
-        );
+        assert_isolated_launch(branch_dir);
         runtime.stop(id).await.unwrap();
     }
     runtime.stop("policy-source").await.unwrap();
+}
+
+#[cfg(unix)]
+fn assert_isolated_launch(dir: &std::path::Path) {
+    let args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(dir.join("fake_pi_launch_args.json")).unwrap())
+            .unwrap();
+    for flag in [
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+    ] {
+        assert!(args.iter().any(|arg| arg == flag), "missing {flag}");
+    }
+    assert!(args.windows(2).any(|pair| pair[0] == "-e"
+        && std::path::Path::new(&pair[1]) == support::extension_dir().join("index.ts")));
+    let context: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("fake_pi_launch_context.json")).unwrap())
+            .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    let process_dir = dir.join(".pi-process");
+    assert_eq!(context["cwd"], json!(process_dir));
+    assert_eq!(context["home"], json!(process_dir));
+    assert_eq!(
+        std::fs::metadata(&process_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(context["service_token"], false);
 }
 
 fn session_dir(state: &RuntimeStateSnapshot) -> PathBuf {
@@ -107,20 +171,14 @@ async fn checkpoint_history_and_role_survive_source_removal_and_independent_cold
     let workspace = TempDir::new().unwrap();
     let sessions = TempDir::new().unwrap();
     let root = workspace.path().to_str().unwrap();
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let role = json!({
         "system_prompt": "solver at K1",
         "max_turns": 3,
         "tools_enabled": false,
-        "tool_policy": {"allow": null, "deny": null},
-        "discovery": {
-            "extensions": null,
-            "skills": null,
-            "prompt_templates": null,
-            "themes": null,
-            "context_files": null
-        }
+        "tool_policy": {"allow": null, "deny": null}
     });
     let mut open = request("source", root, None);
     for (key, value) in role.as_object().unwrap() {
@@ -141,14 +199,7 @@ async fn checkpoint_history_and_role_survive_source_removal_and_independent_cold
         "system_prompt": "solver at K2",
         "max_turns": 7,
         "tools_enabled": true,
-        "tool_policy": {"allow": null, "deny": null},
-        "discovery": {
-            "extensions": null,
-            "skills": null,
-            "prompt_templates": null,
-            "themes": null,
-            "context_files": null
-        }
+        "tool_policy": {"allow": null, "deny": null}
     });
     std::fs::write(source.join("xgovernor-role.json"), later_role.to_string()).unwrap();
     let second = runtime.export_checkpoint_state("source").await.unwrap();
@@ -157,8 +208,9 @@ async fn checkpoint_history_and_role_survive_source_removal_and_independent_cold
     std::fs::remove_dir_all(&source).unwrap();
     drop(runtime);
 
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let a = start_branch(&runtime, "branch-a", root, &first).await;
     let b = start_branch(&runtime, "branch-b", root, &first).await;
     let later_branch = start_branch(&runtime, "branch-k2", root, &second).await;
@@ -193,8 +245,9 @@ async fn checkpoint_history_and_role_survive_source_removal_and_independent_cold
         runtime.stop(id).await.unwrap();
     }
     drop(runtime);
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let cold = start_branch(&runtime, "cold", root, &first).await;
     assert_ne!(cold, a);
     assert_ne!(cold, b);
@@ -210,8 +263,9 @@ async fn live_state_cannot_create_a_branch_and_incomplete_history_cannot_be_chec
     let workspace = TempDir::new().unwrap();
     let sessions = TempDir::new().unwrap();
     let root = workspace.path().to_str().unwrap();
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     runtime
         .start(
             request("source", root, None),
@@ -256,8 +310,9 @@ async fn inline_checkpoint_credential_survives_source_removal_until_explicit_del
     let workspace = TempDir::new().unwrap();
     let sessions = TempDir::new().unwrap();
     let root = workspace.path().to_str().unwrap();
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let mut open = request("source", root, None);
     open.llm = Some(platform_contracts_agent::LlmOverrideRequest {
         provider: Some("openai".into()),
@@ -306,8 +361,9 @@ async fn inline_checkpoint_credential_survives_source_removal_until_explicit_del
     assert!(source.starts_with(sessions.path()));
     std::fs::remove_dir_all(source).unwrap();
     drop(runtime);
-    let runtime =
-        PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
+    let runtime = PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path())
+        .unwrap()
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let branch = start_branch(&runtime, "branch", root, &checkpoint).await;
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(branch.join(".xgovernor-llm.json")).unwrap())

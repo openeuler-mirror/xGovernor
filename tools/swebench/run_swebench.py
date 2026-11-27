@@ -12,7 +12,6 @@ import collections
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
-import getpass
 import importlib.metadata
 import json
 import os
@@ -29,6 +28,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -48,6 +48,14 @@ def redact(value: str) -> str:
 def save(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(redact(json.dumps(value, indent=2, ensure_ascii=False)) + "\n")
+
+
+def save_deployment_file(path: Path, value) -> str:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+        os.fchmod(output.fileno(), 0o600)
+        json.dump(value, output, indent=2)
+        output.write("\n")
+    return str(path.resolve())
 
 
 def log(message: str) -> None:
@@ -140,22 +148,26 @@ def load_instances(args, ids=None):
 def read_key(args):
     if args.api_key_file:
         key = args.api_key_file.read_text().strip()
+        source = "--api-key-file"
     else:
-        env_name = args.api_key_env or "MODEL_API_KEY"
-        key = os.environ.get(env_name, "").strip()
-        saved = REPO.parent / ".config/xgovernor/az-gptplus5.key"
-        if (not key and args.api_key_env is None
-                and args.api_base.rstrip("/") == "https://az.gptplus5.com/v1"
-                and saved.is_file()):
-            key = saved.read_text().strip()
-        if not key:
-            if not sys.stdin.isatty():
-                raise ValueError(f"Set {env_name} or pass --api-key-file in non-interactive mode")
-            key = getpass.getpass("API key (hidden): ").strip()
+        source = args.api_key_env
+        key = os.environ.get(source, "").strip()
     if not key:
-        raise ValueError("API key is empty")
+        raise ValueError(f"Model API key is missing or empty: {source}")
     SECRETS.append(key)
     return key
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_request(request, timeout):
+    handlers = [NoRedirect()]
+    if request.type == "http" and request.host.startswith("127.0.0.1:"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
 
 def http_json(url, token, payload=None, timeout=60):
@@ -163,19 +175,17 @@ def http_json(url, token, payload=None, timeout=60):
                                      headers={"Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout) as response:
             body = response.read()
             return json.loads(body) if body else None
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code}: {redact(exc.read().decode(errors='replace'))}") from None
 
 
-def free_ports():
-    with contextlib.ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(2)]
-        for item in sockets:
-            item.bind(("127.0.0.1", 0))
-        return [item.getsockname()[1] for item in sockets]
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def choose_executable(explicit, candidates, label):
@@ -196,15 +206,14 @@ class Runner:
         self.args, self.root, self.key = args, root, key
         self.docker = [args.docker, "--host", f"unix://{args.docker_socket}"]
         if args.mode == "run":
-            cache = REPO.parent / ".cache/xgovernor-pi-target/debug"
             self.server = choose_executable(args.server_bin,
                 [REPO / "target/release/xg-server", REPO / "target/debug/xg-server",
-                 cache / "xg-server"], "xg-server")
+                 shutil.which("xg-server")], "xg-server")
             self.worker = choose_executable(args.worker_bin, [self.server.parent / "pi-worker"], "pi-worker")
             self.pi = choose_executable(args.pi, [args.extension_dir / "node_modules/.bin/pi",
                                                   shutil.which("pi")], "pi")
-            if not (args.extension_dir / "index.ts").is_file():
-                raise ValueError("pi bridge extension not found")
+            if not all((args.extension_dir / name).is_file() for name in ("index.ts", "probe.ts")):
+                raise ValueError("pi bridge extension requires index.ts and probe.ts in --extension-dir")
 
 
     def docker_cmd(self, *args, **kwargs):
@@ -242,32 +251,45 @@ class Runner:
         state = private / "state"
         token = secrets.token_urlsafe(32)
         SECRETS.append(token)
-        tenants = private / "tenants.toml"
-        # These are local control-plane tokens, not model credentials.
-        tenants.write_text(f'[admin]\ntokens = ["{token}"]\n\n[[tenant]]\ntenant_id = "swebench"\ntokens = ["{secrets.token_urlsafe(32)}"]\n')
-        tenants.chmod(0o600)
         wrapper = private / "pi.sh"
         wrapper.write_text("#!/bin/sh\nexport PI_OFFLINE=1 PI_TELEMETRY=0\nexec " + shlex.quote(str(self.pi)) +
             " --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files"
             " --tools read,write,edit,bash,ls,find,grep --exclude-tools webfetch,websearch,web_search \"$@\"\n")
         wrapper.chmod(0o700)
-        admin, tenant = free_ports()
-        base = f"http://127.0.0.1:{admin}/api/v1"
+        bind_addr = f"127.0.0.1:{free_port()}"
+        base = f"http://{bind_addr}/api/v1"
         deployment = "swe-" + uuid.uuid4().hex[:20]
+        templates = save_deployment_file(private / "docker-templates.json", {
+            "schema": 1,
+            "templates": {deployment: {
+                "image": image, "network_mode": "none", "workspace_root": "/testbed", "bootstrap": True,
+            }},
+        })
+        models = save_deployment_file(private / "session-models.json", {
+            "schema": 1,
+            "models": {"solver": {
+                "revision": 1, "provider": self.args.provider, "model": self.args.model,
+                "api": "openai-completions", "api_base": self.args.api_base,
+                "credential_ref": "env:XGOV_SWE_LLM_KEY", "capabilities": {"input": ["text"]},
+            }},
+        })
         env = dict(os.environ)
-        env.update({"XGOVERNOR_DATA_DIR": str(state), "XGOVERNOR_TENANTS_CONFIG_PATH": str(tenants),
-            "XGOVERNOR_BIND_ADDR": f"127.0.0.1:{admin}", "XGOVERNOR_TENANT_BIND_ADDR": f"127.0.0.1:{tenant}",
-            "XGOVERNOR_DEFAULT_WORKSPACE_ROOT": "/testbed", "XGOVERNOR_PI_WORKER": str(self.worker),
-            "XGOVERNOR_PI_EXECUTABLE": str(wrapper), "XGOVERNOR_DOCKER_ENABLED": "1",
+        env.update({"XGOVERNOR_DATA_DIR": str(state), "XGOVERNOR_BEARER_TOKEN": token,
+            "XGOVERNOR_BIND_ADDR": bind_addr,
+            "XGOVERNOR_PI_WORKER": str(self.worker),
+            "XGOVERNOR_PI_EXTENSION_DIR": str(self.args.extension_dir.resolve()),
+            "XGOVERNOR_SESSION_MODELS": models, "XGOVERNOR_DOCKER_TEMPLATES": templates,
+            "XGOVERNOR_PI_EXECUTABLE": str(wrapper),
             "XGOVERNOR_DOCKER_CLI": self.args.docker, "XGOVERNOR_DOCKER_SOCKET": self.args.docker_socket,
-            "XGOVERNOR_DOCKER_IMAGE": image, "XGOVERNOR_DOCKER_DEPLOYMENT": deployment,
+            "XGOVERNOR_DOCKER_DEPLOYMENT": deployment,
             "XGOVERNOR_DOCKER_CPUS": str(self.args.cpus), "XGOVERNOR_DOCKER_MEMORY_MB": str(self.args.memory_mb),
             "XGOVERNOR_DOCKER_PIDS": "512", "XGOVERNOR_DOCKER_DISK_BYTES": str(8 * 1024**3),
             "XGOVERNOR_DOCKER_OUTPUT_BYTES": str(16 * 1024**2),
             "XGOVERNOR_ORPHAN_THRESHOLD_SECS": str(self.args.agent_timeout + 1800),
             "XGOV_SWE_LLM_KEY": self.key, "PI_OFFLINE": "1", "PI_TELEMETRY": "0", "RUST_LOG": "info"})
         # Isolate this daemon from unrelated backends/configuration in the host environment.
-        for name in ("E2B_API_KEY", "XGOVERNOR_DOCKER_STATE_DIR", "XGOVERNOR_DB_PATH"):
+        for name in ("E2B_API_KEY", "XGOVERNOR_E2B_TEMPLATES", "XGOVERNOR_DOCKER_IMAGE",
+                     "XGOVERNOR_DEFAULT_WORKSPACE_ROOT", "XGOVERNOR_DOCKER_STATE_DIR", "XGOVERNOR_DB_PATH"):
             env.pop(name, None)
         api = lambda path, payload=None, timeout=60: http_json(base + path, token, payload, timeout)
         rid, process, trace_saved = None, None, False
@@ -281,10 +303,11 @@ class Runner:
                 if process.poll() is not None:
                     raise RuntimeError("xGovernor exited during startup; see server.log")
                 try:
-                    api("/health", timeout=2)
-                    break
+                    if api("/health", timeout=2) == {"status": "ok"}:
+                        break
                 except (OSError, RuntimeError):
-                    time.sleep(1)
+                    pass
+                time.sleep(1)
             else:
                 raise TimeoutError("xGovernor startup timed out")
             system = ("You are solving a SWE-bench issue. Work in /testbed at the provided base commit. "
@@ -294,13 +317,9 @@ class Runner:
                 "Do not commit. Do not use the web, external solutions, or reference patches. "
                 "Web tools are disabled and the container has no network. Finish with changes and test results.")
             request = {"runtime_kind": "pi", "conversation_id": deployment, "sender_id": "swebench-runner",
-                "workspace": {"kind": "daemon_default"},
-                "llm": {"provider": self.args.provider, "model": self.args.model,
-                        "api_base": self.args.api_base, "api_key_env": "XGOV_SWE_LLM_KEY"},
-                "deployment": {"options": {"provider_options": {"network_mode": "none", "workspace_root": "/testbed", "bootstrap": True}}},
+                "template": deployment, "llm": {"profile": "solver"},
                 "ext": {"runtime_pi": {"backend_id": "docker", "system_prompt": system,
-                    "max_turns": self.args.max_turns, "tools_enabled": True,
-                    "extension_dir": str(self.args.extension_dir)}}}
+                    "max_turns": self.args.max_turns, "tools_enabled": True}}}
             opened = api("/sessions/open", request, timeout=960)
             rid = opened["runtime_id"]
             save(folder / "session-request.json", request)
@@ -371,7 +390,6 @@ class Runner:
                     self.docker_cmd("rm", "-f", *leftover)
             except Exception as exc:
                 cleanup_errors.append(f"containers: {exc}")
-            tenants.unlink(missing_ok=True)
             save(folder / "cleanup.json", {"errors": cleanup_errors})
             if cleanup_errors:
                 log(f"Cleanup warnings for {row['instance_id']}: {cleanup_errors}")
@@ -380,7 +398,7 @@ class Runner:
         request = urllib.request.Request(base + f"/sessions/{rid}/turns/{tid}/events",
                                          headers={"Authorization": "Bearer " + token})
         deadline = time.monotonic() + self.args.agent_timeout
-        with urllib.request.urlopen(request, timeout=65) as response:
+        with open_request(request, timeout=65) as response:
             for line in response:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Agent turn exceeded --agent-timeout")
@@ -416,15 +434,14 @@ def parser():
     p.add_argument("--dataset", default="SWE-bench/SWE-bench_Verified")
     p.add_argument("--split", default="test")
     p.add_argument("--dataset-file", type=Path, help="Local JSON, JSONL, or Arrow dataset")
-    cached = REPO.parent / ".cache/huggingface/datasets"
-    p.add_argument("--dataset-cache", type=Path, default=cached if cached.is_dir() else None)
-    p.add_argument("--output-dir", type=Path, default=REPO.parent / "pi-trace")
+    p.add_argument("--dataset-cache", type=Path)
+    p.add_argument("--output-dir", type=Path, default=Path("pi-trace"))
     p.add_argument("--run-id", help="New output subdirectory; existing directories are never overwritten")
-    p.add_argument("--model", default="deepseek-flash")
+    p.add_argument("--model", help="Model ID supplied by the selected endpoint")
     p.add_argument("--provider", default="openai", help="pi provider for OpenAI-compatible endpoints")
-    p.add_argument("--api-base", default="https://az.gptplus5.com/v1")
+    p.add_argument("--api-base", help="OpenAI-compatible HTTPS endpoint")
     keys = p.add_mutually_exclusive_group()
-    keys.add_argument("--api-key-env", help="Environment variable; otherwise use MODEL_API_KEY, saved relay key, or prompt")
+    keys.add_argument("--api-key-env", help="Name of the environment variable holding the endpoint's key")
     keys.add_argument("--api-key-file", type=Path, help="Read a key from an existing private file")
     p.add_argument("--skip-model-check", action="store_true", help="Skip GET /models for providers without that endpoint")
     p.add_argument("--server-bin", type=Path)
@@ -443,8 +460,30 @@ def parser():
     return p
 
 
+def parse_args(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.mode == "run":
+        if not args.api_base:
+            cli.error("--mode run requires --api-base")
+        try:
+            endpoint = urllib.parse.urlsplit(args.api_base)
+            port = endpoint.port
+        except ValueError:
+            cli.error("--api-base must be a valid HTTPS URL")
+        if (endpoint.scheme != "https" or not endpoint.hostname or port == 0 or endpoint.username is not None
+                or any(char.isspace() or ord(char) < 32 or char in "?#" for char in args.api_base)):
+            cli.error("--api-base must be an HTTPS URL without user info, query, or fragment")
+        args.api_base = args.api_base.rstrip("/")
+        if not args.model or not args.model.strip():
+            cli.error("--mode run requires --model")
+        if not (args.api_key_env or args.api_key_file):
+            cli.error("--mode run requires --api-key-env or --api-key-file")
+    return args
+
+
 def main(argv=None):
-    args = parser().parse_args(argv)
+    args = parse_args(argv)
     if sys.version_info < (3, 11):
         raise ValueError("Python 3.11 or newer is required")
     requested = args.instances + args.instance_ids
@@ -466,9 +505,6 @@ def main(argv=None):
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.memory_mb < 256:
         raise ValueError("--memory-mb must be at least 256")
-    args.api_base = args.api_base.rstrip("/")
-    if not args.api_base.startswith("https://"):
-        raise ValueError("--api-base must use HTTPS")
     if importlib.metadata.version("swebench") != HARNESS_VERSION:
         raise ValueError(f"Install tools/swebench/swebench-requirements.txt (swebench=={HARNESS_VERSION})")
     from swebench.harness.test_spec.test_spec import make_test_spec

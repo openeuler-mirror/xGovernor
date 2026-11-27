@@ -31,9 +31,19 @@ const MAX_CONTENT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SlashOptions {
+pub(crate) struct SlashOptions {
     config: RunConfig,
     approval: Option<StartApproval>,
+}
+
+impl SlashOptions {
+    pub(crate) fn from_turn(turn: &SessionTurnRequest) -> serde_json::Result<Option<Self>> {
+        turn.ext
+            .get("xg_go")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+    }
 }
 
 pub struct SessionRunApplication {
@@ -72,7 +82,6 @@ impl SessionRunApplication {
                 if !path.is_absolute() {
                     return Err("allowed workspace root must be absolute".into());
                 }
-                let path = path.canonicalize()?;
                 if !path.is_dir() {
                     return Err("allowed workspace root must be a directory".into());
                 }
@@ -136,14 +145,8 @@ impl SessionRunApplication {
         ctx: &SecurityContext,
         turn: SessionTurnRequest,
         goal: &str,
+        options: Option<SlashOptions>,
     ) -> std::result::Result<Value, EntryError> {
-        let options = turn
-            .ext
-            .get("xg_go")
-            .cloned()
-            .map(serde_json::from_value::<SlashOptions>)
-            .transpose()
-            .map_err(|error| EntryError::BadRequest(format!("invalid ext.xg_go: {error}")))?;
         let Some(SlashOptions {
             config,
             approval: Some(approval),
@@ -420,7 +423,7 @@ impl SessionRunApplication {
         Ok(())
     }
 
-    async fn start_standalone(&self, mut request: StartRequest) -> Result<Value> {
+    async fn start_standalone(&self, request: StartRequest) -> Result<Value> {
         if request.start_key.starts_with(HOSTED_KEY_PREFIX) {
             return Err(RunError::new(
                 RunErrorCode::InvalidRequest,
@@ -444,20 +447,17 @@ impl SessionRunApplication {
             )
             .into());
         }
-        match &mut request.code_source {
+        match &request.code_source {
             CodeSource::Task { .. } => {}
             CodeSource::LocalRepository { path } => {
-                let canonical = path.canonicalize().map_err(|_| {
-                    RunError::new(
-                        RunErrorCode::InvalidRequest,
-                        "repository is not an allowed workspace",
-                    )
-                })?;
                 if !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
                     || !self
                         .workspace_roots
                         .iter()
-                        .any(|root| canonical.starts_with(root))
+                        .any(|root| path.starts_with(root))
                 {
                     return Err(RunError::new(
                         RunErrorCode::InvalidRequest,
@@ -465,7 +465,6 @@ impl SessionRunApplication {
                     )
                     .into());
                 }
-                *path = canonical;
             }
             _ => {
                 return Err(RunError::new(

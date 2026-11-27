@@ -123,6 +123,7 @@ pub fn create_router(session_state: SessionHttpState, token: ServiceToken) -> Ro
     let mcp = super::run_mcp::router(
         session_state.hosted_runs.clone(),
         session_state.mcp_origin.clone(),
+        session_state.deployment_error(),
     );
     let router = Router::new()
         .route("/api/v1/health", get(health))

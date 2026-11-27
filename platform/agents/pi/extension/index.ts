@@ -9,7 +9,7 @@
  * (a local directory or a remote e2b sandbox) lives on the other side of
  * that bridge.
  *
- * Loaded via `pi -e <this-dir> --mode rpc`. Not meant to be used standalone
+ * Loaded via `pi -e <this-dir>/index.ts --mode rpc`. Not meant to be used standalone
  * — see README.md.
  *
  * Modeled closely on Pi's own official "Gondolin" example extension
@@ -22,6 +22,8 @@ import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { createInterface } from "node:readline";
 import {
 	type BashOperations,
 	createBashTool,
@@ -39,7 +41,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { decodeLlmConfig, launchConfig, registerModel, safeModelError } from "./model-config.ts";
+import { launchConfig, registerModel } from "./model-config.ts";
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -548,13 +550,40 @@ function registerGrepTool(pi: ExtensionAPI, client: BridgeClient, workspaceRoot:
 // Extension entry point
 // ---------------------------------------------------------------------------
 
+function startModelControl(pi: ExtensionAPI) {
+    const port = process.env.XGOVERNOR_PI_MODEL_CONTROL_PORT;
+    const token = process.env.XGOVERNOR_PI_MODEL_CONTROL_TOKEN;
+    if (!port || !token) return;
+    const socket = createConnection({ host: "127.0.0.1", port: Number(port) }, () => {
+        socket.write(token);
+        socket.unref();
+    });
+    socket.on("error", () => socket.destroy());
+    const frames = createInterface({ input: socket, crlfDelay: Infinity });
+    void (async () => {
+        for await (const frame of frames) {
+            let status = 1;
+            try {
+                await registerModel(pi, JSON.parse(frame));
+            } catch {
+                status = 0;
+            }
+            socket.write(Buffer.from([status]));
+        }
+    })().catch(() => socket.destroy());
+}
+
 export default async function (pi: ExtensionAPI): Promise<void> {
     const initialModel = launchConfig();
     if (initialModel) {
-        // The worker repeats this through the correlated command before Ready.
-        // Keep the command registered even if initial validation fails.
-        try { await registerModel(pi, initialModel, true); } catch { /* surfaced by command */ }
+        // Register before the native CLI selects its startup model.
+        try {
+            await registerModel(pi, initialModel, true);
+        } catch {
+            throw new Error("Unable to register the configured Pi model");
+        }
     }
+    startModelControl(pi);
 	const env = readBridgeEnv();
 	const client = new BridgeClient(env.bridgeUrl, env.bridgeToken);
 	const workspaceRoot = env.workspaceRoot;
@@ -591,22 +620,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.on("tool_call", async (event) => {
         if (!activeTools.has(event.toolName)) return { block: true, reason: "Tool disallowed by role policy" };
     });
-
-	// Model switching shares protocol/capability resolution with startup and
-	// the isolated probe. The worker waits for this command and set_model.
-	pi.registerCommand("xgovernor-model", {
-		description: "Configure the provider/model selected by xGovernor",
-		async handler(args, ctx) {
-			const config = decodeLlmConfig(args.trim());
-            try { await registerModel(pi, config); }
-            catch (error) { throw new Error(safeModelError(error).message); }
-			const model = ctx.modelRegistry.find(config.provider, config.model);
-			if (!model) throw new Error(`Model not found: ${config.provider}/${config.model}`);
-			// Rust follows this setup command with Pi's native `set_model` RPC.
-			// Its correlated response is authoritative, so a rejected switch can
-			// never let the user prompt run against the previous model.
-		},
-	});
 
 	// Each *Operations object is built once at extension-load time -- unlike
 	// the Gondolin example, there is no lazy async backend-startup step here

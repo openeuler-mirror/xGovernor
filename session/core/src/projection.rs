@@ -45,7 +45,7 @@ pub fn project_session(record: &SessionRecord) -> SessionOpenResponse {
                 .copied()
                 .map(project_sandbox_capability)
                 .collect(),
-            metadata: record.isolation.metadata.clone(),
+            metadata: crate::provider_options::public_metadata(&record.isolation.metadata),
         },
         effective_capabilities: SessionCapabilities {
             sandbox: record

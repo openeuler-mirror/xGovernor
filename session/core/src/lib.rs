@@ -7,6 +7,7 @@ pub mod domain;
 mod environment;
 pub mod orphan_reaper;
 pub mod projection;
+mod provider_options;
 pub use platform_contracts_agent::prompt_utils;
 pub mod reclaim_sweeper;
 mod run_checkpoint;

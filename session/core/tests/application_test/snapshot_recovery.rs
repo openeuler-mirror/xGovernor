@@ -612,6 +612,108 @@ fn intent_fault_managers(faults: Arc<IntentFaults>) -> HashMap<String, Arc<Insta
 }
 
 #[tokio::test]
+async fn e2b_start_uses_inline_options_without_storing_or_returning_secrets() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sessions.db");
+    let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
+    let faults = Arc::new(IntentFaults::default());
+    let app = recovery_application(
+        records.clone(),
+        Arc::new(RecoveryRuntime::default()),
+        intent_fault_managers(faults.clone()),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    let mut request = sandbox_request("e2b-private", "e2b");
+    let options = serde_json::json!({
+        "api_key": "synthetic-inline-key",
+        "api_key_env": "TEST_E2B_KEY_REFERENCE",
+        "envVars": {"TOKEN": "synthetic-env-secret"},
+        "mcp": {"nested": {"api_key": "synthetic-nested-secret"}},
+        "network": {"allowPublicTraffic": false},
+        "apiBase": "https://synthetic-url-secret@e2b.invalid",
+        "templateID": "test-template",
+        "timeout_secs": 90
+    });
+    request.deployment.options = serde_json::json!({"provider_options": options});
+    let response = app.open(&service_ctx(), request.clone()).await.unwrap();
+
+    let create_options = faults.create_options.lock().await.clone().unwrap();
+    for key in [
+        "api_key",
+        "api_key_env",
+        "envVars",
+        "mcp",
+        "network",
+        "apiBase",
+        "templateID",
+        "timeout_secs",
+    ] {
+        assert_eq!(create_options[key], options[key]);
+    }
+    let expected_public = serde_json::json!({"templateID":"test-template","timeout_secs":90});
+    assert_eq!(
+        response.isolation.metadata["provider_options"],
+        expected_public
+    );
+
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let isolation_json = || {
+        db.query_row("SELECT isolation_json FROM sessions", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let durable = isolation_json();
+    for secret in [
+        "synthetic-inline-key",
+        "synthetic-env-secret",
+        "synthetic-nested-secret",
+        "synthetic-url-secret",
+    ] {
+        assert!(!durable.contains(secret));
+        assert!(!serde_json::to_string(&response).unwrap().contains(secret));
+    }
+    let mut legacy: serde_json::Value = serde_json::from_str(&durable).unwrap();
+    assert_eq!(
+        legacy["metadata"]["provider_options"]["api_key_env"],
+        "TEST_E2B_KEY_REFERENCE"
+    );
+
+    let record = records.get("e2b-private").await.unwrap().unwrap();
+    let mut checkpoint = checkpoint_manager_record();
+    checkpoint.isolation = record.isolation;
+    let checkpoint_id = checkpoint.checkpoint_id.clone();
+    records.save_checkpoint(checkpoint).await.unwrap();
+    let load: SessionLoadRequest = serde_json::from_value(serde_json::json!({
+        "checkpoint_id": checkpoint_id,
+        "deployment": {"options": {"provider_options": {"api_key_env": "TEST_E2B_KEY_REFERENCE"}}}
+    }))
+    .unwrap();
+    let error = app.load_checkpoint(&service_ctx(), load).await.unwrap_err();
+    assert!(
+        matches!(error, SessionDomainError::InvalidRequest { message } if message.contains("network"))
+    );
+
+    // Simulate a database created by a release that stored the entire request.
+    legacy["metadata"]["provider_options"] = options;
+    db.execute(
+        "UPDATE sessions SET isolation_json = ?1",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    let reopened = app.open(&service_ctx(), request).await.unwrap();
+    assert_eq!(
+        reopened.isolation.metadata["provider_options"],
+        expected_public
+    );
+    records
+        .save(records.get("e2b-private").await.unwrap().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(isolation_json(), durable);
+}
+
+#[tokio::test]
 async fn lost_create_response_retains_intent_until_correlated_cleanup_after_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");

@@ -3,6 +3,7 @@ mod borrowed_root;
 mod diff;
 mod host;
 mod package;
+pub use package::WorkspaceUpload;
 mod reap;
 pub use borrowed_root::{borrowed_root_ready, BorrowedRoot};
 pub use reap::lock_run;
@@ -159,6 +160,7 @@ struct Inner {
     environment: Environment,
     snapshot_ttl: chrono::Duration,
     borrowed_root: OnceLock<BorrowedRoot>,
+    workspace_upload: OnceLock<WorkspaceUpload>,
     worktree: Option<WorktreeSource>,
     llm: Option<LlmOverrideRequest>,
     bootstrap: RuntimeExtensions,
@@ -388,6 +390,7 @@ impl OwnBackend {
             environment,
             snapshot_ttl,
             borrowed_root: OnceLock::new(),
+            workspace_upload: OnceLock::new(),
             worktree,
             llm,
             bootstrap,

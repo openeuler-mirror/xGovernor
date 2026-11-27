@@ -25,6 +25,7 @@ struct IntentFaults {
     query_release: tokio::sync::Notify,
     block_query: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<platform_contracts_sandbox::ProviderInstance>>,
+    create_options: Mutex<Option<serde_json::Value>>,
 }
 
 struct SnapshotLifecycle {
@@ -43,6 +44,14 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
         platform_contracts_sandbox::ProviderInstance,
         platform_contracts_sandbox::ProviderControlError,
     > {
+        if let Some(faults) = &self.faults {
+            if request.backend_id.0 == "e2b" {
+                *faults.create_options.lock().await = Some(request.provider_options.clone());
+                request.provider_options = serde_json::json!({
+                    "workspace_root": request.provider_options["workspace_root"]
+                });
+            }
+        }
         // Use local test resources even when exercising E2B backend routing.
         request
             .provider_options
@@ -1284,11 +1293,7 @@ async fn detach_releases_only_the_callers_own_lease_and_leaves_the_runtime_runni
 }
 
 #[tokio::test]
-async fn open_rejects_an_explicitly_empty_runtime_id() {
-    // `runtime_id: None` is filled from the generator; an explicit `Some("")`
-    // used to be taken at face value and persisted, which is how a row with
-    // `runtime_id = ''` gets into the database in the first place. An empty id
-    // can never name a real session.
+async fn open_rejects_invalid_runtime_ids_and_reattaches_a_valid_id() {
     let application = SessionApplication::new(
         Arc::new(CompletingRuntime::default()),
         test_provider_managers(),
@@ -1299,29 +1304,64 @@ async fn open_rejects_an_explicitly_empty_runtime_id() {
         Arc::new(FixedTurnId),
     );
 
-    let error = application
-        .open(
-            &service_ctx(),
-            SessionOpenRequest {
-                runtime_id: Some(String::new()),
-                runtime_kind: None,
-                conversation_id: "conversation".into(),
-                sender_id: "sender".into(),
-                workspace: Default::default(),
-                deployment: Default::default(),
-                requested_capabilities: Default::default(),
-                llm: None,
-                ext: Default::default(),
-                lease: Default::default(),
-            },
-        )
-        .await
-        .err()
-        .expect("an explicitly empty runtime_id must be rejected");
-    assert!(
-        matches!(error, SessionDomainError::InvalidRequest { .. }),
-        "expected InvalidRequest for an empty runtime_id, got {error:?}"
-    );
+    let request = |id: &str| SessionOpenRequest {
+        runtime_id: Some(id.into()),
+        runtime_kind: None,
+        conversation_id: "conversation".into(),
+        sender_id: "sender".into(),
+        workspace: Default::default(),
+        deployment: Default::default(),
+        requested_capabilities: Default::default(),
+        llm: None,
+        ext: Default::default(),
+        lease: Default::default(),
+    };
+    let ctx = service_ctx();
+    for id in [
+        "",
+        "/absolute",
+        "../other",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        "a\n",
+        "a\0",
+        "中文",
+        &"a".repeat(129),
+    ] {
+        let error = application.open(&ctx, request(id)).await.unwrap_err();
+        assert!(
+            matches!(error, SessionDomainError::InvalidRequest { .. }),
+            "{id:?}: {error:?}"
+        );
+    }
+
+    for operation in [
+        serde_json::json!({"runtime_id":"../other", "checkpoint_id":"missing"}),
+        serde_json::json!({"runtime_id":"../other", "parent_runtime_id":"missing"}),
+    ] {
+        let error = if operation.get("checkpoint_id").is_some() {
+            application
+                .load_checkpoint(&ctx, serde_json::from_value(operation).unwrap())
+                .await
+        } else {
+            application
+                .fork(&ctx, serde_json::from_value(operation).unwrap())
+                .await
+        }
+        .unwrap_err();
+        assert!(
+            matches!(error, SessionDomainError::InvalidRequest { .. }),
+            "{error:?}"
+        );
+    }
+
+    let id = "A_valid.runtime-42";
+    let opened = application.open(&ctx, request(id)).await.unwrap();
+    let reopened = application.open(&ctx, request(id)).await.unwrap();
+    assert_eq!(opened.runtime_id, id);
+    assert_eq!(opened, reopened);
 }
 
 #[tokio::test]

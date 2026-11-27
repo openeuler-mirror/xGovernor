@@ -46,7 +46,7 @@ pub const LOCAL_BACKEND_ID: &str = "local";
 pub fn pi_runtime_ext() -> SessionExtensions {
     [(
         EXT_NAMESPACE.to_string(),
-        json!({ "executable": fake_pi_path(), "backend_id": LOCAL_BACKEND_ID }),
+        json!({ "backend_id": LOCAL_BACKEND_ID }),
     )]
     .into_iter()
     .collect()
@@ -78,11 +78,20 @@ pub fn build_managers() -> HashMap<String, StdArc<InstanceManager>> {
 }
 
 pub fn new_pi_runtime() -> PiRuntime {
+    new_pi_runtime_with(fake_pi_path())
+}
+
+pub fn extension_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension")
+}
+
+pub fn new_pi_runtime_with(executable: impl Into<std::path::PathBuf>) -> PiRuntime {
     let session_root = TempDir::new()
         .expect("tempdir for pi session-dir root")
         .keep();
     PiRuntime::new_with_worker(session_root, pi_worker_path())
         .expect("bridge http listener must bind")
+        .with_pi_installation(executable, extension_dir())
 }
 
 pub fn workspace_facts(root: &str) -> WorkspaceFacts {

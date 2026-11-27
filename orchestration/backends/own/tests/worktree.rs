@@ -1013,3 +1013,6 @@ async fn swe_search_on_worktree() {
                 .any(|artifact| artifact.kind == "patch")));
     assert!(state.join("selected.patch").metadata().unwrap().len() > 0);
 }
+
+#[path = "workspace_package/transport.rs"]
+mod workspace_package_transport;

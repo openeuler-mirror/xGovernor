@@ -17,10 +17,6 @@ export interface ModelConfig {
 }
 const apis = ["openai-completions", "openai-responses", "anthropic-messages"];
 
-export function decodeLlmConfig(encoded: string): ModelConfig {
-    return validateConfig(JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")));
-}
-
 function validateConfig(parsed: unknown): ModelConfig {
     if (!parsed || typeof parsed !== "object") throw new Error("LLM configuration must be an object");
     const config = parsed as ModelConfig;

@@ -11,7 +11,8 @@ use platform_contracts_agent::{
     RuntimeExecutionContext, RuntimeInteractionRequest as RuntimeInteractionInput,
     RuntimeStartRequest, RuntimeTurnRequest as RuntimeTurnInput,
 };
-use session_contract::SessionSubmitReceipt;
+use platform_contracts_sandbox::ProviderLifecycle;
+use session_contract::{SessionOpenRequest, SessionSubmitReceipt};
 use session_core::application::{SessionRepository, TurnIdGenerator};
 use session_core::{
     Clock, NormalizedSessionEnvironment, RuntimeIdGenerator, SecurityContext, SessionApplication,
@@ -213,28 +214,32 @@ impl AgentRuntime for CompletingRuntime {
 }
 
 fn test_router() -> Router {
-    let router = session_router(Arc::new(SessionHttpState::new(SessionApplication::new(
-        Arc::new(CompletingRuntime),
-        std::collections::HashMap::new(),
-        Arc::new(EmptyRepository),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(UnusedEnvironment),
-        Arc::new(FixedTurnId),
-    ))));
+    let router = session_router(Arc::new(SessionHttpState::for_test(
+        SessionApplication::new(
+            Arc::new(CompletingRuntime),
+            std::collections::HashMap::new(),
+            Arc::new(EmptyRepository),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(UnusedEnvironment),
+            Arc::new(FixedTurnId),
+        ),
+    )));
     super::super::auth::security_layer(router, service_token())
 }
 
 fn test_router_with_record() -> Router {
-    let router = session_router(Arc::new(SessionHttpState::new(SessionApplication::new(
-        Arc::new(CompletingRuntime),
-        std::collections::HashMap::new(),
-        Arc::new(ExistingRepository),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(UnusedEnvironment),
-        Arc::new(FixedTurnId),
-    ))));
+    let router = session_router(Arc::new(SessionHttpState::for_test(
+        SessionApplication::new(
+            Arc::new(CompletingRuntime),
+            std::collections::HashMap::new(),
+            Arc::new(ExistingRepository),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(UnusedEnvironment),
+            Arc::new(FixedTurnId),
+        ),
+    )));
     super::super::auth::security_layer(router, service_token())
 }
 
@@ -452,93 +457,236 @@ impl SessionRepository for NoRecordRepository {
     }
 }
 
-struct HostOnlyEnvironment;
+struct RecordingProvider {
+    local: Arc<platform_sandbox::local::LocalProvider>,
+    creates: std::sync::Mutex<Vec<serde_json::Value>>,
+}
 
 #[async_trait]
-impl SessionEnvironmentNormalizer for HostOnlyEnvironment {
-    async fn normalize(
+impl ProviderLifecycle for RecordingProvider {
+    async fn create(
         &self,
-        _ctx: &SecurityContext,
-        request: &SessionOpenRequest,
-    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        Ok(NormalizedSessionEnvironment {
-            workspace: session_core::WorkspaceFacts {
-                workspace_id: request.conversation_id.clone(),
-                root: "/tmp".into(),
-                access: session_core::WorkspaceAccess::ReadWrite,
-                revision: None,
-                metadata: serde_json::Value::Null,
-            },
-            isolation: session_core::IsolationFacts {
-                boundary: session_core::IsolationBoundary::Host,
-                workspace_access: session_core::WorkspaceAccess::ReadWrite,
-                network: session_core::NetworkIsolation::None,
-                metadata: serde_json::Value::Null,
-            },
-            sandbox_capabilities: Default::default(),
-            llm: None,
-            lease: None,
-        })
+        mut request: platform_contracts_sandbox::ProviderCreateRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderInstance,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        self.creates.lock().unwrap().push(request.provider_options);
+        request.provider_options = serde_json::json!({"workspace_root":std::env::temp_dir()});
+        self.local.create(request).await
+    }
+
+    async fn load(
+        &self,
+        _: platform_contracts_sandbox::ProviderLoadRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderInstance,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        unreachable!()
+    }
+
+    async fn pause(
+        &self,
+        _: platform_contracts_sandbox::ProviderPauseRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderSnapshot,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        unreachable!()
+    }
+
+    async fn checkpoint(
+        &self,
+        _: platform_contracts_sandbox::ProviderCheckpointRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderSnapshot,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        unreachable!()
+    }
+
+    async fn delete(
+        &self,
+        request: platform_contracts_sandbox::ProviderDeleteRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderDeleteOutcome,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        self.local.delete(request).await
+    }
+
+    async fn inspect(
+        &self,
+        _: platform_contracts_sandbox::ProviderInspectRequest,
+    ) -> Result<
+        platform_contracts_sandbox::ProviderInstanceStatus,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        unreachable!()
+    }
+
+    async fn list_instances(
+        &self,
+    ) -> Result<
+        Vec<platform_contracts_sandbox::ProviderInstance>,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        unreachable!()
     }
 }
 
-fn test_local_provider_managers(
-) -> std::collections::HashMap<String, Arc<platform_sandbox::quota::InstanceManager>> {
-    use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
-    use platform_sandbox::local::LocalProvider;
+fn recording_manager() -> (
+    Arc<platform_sandbox::quota::InstanceManager>,
+    Arc<RecordingProvider>,
+) {
+    use platform_contracts_sandbox::ProviderKind;
     use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
-    use platform_sandbox::{OperationAttach, ProviderInstanceLedger, SqliteProviderInstanceLedger};
+    use platform_sandbox::{OperationAttach, SqliteProviderInstanceLedger};
 
-    let provider = Arc::new(LocalProvider::new());
-    let lifecycle: Arc<dyn ProviderLifecycle> = provider.clone();
-    let attach: Arc<dyn OperationAttach> = provider;
-    let ledger: Arc<dyn ProviderInstanceLedger> = Arc::new(
-        SqliteProviderInstanceLedger::open_in_memory().expect("open test provider ledger"),
+    let local = Arc::new(platform_sandbox::local::LocalProvider::new());
+    let provider = Arc::new(RecordingProvider {
+        local: Arc::clone(&local),
+        creates: std::sync::Mutex::new(Vec::new()),
+    });
+    let attach: Arc<dyn OperationAttach> = local;
+    let manager = InstanceManager::new(
+        provider.clone(),
+        attach,
+        Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+        ProviderKind("local".into()),
+        InstanceManagerConfig::new(10),
     );
-    [(
-        "local".to_string(),
-        Arc::new(InstanceManager::new(
-            lifecycle,
-            attach,
-            ledger,
-            ProviderKind("local".into()),
-            InstanceManagerConfig::new(10),
-        )),
-    )]
-    .into_iter()
-    .collect()
-}
-
-/// A router for opening sessions on the local backend.
-fn test_router_for_open() -> Router {
-    let router = session_router(Arc::new(SessionHttpState::new(SessionApplication::new(
-        Arc::new(CompletingRuntime),
-        test_local_provider_managers(),
-        Arc::new(NoRecordRepository),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(HostOnlyEnvironment),
-        Arc::new(FixedTurnId),
-    ))));
-    super::super::auth::security_layer(router, service_token())
+    (Arc::new(manager), provider)
 }
 
 #[tokio::test]
-async fn open_with_a_local_path_workspace_succeeds_over_http() {
-    let app = test_router_for_open();
+async fn public_open_requires_a_known_docker_template_before_provider_create() {
+    let (local, local_calls) = recording_manager();
+    let (docker, docker_calls) = recording_manager();
+    let router = session_router(Arc::new(SessionHttpState::for_test(
+        SessionApplication::new(
+            Arc::new(CompletingRuntime),
+            std::collections::HashMap::from([("local".into(), local), ("docker".into(), docker)]),
+            Arc::new(NoRecordRepository),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(
+                session_core::SessionEnvironment::new(platform_agent_pi::PiEnvironment::new(
+                    "/unused",
+                    vec!["docker".into()],
+                ))
+                .with_deployment_templates(),
+            ),
+            Arc::new(FixedTurnId),
+        ),
+    )));
+    let app = super::super::auth::security_layer(router, service_token());
+    let post = |body: &'static str| {
+        Request::post("/api/v1/sessions/open")
+            .header("authorization", "Bearer service-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for body in [
+        r#"{"conversation_id":"c1","sender_id":"s1","workspace":{"kind":"local_path","path":"/unused"}}"#,
+        r#"{"conversation_id":"c1","sender_id":"s1","ext":{"runtime_pi":{"backend_id":"local"}}}"#,
+        r#"{"conversation_id":"c1","sender_id":"s1","template":"unknown","ext":{"runtime_pi":{"backend_id":"docker"}}}"#,
+        r#"{"conversation_id":"c1","sender_id":"s1","ext":{"runtime_pi":{"backend_id":"docker"}}}"#,
+    ] {
+        assert_eq!(
+            app.clone().oneshot(post(body)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(local_calls.creates.lock().unwrap().is_empty());
+    assert!(docker_calls.creates.lock().unwrap().is_empty());
+
+    let response = app.oneshot(post(
+        r#"{"conversation_id":"c1","sender_id":"s1","template":"isolated","ext":{"runtime_pi":{"backend_id":"docker"}}}"#,
+    )).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["workspace"]["root"], "/workspace/repo");
+    assert_eq!(body["isolation"]["network"], "isolated");
+    assert_eq!(
+        *docker_calls.creates.lock().unwrap(),
+        vec![serde_json::json!({
+            "image":"example/tool:1", "network_mode":"none",
+            "workspace_root":"/workspace/repo", "bootstrap":true
+        })]
+    );
+}
+
+#[tokio::test]
+async fn slash_and_regular_turns_share_strict_json_and_public_field_admission() {
+    let (app, state) = test_router_with_state();
+    let post = |body: &'static str| {
+        Request::post("/api/v1/sessions/turns")
+            .header("authorization", "Bearer service-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for body in [
+        r#"{"runtime_id":"runtime-1","text":"/xg-go task","llm":{"profile":"example","api_key":null}}"#,
+        r#"{"runtime_id":"runtime-1","text":"/xg-go task","llm":{"profile":"example","profile":"another"}}"#,
+        r#"{"runtime_id":"runtime-1","text":"/xg-go task","ext":{"xiaoo":{"model_profiles":null}}}"#,
+        r#"{"runtime_id":"runtime-1","text":"/xg-go task","ext":{"xg_go":{"unknown-untrusted-name":true}}}"#,
+        r#"{"runtime_id":"runtime-1","text":"hello","llm":null}"#,
+    ] {
+        let response = app.clone().oneshot(post(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let raw = response.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(error["code"], "invalid_request");
+        assert!(!String::from_utf8_lossy(&raw).contains("unknown-untrusted-name"));
+    }
+    assert!(state.streams.lock().await.is_empty());
+
     let response = app
+        .clone()
+        .oneshot(post(r#"{"runtime_id":"runtime-1","text":"/xg-go task"}"#))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(error["code"], "unavailable");
+
+    let response = app
+        .oneshot(post(r#"{"runtime_id":"runtime-1","text":"hello"}"#))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(!state.streams.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn malformed_path_and_query_use_session_error_shape() {
+    let app = test_router();
+    for path in [
+        "/api/v1/checkpoints?limit=untrusted-value",
+        "/api/v1/sessions/%FF/turns/turn-1/events",
+    ] {
+        let response = app
+            .clone()
             .oneshot(
-                Request::post("/api/v1/sessions/open")
+                Request::get(path)
                     .header("authorization", "Bearer service-token")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"conversation_id":"c1","sender_id":"s1","workspace":{"kind":"local_path","path":"/etc"}}"#,
-                    ))
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let raw = response.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(error["code"], "invalid_request");
+        assert!(!String::from_utf8_lossy(&raw).contains("untrusted-value"));
+    }
 }
 
 /// Like [`test_router`], but also returns the [`Arc<SessionHttpState>`]
@@ -546,7 +694,7 @@ async fn open_with_a_local_path_workspace_succeeds_over_http() {
 /// [`SessionHttpState::pending_stream_count`]) instead of only observing
 /// it indirectly through HTTP responses.
 fn test_router_with_state() -> (Router, Arc<SessionHttpState>) {
-    let state = Arc::new(SessionHttpState::new(SessionApplication::new(
+    let state = Arc::new(SessionHttpState::for_test(SessionApplication::new(
         Arc::new(CompletingRuntime),
         std::collections::HashMap::new(),
         Arc::new(EmptyRepository),
@@ -906,7 +1054,7 @@ async fn failed_close_preserves_streams(
     });
     let leases = Arc::new(SessionLeaseTable::new());
     leases.acquire("runtime-1", "writer-a", None, None).await;
-    let state = Arc::new(SessionHttpState::new(
+    let state = Arc::new(SessionHttpState::for_test(
         SessionApplication::new(
             runtime.clone(),
             HashMap::new(),
@@ -1087,7 +1235,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
         )
         .unwrap();
         crate::create_router(
-            SessionHttpState::new(sessions.clone()).with_hosted_runs(Arc::new(hosted), None),
+            SessionHttpState::for_test(sessions.clone()).with_hosted_runs(Arc::new(hosted), None),
             service_token(),
         )
     };

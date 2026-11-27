@@ -1,5 +1,5 @@
 //Only for testing purposes
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,13 @@ fn record_launch_args_if_session_dir_present() {
     if let Some(session_dir) = session_dir {
         let log_path = std::path::Path::new(session_dir).join("fake_pi_launch_args.json");
         let _ = std::fs::write(log_path, serde_json::to_string(&args).unwrap_or_default());
+        let context = serde_json::json!({
+            "cwd": std::env::current_dir().ok(),
+            "home": std::env::var_os("HOME").map(|value| value.to_string_lossy().into_owned()),
+            "service_token": std::env::var_os("XGOVERNOR_BEARER_TOKEN").is_some(),
+        });
+        let context_path = std::path::Path::new(session_dir).join("fake_pi_launch_context.json");
+        let _ = std::fs::write(context_path, context.to_string());
     }
 }
 
@@ -62,12 +69,37 @@ fn record_command(command: &serde_json::Value) {
     }
 }
 
+fn start_model_control() {
+    let port: u16 = std::env::var("XGOVERNOR_PI_MODEL_CONTROL_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let token = std::env::var("XGOVERNOR_PI_MODEL_CONTROL_TOKEN").unwrap();
+    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream.write_all(token.as_bytes()).unwrap();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut frame = String::new();
+        while reader.read_line(&mut frame).unwrap_or_default() > 0 {
+            let model: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            record_command(&serde_json::json!({
+                "type": "register_model",
+                "provider": model["provider"],
+                "model": model["model"],
+            }));
+            stream.write_all(&[1]).unwrap();
+            frame.clear();
+        }
+    });
+}
+
 fn main() {
     if std::env::var_os("XGOVERNOR_PI_PROBE").is_some() {
         emit(serde_json::json!({"type":"xgovernor_probe","success":true}));
         return;
     }
     record_launch_args_if_session_dir_present();
+    start_model_control();
 
     let (tx, rx) = mpsc::channel::<serde_json::Value>();
     thread::spawn(move || {
@@ -137,10 +169,6 @@ fn handle_prompt(command: &serde_json::Value, rx: &mpsc::Receiver<serde_json::Va
         "id": id,
         "success": true
     }));
-
-    if message.starts_with("/xgovernor-model ") {
-        return;
-    }
 
     if message == "trigger-model-error" {
         emit(

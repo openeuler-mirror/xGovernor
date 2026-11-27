@@ -1,22 +1,43 @@
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::json;
 
 #[test]
-fn viewer_receives_a_clean_environment() -> orchestration_run_manager::Result<()> {
+fn viewer_uses_installed_module_from_an_isolated_directory() -> orchestration_run_manager::Result<()>
+{
     let root = tempfile::tempdir()?;
-    let launcher = root.path().join("viewer");
+    let virtualenv = root.path().join("venv");
+    assert!(Command::new("python3")
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&virtualenv)
+        .status()?
+        .success());
+    let python = virtualenv.join("bin/python3");
+    let site = Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()?;
+    assert!(site.status.success());
+    let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
     fs::write(
-        &launcher,
-        b"#!/bin/sh\nprintf '%s\\n' \"${VIEW_CALLER_SECRET-unset}\" \"$PATH\"\n",
+        site.join("xgovernor_viewer.py"),
+        "import os, sys\nprint(os.getcwd(), sys.flags.isolated, os.getenv('VIEW_CALLER_SECRET', 'unset'), os.environ['PATH'], sep='\\n')\n",
     )?;
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+    let caller = root.path().join("caller");
+    fs::create_dir(&caller)?;
+    fs::write(
+        caller.join("xgovernor_viewer.py"),
+        "raise RuntimeError('loaded from the calling repository')\n",
+    )?;
     let configuration = root.path().join("config.json");
     fs::write(
         &configuration,
         serde_json::to_vec(&json!({
             "runs_dir": "runs", "algorithms_dir": "unused", "models": {},
-            "python_executable": launcher,
+            "python_executable": python,
         }))?,
     )?;
 
@@ -24,6 +45,7 @@ fn viewer_receives_a_clean_environment() -> orchestration_run_manager::Result<()
         .arg("--config")
         .arg(configuration)
         .arg("view")
+        .current_dir(&caller)
         .env("VIEW_CALLER_SECRET", "not-for-the-viewer")
         .env("PATH", "/caller/path")
         .output()?;
@@ -32,6 +54,9 @@ fn viewer_receives_a_clean_environment() -> orchestration_run_manager::Result<()
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"unset\n/usr/local/bin:/usr/bin:/bin\n");
+    assert_eq!(
+        output.stdout,
+        b"/\n1\nunset\n/usr/local/bin:/usr/bin:/bin\n"
+    );
     Ok(())
 }

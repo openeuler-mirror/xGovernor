@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import run_swebench as runner
 
 FIRST = "astropy__astropy-12907"
 SECOND = "astropy__astropy-14995"
+MODEL_OPTIONS = ["--api-base", "https://models.example.invalid/v1", "--model", "example-model"]
 
 
 class InputTests(unittest.TestCase):
@@ -42,7 +44,7 @@ class InputTests(unittest.TestCase):
         # argparse syntax error (both options are individually valid).
         with patch.object(runner.sys, "version_info", (3, 11)), \
              self.assertRaisesRegex(ValueError, "--all cannot be combined"):
-            runner.main(["--all", "--instance-ids", FIRST])
+            runner.main(["--mode", "baseline", "--all", "--instance-ids", FIRST])
 
     def test_paths_and_shell_fragments_are_not_instance_ids(self):
         for value in ["../astropy__astropy-12907", "$(touch /tmp/no)", "a__b-1;rm", "a__b"]:
@@ -58,31 +60,28 @@ class InputTests(unittest.TestCase):
             path.write_text(json.dumps(prediction) + "\n" + json.dumps({**prediction, "instance_id": SECOND}))
             self.assertEqual(len(runner.read_records(path)), 2)
 
-    def test_noninteractive_key_is_required_without_echo(self):
-        args = runner.parser().parse_args([FIRST])
-        with patch.dict(os.environ, {}, clear=True), patch("sys.stdin.isatty", return_value=False):
-            with self.assertRaisesRegex(ValueError, "non-interactive"):
-                runner.read_key(args)
+    def test_missing_endpoint_precedes_key_loading_and_network(self):
+        with patch.object(runner, "read_key") as read_key, patch.object(runner, "load_instances") as dataset, \
+             patch.object(runner, "http_json") as request, contextlib.redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as result:
+                runner.main([FIRST, "--api-key-file", "unread-key", "--model", "example-model"])
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("requires --api-base", error.getvalue())
+            read_key.assert_not_called()
+            dataset.assert_not_called()
+            request.assert_not_called()
 
-    def test_saved_relay_key_is_bound_to_endpoint_and_explicit_env_wins(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            keyfile = root / ".config/xgovernor/az-gptplus5.key"
-            keyfile.parent.mkdir(parents=True)
-            keyfile.write_text("fake-relay-key")
-            with patch.object(runner, "REPO", root / "repo"), patch.dict(os.environ, {}, clear=True), \
-                 patch("sys.stdin.isatty", return_value=False), patch.object(runner, "SECRETS", []):
-                args = runner.parser().parse_args([FIRST])
-                self.assertEqual(runner.read_key(args), "fake-relay-key")
-                args.api_base = "https://different.example/v1"
-                with self.assertRaises(ValueError):
-                    runner.read_key(args)
-                args.api_base = "https://az.gptplus5.com/v1"
-                args.api_key_env = "EXPLICIT_KEY"
-                with self.assertRaises(ValueError):
-                    runner.read_key(args)
-                with patch.dict(os.environ, {"EXPLICIT_KEY":"explicit-key"}):
-                    self.assertEqual(runner.read_key(args), "explicit-key")
+    def test_key_must_come_from_the_explicit_source(self):
+        with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            runner.parse_args([FIRST, *MODEL_OPTIONS])
+        self.assertIn("requires --api-key-env or --api-key-file", error.getvalue())
+        args = runner.parse_args([FIRST, *MODEL_OPTIONS, "--api-key-env", "EXPLICIT_KEY"])
+        with patch.dict(os.environ, {"MODEL_API_KEY": "ambient-key"}, clear=True), \
+             patch.object(runner, "SECRETS", []):
+            with self.assertRaisesRegex(ValueError, "EXPLICIT_KEY"):
+                runner.read_key(args)
+            os.environ["EXPLICIT_KEY"] = "explicit-key"
+            self.assertEqual(runner.read_key(args), "explicit-key")
 
     def test_key_redaction_in_artifacts(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(runner, "SECRETS", ["private-key"]):
@@ -153,6 +152,8 @@ class BatchTests(unittest.TestCase):
         module.make_test_spec = lambda row, **kwargs: row
         arguments = ["--mode", mode, "--dataset-file", str(dataset), "--output-dir", str(root),
                      "--run-id", run_id, "--jobs", str(jobs), "--instance-ids", FIRST, SECOND, "--skip-model-check"]
+        if mode == "run":
+            arguments.extend([*MODEL_OPTIONS, "--api-key-env", "EXPLICIT_KEY"])
         if mode == "evaluate":
             predictions = root / "predictions.jsonl"
             predictions.write_text("\n".join(json.dumps({"instance_id": iid, "model_patch": "diff"})
@@ -270,7 +271,7 @@ class PatchTests(unittest.TestCase):
 
 class AgentLifecycleTests(unittest.TestCase):
     def exercise(self, root, network="none", stream_error=None, workspace="/testbed"):
-        args = runner.parser().parse_args([FIRST])
+        args = runner.parse_args([FIRST, *MODEL_OPTIONS, "--api-key-env", "EXPLICIT_KEY"])
         instance = object.__new__(runner.Runner)
         instance.args, instance.key = args, "test-private-key"
         instance.server = root / "server"
@@ -284,12 +285,22 @@ class AgentLifecycleTests(unittest.TestCase):
 
         def spawn(*args, **kwargs):
             spawned.update(kwargs)
+            env = kwargs["env"]
+            for variable in ("XGOVERNOR_DOCKER_TEMPLATES", "XGOVERNOR_SESSION_MODELS"):
+                path = Path(env[variable])
+                self.assertTrue(path.is_absolute())
+                self.assertEqual(path.parent, root / "private")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                spawned[variable] = json.loads(path.read_text())
             return process
 
         def api(url, token, payload, timeout):
+            self.assertEqual(token, spawned["env"]["XGOVERNOR_BEARER_TOKEN"])
             path = url.split("/api/v1", 1)[1]
             calls.append(path)
             requests.append(payload)
+            if path == "/health":
+                return {"status": "ok"}
             if path == "/sessions/open":
                 return {"runtime_id": "runtime-test"}
             if path == "/sessions/exec":
@@ -313,15 +324,20 @@ class AgentLifecycleTests(unittest.TestCase):
         instance.export_trace = export
         instance.stream = Mock(side_effect=stream_error,
             return_value={"kind": "turn_completed", "outcome": "complete"})
-        with patch.object(runner, "http_json", side_effect=api), \
-             patch.object(runner.subprocess, "Popen", side_effect=spawn), \
-             patch.object(runner, "free_ports", return_value=(1234, 1235)), \
+        with patch.dict(os.environ, {"XGOVERNOR_DOCKER_IMAGE": "unrelated-image",
+                                    "XGOVERNOR_E2B_TEMPLATES": "unrelated-e2b",
+                                    "XGOVERNOR_DEFAULT_WORKSPACE_ROOT": "/unrelated",
+                                    "XGOVERNOR_PI_EXTENSION_DIR": "/unrelated"}), \
+             patch.object(runner, "http_json", side_effect=api), \
+             patch.object(runner.subprocess, "Popen", side_effect=spawn) as popen, \
+             patch.object(runner, "free_port", return_value=1234), \
              patch.object(runner.os, "killpg") as kill, patch.object(runner, "SECRETS", []):
             try:
                 result = instance.run_agent({"instance_id": FIRST, "base_commit": "a" * 40,
                     "problem_statement": "Fix the bug"}, "test-image", root)
             except (RuntimeError, TimeoutError) as exc:
                 result = exc
+            self.assertEqual(popen.call_count, 1)
             self.assertTrue(kill.called)
             self.assertTrue(process.wait.called)
         return result, calls, requests, spawned, instance
@@ -335,16 +351,89 @@ class AgentLifecycleTests(unittest.TestCase):
             self.assertEqual(spawned["env"]["XGOV_SWE_LLM_KEY"], "test-private-key")
             self.assertNotIn("test-private-key", json.dumps(requests))
             self.assertFalse((root / "private/tenants.toml").exists())
+            token = spawned["env"]["XGOVERNOR_BEARER_TOKEN"]
             for path in root.rglob("*"):
                 if path.is_file():
-                    self.assertNotIn("test-private-key", path.read_text())
+                    content = path.read_text()
+                    self.assertNotIn("test-private-key", content)
+                    self.assertNotIn(token, content)
+
+    def test_deployment_files_drive_a_name_only_session_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls, requests, spawned, instance = self.exercise(Path(directory))
+            self.assertIsInstance(result, dict)
+            env = spawned["env"]
+            self.assertEqual(calls[:2], ["/health", "/sessions/open"])
+            request = requests[calls.index("/sessions/open")]
+            name = env["XGOVERNOR_DOCKER_DEPLOYMENT"]
+            self.assertRegex(name, r"^swe-[0-9a-f]{20}$")
+            self.assertEqual(spawned["XGOVERNOR_DOCKER_TEMPLATES"], {
+                "schema": 1, "templates": {name: {
+                    "image": "test-image", "network_mode": "none",
+                    "workspace_root": "/testbed", "bootstrap": True,
+                }},
+            })
+            self.assertEqual(spawned["XGOVERNOR_SESSION_MODELS"], {
+                "schema": 1, "models": {"solver": {
+                    "revision": 1, "provider": "openai", "model": "example-model",
+                    "api": "openai-completions", "api_base": "https://models.example.invalid/v1",
+                    "credential_ref": "env:XGOV_SWE_LLM_KEY", "capabilities": {"input": ["text"]},
+                }},
+            })
+            self.assertEqual(set(request), {
+                "runtime_kind", "conversation_id", "sender_id", "template", "llm", "ext",
+            })
+            self.assertEqual(request["template"], name)
+            self.assertEqual(request["llm"], {"profile": "solver"})
+            self.assertEqual(set(request["ext"]), {"runtime_pi"})
+            self.assertEqual(set(request["ext"]["runtime_pi"]), {
+                "backend_id", "system_prompt", "max_turns", "tools_enabled",
+            })
+            self.assertEqual(request["ext"]["runtime_pi"]["backend_id"], "docker")
+            self.assertEqual(env["XGOVERNOR_PI_EXTENSION_DIR"], str(instance.args.extension_dir.resolve()))
+            for variable in ("XGOVERNOR_DOCKER_IMAGE", "XGOVERNOR_E2B_TEMPLATES",
+                             "XGOVERNOR_DEFAULT_WORKSPACE_ROOT"):
+                self.assertNotIn(variable, env)
+
+    @unittest.skipUnless(os.environ.get("XGOVERNOR_SWEBENCH_TEST_SERVER"), "requires a built xg-server")
+    def test_current_server_accepts_the_runner_token(self):
+        class HealthChecked(Exception):
+            pass
+
+        args = runner.parse_args([FIRST, *MODEL_OPTIONS, "--api-key-env", "EXPLICIT_KEY"])
+        instance = object.__new__(runner.Runner)
+        instance.args, instance.key = args, "test-model-key"
+        instance.server = Path(os.environ["XGOVERNOR_SWEBENCH_TEST_SERVER"]).resolve()
+        instance.worker = instance.pi = Path("/bin/false")
+        instance.docker_cmd = Mock(return_value=types.SimpleNamespace(stdout=""))
+        real_request = runner.http_json
+
+        def request(url, token, payload, timeout):
+            if url.endswith("/health"):
+                reply = real_request(url, token, payload, timeout)
+                with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                    real_request(url, "parent-token", timeout=2)
+                return reply
+            self.assertTrue(url.endswith("/sessions/open"))
+            raise HealthChecked()
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"XGOVERNOR_BEARER_TOKEN": "parent-token"}, clear=True), \
+             patch.object(runner, "SECRETS", []), patch.object(runner, "http_json", side_effect=request):
+            with self.assertRaises(HealthChecked):
+                instance.run_agent({"instance_id": FIRST, "base_commit": "a" * 40,
+                                    "problem_statement": "Test"}, "unused-image", Path(directory))
 
     def test_networked_container_never_receives_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, calls, _, _, instance = self.exercise(Path(directory), network="bridge")
+            result, calls, _, spawned, instance = self.exercise(Path(directory), network="bridge")
             self.assertIsInstance(result, RuntimeError)
-            self.assertNotIn("/sessions/turns", calls)
-            self.assertIn("/sessions/close", calls)
+            self.assertIn("Container isolation verification failed", str(result))
+            name = spawned["env"]["XGOVERNOR_DOCKER_DEPLOYMENT"]
+            self.assertEqual(spawned["XGOVERNOR_DOCKER_TEMPLATES"]["templates"][name]["network_mode"], "none")
+            self.assertEqual(calls, [
+                "/health", "/sessions/open", "/sessions/cancel", "trace-export", "/sessions/close",
+            ])
             instance.stream.assert_not_called()
 
     def test_wrong_workspace_never_receives_prompt(self):

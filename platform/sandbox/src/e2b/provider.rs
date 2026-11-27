@@ -1599,14 +1599,11 @@ fn resolve_connection_options_from_values(
     let sandbox_domain = normalize_sandbox_domain(raw_domain)?;
     let api_base = non_empty(options.api_base.as_deref())
         .or_else(|| non_empty(api_url_env))
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if sandbox_domain == DEFAULT_DOMAIN {
-                DEFAULT_API_BASE.to_string()
-            } else {
-                format!("https://api.{sandbox_domain}")
-            }
-        });
+        .or_else(|| (sandbox_domain == DEFAULT_DOMAIN).then_some(DEFAULT_API_BASE))
+        .ok_or_else(|| ProviderControlError::InvalidRequest {
+            message: "a custom E2B data-plane domain requires an explicit E2B API URL".into(),
+        })?
+        .to_string();
 
     Ok(E2bConnectionOptions {
         api_base,
@@ -2590,17 +2587,26 @@ mod tests {
     }
 
     #[test]
-    fn connection_options_derive_api_url_from_self_hosted_domain() {
-        let options = parse_options(&json!({})).expect("options");
-        let connection = resolve_connection_options_from_values(
-            &options,
-            None,
-            Some(" self-hosted.example.com. "),
-        )
-        .expect("connection options");
-
-        assert_eq!(connection.api_base, "https://api.self-hosted.example.com");
-        assert_eq!(connection.sandbox_domain, "self-hosted.example.com");
+    fn connection_options_require_explicit_api_url_for_custom_data_plane_domain() {
+        for (options, env_domain) in [
+            (json!({"sandboxDomain":"data.example.invalid"}), None),
+            (json!({}), Some(" data.example.invalid. ")),
+        ] {
+            let options = parse_options(&options).expect("options");
+            assert!(matches!(
+                resolve_connection_options_from_values(&options, None, env_domain),
+                Err(ProviderControlError::InvalidRequest { message })
+                    if message.contains("explicit E2B API URL")
+            ));
+            let connection = resolve_connection_options_from_values(
+                &options,
+                Some("https://control.example.invalid"),
+                env_domain,
+            )
+            .unwrap();
+            assert_eq!(connection.api_base, "https://control.example.invalid");
+            assert_eq!(connection.sandbox_domain, "data.example.invalid");
+        }
     }
 
     #[test]

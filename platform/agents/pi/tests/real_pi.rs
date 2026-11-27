@@ -19,8 +19,15 @@ fn model(base: &str) -> LlmOverrideRequest {
         "capabilities":{"reasoning":false,"input":["text"],"context_window":8192,"max_tokens":1024}})).unwrap()
 }
 fn ext() -> session_contract::SessionExtensions {
-    [("runtime_pi".into(),json!({"backend_id":"local","executable":std::env::var("PI_TEST_EXECUTABLE").unwrap_or_else(|_|"pi".into()),
-        "discovery":{"extensions":false,"skills":false,"context_files":false,"prompt_templates":false,"themes":false}}))].into_iter().collect()
+    support::pi_runtime_ext()
+}
+
+fn real_pi_runtime() -> platform_agent_pi::PiRuntime {
+    let executable = std::env::var_os("PI_TEST_EXECUTABLE").unwrap_or_else(|| "pi".into());
+    let extension_dir = std::env::var_os("PI_TEST_EXTENSION_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(support::extension_dir);
+    support::new_pi_runtime_with(&executable).with_pi_installation(executable, extension_dir)
 }
 
 #[tokio::test]
@@ -54,7 +61,7 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         "---\nname: unwanted\ndescription: UNWANTED_SKILL_MARKER\n---\nUNWANTED_SKILL_MARKER",
     )
     .unwrap();
-    let runtime = support::new_pi_runtime();
+    let runtime = real_pi_runtime();
     let start = RuntimeStartRequest {
         runtime_id: "real-model".into(),
         conversation_id: "real".into(),
@@ -173,7 +180,7 @@ async fn rejected_probe_allocates_no_sandbox_and_redacts_provider_errors() {
     let managers = support::build_managers();
     let manager = managers["local"].clone();
     let app = support::application_with_runtime(
-        support::new_pi_runtime(),
+        real_pi_runtime(),
         managers,
         Arc::new(support::MemoryRepository::default()),
         workspace.path().to_str().unwrap().into(),

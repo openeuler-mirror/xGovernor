@@ -15,15 +15,19 @@ use session_core::SecurityContext;
 
 use crate::run_entry::SessionRunApplication;
 
+use super::{deployment::unavailable, json::invalid_fields, response::session_error};
+
 #[derive(Clone)]
 struct McpHttpState {
     app: Option<Arc<SessionRunApplication>>,
     allowed_origin: Option<String>,
+    deployment_error: Option<&'static str>,
 }
 
 pub(super) fn router(
     app: Option<Arc<SessionRunApplication>>,
     allowed_origin: Option<String>,
+    deployment_error: Option<&'static str>,
 ) -> Router {
     Router::new()
         .route("/api/v1/mcp", any(standalone))
@@ -31,6 +35,7 @@ pub(super) fn router(
         .with_state(McpHttpState {
             app,
             allowed_origin,
+            deployment_error,
         })
 }
 
@@ -44,10 +49,16 @@ async fn standalone(
 
 async fn bound(
     State(state): State<McpHttpState>,
-    Path(runtime_id): Path<String>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     Extension(ctx): Extension<SecurityContext>,
     request: Request,
 ) -> Response {
+    let Ok(Path(runtime_id)) = path else {
+        return session_error(invalid_fields());
+    };
+    if let Some(message) = state.deployment_error {
+        return session_error(unavailable(message));
+    }
     handle(state, ctx, Some(runtime_id), request).await
 }
 

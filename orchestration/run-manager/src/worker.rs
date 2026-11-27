@@ -63,29 +63,7 @@ impl StderrTail {
         } else {
             bytes
         };
-        let refs = config
-            .models
-            .values()
-            .map(|model| model.credential_ref.as_str())
-            .chain(
-                config
-                    .backends
-                    .iter()
-                    .filter_map(|backend| backend.e2b.as_ref())
-                    .map(|backend| backend.credential_ref.as_str()),
-            );
-        // The CLI resolves file credentials into private environment bindings.
-        let mut secrets: Vec<_> = refs
-            .filter_map(|reference| reference.strip_prefix("env:"))
-            .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
-            .filter_map(|name| std::env::var(name).ok())
-            .filter(|value| !value.is_empty())
-            .collect();
-        secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        let mut text = String::from_utf8_lossy(bytes).into_owned();
-        for secret in secrets {
-            text = text.replace(&secret, "[REDACTED]");
-        }
+        let text = redact_diagnostic(String::from_utf8_lossy(bytes).into_owned(), config);
         let mut tail = Vec::new();
         let mut remaining = STDERR_TAIL_BYTES;
         let mut truncated = self.truncated || partial;
@@ -101,6 +79,32 @@ impl StderrTail {
         tail.reverse();
         (tail.join("\n"), truncated)
     }
+}
+
+pub(crate) fn redact_diagnostic(mut text: String, config: &Configuration) -> String {
+    let refs = config
+        .models
+        .values()
+        .map(|model| model.credential_ref.as_str())
+        .chain(
+            config
+                .backends
+                .iter()
+                .filter_map(|backend| backend.e2b.as_ref())
+                .map(|backend| backend.credential_ref.as_str()),
+        );
+    // The CLI resolves file credentials into private environment bindings.
+    let mut secrets: Vec<_> = refs
+        .filter_map(|reference| reference.strip_prefix("env:"))
+        .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|value| !value.is_empty())
+        .collect();
+    secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    for secret in secrets {
+        text = text.replace(&secret, "[REDACTED]");
+    }
+    text
 }
 
 #[derive(Debug, Serialize)]
@@ -132,9 +136,10 @@ struct EventValidator {
 }
 
 impl EventValidator {
-    fn start(python: &std::path::Path) -> Result<Self> {
+    fn start(python: &std::path::Path, directory: &std::path::Path) -> Result<Self> {
         let mut child = Command::new(python)
-            .args(["-u", "-m", "xgovernor_mcts.bridge.event_validator"])
+            .args(["-I", "-u", "-m", "xgovernor_mcts.bridge.event_validator"])
+            .current_dir(directory)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -209,10 +214,28 @@ pub async fn execute(
     backend: Arc<dyn ExecutionBackend>,
     run_id: &str,
 ) -> Result<()> {
-    let request = match manager.claim(run_id) {
-        Ok(request) => request,
-        Err(_) => return Ok(()),
+    let Some(request) = manager.try_claim(run_id)? else {
+        return Ok(());
     };
+    execute_claimed(manager, config, backend, run_id, request, None).await
+}
+
+pub(crate) async fn execute_claimed(
+    manager: &RunManager,
+    config: &Configuration,
+    backend: Arc<dyn ExecutionBackend>,
+    run_id: &str,
+    request: StartRequest,
+    root: Option<RootDescription>,
+) -> Result<()> {
+    if request.config.budget.max_cost_microunits == Some(0) {
+        return manager.finish(
+            run_id,
+            RunStatus::Failed,
+            CleanupStatus::Complete,
+            Some(stopped_result("budget_exhausted")),
+        );
+    }
     let directory = manager.run_directory(run_id)?;
     let mut backend = backend;
     let recording = if config.record_execution {
@@ -232,7 +255,7 @@ pub async fn execute(
         None
     };
     let mut worker = Worker::new(manager, config, request, backend, run_id, directory);
-    let outcome = worker.run().await;
+    let outcome = worker.run(root).await;
     let mut result = None;
     let mut status = RunStatus::Failed;
     let mut diagnostic = Ok(());
@@ -635,7 +658,8 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    async fn run(&mut self) -> Result<(RunStatus, RunResult)> {
+    async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
+        let zsoft_directory = self.config.zsoft_directory_for(&self.request)?;
         if !self
             .backend
             .capabilities()
@@ -660,7 +684,10 @@ impl<'a> Worker<'a> {
         tokio::pin!(heartbeat);
         let mut root = PrepareRootRequest {
             context: self.mutation("root"),
-            root: self.config.root_description(&self.request)?,
+            root: match root {
+                Some(root) => root,
+                None => self.config.root_description(&self.request)?,
+            },
         };
         root.context.call.timeout_ms = self.call_timeout("host.prepare_root");
         let backend = self.backend.clone();
@@ -691,6 +718,9 @@ impl<'a> Worker<'a> {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
+        if let Some(directory) = zsoft_directory {
+            command.env("ZSOFT_TASKS_DIR", directory);
+        }
         // Kill the algorithm if its owning worker disappears unexpectedly.
         let parent = std::process::id();
         unsafe {
@@ -833,7 +863,10 @@ impl<'a> Worker<'a> {
             plugin_id: self.context().plugin_id, supported_api_versions: versions.clone(), host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
         let mut validator = if self.request.config.algorithm.namespace == "mcts" {
-            Some(EventValidator::start(&self.config.python_executable)?)
+            Some(EventValidator::start(
+                &self.config.python_executable,
+                &self.directory,
+            )?)
         } else {
             None
         };
@@ -1527,8 +1560,9 @@ impl<'a> Worker<'a> {
         });
         let mut command = Command::new(&self.config.python_executable);
         command
-            .args(["-B", "-P", "-m", "xgovernor_tasks.common.patch_export"])
+            .args(["-I", "-B", "-m", "xgovernor_tasks.common.patch_export"])
             .args(mode)
+            .current_dir(&self.directory)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -2082,6 +2116,129 @@ read()
                 !recover_receipt
             );
         }
+    }
+
+    #[tokio::test]
+    async fn zsoft_validates_and_exports_the_task_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let algorithms = root.path().join("algorithms/mcts");
+        std::fs::create_dir_all(&algorithms)?;
+        std::fs::write(
+            algorithms.join("__main__.py"),
+            "import os\nfrom pathlib import Path\ninput()\nPath('zsoft-path').write_text(os.environ['ZSOFT_TASKS_DIR'])\n",
+        )?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            root.path().join("runs"),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let path = root.path().join("config.json");
+        let mut config_json = json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{}
+        });
+        std::fs::write(&path, config_json.to_string())?;
+        let config = Configuration::load(&path)?;
+        let mut request = test_request("mcts");
+        request
+            .config
+            .algorithm
+            .parameters
+            .insert("task".into(), json!({"mode": "zsoft"}));
+        let service = crate::service::Service {
+            manager,
+            configuration: path.clone(),
+            executable: "unused".into(),
+        };
+        let error = crate::entry::admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<RunError>().unwrap().code,
+            RunErrorCode::InvalidRequest
+        );
+        assert!(error.to_string().contains("zsoft_tasks_dir"));
+
+        let tasks = root.path().join("task-bundle");
+        std::fs::create_dir(&tasks)?;
+        config_json["zsoft_tasks_dir"] = json!("task-bundle");
+        std::fs::write(&path, config_json.to_string())?;
+        let config = Configuration::load(&path)?;
+        let run_id = service.manager.start_run(request)?.run_id;
+        execute(&service.manager, &config, backend, &run_id).await?;
+        let run = service.manager.run_directory(&run_id)?;
+        assert_eq!(
+            std::fs::read_to_string(run.join("zsoft-path"))?,
+            tasks.canonicalize()?.to_str().unwrap(),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_validator_uses_installed_module_in_isolated_mode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let virtualenv = root.path().join("venv");
+        assert!(std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&virtualenv)
+            .status()?
+            .success());
+        let python = virtualenv.join("bin/python3");
+        let site = std::process::Command::new(&python)
+            .args([
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ])
+            .output()?;
+        assert!(site.status.success());
+        let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
+        let bridge = site.join("xgovernor_mcts/bridge");
+        std::fs::create_dir_all(&bridge)?;
+        std::fs::write(
+            bridge.join("event_validator.py"),
+            "import json, os, sys\nfor line in sys.stdin:\n    print(json.dumps({'valid': bool(sys.flags.isolated and os.path.exists('run-directory'))}))\n",
+        )?;
+        let directory = root.path().join("run");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join("run-directory"), "")?;
+        std::fs::write(
+            directory.join("xgovernor_mcts.py"),
+            "raise RuntimeError('loaded from the working directory')\n",
+        )?;
+
+        let mut validator = EventValidator::start(&python, &directory)?;
+        validator.validate(&json!({})).await
+    }
+
+    #[test]
+    fn rejects_unenforceable_monetary_budget_at_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RunManager::open(
+            directory.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: TestBackend::default().capabilities(),
+            }],
+        )
+        .unwrap();
+        let mut request = test_request("mcts");
+        request.config.budget.max_cost_microunits = Some(100);
+        request.approval.budget = request.config.budget.clone();
+        let error = manager.start_run(request.clone()).unwrap_err();
+
+        assert_eq!(error.code, RunErrorCode::CapabilityMismatch);
+        assert!(error.message.contains("cost accounting is unavailable"));
+        assert!(error.message.contains("token and time limits"));
+        request.config.budget.max_cost_microunits = Some(0);
+        request.approval.budget = request.config.budget.clone();
+        assert_eq!(
+            manager.start_run(request).unwrap().status,
+            RunStatus::Accepted
+        );
     }
 
     #[tokio::test]

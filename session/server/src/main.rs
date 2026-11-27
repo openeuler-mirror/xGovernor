@@ -3,7 +3,6 @@ use platform_agent_xiaoo::{XiaooEnvironment, XiaooRuntime};
 use platform_contracts_sandbox::{ProviderControlError, ProviderKind};
 use platform_sandbox::docker::{DockerConfig, DockerProvider};
 use platform_sandbox::e2b::E2bProvider;
-use platform_sandbox::local::LocalProvider;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
 use session_core::{
@@ -11,6 +10,7 @@ use session_core::{
     ReclaimSweeperConfig, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
     SessionEnvironment, SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
 };
+use session_server::httpserver::deployment::{is_https_endpoint, SessionDeployment};
 use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -56,15 +56,6 @@ fn configured_duration_secs(name: &str, default_secs: u64) -> Duration {
     }
 }
 
-/// Environment variable gating whether the `e2b` `InstanceManager` is
-/// constructed at all (see [`build_e2b_instance_manager`] and its call site in
-/// [`main`]). Same variable `platform_sandbox::e2b::provider::resolve_api_key` reads by
-/// default when a session's `provider_options` doesn't override
-/// `api_key_env`/`api_key` — kept in sync deliberately: this is a startup
-/// pre-check, not an independent config surface, so it must ask the identical
-/// question the provider itself will ask again on every `create` call.
-const E2B_API_KEY_ENV: &str = "E2B_API_KEY";
-
 fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderInstanceLedger> {
     Arc::new(SqliteProviderInstanceLedger::open(db_path).unwrap_or_else(|error| {
         eprintln!(
@@ -95,41 +86,23 @@ fn new_docker_recovery_error(
     last_error.as_ref()
 }
 
-fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManager> {
-    let prefix = format!("XGOVERNOR_{}", backend_id.to_ascii_uppercase());
+fn build_e2b_instance_manager(db_path: &Path) -> Arc<InstanceManager> {
     let config = InstanceManagerConfig::new(configured_sandbox_limit(
-        &format!("{prefix}_MAX_SANDBOXES_GLOBAL"),
+        "XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL",
         DEFAULT_MAX_SANDBOXES_GLOBAL,
     ));
     tracing::info!(
-        backend_id,
         max_sandboxes_global = config.max_sandboxes_global,
-        "configured sandbox limits"
+        "configured E2B sandbox limits"
     );
-    let ledger = open_provider_ledger(db_path, backend_id);
-    match backend_id {
-        "local" => {
-            let provider = Arc::new(LocalProvider::new());
-            Arc::new(InstanceManager::new(
-                provider.clone(),
-                provider,
-                ledger,
-                ProviderKind("local".into()),
-                config,
-            ))
-        }
-        "e2b" => {
-            let provider = Arc::new(E2bProvider::new());
-            Arc::new(InstanceManager::new(
-                provider.clone(),
-                provider,
-                ledger,
-                ProviderKind("e2b".into()),
-                config,
-            ))
-        }
-        _ => panic!("unknown backend id: {backend_id}"),
-    }
+    let provider = Arc::new(E2bProvider::new());
+    Arc::new(InstanceManager::new(
+        provider.clone(),
+        provider,
+        open_provider_ledger(db_path, "e2b"),
+        ProviderKind("e2b".into()),
+        config,
+    ))
 }
 
 /// Reconciles `manager` against its ledger (`InstanceManager::reconcile` —
@@ -429,32 +402,40 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let local_manager = build_instance_manager(&db_path, "local");
-    let _local_retry_loop = reconcile_and_spawn_retry_loop("local", &local_manager).await;
+    let deployment = Arc::new(SessionDeployment::from_env());
+    let session_configured = deployment.model_configuration_error().is_none();
+    if let Some(message) = deployment.model_configuration_error() {
+        tracing::warn!("{message}");
+    }
+    if let Some(message) = deployment.template_configuration_error() {
+        tracing::warn!("{message}");
+    }
+
+    if let Some(message) = deployment.docker_template_configuration_error() {
+        tracing::warn!("{message}");
+    }
 
     let mut runtime_managers: HashMap<String, Arc<InstanceManager>> = HashMap::new();
-    runtime_managers.insert("local".to_string(), local_manager);
-
-    let e2b_configured = std::env::var(E2B_API_KEY_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .is_some();
+    let e2b_configured = session_configured
+        && deployment.has_e2b_templates()
+        && std::env::var("E2B_API_URL").is_ok_and(|url| is_https_endpoint(&url))
+        && std::env::var("E2B_API_KEY").is_ok_and(|key| !key.trim().is_empty());
     let _e2b_retry_loop = if e2b_configured {
-        let e2b_manager = build_instance_manager(&db_path, "e2b");
+        let e2b_manager = build_e2b_instance_manager(&db_path);
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
         runtime_managers.insert("e2b".to_string(), e2b_manager);
         Some(retry_loop)
     } else {
-        tracing::info!(
-            env_var = E2B_API_KEY_ENV,
-            "not set; Pi sessions requesting ext.runtime_pi.backend_id \"e2b\" will be \
-             rejected (local-only mode)"
-        );
+        tracing::info!("E2B sessions require an explicit E2B_API_URL, E2B_API_KEY, and XGOVERNOR_E2B_TEMPLATES");
         None
     };
 
-    let (docker_snapshots, _docker_retry_loop) = if DockerConfig::is_configured() {
+    let (docker_snapshots, _docker_retry_loop) = if let Some(image) = deployment
+        .docker_preflight_image()
+        .filter(|_| session_configured)
+    {
         let mut config = DockerConfig::from_env().expect("invalid Docker configuration");
+        config.image = image.to_owned();
         if std::env::var_os("XGOVERNOR_DOCKER_STATE_DIR").is_none() {
             config.state_dir = xgovernor_data_dir().join("docker-state");
         }
@@ -544,27 +525,25 @@ async fn main() {
     let lease_table = Arc::new(SessionLeaseTable::with_stale_threshold_ms(
         lease_stale.as_millis().min(u64::MAX as u128) as u64,
     ));
+    let pi_environment = PiEnvironment::new(
+        default_workspace_root.clone(),
+        configured_backend_ids.clone(),
+    )
+    .with_docker_snapshots(docker_snapshots);
+    let xiaoo_environment = XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
+        .with_docker_snapshots(docker_snapshots);
     let application = SessionApplication::with_runtime_registry(
         "pi",
         [
             RuntimeRegistration::with_providers(
                 pi_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(SessionEnvironment::new(
-                    PiEnvironment::new(
-                        default_workspace_root.clone(),
-                        configured_backend_ids.clone(),
-                    )
-                    .with_docker_snapshots(docker_snapshots),
-                )),
+                Arc::new(SessionEnvironment::new(pi_environment).with_deployment_templates()),
             ),
             RuntimeRegistration::with_providers(
                 xiaoo_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(SessionEnvironment::new(
-                    XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
-                        .with_docker_snapshots(docker_snapshots),
-                )),
+                Arc::new(SessionEnvironment::new(xiaoo_environment).with_deployment_templates()),
             ),
         ],
         Arc::new(session_repository),
@@ -622,7 +601,8 @@ async fn main() {
     );
 
     let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
-    let state = SessionHttpState::new(application).with_stream_entry_ttl(stream_entry_ttl);
+    let state = SessionHttpState::with_deployment(application, deployment)
+        .with_stream_entry_ttl(stream_entry_ttl);
     let state = configured_hosted_runs(state, &db_path).unwrap_or_else(|error| {
         eprintln!("refusing to start hosted run service: {error}");
         std::process::exit(1);

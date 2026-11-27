@@ -1,6 +1,6 @@
 //! Requires a real E2B account, Pi worker and host-only model credentials.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use orchestration_backend_own::OwnBackend;
+use orchestration_backend_own::{OwnBackend, WorkspaceUpload};
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use orchestration_workspace_pack::{prepare, BackendTarget, Confirmation};
@@ -83,12 +83,22 @@ async fn execution_interface_on_e2b() {
             run_id: case.into(),
             timeout_ms: 90_000,
         };
+        let options = if case == "workspace_package" {
+            json!({
+                "api_base": std::env::var("E2B_API_URL").unwrap_or_else(|_| "https://api.e2b.app".into()),
+                "domain": std::env::var("E2B_DOMAIN").unwrap_or_else(|_| "e2b.app".into()),
+                "envd_scheme": std::env::var("E2B_ENVD_SCHEME").unwrap_or_else(|_| "https".into()),
+                "api_key": std::env::var("E2B_API_KEY").unwrap(),
+            })
+        } else {
+            json!({})
+        };
         let assemble = |llm| {
             OwnBackend::open(
                 &root.join(format!("{case}.db")),
                 runtime.clone(),
                 manager.clone(),
-                json!({}),
+                options.clone(),
                 owner.clone(),
                 context.clone(),
                 [
@@ -144,6 +154,19 @@ async fn execution_interface_on_e2b() {
             let confirmation = Confirmation {
                 binding_sha256: pack.binding_sha256().unwrap(),
             };
+            backend
+                .accept_workspace_upload(WorkspaceUpload {
+                    api_base: options["api_base"].as_str().unwrap().into(),
+                    domain: options["domain"].as_str().unwrap().into(),
+                    envd_scheme: options["envd_scheme"].as_str().unwrap().into(),
+                    template: "base".into(),
+                    working_directory: "/home/user/workspace/repo".into(),
+                    policy: NetworkPolicy::Offline,
+                    target: target.clone(),
+                    archive_sha256: pack.manifest().archive_sha256.clone(),
+                    manifest_sha256: confirmation.binding_sha256.clone(),
+                })
+                .unwrap();
             let request = PrepareRootRequest {
                 context: MutationContext {
                     call: context.clone(),
