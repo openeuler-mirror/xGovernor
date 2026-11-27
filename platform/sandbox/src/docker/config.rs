@@ -90,6 +90,7 @@ fn is_provider_setting(name: &std::ffi::OsStr) -> bool {
             | "IMAGE"
             | "DEPLOYMENT"
             | "STATE_DIR"
+            | "BOOTSTRAP_DIR"
             | "CPUS"
             | "MEMORY_MB"
             | "PIDS"

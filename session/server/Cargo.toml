@@ -19,6 +19,7 @@ reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error = "0.1"
 sha2 = "0.10.9"
 subtle = "2.6.1"
 thiserror.workspace = true

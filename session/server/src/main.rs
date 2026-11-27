@@ -415,9 +415,6 @@ async fn main() {
 
     let deployment = Arc::new(SessionDeployment::from_env());
     let session_configured = deployment.model_configuration_error().is_none();
-    if let Some(message) = deployment.model_configuration_error() {
-        tracing::warn!("{message}");
-    }
     if let Some(message) = deployment.template_configuration_error() {
         tracing::warn!("{message}");
     }

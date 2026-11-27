@@ -144,8 +144,11 @@ impl OwnBackend {
         })
     }
 
-    pub(super) fn reconcile_diff_baselines(&self) -> BackendResult<()> {
+    pub(super) fn reconcile_diff_baselines(&self, blocked: &[String]) -> BackendResult<()> {
         for (branch, _) in self.0.store.list::<bool>(BASELINE)? {
+            if blocked.contains(&branch) {
+                continue;
+            }
             if let Ok(guard) = self.branch_lock(&branch).try_lock_owned() {
                 self.spawn_diff_release(&branch, std::future::ready(guard));
             }
@@ -358,6 +361,143 @@ fn patch_path(prefix: char, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_reattachment_preserves_workspace_diff() {
+        use platform_contracts_sandbox::{ProviderInstance, ProviderKind};
+        use platform_sandbox::{
+            e2b::E2bProvider, OperationAttach, ProviderInstanceLedger, SqliteProviderInstanceLedger,
+        };
+        use std::process::Stdio;
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            process::Command as ChildCommand,
+        };
+
+        // Use a subprocess to give reqwest an isolated loopback proxy for the
+        // synthetic envd hostname without changing other tests' environment.
+        const ADDRESS: &str = "XGOVERNOR_E2B_DIFF_FIXTURE_ADDRESS";
+        const JOURNAL_ROOT: &str = "XGOVERNOR_E2B_DIFF_FIXTURE_ROOT";
+        if let Ok(address) = std::env::var(ADDRESS) {
+            let root = std::env::var_os(JOURNAL_ROOT).unwrap();
+            let journal = Path::new(&root).join("providers.db");
+            let provider = || {
+                E2bProvider::new().with_cleanup_options(serde_json::json!({
+                    "api_base": address,
+                    "api_key": "fixture",
+                    "domain": "fixture.invalid",
+                    "envd_port": 49983,
+                    "envd_scheme": "http",
+                    "workspace_root": "/deployment/default",
+                    "timeout_secs": 60,
+                }))
+            };
+            let instance: ProviderInstance = serde_json::from_value(serde_json::json!({
+                "backend_id": "e2b",
+                "provider": "e2b",
+                "instance_id": "fixture",
+                "state": "active",
+                "metadata": {"workspace_root": "/custom/repo"},
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+            }))
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let warm_root;
+            let base = {
+                let ledger = SqliteProviderInstanceLedger::open(&journal).unwrap();
+                ledger
+                    .record_created("branch", "owner", &instance)
+                    .await
+                    .unwrap();
+                let provider = provider();
+                let attached = provider.attach(&instance).await.unwrap();
+                warm_root = attached.paths().workspace_root().clone();
+                let manifest = workspace_manifest(attached.as_ref(), deadline)
+                    .await
+                    .unwrap();
+                let files = changed_files(&manifest, &Manifest::new()).unwrap();
+                read_changed(attached.as_ref(), &files, deadline)
+                    .await
+                    .unwrap()
+            };
+            let ledger = SqliteProviderInstanceLedger::open(&journal).unwrap();
+            let persisted = ledger
+                .recorded_instance(&ProviderKind("e2b".into()), "branch")
+                .await
+                .unwrap()
+                .unwrap();
+            let provider = provider();
+            let cold = provider.attach(&persisted).await.unwrap();
+            assert_eq!(cold.paths().workspace_root(), &warm_root);
+            let manifest = workspace_manifest(cold.as_ref(), deadline).await.unwrap();
+            let files = changed_files(&manifest, &Manifest::new()).unwrap();
+            let current = read_changed(cold.as_ref(), &files, deadline).await.unwrap();
+            assert_eq!(
+                workspace_diff(&base, &current),
+                concat!(
+                    "diff --git a/tracked.txt b/tracked.txt\n",
+                    "--- a/tracked.txt\n",
+                    "+++ b/tracked.txt\n",
+                    "@@ -1 +1 @@\n",
+                    "-before\n",
+                    "+after\n",
+                )
+            );
+            return;
+        }
+
+        let mut fixture = ChildCommand::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                include_str!("../tests/fixtures/e2b_diff.py"),
+            ])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_diff.py"))
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(fixture.stdout.take().unwrap()).lines();
+        let (address, root) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                lines.next_line().await.unwrap().unwrap(),
+                lines.next_line().await.unwrap().unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            ChildCommand::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "diff::tests::cold_reattachment_preserves_workspace_diff",
+                ])
+                .env(ADDRESS, &address)
+                .env(JOURNAL_ROOT, &root)
+                .env("HTTP_PROXY", &address)
+                .env("http_proxy", &address)
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(5), fixture.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
 
     #[test]
     fn reports_binary_files_without_patching_their_contents() {

@@ -1,13 +1,76 @@
 use super::*;
+use std::path::{Path, PathBuf};
 
 pub(super) const BOOTSTRAP: &str = "io.xgovernor.bootstrap";
 pub(super) const BOOTSTRAP_USER: &str = "0:0";
 pub(super) const TOOL_USER: &str = "10001:10001";
+pub(super) const MOUNTED_SCRIPT: &str = "/opt/xgovernor-bootstrap/bootstrap.py";
+const MOUNTED_HELPER: &str = "/opt/xgovernor-bootstrap/helper.py";
+const BOOTSTRAP_FILES: [(&str, &str); 2] = [
+    ("bootstrap.py", MOUNTED_SCRIPT),
+    ("helper.py", MOUNTED_HELPER),
+];
+
+pub(super) fn deployment_bootstrap_dir() -> Result<PathBuf, ProviderControlError> {
+    let root = if let Some(value) = std::env::var_os("XGOVERNOR_DOCKER_BOOTSTRAP_DIR") {
+        PathBuf::from(value)
+    } else {
+        let executable = std::env::current_exe().map_err(transport)?;
+        executable
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| invalid("Docker bootstrap requires an installation prefix"))?
+            .join("share/xgovernor/docker-bootstrap")
+    };
+    if !root.is_absolute() {
+        return Err(invalid("XGOVERNOR_DOCKER_BOOTSTRAP_DIR must be absolute"));
+    }
+    Ok(root)
+}
+
+pub(super) fn mount_sources(
+    root: &Path,
+) -> Result<[(String, &'static str); 2], ProviderControlError> {
+    let installed = root
+        .canonicalize()
+        .map_err(|_| invalid("Docker bootstrap files are missing from the installation prefix"))?;
+    let source = |(name, target): (&str, &'static str)| {
+        let path = installed.join(name);
+        let metadata = path.symlink_metadata().map_err(|_| {
+            invalid("Docker bootstrap files are missing from the installation prefix")
+        })?;
+        if !metadata.is_file() {
+            return Err(invalid("Docker bootstrap requires installed regular files"));
+        }
+        let path = path
+            .to_str()
+            .filter(|path| !path.contains([',', '"', '\n', '\r']))
+            .ok_or_else(|| invalid("invalid Docker bootstrap installation path"))?;
+        Ok((path.to_owned(), target))
+    };
+    let [bootstrap, helper] = BOOTSTRAP_FILES;
+    Ok([source(bootstrap)?, source(helper)?])
+}
+
+pub(super) fn valid_mounts(mounts: &Value, expected: &[(String, &str)]) -> bool {
+    mounts.as_array().is_some_and(|mounts| {
+        mounts.len() == expected.len()
+            && expected.iter().all(|(source, target)| {
+                mounts.iter().any(|mount| {
+                    mount["Type"] == "bind"
+                        && mount["Source"] == source.as_str()
+                        && mount["Destination"] == *target
+                        && mount["RW"] == false
+                        && mount["Propagation"] == "rprivate"
+                })
+            })
+    })
+}
 
 pub(super) fn bootstrapped(value: &Value) -> bool {
     matches!(
         value["Config"]["Labels"][BOOTSTRAP].as_str(),
-        Some("v1" | "v2")
+        Some("v1" | "v2" | "v3")
     )
 }
 
@@ -16,8 +79,35 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn bootstrap_mounts_allow_only_two_read_only_installed_files() {
+        let prefix = tempfile::tempdir().unwrap();
+        for (name, _) in BOOTSTRAP_FILES {
+            std::fs::write(prefix.path().join(name), "# packaged fixture").unwrap();
+        }
+        let sources = mount_sources(prefix.path()).unwrap();
+        let mut inspect = serde_json::json!(sources
+            .iter()
+            .map(|(source, destination)| {
+                serde_json::json!({"Type":"bind","Source":source,"Destination":destination,
+                "RW":false,"Propagation":"rprivate"})
+            })
+            .collect::<Vec<_>>());
+        assert!(valid_mounts(&inspect, &sources));
+        inspect[0]["RW"] = serde_json::json!(true);
+        assert!(!valid_mounts(&inspect, &sources));
+        inspect[0]["RW"] = serde_json::json!(false);
+        inspect[0]["Source"] = serde_json::json!("/other/source");
+        assert!(!valid_mounts(&inspect, &sources));
+
+        let path = prefix.path().join("helper.py");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("bootstrap.py", path).unwrap();
+        assert!(mount_sources(prefix.path()).is_err());
+    }
+
     #[tokio::test]
-    async fn bootstrap_executes_only_the_image_script_without_stdin() {
+    async fn bootstrap_executes_the_installed_script_without_stdin() {
         let scratch = tempfile::tempdir().unwrap();
         let cli = scratch.path().join("docker");
         std::fs::write(
@@ -55,7 +145,7 @@ esac
         let calls = std::fs::read_to_string(scratch.path().join("calls")).unwrap();
         assert_eq!(calls.lines().count(), 2);
         assert!(calls.lines().all(|line| line
-            .ends_with("/usr/bin/python3 -I /usr/local/lib/xgovernor/bootstrap.py /testbed")));
+            .ends_with("/usr/bin/python3 -I /opt/xgovernor-bootstrap/bootstrap.py /testbed")));
         assert_eq!(
             std::fs::read_to_string(scratch.path().join("bytes")).unwrap(),
             "0\n0\n"
@@ -94,7 +184,7 @@ impl DockerProvider {
                     name,
                     &python,
                     "-I",
-                    "/usr/local/lib/xgovernor/bootstrap.py",
+                    MOUNTED_SCRIPT,
                     workspace,
                 ]),
                 None,

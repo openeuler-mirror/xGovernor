@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-struct CreateGate {
+struct Gate {
     entered: tokio::sync::Notify,
     proceed: tokio::sync::Notify,
 }
@@ -20,42 +20,54 @@ struct CreateGate {
 /// delete failure injection, used to exercise quota, retry, and
 /// pending-release logic without a real provider.
 struct FakeLifecycle {
+    provider: ProviderKind,
     next_id: AtomicU64,
     fail_create_remaining: AtomicU32,
     fail_create_permanently: AtomicBool,
+    lose_create_response: AtomicBool,
+    hide_instances: AtomicBool,
+    snapshot_absence: Mutex<Option<String>>,
     fail_inspect: AtomicBool,
     fail_delete_remaining: AtomicU32,
     live_instances: Mutex<Vec<ProviderInstance>>,
     create_calls: AtomicU32,
+    list_calls: AtomicU32,
     create_ids: Mutex<Vec<Value>>,
     delete_calls: AtomicU32,
-    gate: Mutex<Option<Arc<CreateGate>>>,
+    gate: Mutex<Option<Arc<Gate>>>,
+    inspect_gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl FakeLifecycle {
     fn new() -> Self {
         Self {
+            provider: ProviderKind("fake".into()),
             next_id: AtomicU64::new(0),
             fail_create_remaining: AtomicU32::new(0),
             fail_create_permanently: AtomicBool::new(false),
+            lose_create_response: AtomicBool::new(false),
+            hide_instances: AtomicBool::new(false),
+            snapshot_absence: Mutex::new(None),
             fail_inspect: AtomicBool::new(false),
             fail_delete_remaining: AtomicU32::new(0),
             live_instances: Mutex::new(Vec::new()),
             create_calls: AtomicU32::new(0),
+            list_calls: AtomicU32::new(0),
             create_ids: Mutex::new(Vec::new()),
             delete_calls: AtomicU32::new(0),
             gate: Mutex::new(None),
+            inspect_gate: Mutex::new(None),
         }
     }
 
-    fn set_gate(&self, gate: Arc<CreateGate>) {
+    fn set_gate(&self, gate: Arc<Gate>) {
         *self.gate.lock().unwrap() = Some(gate);
     }
 
     fn instance(&self, instance_id: String) -> ProviderInstance {
         ProviderInstance {
             backend_id: BackendId("fake".to_string()),
-            provider: ProviderKind("fake".to_string()),
+            provider: self.provider.clone(),
             instance_id: ProviderInstanceId(instance_id),
             state: ProviderLifecycleState::Active,
             endpoint: None,
@@ -70,6 +82,51 @@ impl FakeLifecycle {
 
     fn next_instance_id(&self) -> String {
         format!("fake-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn provision(
+        &self,
+        owner_ref: String,
+        correlation: Value,
+        metadata_key: &str,
+    ) -> Result<ProviderInstance, ProviderControlError> {
+        self.create_ids
+            .lock()
+            .unwrap()
+            .push(correlation["request_id"].clone());
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
+
+        if self.fail_create_permanently.load(Ordering::SeqCst) {
+            return Err(ProviderControlError::InvalidRequest {
+                message: "permanent fake create failure".to_string(),
+            });
+        }
+        if should_fail_and_decrement(&self.fail_create_remaining) {
+            return Err(ProviderControlError::Transport {
+                message: "transient fake create failure".to_string(),
+            });
+        }
+        let mut instance = self.instance(self.next_instance_id());
+        if self.provider.0 == "e2b" {
+            instance.metadata["platform_metadata"] = serde_json::json!({
+                "xgovernor_owner_ref": owner_ref,
+            });
+            instance.metadata["platform_metadata"][metadata_key] =
+                correlation["request_id"].clone();
+        }
+        self.live_instances.lock().unwrap().push(instance.clone());
+        if self.lose_create_response.swap(false, Ordering::SeqCst) {
+            return Err(ProviderControlError::Transport {
+                message: "lost create response".into(),
+            });
+        }
+        Ok(instance)
     }
 }
 
@@ -94,38 +151,24 @@ impl ProviderLifecycle for FakeLifecycle {
         &self,
         _request: ProviderCreateRequest,
     ) -> Result<ProviderInstance, ProviderControlError> {
-        self.create_ids
-            .lock()
-            .unwrap()
-            .push(_request.correlation["request_id"].clone());
-        self.create_calls.fetch_add(1, Ordering::SeqCst);
-
-        let gate = self.gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.entered.notify_one();
-            gate.proceed.notified().await;
-        }
-
-        if self.fail_create_permanently.load(Ordering::SeqCst) {
-            return Err(ProviderControlError::InvalidRequest {
-                message: "permanent fake create failure".to_string(),
-            });
-        }
-        if should_fail_and_decrement(&self.fail_create_remaining) {
-            return Err(ProviderControlError::Transport {
-                message: "transient fake create failure".to_string(),
-            });
-        }
-        let instance = self.instance(self.next_instance_id());
-        self.live_instances.lock().unwrap().push(instance.clone());
-        Ok(instance)
+        self.provision(
+            _request.owner_ref,
+            _request.correlation,
+            "xgovernor_create_request",
+        )
+        .await
     }
 
     async fn load(
         &self,
         _request: ProviderLoadRequest,
     ) -> Result<ProviderInstance, ProviderControlError> {
-        unimplemented!("not exercised: InstanceManager never calls load()")
+        self.provision(
+            _request.owner_ref,
+            _request.correlation,
+            "xgovernor_load_request",
+        )
+        .await
     }
 
     async fn pause(
@@ -152,6 +195,11 @@ impl ProviderLifecycle for FakeLifecycle {
                 message: "transient fake delete failure".to_string(),
             });
         }
+        if request.snapshot_id.is_some() {
+            if let Some(resource_ref) = self.snapshot_absence.lock().unwrap().clone() {
+                return Err(ProviderControlError::NotFound { resource_ref });
+            }
+        }
         if let Some(id) = &request.instance_id {
             self.live_instances
                 .lock()
@@ -160,7 +208,7 @@ impl ProviderLifecycle for FakeLifecycle {
         }
         Ok(ProviderDeleteOutcome {
             backend_id: request.backend_id,
-            provider: ProviderKind("fake".to_string()),
+            provider: self.provider.clone(),
             instance_id: request.instance_id,
             deleted: true,
             retained_snapshots: Vec::new(),
@@ -185,10 +233,15 @@ impl ProviderLifecycle for FakeLifecycle {
             .unwrap()
             .iter()
             .find(|i| i.instance_id == id)
-            .cloned()
-            .ok_or_else(|| ProviderControlError::NotFound {
-                resource_ref: id.0.clone(),
-            })?;
+            .cloned();
+        let gate = self.inspect_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
+        let i = i.ok_or_else(|| ProviderControlError::NotFound {
+            resource_ref: id.0.clone(),
+        })?;
         Ok(ProviderInstanceStatus {
             backend_id: i.backend_id,
             provider: i.provider,
@@ -205,6 +258,10 @@ impl ProviderLifecycle for FakeLifecycle {
     }
 
     async fn list_instances(&self) -> Result<Vec<ProviderInstance>, ProviderControlError> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hide_instances.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         Ok(self.live_instances.lock().unwrap().clone())
     }
 }
@@ -245,6 +302,7 @@ struct FakeAttach {
     calls: AtomicU32,
     fail: AtomicBool,
     missing: AtomicBool,
+    gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl FakeAttach {
@@ -253,6 +311,7 @@ impl FakeAttach {
             calls: AtomicU32::new(0),
             fail: AtomicBool::new(false),
             missing: AtomicBool::new(false),
+            gate: Mutex::new(None),
         }
     }
 }
@@ -264,6 +323,11 @@ impl OperationAttach for FakeAttach {
         instance: &ProviderInstance,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
         if self.missing.load(Ordering::SeqCst) {
             return Err(ProviderControlError::NotFound {
                 resource_ref: instance.instance_id.0.clone(),
@@ -284,6 +348,8 @@ impl OperationAttach for FakeAttach {
 struct FakeLedger {
     rows: Mutex<HashMap<String, ActiveLedgerEntry>>,
     fail_record_created: AtomicBool,
+    cleanup_calls: AtomicU32,
+    scan_gate: Mutex<Option<Arc<Gate>>>,
 }
 
 #[async_trait]
@@ -310,7 +376,23 @@ impl ProviderInstanceLedger for FakeLedger {
         Ok(())
     }
 
-    async fn record_deleted(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
+    async fn mark_pending_cleanup(
+        &self,
+        runtime_id: &str,
+        _instance: &ProviderInstance,
+    ) -> Result<(), ProviderControlError> {
+        self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(entry) = self.rows.lock().unwrap().get_mut(runtime_id) {
+            entry.instance.state = ProviderLifecycleState::Deleting;
+        }
+        Ok(())
+    }
+
+    async fn record_deleted(
+        &self,
+        runtime_id: &str,
+        _instance: &ProviderInstance,
+    ) -> Result<(), ProviderControlError> {
         self.rows.lock().unwrap().remove(runtime_id);
         Ok(())
     }
@@ -319,14 +401,20 @@ impl ProviderInstanceLedger for FakeLedger {
         &self,
         provider: &ProviderKind,
     ) -> Result<Vec<ActiveLedgerEntry>, ProviderControlError> {
-        Ok(self
+        let entries = self
             .rows
             .lock()
             .unwrap()
             .values()
             .filter(|entry| entry.instance.provider == *provider)
             .cloned()
-            .collect())
+            .collect();
+        let gate = self.scan_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
+        Ok(entries)
     }
 }
 
@@ -357,6 +445,14 @@ async fn start(
             Value::Null,
         )
         .await
+}
+
+async fn destroy(manager: &InstanceManager, runtime_id: &str) -> Result<(), ProviderControlError> {
+    let target = manager.cleanup_target(runtime_id).await?;
+    if let Some(cleanup) = manager.lock_cleanup_target(&target).await? {
+        cleanup.destroy().await?;
+    }
+    Ok(())
 }
 
 fn expect_err<T>(result: Result<T, ProviderControlError>) -> ProviderControlError {
@@ -438,7 +534,7 @@ async fn session_and_run_processes_share_durable_capacity() {
         lifecycle.clone(),
         SqliteProviderInstanceLedger::open(&root.path().join("xgovernor.db")).unwrap(),
     );
-    let gate = Arc::new(CreateGate {
+    let gate = Arc::new(Gate {
         entered: tokio::sync::Notify::new(),
         proceed: tokio::sync::Notify::new(),
     });
@@ -483,8 +579,16 @@ async fn session_and_run_processes_share_durable_capacity() {
 
 #[tokio::test]
 async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
-    let (manager, _lifecycle, _ledger) = manager_with(10);
-    start(&manager, "r1", "owner-a").await.unwrap();
+    let (manager, lifecycle, _ledger) = manager_with(10);
+    let first = manager
+        .start_acquired_instance(
+            "r1".into(),
+            BackendId("fake".into()),
+            "owner-a".into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
     assert_eq!(manager.active_count("owner-a"), 1);
 
     manager.stop_instance("r1").await.unwrap();
@@ -494,8 +598,13 @@ async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
         ProviderControlError::NotFound { .. }
     ));
 
-    // The freed slot can be reused under the same runtime_id.
+    // Stale compensation must preserve a new acquisition under the same runtime ID.
     start(&manager, "r1", "owner-a").await.unwrap();
+    assert!(matches!(
+        manager.stop_acquired(&first).await,
+        Err(ProviderControlError::NotFound { .. })
+    ));
+    assert_eq!(lifecycle.delete_calls.load(Ordering::SeqCst), 1);
     assert_eq!(manager.active_count("owner-a"), 1);
 }
 
@@ -512,7 +621,7 @@ async fn duplicate_start_instance_on_an_already_registered_runtime_id_is_conflic
 /// The regression test for the bug `ProviderBoundRuntime`'s own module
 /// doc flagged as deliberately unfixed: two genuinely concurrent
 /// `start_instance` calls for the same `runtime_id` must not both
-/// proceed to create a provider instance. Uses a `CreateGate` to force
+/// proceed to create a provider instance. Uses a `Gate` to force
 /// call A to sit *inside* `create()` (holding the runtime_id lock) while
 /// call B is spawned and attempts to acquire that same lock — proving B
 /// blocks on the lock (not on a data race that happens to usually work)
@@ -520,7 +629,7 @@ async fn duplicate_start_instance_on_an_already_registered_runtime_id_is_conflic
 #[tokio::test]
 async fn concurrent_start_instance_for_the_same_runtime_id_is_serialized() {
     let (manager, lifecycle, _ledger) = manager_with(10);
-    let gate = Arc::new(CreateGate {
+    let gate = Arc::new(Gate {
         entered: tokio::sync::Notify::new(),
         proceed: tokio::sync::Notify::new(),
     });
@@ -797,8 +906,7 @@ async fn destroy_by_runtime_id_falls_back_to_a_ledger_driven_delete_when_the_reg
     // has touched it.
     assert!(manager.backend_for("runtime-post-restart-1").is_err());
 
-    manager
-        .destroy_by_runtime_id("runtime-post-restart-1")
+    destroy(&manager, "runtime-post-restart-1")
         .await
         .expect("ledger-driven fallback delete must succeed");
 
@@ -825,8 +933,7 @@ async fn destroy_by_runtime_id_falls_back_to_a_ledger_driven_delete_when_the_reg
 
     // A second call (nothing left, ledger row now soft-deleted) is still
     // a clean no-op success, not an error.
-    manager
-        .destroy_by_runtime_id("runtime-post-restart-1")
+    destroy(&manager, "runtime-post-restart-1")
         .await
         .expect("destroying an already-gone runtime_id must be a no-op success");
 }
@@ -1052,6 +1159,180 @@ async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone
 }
 
 #[tokio::test]
+async fn reconcile_skips_a_scanned_deleting_generation_after_runtime_id_reuse() {
+    let (manager, lifecycle, ledger) = manager_with(4);
+    start(&manager, "reused", "owner").await.unwrap();
+    lifecycle.fail_delete_remaining.store(1, Ordering::SeqCst);
+    assert!(manager.stop_instance("reused").await.is_err());
+    assert_eq!(
+        ledger.rows.lock().unwrap()["reused"].instance.state,
+        ProviderLifecycleState::Deleting,
+    );
+    let gate = Arc::new(Gate {
+        entered: tokio::sync::Notify::new(),
+        proceed: tokio::sync::Notify::new(),
+    });
+    *ledger.scan_gate.lock().unwrap() = Some(gate.clone());
+    let sweep = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.reconcile().await }
+    });
+    gate.entered.notified().await;
+
+    manager.stop_instance("reused").await.unwrap();
+    // Reuse the provider's instance ID too, so only the generation distinguishes the acquisitions.
+    lifecycle.next_id.store(0, Ordering::SeqCst);
+    let new = start(&manager, "reused", "owner").await.unwrap();
+    let calls_before = (
+        ledger.cleanup_calls.load(Ordering::SeqCst),
+        lifecycle.delete_calls.load(Ordering::SeqCst),
+    );
+    gate.proceed.notify_one();
+
+    assert!(sweep.await.unwrap().unwrap().orphaned.is_empty());
+    assert_eq!(
+        (
+            ledger.cleanup_calls.load(Ordering::SeqCst),
+            lifecycle.delete_calls.load(Ordering::SeqCst)
+        ),
+        calls_before,
+    );
+    assert!(Arc::ptr_eq(&new, &manager.backend_for("reused").unwrap()));
+    assert_eq!(lifecycle.live_instances.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_discards_stale_active_inspect_and_attach_after_id_reuse() {
+    for registered in [true, false] {
+        let kind = ProviderKind("docker".into());
+        let lifecycle = Arc::new(FakeLifecycle {
+            provider: kind.clone(),
+            ..FakeLifecycle::new()
+        });
+        let attach = Arc::new(FakeAttach::new());
+        let ledger =
+            Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap());
+        let make_manager = || {
+            Arc::new(InstanceManager::new(
+                lifecycle.clone(),
+                attach.clone(),
+                ledger.clone(),
+                kind.clone(),
+                InstanceManagerConfig::new(4),
+            ))
+        };
+        let manager = make_manager();
+        start(&manager, "reused", "old-owner").await.unwrap();
+        let old = ledger
+            .recorded_instance(&kind, "reused")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let gate = Arc::new(Gate {
+            entered: tokio::sync::Notify::new(),
+            proceed: tokio::sync::Notify::new(),
+        });
+        let manager = if registered {
+            lifecycle.live_instances.lock().unwrap().clear();
+            *lifecycle.inspect_gate.lock().unwrap() = Some(gate.clone());
+            manager
+        } else {
+            *attach.gate.lock().unwrap() = Some(gate.clone());
+            make_manager()
+        };
+        let sweep = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.reconcile().await }
+        });
+        let new = tokio::time::timeout(Duration::from_secs(5), async {
+            gate.entered.notified().await;
+            destroy(&manager, "reused").await.unwrap();
+            lifecycle.next_id.store(0, Ordering::SeqCst);
+            start(&manager, "reused", "new-owner").await.unwrap()
+        })
+        .await
+        .expect("foreground must be able to reuse the ID while provider I/O is paused");
+        let current = ledger
+            .recorded_instance(&kind, "reused")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.provider, old.provider);
+        assert_eq!(current.instance_id, old.instance_id);
+        assert_ne!(current.metadata, old.metadata);
+
+        gate.proceed.notify_one();
+        let outcome = sweep.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&new, &manager.backend_for("reused").unwrap()));
+        assert!(outcome.confirmed.is_empty());
+        assert!(outcome.orphaned.is_empty());
+        assert_eq!(manager.global_active_count(), 1);
+        assert_eq!(
+            ledger.recorded_instance(&kind, "reused").await.unwrap(),
+            Some(current)
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_reconciliation_cannot_publish_or_settle_a_sqlite_deleting_row() {
+    use platform_sandbox::SqliteProviderInstanceLedger;
+
+    for missing in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ledger.db");
+        let kind = ProviderKind("fake".into());
+        let lifecycle = Arc::new(FakeLifecycle::new());
+        let attach = Arc::new(FakeAttach::new());
+        let ledger = Arc::new(SqliteProviderInstanceLedger::open(&path).unwrap());
+        let manager = || {
+            InstanceManager::new(
+                lifecycle.clone(),
+                attach.clone(),
+                ledger.clone(),
+                kind.clone(),
+                InstanceManagerConfig::new(1),
+            )
+        };
+        start(&manager(), "pending", "owner").await.unwrap();
+        let manager = Arc::new(manager());
+        let gate = Arc::new(Gate {
+            entered: tokio::sync::Notify::new(),
+            proceed: tokio::sync::Notify::new(),
+        });
+        attach.missing.store(missing, Ordering::SeqCst);
+        *attach.gate.lock().unwrap() = Some(gate.clone());
+        let sweep = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.reconcile().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the active scan must reach attach");
+        lifecycle.fail_delete_remaining.store(1, Ordering::SeqCst);
+        assert!(destroy(&manager, "pending").await.is_err());
+        gate.proceed.notify_one();
+
+        let outcome = sweep.await.unwrap().unwrap();
+        assert!(outcome.confirmed.is_empty() && outcome.orphaned.is_empty());
+        assert!(manager.backend_for("pending").is_err());
+        assert_eq!(manager.global_active_count(), 0);
+        assert_eq!(lifecycle.live_instances.lock().unwrap().len(), 1);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (state, desired_state, reserved): (String, String, bool) = db.query_row(
+            "SELECT state, desired_state, EXISTS(SELECT 1 FROM provider_capacity WHERE runtime_id='pending')
+             FROM provider_instances WHERE runtime_id='pending'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, "\"active\"");
+        assert_eq!(desired_state, "\"deleting\"");
+        assert!(reserved);
+    }
+}
+
+#[tokio::test]
 async fn startup_keeps_unbound_instances_without_provider_actions() {
     use platform_contracts_agent::DeploymentBinding;
     use platform_sandbox::quota::{ProviderDeployment, PROVIDER_BINDING};
@@ -1111,11 +1392,7 @@ async fn startup_keeps_unbound_instances_without_provider_actions() {
             Err(ProviderControlError::Conflict { .. })
         ));
         assert!(matches!(
-            manager.destroy_by_runtime_id(id).await,
-            Err(ProviderControlError::Conflict { .. })
-        ));
-        assert!(matches!(
-            manager.confirm_instance_absent(id).await,
+            manager.cleanup_target(id).await,
             Err(ProviderControlError::Conflict { .. })
         ));
     }
@@ -1200,4 +1477,209 @@ async fn docker_reconcile_preserves_live_registry_on_outage_and_retires_only_mis
     ));
     assert_eq!(manager.global_active_count(), 0);
     assert!(ledger.rows.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_absence_must_name_the_exact_requested_reference() {
+    let (manager, provider, _) = manager_with(10);
+    let snapshot = ProviderSnapshotId("request:source-checkpoint".into());
+    *provider.snapshot_absence.lock().unwrap() = Some("image-for-pending-checkpoint".into());
+    assert!(matches!(
+        manager.delete_snapshot(BackendId("docker".into()), snapshot.clone()).await,
+        Err(ProviderControlError::NotFound { resource_ref }) if resource_ref == "image-for-pending-checkpoint"
+    ));
+    *provider.snapshot_absence.lock().unwrap() = Some(snapshot.0.clone());
+    manager
+        .delete_snapshot(BackendId("docker".into()), snapshot)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn e2b_lost_create_response_replays_by_query_and_preserves_returned_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ledger.sqlite");
+    let mut provider = FakeLifecycle::new();
+    provider.provider = ProviderKind("e2b".into());
+    let provider = Arc::new(provider);
+    let open = || {
+        InstanceManager::new(
+            provider.clone(),
+            Arc::new(FakeAttach::new()),
+            Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open(&db_path).unwrap()),
+            ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(10),
+        )
+    };
+    let manager = open();
+    provider.lose_create_response.store(true, Ordering::SeqCst);
+    provider.hide_instances.store(true, Ordering::SeqCst);
+    assert!(start(&manager, "unknown", "owner").await.is_err());
+    assert!(start(&manager, "unknown", "owner").await.is_err());
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
+    drop(manager);
+    provider.hide_instances.store(false, Ordering::SeqCst);
+    let manager = open();
+    assert_eq!(
+        start(&manager, "unknown", "owner")
+            .await
+            .unwrap()
+            .backend_id(),
+        "fake-0"
+    );
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_instance_record BEFORE INSERT ON provider_instances
+        WHEN NEW.runtime_id='recorded' BEGIN SELECT RAISE(FAIL,'forced instance write failure'); END;").unwrap();
+    assert!(start(&manager, "recorded", "owner").await.is_err());
+    db.execute_batch("DROP TRIGGER fail_instance_record")
+        .unwrap();
+    start(&manager, "recorded", "owner").await.unwrap();
+    let saved: String = db
+        .query_row(
+            "SELECT instance_id FROM provider_instances WHERE runtime_id='recorded'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, "fake-1");
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn e2b_lost_restore_response_does_not_dispatch_again_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore.sqlite");
+    let mut provider = FakeLifecycle::new();
+    provider.provider = ProviderKind("e2b".into());
+    let provider = Arc::new(provider);
+    let manager = || {
+        InstanceManager::new(
+            provider.clone(),
+            Arc::new(FakeAttach::new()),
+            Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open(&path).unwrap()),
+            provider.provider.clone(),
+            InstanceManagerConfig::new(10),
+        )
+    };
+    async fn restore(
+        mgr: &InstanceManager,
+    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        mgr.load_instance_from_snapshot(
+            "restore".into(),
+            BackendId("fake".into()),
+            "owner".into(),
+            ProviderSnapshotId("snapshot".into()),
+            Value::Null,
+        )
+        .await
+    }
+    provider.lose_create_response.store(true, Ordering::SeqCst);
+    assert!(restore(&manager()).await.is_err());
+    assert!(restore(&manager()).await.is_ok());
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unreadable_reservation_isolated_from_startup_and_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let provider = Arc::new(FakeLifecycle::new());
+    let open = || {
+        InstanceManager::new(
+            provider.clone(),
+            Arc::new(FakeAttach::new()),
+            Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open(&path).unwrap()),
+            ProviderKind("fake".into()),
+            InstanceManagerConfig::new(10),
+        )
+    };
+    let manager = open();
+    start(&manager, "bad", "owner").await.unwrap();
+    start(&manager, "healthy", "owner").await.unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE provider_capacity SET generation='' WHERE runtime_id='bad'",
+        [],
+    )
+    .unwrap();
+    drop(manager);
+
+    let reopened = open();
+    let report = reopened.reconcile().await.unwrap();
+    assert_eq!(report.confirmed.len(), 1);
+    assert_eq!(report.confirmed[0].runtime_id, "healthy");
+    assert_eq!(reopened.verified_instances().await.unwrap().len(), 1);
+    assert_eq!(reopened.ledger_instance_ids().await.unwrap().len(), 2);
+    assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn e2b_correlation_is_owned_by_one_acquisition_before_any_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("deployment.sqlite");
+    let mut provider = FakeLifecycle::new();
+    provider.provider = ProviderKind("e2b".into());
+    let provider = Arc::new(provider);
+    let open = |scope: &str| {
+        InstanceManager::new(
+            provider.clone(),
+            Arc::new(FakeAttach::new()),
+            Arc::new(
+                platform_sandbox::SqliteProviderInstanceLedger::open_with_deployment_quota(
+                    &dir.path().join(format!("{scope}.sqlite")),
+                    &db_path,
+                    scope,
+                )
+                .unwrap(),
+            ),
+            ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(10),
+        )
+    };
+    let first = open("first");
+    let second = open("second");
+    async fn acquire(
+        manager: &InstanceManager,
+        request: &str,
+    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        manager
+            .start_instance(
+                "runtime".into(),
+                BackendId("fake".into()),
+                "same-owner".into(),
+                serde_json::json!({"metadata":{"xgovernor_create_request":request}}),
+            )
+            .await
+    }
+    acquire(&first, "owner-of-running-instance").await.unwrap();
+    assert!(matches!(
+        acquire(&second, "owner-of-running-instance").await,
+        Err(ProviderControlError::Conflict { .. })
+    ));
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 0);
+
+    provider.lose_create_response.store(true, Ordering::SeqCst);
+    assert!(acquire(&second, "other-acquisition").await.is_err());
+    drop(second);
+    let second = open("second");
+    assert!(matches!(
+        acquire(&second, "owner-of-running-instance").await,
+        Err(ProviderControlError::Conflict { .. })
+    ));
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(first.backend_for("runtime").unwrap().backend_id(), "fake-0");
+    assert_eq!(
+        acquire(&second, "other-acquisition")
+            .await
+            .unwrap()
+            .backend_id(),
+        "fake-1"
+    );
+    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 2);
 }

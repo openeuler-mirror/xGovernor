@@ -473,7 +473,7 @@ fn assemble(
         InstanceManagerConfig::new(8),
     ));
     let backend = OwnBackend::open_worktree(
-        &state_dir.join("backend.db"),
+        &state_dir.join("backend.sqlite"),
         agent,
         manager,
         "fixture".into(),
@@ -585,7 +585,7 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
         })
         .await
         .unwrap();
-    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
     let branch_records = || {
         db.query_row(
             "SELECT count(*) FROM own_objects WHERE kind='branch'",
@@ -656,7 +656,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         .await
         .unwrap();
     assert_eq!(reclaimed.status, ReclaimStatus::Unknown);
-    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
     let lease: String = db
         .query_row(
             "SELECT body FROM own_objects WHERE kind='lease' AND id='run'",
@@ -897,13 +897,13 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
             .unwrap(),
         1
     );
-    let lease_db = rusqlite::Connection::open(directory.join("backend.db")).unwrap();
+    let lease_db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
     assert_eq!(lease_db.execute(
         "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
         [],
     ).unwrap(), 1);
 
-    let reaped = OwnBackend::reap_expired_worktree(&directory, &run_id).await;
+    let reaped = OwnBackend::reap_expired_worktree(&directory, &run_id, "fixture").await;
     let preserved = workspace.is_dir();
     gate.resume.notify_one();
 

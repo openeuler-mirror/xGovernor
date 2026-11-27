@@ -166,6 +166,7 @@ fn capabilities(snapshots: bool) -> ProviderCapabilities {
 #[derive(Clone)]
 pub struct DockerProvider {
     config: Arc<DockerConfig>,
+    bootstrap_dir: std::path::PathBuf,
     kind: ProviderKind,
     creation_lock: Arc<tokio::sync::Mutex<()>>,
     journal: Arc<Journal>,
@@ -178,6 +179,7 @@ impl DockerProvider {
         config.validate()?;
         let journal = Arc::new(Journal::open(&config)?);
         Ok(Self {
+            bootstrap_dir: bootstrap::deployment_bootstrap_dir()?,
             snapshots: Arc::new(snapshots::SnapshotStore::open(&config)?),
             snapshot_lock: Default::default(),
             journal,
@@ -218,10 +220,15 @@ impl DockerProvider {
         let h = &value["HostConfig"];
         let c = &value["Config"];
         let l = &self.config.limits;
+        let expected_mounts = if c["Labels"][BOOTSTRAP] == "v3" {
+            bootstrap::mount_sources(&self.bootstrap_dir)?.to_vec()
+        } else {
+            Vec::new()
+        };
         let has = |v: &Value, s: &str| v.as_array().is_some_and(|a| a.iter().any(|x| x == s));
         if expected_image.is_some_and(|image| image != &value["Image"])
             || c["User"]
-                != if c["Labels"][BOOTSTRAP] == "v2" {
+                != if matches!(c["Labels"][BOOTSTRAP].as_str(), Some("v2" | "v3")) {
                     BOOTSTRAP_USER
                 } else {
                     TOOL_USER
@@ -235,7 +242,7 @@ impl DockerProvider {
             } else {
                 h["CapAdd"].as_array().is_some_and(|a| !a.is_empty())
             }
-            || value["Mounts"].as_array().is_none_or(|a| !a.is_empty())
+            || !bootstrap::valid_mounts(&value["Mounts"], &expected_mounts)
             || h["PortBindings"].as_object().is_some_and(|a| !a.is_empty())
             || !matches!(
                 h["NetworkMode"].as_str(),
@@ -556,8 +563,13 @@ impl DockerProvider {
         let options =
             Self::validate_request_options(&request.provider_options, &request.resource_limits)?;
         let network_mode = options.network_mode;
-        self.ensure_network_isolation(network_mode).await?;
         let bootstrap = options.bootstrap && source_image.is_none();
+        let mounts = if bootstrap {
+            bootstrap::mount_sources(&self.bootstrap_dir)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.ensure_network_isolation(network_mode).await?;
         let reference = source_image
             .or(options.image.as_deref())
             .unwrap_or(&self.config.image);
@@ -616,6 +628,11 @@ impl DockerProvider {
                 }
                 if self.journal.state(&name)? == "creating" {
                     if bootstrap {
+                        if value["Config"]["Labels"][BOOTSTRAP] != "v3" {
+                            return Err(invalid(
+                                "unfinished Docker bootstrap requires the installed initializer",
+                            ));
+                        }
                         self.bootstrap_container(id, workspace).await?;
                     }
                     self.journal.created(&name, id, Self::expiry(&value))?;
@@ -658,7 +675,7 @@ impl DockerProvider {
             "--label",
             &format!("{EXPIRES}={expires}"),
             "--label",
-            &format!("{BOOTSTRAP}={}", if bootstrap { "v2" } else { "none" }),
+            &format!("{BOOTSTRAP}={}", if bootstrap { "v3" } else { "none" }),
             "--cpus",
             &self.config.limits.cpus.to_string(),
             "--memory",
@@ -692,6 +709,15 @@ impl DockerProvider {
         let insert_at = create.iter().position(|arg| arg == "--cpus").unwrap();
         if bootstrap {
             create.splice(insert_at..insert_at, ["--cap-add".into(), "CHOWN".into()]);
+            for (source, target) in mounts {
+                create.splice(
+                    insert_at..insert_at,
+                    [
+                        "--mount".into(),
+                        format!("type=bind,source={source},target={target},readonly"),
+                    ],
+                );
+            }
         }
         let network_arg = match network_mode {
             DockerNetworkMode::None => "none",

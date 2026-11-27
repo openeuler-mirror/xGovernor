@@ -225,7 +225,9 @@ impl SessionRunApplication {
             ));
         }
         orchestration_run_manager::config::check_request_cost(&self.entry.config, &request)
-            .map_err(|error| EntryError::BadRequest(error.to_string()))?;
+            .map_err(|error| SessionDomainError::InvalidRequest {
+                message: error.to_string(),
+            })?;
         request.source_session = Some(source);
         let key = request.start_key.clone();
         let id = format!(

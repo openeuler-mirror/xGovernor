@@ -21,13 +21,13 @@ use super::{deployment::unavailable, json::invalid_fields, response::session_err
 struct McpHttpState {
     app: Option<Arc<SessionRunApplication>>,
     allowed_origin: Option<String>,
-    deployment_error: Option<&'static str>,
+    deployment_error: Option<String>,
 }
 
 pub(super) fn router(
     app: Option<Arc<SessionRunApplication>>,
     allowed_origin: Option<String>,
-    deployment_error: Option<&'static str>,
+    deployment_error: Option<&str>,
 ) -> Router {
     Router::new()
         .route("/api/v1/mcp", any(standalone))
@@ -35,7 +35,7 @@ pub(super) fn router(
         .with_state(McpHttpState {
             app,
             allowed_origin,
-            deployment_error,
+            deployment_error: deployment_error.map(str::to_owned),
         })
 }
 
@@ -56,7 +56,7 @@ async fn bound(
     let Ok(Path(runtime_id)) = path else {
         return session_error(invalid_fields());
     };
-    if let Some(message) = state.deployment_error {
+    if let Some(message) = state.deployment_error.as_deref() {
         return session_error(unavailable(message));
     }
     handle(state, ctx, Some(runtime_id), request).await

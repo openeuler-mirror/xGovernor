@@ -225,36 +225,6 @@ class Runner:
             self.docker_cmd("pull", image, log_path=folder / "image-pull.log", timeout=self.args.prepare_timeout)
         return json.loads(self.docker_cmd("image", "inspect", image).stdout)[0]["Id"]
 
-    @contextlib.contextmanager
-    def agent_image(self, spec, folder):
-        image_id = self.ensure_image(spec.instance_image_key, folder)
-        suffix = uuid.uuid4().hex
-        base_tag = f"xgovernor-swe-base:{suffix}"
-        agent_tag = f"xgovernor-swe-agent:{suffix}"
-        context = folder / "agent-image"
-        context.mkdir()
-        image_sources = REPO / "platform/sandbox/src/docker/image"
-        for name in ("bootstrap.py", "helper.py"):
-            target = context / name
-            shutil.copyfile(image_sources / name, target)
-            target.chmod(0o555)
-        (context / "Dockerfile").write_text(
-            f"FROM {base_tag}\n"
-            "COPY --chown=0:0 bootstrap.py helper.py /usr/local/lib/xgovernor/\n"
-        )
-        try:
-            self.docker_cmd("image", "tag", image_id, base_tag)
-            self.docker_cmd("build", "--pull=false", "--network=none", "--tag", agent_tag,
-                            str(context), log_path=folder / "agent-image.log",
-                            timeout=self.args.prepare_timeout)
-            inspected = self.docker_cmd("image", "inspect", agent_tag)
-            yield json.loads(inspected.stdout)[0]["Id"]
-        finally:
-            # A failed cleanup can leave a container referencing the image.
-            # Remove the run-local tags without forcing deletion of that container.
-            for tag in (agent_tag, base_tag):
-                self.docker_cmd("image", "rm", tag, check=False, timeout=30)
-
     def export_trace(self, state, rid, folder):
         files = list((state / "pi-sessions" / rid).glob("*.jsonl")) if rid else []
         if not files:
@@ -298,6 +268,7 @@ class Runner:
                 "credential_ref": "env:XGOV_SWE_LLM_KEY", "capabilities": {"input": ["text"]},
             }},
         })
+        bootstrap_sources = (REPO / "platform/sandbox/src/docker/image").resolve()
         env = dict(os.environ)
         env.update({"XGOVERNOR_DATA_DIR": str(state), "XGOVERNOR_BEARER_TOKEN": token,
             "XGOVERNOR_BIND_ADDR": bind_addr,
@@ -307,6 +278,7 @@ class Runner:
             "XGOVERNOR_PI_EXECUTABLE": str(wrapper),
             "XGOVERNOR_DOCKER_CLI": self.args.docker, "XGOVERNOR_DOCKER_SOCKET": self.args.docker_socket,
             "XGOVERNOR_DOCKER_DEPLOYMENT": deployment,
+            "XGOVERNOR_DOCKER_BOOTSTRAP_DIR": str(bootstrap_sources),
             "XGOVERNOR_DOCKER_CPUS": str(self.args.cpus), "XGOVERNOR_DOCKER_MEMORY_MB": str(self.args.memory_mb),
             "XGOVERNOR_DOCKER_PIDS": "512", "XGOVERNOR_DOCKER_DISK_BYTES": str(8 * 1024**3),
             "XGOVERNOR_DOCKER_OUTPUT_BYTES": str(16 * 1024**2),
@@ -357,7 +329,19 @@ class Runner:
                         "mounts": inspected["Mounts"], "bootstrap_user": inspected["Config"]["User"],
                         "workspace_root": inspected["Config"].get("WorkingDir")}
             save(folder / "container.json", verified)
-            if verified["network_mode"] != "none" or verified["mounts"] or verified["bootstrap_user"] != "0:0" or verified["workspace_root"] != "/testbed":
+            expected_mounts = {
+                (str(bootstrap_sources / name), f"/opt/xgovernor-bootstrap/{name}")
+                for name in ("bootstrap.py", "helper.py")
+            }
+            mounts = verified["mounts"]
+            approved_mounts = (
+                len(mounts) == len(expected_mounts)
+                and all(mount.get("Type") == "bind" and mount.get("RW") is False
+                        and mount.get("Propagation") == "rprivate" for mount in mounts)
+                and {(mount.get("Source"), mount.get("Destination")) for mount in mounts} == expected_mounts
+            )
+            if (verified["network_mode"] != "none" or not approved_mounts
+                    or verified["bootstrap_user"] != "0:0" or verified["workspace_root"] != "/testbed"):
                 raise RuntimeError("Container isolation verification failed; refusing to submit a prompt")
             def execute(shell):
                 result = api("/sessions/exec", {"runtime_id": rid, "command": ["bash", "-c", shell],
@@ -583,8 +567,8 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
             try:
                 spec = make_test_spec(row, namespace="swebench", arch=args.arch)
                 if args.mode == "run":
-                    with runner.agent_image(spec, folder) as image:
-                        prediction = runner.run_agent(row, image, folder)
+                    image = runner.ensure_image(spec.instance_image_key, folder)
+                    prediction = runner.run_agent(row, image, folder)
                 else:
                     prediction = predictions.get(iid) or {"instance_id": iid, "model_name_or_path": args.mode,
                         "model_patch": args.patch.read_text() if args.patch else ""}

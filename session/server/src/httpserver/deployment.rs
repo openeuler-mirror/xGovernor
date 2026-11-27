@@ -6,10 +6,12 @@ use platform_sandbox::docker::DockerProviderOptions;
 use platform_sandbox::quota::ProviderDeployment;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use serde_path_to_error::Segment;
 use session_contract::SessionWireError;
 use session_core::{SessionDeploymentPolicy, SessionDomainError};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
 
 const MODELS_VAR: &str = "XGOVERNOR_SESSION_MODELS";
@@ -19,16 +21,15 @@ const CATALOG_LIMIT: u64 = 1024 * 1024;
 const CREDENTIAL_LIMIT: u64 = 64 * 1024;
 
 pub struct SessionDeployment {
-    models: Result<ModelCatalog, &'static str>,
+    models: Result<ModelCatalog, String>,
     templates: Result<Vec<String>, &'static str>,
     docker_templates: Result<Option<DockerTemplateCatalog>, &'static str>,
 }
 
 impl SessionDeployment {
     pub fn from_env() -> Self {
-        let models = std::env::var_os(MODELS_VAR)
-            .ok_or("Set XGOVERNOR_SESSION_MODELS to an absolute path to a private model catalog.")
-            .and_then(|path| ModelCatalog::load(Path::new(&path)));
+        let model_path = std::env::var_os(MODELS_VAR);
+        let models = Self::load_models(model_path.as_deref().map(Path::new));
         let templates = match std::env::var(TEMPLATES_VAR) {
             Ok(value) => parse_templates(&value),
             Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
@@ -44,8 +45,28 @@ impl SessionDeployment {
         }
     }
 
-    pub fn model_configuration_error(&self) -> Option<&'static str> {
-        self.models.as_ref().err().copied()
+    fn load_models(path: Option<&Path>) -> Result<ModelCatalog, String> {
+        let models = path
+            .ok_or_else(|| {
+                format!("Set {MODELS_VAR} to an absolute path to a private model catalog.")
+            })
+            .and_then(ModelCatalog::load);
+        if let Err(message) = &models {
+            tracing::warn!("{message}");
+        }
+        models
+    }
+
+    pub fn model_configuration_error(&self) -> Option<&str> {
+        self.models.as_ref().err().map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_model_catalog(path: &Path) -> Self {
+        Self {
+            models: Self::load_models(Some(path)),
+            ..Self::for_test()
+        }
     }
 
     pub fn template_configuration_error(&self) -> Option<&'static str> {
@@ -204,7 +225,6 @@ impl SessionDeployment {
     pub(super) fn for_test() -> Self {
         Self {
             models: Ok(ModelCatalog {
-                schema: 1,
                 models: BTreeMap::new(),
             }),
             templates: Ok(vec!["greeting".into(), "alternate".into()]),
@@ -231,6 +251,9 @@ impl SessionDeploymentPolicy for SessionDeployment {
             Err(SessionWireError::InvalidRequest { message }) => {
                 Err(SessionDomainError::InvalidRequest { message })
             }
+            Err(SessionWireError::Unavailable { message }) => {
+                Err(SessionDomainError::Unavailable { message })
+            }
             Err(_) => Err(SessionDomainError::Unavailable {
                 message: "Configured session model is temporarily unavailable.".into(),
             }),
@@ -252,8 +275,11 @@ impl SessionDeploymentPolicy for SessionDeployment {
             .map(|profile| {
                 self.models
                     .as_ref()
-                    .ok()
-                    .and_then(|catalog| catalog.models.get(profile))
+                    .map_err(|message| SessionDomainError::Unavailable {
+                        message: message.clone(),
+                    })?
+                    .models
+                    .get(profile)
                     .map(|entry| entry.describe(profile, ModelCredential::new(Vec::new())))
                     .ok_or_else(|| SessionDomainError::InvalidRequest {
                         message: "Requested session profile is not available for this session."
@@ -270,7 +296,7 @@ impl SessionDeploymentPolicy for SessionDeployment {
     }
 }
 
-pub(super) fn unavailable(message: &'static str) -> SessionWireError {
+pub(super) fn unavailable(message: &str) -> SessionWireError {
     SessionWireError::Unavailable {
         message: message.into(),
     }
@@ -364,8 +390,12 @@ impl DockerTemplateCatalog {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelCatalog {
+struct ModelCatalogFile {
     schema: u32,
+    models: BTreeMap<String, Value>,
+}
+
+struct ModelCatalog {
     models: BTreeMap<String, ModelEntry>,
 }
 
@@ -412,24 +442,72 @@ pub fn is_https_endpoint(value: &str) -> bool {
         })
 }
 
+fn model_endpoint(value: &str) -> Result<reqwest::Url, &'static str> {
+    let (_, rest) = value
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+        .ok_or("api_base must be an absolute HTTP or HTTPS URL")?;
+    if value.contains('\\') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("api_base must not contain backslashes, whitespace or control characters");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("api_base must include a host");
+    }
+    if authority.contains('@') {
+        return Err("api_base must not contain userinfo");
+    }
+    let endpoint = reqwest::Url::parse(value)
+        .map_err(|_| "api_base must be a valid HTTP or HTTPS URL with a host")?;
+    if endpoint.host_str().is_none() {
+        return Err("api_base must include a host");
+    }
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return Err("api_base must not contain userinfo");
+    }
+    if endpoint.query().is_some() {
+        return Err("api_base must not contain a query");
+    }
+    if endpoint.fragment().is_some() {
+        return Err("api_base must not contain a fragment");
+    }
+    Ok(endpoint)
+}
+
+fn uses_non_loopback_http(endpoint: &reqwest::Url) -> bool {
+    endpoint.scheme() == "http"
+        && endpoint.host_str().is_some_and(|host| {
+            host.trim_end_matches('.') != "localhost"
+                && !host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.to_canonical().is_loopback())
+        })
+}
+
 impl ModelEntry {
-    fn validate(&self) -> bool {
-        self.revision > 0
-            && !self.provider.trim().is_empty()
-            && !self.model.trim().is_empty()
-            && is_https_endpoint(&self.api_base)
-            && self
-                .capabilities
-                .as_ref()
-                .is_none_or(|caps| caps.validate().is_ok())
-            && (self
-                .credential_ref
-                .strip_prefix("env:")
-                .is_some_and(is_env_name)
-                || self
-                    .credential_ref
-                    .strip_prefix("file:")
-                    .is_some_and(|path| Path::new(path).is_absolute()))
+    fn validate(&self) -> Result<reqwest::Url, String> {
+        if self.revision == 0 {
+            return Err("revision must be positive".into());
+        }
+        if self.provider.trim().is_empty() {
+            return Err("provider must be nonempty".into());
+        }
+        if self.model.trim().is_empty() {
+            return Err("model must be nonempty".into());
+        }
+        let endpoint = model_endpoint(&self.api_base)?;
+        if let Some(capabilities) = &self.capabilities {
+            capabilities.validate()?;
+        }
+        match self.credential_ref.split_once(':') {
+            Some(("env", name)) if is_env_name(name) => {}
+            Some(("file", path)) if Path::new(path).is_absolute() => {}
+            _ => return Err("credential_ref must name an environment variable or an absolute file path using env:NAME or file:/absolute/path".into()),
+        }
+        Ok(endpoint)
     }
 
     fn describe(&self, name: &str, credential: ModelCredential) -> ResolvedModel {
@@ -506,32 +584,135 @@ fn read_private_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-impl ModelCatalog {
-    fn load(path: &Path) -> Result<Self, &'static str> {
-        let bytes = read_private_file(path, CATALOG_LIMIT).map_err(|_| {
-            "Make XGOVERNOR_SESSION_MODELS an absolute path to a readable 0600 file owned by the service account."
-        })?;
-        let UniqueJson(value) = serde_json::from_slice(&bytes).map_err(|_| {
-            "Correct the JSON in XGOVERNOR_SESSION_MODELS, including duplicate keys."
-        })?;
-        let catalog: Self = serde_json::from_value(value)
-            .map_err(|_| "Correct the model catalog fields in XGOVERNOR_SESSION_MODELS.")?;
-        if catalog.schema != 1
-            || catalog.models.is_empty()
-            || !catalog
-                .models
-                .iter()
-                .all(|(name, entry)| valid_profile(name) && entry.validate())
-        {
-            return Err("Configure schema 1 and valid model entries in XGOVERNOR_SESSION_MODELS.");
+fn model_entry_error(name: &str, rule: &str) -> String {
+    format!("Session model '{name}' in {MODELS_VAR} is invalid. {rule}.")
+}
+
+fn model_entry_shape_rule(value: &Value, path: &serde_path_to_error::Path) -> String {
+    let Some(fields) = value.as_object() else {
+        return "The entry must be a JSON object".into();
+    };
+    let required = ["provider", "model", "api", "api_base", "credential_ref"];
+    if let Some(field) = required.iter().find(|field| !fields.contains_key(**field)) {
+        return format!("Missing required field {field}");
+    }
+    let field = match path.iter().next() {
+        Some(Segment::Map { key }) => key.as_str(),
+        _ => "",
+    };
+    match field {
+        "revision" => "revision must be an unsigned 32-bit integer",
+        "provider" => "provider must be a string",
+        "model" => "model must be a string",
+        "api" => "api must be openai-completions, openai-responses or anthropic-messages",
+        "api_base" => "api_base must be a string",
+        "credential_ref" => "credential_ref must be a string",
+        "capabilities" => "capabilities must use supported fields and value types",
+        _ => "The entry must contain only supported fields",
+    }
+    .into()
+}
+
+// The generic JSON visitor reports a duplicate at its containing map. Recover
+// only a validated profile key from that map without retaining any entry values.
+fn duplicate_model_profile(bytes: &[u8]) -> Option<String> {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+    #[derive(Deserialize)]
+    struct Catalog {
+        #[serde(deserialize_with = "find_duplicate")]
+        models: Option<String>,
+    }
+
+    fn find_duplicate<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct Profiles;
+        impl<'de> Visitor<'de> for Profiles {
+            type Value = Option<String>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of model profiles")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                let mut duplicate = None;
+                while let Some((name, _)) = map.next_entry::<String, IgnoredAny>()? {
+                    if valid_profile(&name) && !seen.insert(name.clone()) && duplicate.is_none() {
+                        duplicate = Some(name);
+                    }
+                }
+                Ok(duplicate)
+            }
         }
-        Ok(catalog)
+        deserializer.deserialize_map(Profiles)
+    }
+
+    serde_json::from_slice::<Catalog>(bytes).ok()?.models
+}
+
+impl ModelCatalog {
+    fn load(path: &Path) -> Result<Self, String> {
+        let bytes = read_private_file(path, CATALOG_LIMIT).map_err(|_| {
+            format!("Make {MODELS_VAR} an absolute path to a readable 0600 file owned by the service account.")
+        })?;
+        let mut parser = serde_json::Deserializer::from_slice(&bytes);
+        let json_rule = "Use valid JSON without duplicate keys";
+        let catalog_json_error = || format!("{json_rule} in {MODELS_VAR}.");
+        let UniqueJson(value) = serde_path_to_error::deserialize(&mut parser).map_err(|error| {
+            let mut path = error.path().iter();
+            match (path.next(), path.next()) {
+                (Some(Segment::Map { key }), Some(Segment::Map { key: name }))
+                    if key == "models" && valid_profile(name) =>
+                {
+                    model_entry_error(name, json_rule)
+                }
+                (Some(Segment::Map { key }), None) if key == "models" => {
+                    duplicate_model_profile(&bytes).map_or_else(catalog_json_error, |name| {
+                        model_entry_error(&name, "The profile name is duplicated in models")
+                    })
+                }
+                _ => catalog_json_error(),
+            }
+        })?;
+        parser.end().map_err(|_| catalog_json_error())?;
+        let file: ModelCatalogFile = serde_json::from_value(value).map_err(|_| {
+            format!("Give {MODELS_VAR} only an integer schema and a models object.")
+        })?;
+        if file.schema != 1 {
+            return Err(format!("Set schema to 1 in {MODELS_VAR}."));
+        }
+        if file.models.is_empty() {
+            return Err(format!("Define at least one model in {MODELS_VAR}."));
+        }
+        let mut models = BTreeMap::new();
+        for (index, (name, value)) in file.models.into_iter().enumerate() {
+            if !valid_profile(&name) {
+                let position = index + 1;
+                return Err(format!("Model entry {position} in {MODELS_VAR} must have a name matching [a-z0-9][a-z0-9_-]{{0,63}}."));
+            }
+            let entry: ModelEntry = serde_path_to_error::deserialize(&value).map_err(|error| {
+                model_entry_error(&name, &model_entry_shape_rule(&value, error.path()))
+            })?;
+            let endpoint = entry
+                .validate()
+                .map_err(|rule| model_entry_error(&name, &rule))?;
+            if uses_non_loopback_http(&endpoint) {
+                tracing::warn!(profile = %name, "Session model api_base uses HTTP on a non-loopback host.");
+            }
+            models.insert(name, entry);
+        }
+        Ok(Self { models })
     }
 
     fn resolve(&self, name: &str) -> Result<ResolvedModel, SessionWireError> {
         let entry = self.models.get(name).ok_or_else(profile_unavailable)?;
         let credential = entry.credential().ok_or_else(|| {
-            unavailable("Configure the credential referenced by the selected session model.")
+            unavailable(&model_entry_error(
+                name,
+                "credential_ref must resolve to a nonempty credential",
+            ))
         })?;
         Ok(entry.describe(name, credential))
     }
@@ -552,6 +733,152 @@ mod tests {
     fn write_private(path: &Path, body: impl AsRef<[u8]>) {
         std::fs::write(path, body).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn capture_warnings<T>(operation: impl FnOnce() -> T) -> (T, String) {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer_output = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || Writer(Arc::clone(&writer_output)))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, operation);
+        let warnings = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        (result, warnings)
+    }
+
+    #[test]
+    fn http_model_profiles_resolve_and_only_non_loopback_endpoints_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let key = dir.path().join("solver.key");
+        write_private(
+            &key,
+            "credential-canary
+",
+        );
+        let mut models = serde_json::Map::new();
+        for (profile, endpoint) in [
+            ("lan", "http://models.invalid:8080/private-path-canary"),
+            ("ipv4", "http://127.2.3.4:8080/v1"),
+            ("ipv6", "http://[::1]:8080/v1"),
+            ("mapped", "http://[::ffff:127.0.0.1]/v1"),
+            ("localhost", "http://localhost.:8080/v1"),
+            ("tls", "https://models.invalid/v1"),
+        ] {
+            models.insert(
+                profile.into(),
+                json!({
+                    "provider": "openai", "model": "example", "api": "openai-completions",
+                    "api_base": endpoint, "credential_ref": format!("file:{}", key.display()),
+                }),
+            );
+        }
+        write_private(&path, json!({"schema": 1, "models": models}).to_string());
+        let (deployment, warnings) =
+            capture_warnings(|| SessionDeployment::for_test_with_model_catalog(&path));
+        assert!(deployment.model_configuration_error().is_none());
+        let model = deployment.resolve_model("lan").unwrap();
+        assert_eq!(
+            model.api_base,
+            "http://models.invalid:8080/private-path-canary"
+        );
+        assert_eq!(model.credential.as_bytes(), b"credential-canary");
+        for profile in ["ipv4", "ipv6", "mapped", "localhost", "tls"] {
+            assert!(deployment.resolve_model(profile).is_ok());
+        }
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("profile=lan") && warnings.contains("HTTP on a non-loopback host")
+        );
+        for secret in ["models.invalid", "private-path-canary", "credential-canary"] {
+            assert!(!warnings.contains(secret), "{warnings}");
+        }
+        assert!(!is_https_endpoint(&model.api_base));
+    }
+
+    #[test]
+    fn invalid_model_entries_log_only_the_profile_and_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let entry = json!({
+            "provider": "openai", "model": "example", "api": "openai-completions",
+            "api_base": "https://models.invalid/private-path-canary",
+            "credential_ref": "env:CREDENTIAL_REF_CANARY",
+        });
+        for (field, value, rule) in [
+            (
+                "api_base",
+                json!("http://user:credential-canary@models.invalid/private-path-canary"),
+                "api_base must not contain userinfo",
+            ),
+            (
+                "api_base",
+                json!("http://@models.invalid/private-path-canary"),
+                "api_base must not contain userinfo",
+            ),
+            (
+                "api_base",
+                json!("https://models.invalid/private-path-canary?key=credential-canary"),
+                "api_base must not contain a query",
+            ),
+            (
+                "api_base",
+                json!("https://models.invalid/private-path-canary#credential-canary"),
+                "api_base must not contain a fragment",
+            ),
+            ("api_base", json!(42), "api_base must be a string"),
+            (
+                "api",
+                json!("credential-canary"),
+                "api must be openai-completions",
+            ),
+            ("revision", json!(0), "revision must be positive"),
+        ] {
+            let mut invalid = entry.clone();
+            invalid[field] = value;
+            write_private(
+                &path,
+                json!({"schema": 1, "models": {"solver": invalid}}).to_string(),
+            );
+            let (deployment, warnings) =
+                capture_warnings(|| SessionDeployment::for_test_with_model_catalog(&path));
+            let message = deployment.model_configuration_error().unwrap();
+            assert!(
+                message.contains("'solver'") && message.contains(rule),
+                "{message}"
+            );
+            assert!(warnings.contains(message), "{warnings}");
+            assert_eq!(
+                deployment.resolve_model("solver").unwrap_err(),
+                unavailable(message)
+            );
+            for secret in [
+                "models.invalid",
+                "private-path-canary",
+                "credential-canary",
+                "CREDENTIAL_REF_CANARY",
+            ] {
+                assert!(!warnings.contains(secret) && !message.contains(secret));
+            }
+        }
     }
 
     #[test]
@@ -615,6 +942,41 @@ mod tests {
         ] {
             write_private(&catalog_path, invalid);
             assert!(ModelCatalog::load(&catalog_path).is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_duplicates_inside_an_entry_name_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        write_private(&path, br#"{"schema":1,"models":{"solver":{"api_base":"credential-canary","api_base":"https://models.invalid"}}}"#);
+        let message = ModelCatalog::load(&path).err().unwrap();
+        assert!(
+            message.contains("'solver'") && message.contains("duplicate keys"),
+            "{message}"
+        );
+        assert!(!message.contains("credential-canary") && !message.contains("models.invalid"));
+    }
+
+    #[test]
+    fn duplicate_profile_name_is_reported_in_the_log_and_model_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        write_private(
+            &path,
+            br#"{"schema":1,"models":{"solver":{"api_base":"https://models.invalid/private-path","credential_ref":"env:CREDENTIAL_CANARY"},"solver":{}}}"#,
+        );
+        let (deployment, warnings) =
+            capture_warnings(|| SessionDeployment::for_test_with_model_catalog(&path));
+        let message = deployment.model_configuration_error().unwrap();
+        assert!(message.contains("'solver'") && message.contains("duplicated in models"));
+        assert!(warnings.contains(message));
+        assert_eq!(
+            deployment.resolve_model("solver").unwrap_err(),
+            unavailable(message)
+        );
+        for secret in ["models.invalid", "private-path", "CREDENTIAL_CANARY"] {
+            assert!(!warnings.contains(secret) && !message.contains(secret));
         }
     }
 

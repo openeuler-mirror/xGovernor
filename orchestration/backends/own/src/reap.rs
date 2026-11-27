@@ -8,17 +8,9 @@ use platform_sandbox::{
 };
 use serde_json::Value;
 use std::{
-    ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::OpenOptionsExt,
-        },
-    },
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
 /// The worker and external reaper serialize on the same run-local file.
@@ -53,64 +45,6 @@ pub fn lock_run(directory: &Path) -> io::Result<Option<RunLock>> {
     Err(error)
 }
 
-const WORKTREE_STORE: &str = "worktree/backend-store";
-
-/// Bind the provider journal to the trusted store that carries its run lease.
-pub(super) fn bind_worktree_store(directory: &Path, path: &Path) -> BackendResult<()> {
-    let path = fs::canonicalize(path).map_err(internal)?;
-    let binding = directory.join(WORKTREE_STORE);
-    let bytes = path.as_os_str().as_bytes();
-    match fs::read(&binding) {
-        Ok(saved) if saved == bytes => return Ok(()),
-        Ok(_) => {
-            return Err(error(
-                ErrorCode::CapabilityDenied,
-                "worktree run store differs",
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(internal(error)),
-    }
-    // The run lock serializes publication. An interrupted write leaves no
-    // partial binding for the reaper to mistake for a persisted store path.
-    let temporary = binding.with_extension("tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)
-        .map_err(internal)?;
-    file.write_all(bytes).map_err(internal)?;
-    file.sync_all().map_err(internal)?;
-    fs::rename(temporary, binding).map_err(internal)?;
-    File::open(directory.join("worktree"))
-        .and_then(|directory| directory.sync_all())
-        .map_err(internal)
-}
-
-fn worktree_lease_is_live(path: &Path, run_id: &str) -> BackendResult<bool> {
-    match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(internal("run ledger must be a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(internal(error)),
-    }
-    let store = store::Store::open_existing(path)?;
-    let Some(admission) = store.get::<Admission>("admission", "run")? else {
-        return Ok(false);
-    };
-    if admission.run != run_id || admission.environment.as_deref() != Some("worktree") {
-        return Ok(false);
-    }
-    let Some(lease) = store.get::<LeaseRecord>("lease", "run")? else {
-        return Ok(false);
-    };
-    let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
-    Ok(!lease.reclaiming && expiry > chrono::Utc::now())
-}
-
 #[derive(Deserialize)]
 struct Admission {
     run: String,
@@ -128,6 +62,7 @@ impl OwnBackend {
     pub async fn reap_expired_worktree(
         directory: &Path,
         run_id: &str,
+        owner: &str,
     ) -> BackendResult<Option<usize>> {
         if !directory.join("worktree").try_exists().map_err(internal)? {
             return Ok(None);
@@ -135,29 +70,34 @@ impl OwnBackend {
         let Some(_lock) = lock_run(directory).map_err(internal)? else {
             return Ok(None);
         };
-        let stores = match fs::read(directory.join(WORKTREE_STORE)) {
-            Ok(binding) => {
-                let path = PathBuf::from(OsString::from_vec(binding));
-                if !path.is_absolute() {
-                    return Err(internal("worktree run store binding is invalid"));
-                }
-                vec![path]
-            }
+        let path = directory.join("backend.sqlite");
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(internal("worktree run ledger must be a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Earlier worktree workers used these run-local store names.
-                vec![
-                    directory.join("backend.sqlite"),
-                    directory.join("backend.db"),
-                ]
+                return Err(internal(
+                    "worktree run ledger is missing. Verify ownership before manual cleanup.",
+                ))
             }
             Err(error) => return Err(internal(error)),
-        };
-        for path in stores {
-            if worktree_lease_is_live(&path, run_id)? {
-                return Ok(None);
-            }
         }
-        WorktreeProvider::reap_expired_in(directory)
+        let store = store::Store::open_existing(&path)?;
+        let admission = store
+            .get::<Admission>("admission", "run")?
+            .filter(|admission| {
+                admission.run == run_id
+                    && admission.owner == owner
+                    && admission.environment.as_deref() == Some("worktree")
+            })
+            .ok_or_else(|| internal("worktree run ownership could not be verified"))?;
+        let lease = store
+            .get::<LeaseRecord>("lease", "run")?
+            .ok_or_else(|| internal("worktree run lease could not be verified"))?;
+        let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
+        if expiry > chrono::Utc::now() {
+            return Ok(None);
+        }
+        WorktreeProvider::reap_expired_in(directory, &admission.owner)
             .await
             .map_err(internal)
     }
@@ -241,19 +181,10 @@ impl OwnBackend {
             .map_err(internal)?,
         );
         let kind = ProviderKind("e2b".into());
-        let reservations = ledger
-            .run_capacity_reservations(kind.clone())
+        let (reservations, mut unverified) = ledger
+            .scan_run_capacity_reservations(kind.clone())
             .await
             .map_err(internal)?;
-        if reservations
-            .iter()
-            .any(|row| row.owner_ref != owner || Uuid::parse_str(&row.runtime_id).is_err())
-        {
-            return Err(error(
-                ErrorCode::CapabilityDenied,
-                "unrecognized capacity identity in this run's scope",
-            ));
-        }
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider,
@@ -281,12 +212,26 @@ impl OwnBackend {
             None,
         )?;
         for row in reservations {
-            backend.recover_reservation(&row.runtime_id, row.created_at_ms)?;
+            if row.owner_ref != owner || Uuid::parse_str(&row.runtime_id).is_err() {
+                eprintln!(
+                    "retained unverified capacity reservation for {:?}",
+                    row.runtime_id
+                );
+                unverified.push(row.runtime_id);
+            } else if let Err(error) =
+                backend.recover_reservation(&row.runtime_id, row.created_at_ms)
+            {
+                eprintln!(
+                    "retained capacity reservation {:?}: {error}",
+                    row.runtime_id
+                );
+                unverified.push(row.runtime_id);
+            }
         }
         // Make one pass. An inconclusive provider result remains in the
         // journals, without delaying the other runs in the timer batch.
         backend
-            .reclaim_resources(Duration::ZERO, true)
+            .reclaim_resources(Duration::ZERO, true, &unverified)
             .await
             .map(Some)
     }
@@ -308,6 +253,7 @@ mod tests {
     };
     use platform_sandbox::ProviderInstanceLedger;
     use serde_json::json;
+    use std::{fs, path::PathBuf};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -683,15 +629,54 @@ mod tests {
             make_run(owner, now + chrono::Duration::minutes(10));
         let (foreign_run, foreign_dir, _, foreign_ledger) = make_run("foreign", expiry);
         let (known, pending, absent, ambiguous) = (id(), id(), id(), id());
-        for key in [&known, &pending, &absent, &ambiguous] {
-            ledger.reserve_capacity(&kind, key, owner, 6).await.unwrap();
+        let known_generation = ledger
+            .reserve_capacity(&kind, &known, owner, 6, None)
+            .await
+            .unwrap();
+        let prior = ProviderInstance {
+            backend_id: BackendId("e2b".into()),
+            provider: kind.clone(),
+            instance_id: ProviderInstanceId("historical".into()),
+            state: ProviderLifecycleState::Active,
+            endpoint: None,
+            snapshot: None,
+            capabilities: Default::default(),
+            resources: Default::default(),
+            metadata: json!({
+                "owner_ref": "previous-owner",
+                (platform_sandbox::ledger::INSTANCE_GENERATION): "previous-generation",
+            }),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        ledger
+            .record_created(&pending, "previous-owner", &prior)
+            .await
+            .unwrap();
+        ledger.record_deleted(&pending, &prior).await.unwrap();
+        store
+            .put(
+                "provision",
+                &pending,
+                &json!({
+                    "kind":"create","started_ms":expiry.timestamp_millis(),
+                    "absent_since_ms":null,"resolved_instance":"historical",
+                    "observed_generation":"previous-generation",
+                }),
+            )
+            .unwrap();
+        for key in [&pending, &absent, &ambiguous] {
+            ledger
+                .reserve_capacity(&kind, key, owner, 6, None)
+                .await
+                .unwrap();
         }
         live_ledger
-            .reserve_capacity(&kind, &id(), owner, 6)
+            .reserve_capacity(&kind, &id(), owner, 6, None)
             .await
             .unwrap();
         foreign_ledger
-            .reserve_capacity(&kind, &id(), "foreign", 6)
+            .reserve_capacity(&kind, &id(), "foreign", 6, None)
             .await
             .unwrap();
         rusqlite::Connection::open(&deployment)
@@ -714,7 +699,10 @@ mod tests {
                     snapshot: None,
                     capabilities: Default::default(),
                     resources: Default::default(),
-                    metadata: json!({"owner_ref":owner}),
+                    metadata: json!({
+                        "owner_ref":owner,
+                        (platform_sandbox::ledger::INSTANCE_GENERATION): known_generation,
+                    }),
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 },
@@ -730,7 +718,7 @@ mod tests {
                         BackendId("e2b".into()),
                         ProviderSnapshotId("owned-checkpoint".into()),
                         RuntimeWorkspace {
-                            workspace_id: known,
+                            workspace_id: known.clone(),
                             root: "/testbed".into(),
                             access: RuntimeWorkspaceAccess::ReadWrite,
                             revision: None,
@@ -805,12 +793,84 @@ mod tests {
         assert!(deletes.lock().unwrap().is_empty());
         drop(lock);
 
+        // A corrupt reservation must fence even a healthy branch and its
+        // published state before the generic cleanup can stop or delete them.
+        store
+            .put(
+                "branch",
+                &known,
+                &json!({
+                    "released":false, "output":"", "root":false,
+                }),
+            )
+            .unwrap();
+        let quota = rusqlite::Connection::open(&deployment).unwrap();
+        quota
+            .execute(
+                "UPDATE provider_capacity SET created_at_ms=-1 WHERE runtime_id=?1",
+                [&known],
+            )
+            .unwrap();
+        let quarantined = reap(dir.clone(), run.clone()).await.unwrap();
+        assert_eq!(quarantined.status, ReclaimStatus::Unknown);
+        assert!(quarantined
+            .remaining
+            .iter()
+            .any(|resource| resource.kind == "quarantined" && resource.id == known));
+        assert!(deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path != "/sandboxes/known" && !path.contains("owned-checkpoint")));
+        assert!(store
+            .get::<StateRecord>("state", "owned-checkpoint")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            ledger
+                .recorded_instance(&kind, &known)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ProviderLifecycleState::Active
+        );
+        let stored: i64 = quota
+            .query_row(
+                "SELECT created_at_ms FROM provider_capacity WHERE runtime_id=?1",
+                [&known],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, -1);
+        quota
+            .execute(
+                "UPDATE provider_capacity SET created_at_ms=?2 WHERE runtime_id=?1",
+                rusqlite::params![known, expiry.timestamp_millis()],
+            )
+            .unwrap();
+
         let result = reap(dir.clone(), run.clone()).await.unwrap();
         assert_eq!(result.status, ReclaimStatus::Unknown);
         let remaining = ledger
             .run_capacity_reservations(kind.clone())
             .await
             .unwrap();
+        let history = ledger
+            .recorded_instance(&kind, &pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.instance_id, prior.instance_id);
+        assert_eq!(history.state, ProviderLifecycleState::Deleted);
+        let deleted = deletes.lock().unwrap();
+        assert!(deleted.iter().any(|id| id == "/sandboxes/pending"));
+        assert!(!deleted.iter().any(|id| id == "/sandboxes/historical"));
+        drop(deleted);
+        assert!(store
+            .get::<runtime::ProvisionIntent>("provision", &pending)
+            .unwrap()
+            .is_none());
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|entry| entry.runtime_id == absent));
         assert!(remaining.iter().any(|entry| entry.runtime_id == ambiguous));

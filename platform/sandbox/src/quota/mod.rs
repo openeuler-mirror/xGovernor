@@ -1,17 +1,22 @@
+use crate::ledger::{
+    CapacityReservation, ProvisionAttempt, ProvisionDispatch, INSTANCE_GENERATION,
+};
 use crate::{ActiveLedgerEntry, OperationAttach, ProviderInstanceLedger};
 use platform_contracts_agent::{verify_binding, BindingMismatch, DeploymentBinding};
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
     BackendId, ProviderCapability, ProviderControlError, ProviderCreateRequest,
-    ProviderDeleteRequest, ProviderInspectRequest, ProviderInstance, ProviderInstanceStatus,
-    ProviderKind, ProviderLifecycle, ProviderLifecycleReason, ProviderLoadRequest,
-    ProviderLoadSource, ProviderResourceLimits, ProviderSnapshot,
+    ProviderDeleteRequest, ProviderInspectRequest, ProviderInstance, ProviderInstanceId,
+    ProviderInstanceStatus, ProviderKind, ProviderLifecycle, ProviderLifecycleReason,
+    ProviderLifecycleState, ProviderLoadRequest, ProviderLoadSource, ProviderResourceLimits,
+    ProviderSnapshot,
 };
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::time::Instant;
 
 const DEFAULT_MAX_CONCURRENT_CREATES: usize = 16;
@@ -93,6 +98,130 @@ struct BoundInstance {
     backend: Arc<dyn OperationBackend>,
 }
 
+/// A handle for compensating one instance acquisition.
+pub struct AcquiredInstance {
+    runtime_id: String,
+    record: BoundInstance,
+}
+
+impl AcquiredInstance {
+    pub fn backend(&self) -> Arc<dyn OperationBackend> {
+        self.record.backend.clone()
+    }
+}
+
+fn same_acquisition(left: &ProviderInstance, right: &ProviderInstance) -> bool {
+    left.provider == right.provider
+        && left.instance_id == right.instance_id
+        && left.metadata[INSTANCE_GENERATION] == right.metadata[INSTANCE_GENERATION]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum PendingSettlement {
+    Settled,
+    IdentityChanged,
+}
+
+/// The provider identity observed by a caller before it attempts teardown.
+pub struct CleanupTarget {
+    runtime_id: String,
+    provider: ProviderKind,
+    recorded: Option<ProviderInstance>,
+    reservation: Option<CapacityReservation>,
+}
+
+impl CleanupTarget {
+    pub fn runtime_id(&self) -> &str {
+        &self.runtime_id
+    }
+
+    pub fn reservation_generation(&self) -> Option<&str> {
+        self.reservation
+            .as_ref()
+            .and_then(|reservation| reservation.generation.as_deref())
+    }
+
+    fn current_record(&self) -> Option<&ProviderInstance> {
+        self.recorded.as_ref().filter(|instance| {
+            instance.state != ProviderLifecycleState::Deleted
+                || self.reservation.as_ref().is_none_or(|reservation| {
+                    reservation.provider == instance.provider
+                        && instance.metadata[INSTANCE_GENERATION].as_str()
+                            == reservation.generation.as_deref()
+                })
+        })
+    }
+
+    pub fn instance(&self) -> Option<&ProviderInstance> {
+        self.current_record()
+            .filter(|instance| instance.provider == self.provider)
+    }
+}
+
+/// A teardown target revalidated under the same lock used by starts and stops.
+pub struct RuntimeCleanup<'a> {
+    manager: &'a InstanceManager,
+    target: &'a CleanupTarget,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for RuntimeCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let lock = OwnedMutexGuard::mutex(&guard).clone();
+            drop(guard);
+            self.manager
+                .release_runtime_lock(&self.target.runtime_id, lock);
+        }
+    }
+}
+
+impl RuntimeCleanup<'_> {
+    pub async fn destroy(&self) -> Result<(), ProviderControlError> {
+        let Some(instance) = self.target.instance() else {
+            return Ok(());
+        };
+        if instance.state == ProviderLifecycleState::Deleted {
+            // The run journal may have been committed before its separate quota DB.
+            return self
+                .manager
+                .ledger
+                .release_capacity(
+                    &instance.provider,
+                    &self.target.runtime_id,
+                    instance.metadata[INSTANCE_GENERATION].as_str(),
+                )
+                .await;
+        }
+        self.manager
+            .destroy_recorded_locked(&self.target.runtime_id, instance)
+            .await
+    }
+
+    /// Retire a resource found through this unrecorded operation's correlation.
+    pub async fn reclaim_unrecorded(
+        &self,
+        backend_id: BackendId,
+        instance_id: ProviderInstanceId,
+    ) -> Result<(), ProviderControlError> {
+        self.manager
+            .reclaim_provisioned_instance(backend_id, instance_id)
+            .await
+    }
+
+    /// Complete admission only after confirming that this operation has no instance.
+    pub async fn confirm_instance_absent(&self) -> Result<(), ProviderControlError> {
+        if let Some(reservation) = &self.target.reservation {
+            self.manager
+                .ledger
+                .settle_unrecorded(&self.target.runtime_id, reservation)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct QuotaState {
     /// owner_ref -> count of instances currently tracked for that owner.
@@ -123,6 +252,17 @@ pub struct ProviderDeployment {
 }
 
 pub const PROVIDER_BINDING: &str = "xgovernor_binding";
+
+/// Host-supplied correlation for a durably registered provisioning operation.
+pub const PROVIDER_OPERATION_REQUEST: &str = "xgovernor_operation_request";
+
+fn take_operation_request(options: &mut Value) -> Option<String> {
+    options
+        .as_object_mut()?
+        .remove(PROVIDER_OPERATION_REQUEST)?
+        .as_str()
+        .map(str::to_owned)
+}
 
 pub struct InstanceManager {
     lifecycle: Arc<dyn ProviderLifecycle>,
@@ -359,50 +499,161 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
         owner_ref: &str,
-    ) -> Result<(), ProviderControlError> {
+        operation_request: Option<&str>,
+    ) -> Result<String, ProviderControlError> {
+        if self.deployments.is_some() {
+            if let Some(instance) = self
+                .ledger
+                .recorded_instance(&self.kind, runtime_id)
+                .await?
+            {
+                if instance.state != ProviderLifecycleState::Deleted {
+                    self.verify_instance(&instance)?;
+                }
+            }
+        }
         self.reserve(owner_ref)?;
-        if let Err(error) = self
+        match self
             .ledger
             .reserve_capacity(
                 &self.kind,
                 runtime_id,
                 owner_ref,
                 self.config.max_sandboxes_global,
+                operation_request,
             )
             .await
         {
-            self.rollback_reservation(owner_ref);
-            return Err(error);
+            Ok(generation) => Ok(generation),
+            Err(error) => {
+                self.rollback_reservation(owner_ref);
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     async fn provision_failed(
         &self,
         runtime_id: &str,
         owner_ref: &str,
+        generation: &str,
         error: &ProviderControlError,
     ) {
         self.rollback_reservation(owner_ref);
         if matches!(error, ProviderControlError::ResourceLimitExceeded { .. })
             || matches!(error, ProviderControlError::ProviderFailure { details, .. } if details["creation_rejected"] == true)
         {
-            if let Err(error) = self.ledger.release_capacity(runtime_id).await {
+            if let Err(error) = self
+                .ledger
+                .release_capacity(&self.kind, runtime_id, Some(generation))
+                .await
+            {
                 tracing::warn!(%runtime_id, %error, "failed to clear rejected capacity reservation");
             }
         }
     }
 
-    /// Settle durable admission after an owning reconciliation pass proves
-    /// that an uncertain provider operation has no live resource.
-    pub async fn confirm_instance_absent(
+    /// Detect unreadable reservations before a batch chooses its cleanup targets.
+    /// The actual cleanup must still reread the reservation under its runtime lock.
+    pub async fn validate_cleanup_reservation(
         &self,
         runtime_id: &str,
     ) -> Result<(), ProviderControlError> {
-        if self.deployments.is_some() {
-            self.recorded_instance(runtime_id).await?;
+        self.ledger
+            .capacity_reservation(runtime_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// Capture identity before making a stop or absence decision.
+    pub async fn cleanup_target(
+        &self,
+        runtime_id: &str,
+    ) -> Result<CleanupTarget, ProviderControlError> {
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let result = self.read_cleanup_target(runtime_id).await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        let target = result?;
+        if let Some(instance) = target.instance() {
+            self.verify_instance(instance)?;
         }
-        self.ledger.record_deleted(runtime_id).await
+        Ok(target)
+    }
+
+    async fn read_cleanup_target(
+        &self,
+        runtime_id: &str,
+    ) -> Result<CleanupTarget, ProviderControlError> {
+        Ok(CleanupTarget {
+            runtime_id: runtime_id.to_owned(),
+            provider: self.kind.clone(),
+            recorded: self
+                .ledger
+                .recorded_instance_for_cleanup(&self.kind, runtime_id)
+                .await?,
+            reservation: self.ledger.capacity_reservation(runtime_id).await?,
+        })
+    }
+
+    /// Keep the target pinned across runtime stop and provider settlement.
+    pub async fn lock_cleanup_target<'a>(
+        &'a self,
+        target: &'a CleanupTarget,
+    ) -> Result<Option<RuntimeCleanup<'a>>, ProviderControlError> {
+        if target.provider != self.kind {
+            return Ok(None);
+        }
+        let guard = self.get_runtime_lock(&target.runtime_id).lock_owned().await;
+        let cleanup = RuntimeCleanup {
+            manager: self,
+            target,
+            guard: Some(guard),
+        };
+        let current = self.read_cleanup_target(&target.runtime_id).await?;
+        let same_record = match (target.current_record(), current.current_record()) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => {
+                same_acquisition(current, expected)
+                    && ((current.state == ProviderLifecycleState::Deleted)
+                        == (expected.state == ProviderLifecycleState::Deleted))
+                    && (current.provider == self.kind
+                        || current.state == ProviderLifecycleState::Deleted)
+            }
+            _ => false,
+        };
+        let reservation_matches_instance = match (target.instance(), &target.reservation) {
+            (Some(instance), Some(reservation)) => {
+                instance.metadata[INSTANCE_GENERATION].as_str() == reservation.generation.as_deref()
+            }
+            _ => true,
+        };
+        if !same_record
+            || !reservation_matches_instance
+            || target.reservation != current.reservation
+            || current
+                .reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.provider != self.kind)
+            || self
+                .instances
+                .lock()
+                .unwrap()
+                .get(&target.runtime_id)
+                .is_some_and(|registered| {
+                    !target.instance().is_some_and(|expected| {
+                        expected.state != ProviderLifecycleState::Deleted
+                            && same_acquisition(&registered.instance, expected)
+                    })
+                })
+        {
+            return Ok(None);
+        }
+        if let Some(instance) = current.instance() {
+            self.verify_instance(instance)?;
+        }
+        Ok(Some(cleanup))
     }
 
     /// Undo a `reserve()` whose subsequent step failed.
@@ -449,7 +700,16 @@ impl InstanceManager {
         }
     }
 
-    async fn rollback_create(&self, runtime_id: &str, instance: &ProviderInstance) {
+    async fn rollback_create(&self, runtime_id: &str, instance: &ProviderInstance, recorded: bool) {
+        if recorded
+            && self
+                .ledger
+                .mark_pending_cleanup(runtime_id, instance)
+                .await
+                .is_err()
+        {
+            return;
+        }
         let outcome = self
             .lifecycle
             .delete(ProviderDeleteRequest {
@@ -462,7 +722,18 @@ impl InstanceManager {
             .await;
         match outcome {
             Ok(_) | Err(ProviderControlError::NotFound { .. }) => {
-                if let Err(error) = self.confirm_instance_absent(runtime_id).await {
+                let settled = if recorded {
+                    self.ledger.record_deleted(runtime_id, instance).await
+                } else {
+                    self.ledger
+                        .release_capacity(
+                            &instance.provider,
+                            runtime_id,
+                            instance.metadata[INSTANCE_GENERATION].as_str(),
+                        )
+                        .await
+                };
+                if let Err(error) = settled {
                     tracing::warn!(%runtime_id, %error, "rollback could not settle the instance ledger");
                 }
             }
@@ -475,17 +746,85 @@ impl InstanceManager {
         }
     }
 
-    async fn create_with_retry(
+    fn provision_request_id(
         &self,
         runtime_id: &str,
+        operation: &str,
+        provider_options: &Value,
+        operation_request: Option<&str>,
+        generation: &str,
+    ) -> String {
+        let correlation = format!("xgovernor_{operation}_request");
+        operation_request
+            .or_else(|| provider_options["metadata"][correlation].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if self.kind.0 == "e2b" {
+                    format!("{operation}:{runtime_id}:{generation}")
+                } else {
+                    format!("{operation}:{runtime_id}")
+                }
+            })
+    }
+
+    async fn observe_e2b_provision(
+        &self,
+        operation: &str,
+        request_id: &str,
+        owner: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        let correlation = format!("xgovernor_{operation}_request");
+        let observed = self
+            .pending_correlated_instance(&correlation, request_id)
+            .await?;
+        let recorded = self
+            .ledger
+            .provision_result(&self.kind, request_id, None)
+            .await?;
+        if observed.as_ref().is_some_and(|instance| {
+            instance.provider != self.kind
+                || instance.state != ProviderLifecycleState::Active
+                || instance.metadata["platform_metadata"]["xgovernor_owner_ref"] != owner
+                || recorded
+                    .as_deref()
+                    .is_some_and(|id| id != instance.instance_id.0)
+        }) {
+            return Err(Self::binding_conflict());
+        }
+        Ok(observed)
+    }
+
+    async fn register_dispatch(
+        &self,
+        attempt: ProvisionAttempt<'_>,
+        owner: &str,
+        request: &str,
+    ) -> Result<Option<ProvisionDispatch>, ProviderControlError> {
+        if self.kind.0 != "e2b" {
+            return Ok(None);
+        }
+        let result = self
+            .ledger
+            .provision_dispatch(&self.kind, attempt, Some(request))
+            .await
+            .and_then(|dispatch| dispatch.map(Some).ok_or_else(Self::binding_conflict));
+        if result.is_err() {
+            // This acquisition has not called the provider.
+            self.rollback_reservation(owner);
+            self.ledger
+                .release_capacity(&self.kind, attempt.runtime, Some(attempt.generation))
+                .await?;
+        }
+        result
+    }
+
+    async fn create_with_retry(
+        &self,
         backend_id: BackendId,
         owner_ref: String,
         provider_options: Value,
+        request_id: &str,
     ) -> Result<ProviderInstance, ProviderControlError> {
-        let request_id = provider_options["metadata"]["xgovernor_create_request"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("create:{runtime_id}"));
         let mut attempt = 0u32;
         let mut delay = self.config.retry.base_delay;
         loop {
@@ -509,13 +848,22 @@ impl InstanceManager {
             drop(permit);
 
             match outcome {
-                Ok(instance) => return Ok(instance),
+                Ok(instance) => {
+                    if self.kind.0 == "e2b" {
+                        self.ledger
+                            .provision_result(&self.kind, request_id, Some(&instance.instance_id.0))
+                            .await?;
+                    }
+                    return Ok(instance);
+                }
                 Err(error) => {
-                    if (self.kind.0 == "e2b"
-                        && provider_options["metadata"]["xgovernor_create_request"].is_string())
-                        || attempt >= self.config.retry.max_attempts
-                        || !is_retryable(&error)
-                    {
+                    if self.kind.0 == "e2b" {
+                        // The reservation survives unknown results. Re-entry
+                        // and the owning reconciler observe this request before
+                        // doing anything else, without attempting another POST.
+                        return Err(error);
+                    }
+                    if attempt >= self.config.retry.max_attempts || !is_retryable(&error) {
                         return Err(error);
                     }
                     tracing::warn!(
@@ -553,6 +901,19 @@ impl InstanceManager {
         owner_ref: String,
         provider_options: Value,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        Ok(self
+            .start_acquired_instance(runtime_id, backend_id, owner_ref, provider_options)
+            .await?
+            .backend())
+    }
+
+    pub async fn start_acquired_instance(
+        &self,
+        runtime_id: String,
+        backend_id: BackendId,
+        owner_ref: String,
+        provider_options: Value,
+    ) -> Result<AcquiredInstance, ProviderControlError> {
         let lock = self.get_runtime_lock(&runtime_id);
         let guard = lock.clone().lock_owned().await;
         let result = self
@@ -560,7 +921,7 @@ impl InstanceManager {
             .await;
         drop(guard);
         self.release_runtime_lock(&runtime_id, lock);
-        result
+        result.map(|record| AcquiredInstance { runtime_id, record })
     }
 
     pub async fn checkpoint_instance(
@@ -657,7 +1018,9 @@ impl InstanceManager {
         backend_id: BackendId,
         snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
     ) -> Result<(), ProviderControlError> {
-        self.lifecycle
+        let subject = snapshot_id.0.clone();
+        match self
+            .lifecycle
             .delete(ProviderDeleteRequest {
                 backend_id,
                 instance_id: None,
@@ -666,7 +1029,13 @@ impl InstanceManager {
                 correlation: Value::Null,
             })
             .await
-            .map(|_| ())
+        {
+            Ok(_) => Ok(()),
+            Err(ProviderControlError::NotFound { resource_ref }) if resource_ref == subject => {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn load_instance_from_snapshot(
@@ -677,6 +1046,26 @@ impl InstanceManager {
         snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
         provider_options: Value,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        Ok(self
+            .load_acquired_instance(
+                runtime_id,
+                backend_id,
+                owner_ref,
+                snapshot_id,
+                provider_options,
+            )
+            .await?
+            .backend())
+    }
+
+    pub async fn load_acquired_instance(
+        &self,
+        runtime_id: String,
+        backend_id: BackendId,
+        owner_ref: String,
+        snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
+        provider_options: Value,
+    ) -> Result<AcquiredInstance, ProviderControlError> {
         let lock = self.get_runtime_lock(&runtime_id);
         let guard = lock.clone().lock_owned().await;
         let result = self
@@ -690,7 +1079,7 @@ impl InstanceManager {
             .await;
         drop(guard);
         self.release_runtime_lock(&runtime_id, lock);
-        result
+        result.map(|record| AcquiredInstance { runtime_id, record })
     }
 
     async fn load_instance_from_snapshot_locked(
@@ -699,8 +1088,8 @@ impl InstanceManager {
         backend_id: BackendId,
         owner_ref: String,
         snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
-        provider_options: Value,
-    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        mut provider_options: Value,
+    ) -> Result<BoundInstance, ProviderControlError> {
         if self
             .instances
             .lock()
@@ -713,12 +1102,42 @@ impl InstanceManager {
                 ),
             });
         }
+        let operation_request = take_operation_request(&mut provider_options);
         let (provider_options, binding) = self.identify_provisioning(provider_options)?;
-        if self.deployments.is_some() && self.recorded_instance(runtime_id).await?.is_some() {
-            return Err(Self::binding_conflict());
+        if let Some(bound) = self
+            .resume_e2b_provision(
+                runtime_id,
+                "load",
+                &owner_ref,
+                &provider_options,
+                operation_request.as_deref(),
+                binding.as_ref(),
+            )
+            .await?
+        {
+            return Ok(bound);
         }
-        self.reserve_instance(runtime_id, &owner_ref).await?;
-        let mut instance = match self
+        let generation = self
+            .reserve_instance(runtime_id, &owner_ref, operation_request.as_deref())
+            .await?;
+        let request = self.provision_request_id(
+            runtime_id,
+            "load",
+            &provider_options,
+            operation_request.as_deref(),
+            &generation,
+        );
+        self.register_dispatch(
+            ProvisionAttempt {
+                runtime: runtime_id,
+                generation: &generation,
+                operation: "load",
+            },
+            &owner_ref,
+            &request,
+        )
+        .await?;
+        let instance = match self
             .lifecycle
             .load(ProviderLoadRequest {
                 backend_id: backend_id.clone(),
@@ -727,21 +1146,35 @@ impl InstanceManager {
                 reason: ProviderLifecycleReason::Restore,
                 resource_limits: ProviderResourceLimits::default(),
                 provider_options,
-                correlation: serde_json::json!({"request_id":format!("load:{runtime_id}")}),
+                correlation: serde_json::json!({"request_id":request}),
             })
             .await
         {
             Ok(v) => v,
             Err(e) => {
-                self.provision_failed(runtime_id, &owner_ref, &e).await;
+                self.provision_failed(runtime_id, &owner_ref, &generation, &e)
+                    .await;
                 return Err(e);
             }
         };
-        if let Some(binding) = binding {
-            instance.metadata[PROVIDER_BINDING] = serde_json::json!(binding);
+        if self.kind.0 == "e2b" {
+            if let Err(error) = self
+                .ledger
+                .provision_result(&self.kind, &request, Some(&instance.instance_id.0))
+                .await
+            {
+                self.rollback_reservation(&owner_ref);
+                return Err(error);
+            }
         }
-        self.register_provisioned(runtime_id, &owner_ref, instance)
-            .await
+        self.publish_provision(
+            runtime_id,
+            &owner_ref,
+            instance,
+            binding.as_ref(),
+            generation,
+        )
+        .await
     }
 
     async fn start_instance_locked(
@@ -749,8 +1182,8 @@ impl InstanceManager {
         runtime_id: &str,
         backend_id: BackendId,
         owner_ref: String,
-        provider_options: Value,
-    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        mut provider_options: Value,
+    ) -> Result<BoundInstance, ProviderControlError> {
         if self
             .instances
             .lock()
@@ -765,27 +1198,150 @@ impl InstanceManager {
             });
         }
 
+        let operation_request = take_operation_request(&mut provider_options);
         let (provider_options, binding) = self.identify_provisioning(provider_options)?;
-        if self.deployments.is_some() && self.recorded_instance(runtime_id).await?.is_some() {
-            return Err(Self::binding_conflict());
+        if let Some(bound) = self
+            .resume_e2b_provision(
+                runtime_id,
+                "create",
+                &owner_ref,
+                &provider_options,
+                operation_request.as_deref(),
+                binding.as_ref(),
+            )
+            .await?
+        {
+            return Ok(bound);
         }
-        self.reserve_instance(runtime_id, &owner_ref).await?;
+        let generation = self
+            .reserve_instance(runtime_id, &owner_ref, operation_request.as_deref())
+            .await?;
 
-        let mut instance = match self
-            .create_with_retry(runtime_id, backend_id, owner_ref.clone(), provider_options)
+        let request = self.provision_request_id(
+            runtime_id,
+            "create",
+            &provider_options,
+            operation_request.as_deref(),
+            &generation,
+        );
+        self.register_dispatch(
+            ProvisionAttempt {
+                runtime: runtime_id,
+                generation: &generation,
+                operation: "create",
+            },
+            &owner_ref,
+            &request,
+        )
+        .await?;
+        let instance = match self
+            .create_with_retry(backend_id, owner_ref.clone(), provider_options, &request)
             .await
         {
             Ok(instance) => instance,
             Err(error) => {
-                self.provision_failed(runtime_id, &owner_ref, &error).await;
+                self.provision_failed(runtime_id, &owner_ref, &generation, &error)
+                    .await;
                 return Err(error);
             }
         };
 
+        self.publish_provision(
+            runtime_id,
+            &owner_ref,
+            instance,
+            binding.as_ref(),
+            generation,
+        )
+        .await
+    }
+
+    async fn resume_e2b_provision(
+        &self,
+        runtime_id: &str,
+        operation: &str,
+        owner_ref: &str,
+        provider_options: &Value,
+        operation_request: Option<&str>,
+        binding: Option<&DeploymentBinding>,
+    ) -> Result<Option<BoundInstance>, ProviderControlError> {
+        if self.kind.0 != "e2b" {
+            return Ok(None);
+        }
+        let Some(reservation) = self.ledger.capacity_reservation(runtime_id).await? else {
+            return Ok(None);
+        };
+        let generation = reservation.generation.ok_or_else(Self::binding_conflict)?;
+        if reservation.provider != self.kind
+            || reservation.owner_ref != owner_ref
+            || operation_request.is_some_and(|id| id != generation)
+        {
+            return Err(Self::binding_conflict());
+        }
+        let request = self.provision_request_id(
+            runtime_id,
+            operation,
+            provider_options,
+            operation_request,
+            &generation,
+        );
+        let attempt = ProvisionAttempt {
+            runtime: runtime_id,
+            generation: &generation,
+            operation,
+        };
+        let dispatch = self
+            .ledger
+            .provision_dispatch(&self.kind, attempt, None)
+            .await?
+            .filter(|entry| entry.request == request)
+            .ok_or_else(Self::binding_conflict)?;
+        self.ledger
+            .verify_provision_correlation(&self.kind, attempt, &dispatch.request)
+            .await?;
+        let recorded = self
+            .ledger
+            .recorded_instance(&self.kind, runtime_id)
+            .await?;
+        let instance = match recorded {
+            Some(instance) if instance.state != ProviderLifecycleState::Deleted => {
+                self.verify_instance(&instance)?;
+                if instance.state != ProviderLifecycleState::Active
+                    || !self.acquired_operation_instance(&instance, &generation)
+                {
+                    return Err(Self::binding_conflict());
+                }
+                instance
+            }
+            _ => self
+                .observe_e2b_provision(operation, &request, owner_ref)
+                .await?
+                .ok_or_else(|| ProviderControlError::Conflict {
+                    message: "E2B creation outcome remains unknown".into(),
+                })?,
+        };
+        self.ledger
+            .provision_result(&self.kind, &request, Some(&instance.instance_id.0))
+            .await?;
+        self.reserve(owner_ref)?;
+        self.publish_provision(runtime_id, owner_ref, instance, binding, generation)
+            .await
+            .map(Some)
+    }
+
+    async fn publish_provision(
+        &self,
+        runtime_id: &str,
+        owner_ref: &str,
+        mut instance: ProviderInstance,
+        binding: Option<&DeploymentBinding>,
+        generation: String,
+    ) -> Result<BoundInstance, ProviderControlError> {
         if let Some(binding) = binding {
             instance.metadata[PROVIDER_BINDING] = serde_json::json!(binding);
         }
-        self.register_provisioned(runtime_id, &owner_ref, instance)
+        instance.metadata[INSTANCE_GENERATION] = Value::String(generation);
+        self.register_provisioned(runtime_id, owner_ref, instance)
             .await
     }
 
@@ -794,37 +1350,36 @@ impl InstanceManager {
         runtime_id: &str,
         owner_ref: &str,
         instance: ProviderInstance,
-    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+    ) -> Result<BoundInstance, ProviderControlError> {
         self.verify_instance(&instance)?;
         if let Err(error) = self
             .ledger
             .record_created(runtime_id, owner_ref, &instance)
             .await
         {
-            self.rollback_create(runtime_id, &instance).await;
+            if self.kind.0 != "e2b" && !matches!(error, ProviderControlError::Conflict { .. }) {
+                self.rollback_create(runtime_id, &instance, false).await;
+            }
             self.rollback_reservation(owner_ref);
             return Err(error);
         }
         let backend = match self.attach.attach(&instance).await {
             Ok(backend) => backend,
             Err(error) => {
-                self.rollback_create(runtime_id, &instance).await;
+                if self.kind.0 != "e2b" {
+                    self.rollback_create(runtime_id, &instance, true).await;
+                }
                 self.rollback_reservation(owner_ref);
                 return Err(error);
             }
         };
         self.track_instance(instance.instance_id.0.as_str(), owner_ref);
+        let bound = BoundInstance { instance, backend };
         self.instances
             .lock()
             .expect("InstanceManager registry lock poisoned")
-            .insert(
-                runtime_id.to_string(),
-                BoundInstance {
-                    instance,
-                    backend: backend.clone(),
-                },
-            );
-        Ok(backend)
+            .insert(runtime_id.to_string(), bound.clone());
+        Ok(bound)
     }
 
     /// Delete the provider instance registered for `runtime_id`, record the
@@ -832,12 +1387,6 @@ impl InstanceManager {
     /// registry. `Err(ProviderControlError::NotFound)` if `runtime_id` was
     /// never started or was already stopped.
     ///
-    /// If the underlying `delete()` call fails, the registry entry and
-    /// quota reservation are both left in place (so a caller-initiated retry
-    /// can still find and retry it) *and* the instance is enqueued for
-    /// automatic background retry — see [`Self::spawn_retry_loop`]. Either
-    /// path can win the race to clean it up; both are serialized against
-    /// each other by the same per-`runtime_id` lock `start_instance` uses.
     /// Read durable identity evidence without querying the platform or claiming
     /// that the resource still exists. Written after successful load and attach.
     pub async fn recorded_instance(
@@ -854,17 +1403,238 @@ impl InstanceManager {
         Ok(record)
     }
 
+    /// Find an instance belonging to one exact provisioning attempt.
+    pub async fn pending_operation_instance(
+        &self,
+        runtime_id: &str,
+        request: &str,
+        create: bool,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        if let Some(instance) = self
+            .recorded_operation_instance(runtime_id, request)
+            .await?
+        {
+            if instance.metadata[INSTANCE_GENERATION].as_str() == Some(request) {
+                return Ok(Some(instance));
+            }
+        }
+        self.pending_provider_operation_instance(runtime_id, request, create)
+            .await
+    }
+
+    /// Query only the provider's evidence for the complete request ID.
+    pub async fn pending_provider_operation_instance(
+        &self,
+        runtime_id: &str,
+        request: &str,
+        create: bool,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        let operation = if create { "create" } else { "load" };
+        let attempt = ProvisionAttempt {
+            runtime: runtime_id,
+            generation: request,
+            operation,
+        };
+        self.ledger
+            .verify_provision_correlation(&self.kind, attempt, request)
+            .await?;
+        if let Some(dispatch) = self
+            .ledger
+            .provision_dispatch(&self.kind, attempt, None)
+            .await?
+        {
+            if dispatch.request != request {
+                return Err(Self::binding_conflict());
+            }
+        }
+        self.pending_correlated_instance(
+            if create {
+                "xgovernor_create_request"
+            } else {
+                "xgovernor_load_request"
+            },
+            request,
+        )
+        .await
+    }
+
+    async fn recorded_operation_instance(
+        &self,
+        runtime_id: &str,
+        request: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        let instance = self
+            .ledger
+            .recorded_instance(&self.kind, runtime_id)
+            .await?;
+        if let Some(instance) = &instance {
+            if instance.state != ProviderLifecycleState::Deleted
+                || self.acquired_operation_instance(instance, request)
+            {
+                self.verify_instance(instance)?;
+            }
+        }
+        Ok(instance)
+    }
+
+    fn acquired_operation_instance(&self, instance: &ProviderInstance, request: &str) -> bool {
+        instance.metadata[INSTANCE_GENERATION].as_str() == Some(request)
+    }
+
+    /// Retire only the instance and reservation acquired by this attempt.
+    pub async fn settle_pending_operation(
+        &self,
+        runtime_id: &str,
+        request: &str,
+        resolved: Option<&ProviderInstance>,
+        stop_runtime: impl Future<Output = ()>,
+    ) -> Result<PendingSettlement, ProviderControlError> {
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let result = self
+            .settle_pending_operation_locked(runtime_id, request, resolved, stop_runtime)
+            .await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        result
+    }
+
+    async fn settle_pending_operation_locked(
+        &self,
+        runtime_id: &str,
+        request: &str,
+        resolved: Option<&ProviderInstance>,
+        stop_runtime: impl Future<Output = ()>,
+    ) -> Result<PendingSettlement, ProviderControlError> {
+        if resolved.is_some_and(|instance| {
+            instance.provider != self.kind
+                || instance.metadata[INSTANCE_GENERATION]
+                    .as_str()
+                    .is_some_and(|generation| generation != request)
+        }) {
+            return Err(Self::binding_conflict());
+        }
+        let current = self.read_cleanup_target(runtime_id).await?;
+        let belongs_to_request = |instance: &ProviderInstance| {
+            instance.provider == self.kind
+                && self.acquired_operation_instance(instance, request)
+                && resolved.is_none_or(|found| {
+                    found.provider == instance.provider && found.instance_id == instance.instance_id
+                })
+        };
+        if current.reservation.as_ref().is_some_and(|reservation| {
+            reservation.provider != self.kind || reservation.generation.as_deref() != Some(request)
+        }) || current.recorded.as_ref().is_some_and(|instance| {
+            instance.state != ProviderLifecycleState::Deleted && !belongs_to_request(instance)
+        }) || self
+            .instances
+            .lock()
+            .unwrap()
+            .get(runtime_id)
+            .is_some_and(|bound| !belongs_to_request(&bound.instance))
+        {
+            return Ok(PendingSettlement::IdentityChanged);
+        }
+        let exact = current
+            .instance()
+            .filter(|instance| belongs_to_request(instance));
+        if let Some(instance) = exact {
+            self.verify_instance(instance)?;
+            if instance.state != ProviderLifecycleState::Deleted {
+                stop_runtime.await;
+            }
+        }
+        if let Some(instance) = exact {
+            if instance.state != ProviderLifecycleState::Deleted {
+                self.destroy_recorded_locked(runtime_id, instance).await?;
+            } else if self.kind.0 == "e2b" && resolved.is_some() {
+                self.reclaim_provisioned_instance(
+                    instance.backend_id.clone(),
+                    instance.instance_id.clone(),
+                )
+                .await?;
+            }
+        } else if let Some(instance) = resolved {
+            // A provider result recovered by correlation may predate the ledger write.
+            self.reclaim_provisioned_instance(
+                instance.backend_id.clone(),
+                instance.instance_id.clone(),
+            )
+            .await?;
+        }
+        self.ledger
+            .release_capacity(&self.kind, runtime_id, Some(request))
+            .await?;
+        Ok(PendingSettlement::Settled)
+    }
+
+    /// Settle the displaced request by its own identity, never the current runtime.
+    pub async fn settle_displaced_operation(
+        &self,
+        runtime_id: &str,
+        request: &str,
+        creating: bool,
+        resolved: Option<&ProviderInstance>,
+        absence_confirmed: bool,
+    ) -> Result<PendingSettlement, ProviderControlError> {
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let result = async {
+            self.ledger.capacity_reservation(runtime_id).await?;
+            match self.kind.0.as_str() {
+                "e2b" if absence_confirmed => {}
+                "e2b" => {
+                    let Some(old) = resolved else {
+                        return Ok(PendingSettlement::IdentityChanged);
+                    };
+                    let current = self.read_cleanup_target(runtime_id).await?;
+                    let protects = |instance: &ProviderInstance| {
+                        instance.provider == old.provider && instance.instance_id == old.instance_id
+                    };
+                    let correlation = if creating {
+                        "xgovernor_create_request"
+                    } else {
+                        "xgovernor_load_request"
+                    };
+                    if old.provider != self.kind
+                        || old.metadata["platform_metadata"][correlation].as_str() != Some(request)
+                        || current.recorded.as_ref().is_some_and(|instance| {
+                            instance.state != ProviderLifecycleState::Deleted && protects(instance)
+                        })
+                        || self
+                            .instances
+                            .lock()
+                            .unwrap()
+                            .get(runtime_id)
+                            .is_some_and(|bound| protects(&bound.instance))
+                    {
+                        return Err(Self::binding_conflict());
+                    }
+                    self.reclaim_provisioned_instance(
+                        old.backend_id.clone(),
+                        old.instance_id.clone(),
+                    )
+                    .await?;
+                }
+                _ => return Ok(PendingSettlement::IdentityChanged),
+            }
+            self.ledger
+                .release_capacity(&self.kind, runtime_id, Some(request))
+                .await?;
+            Ok(PendingSettlement::Settled)
+        }
+        .await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        result
+    }
+
     /// Find a restore whose response was lost, without retiring its identity.
     pub async fn pending_snapshot_load_instance(
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
-        if matches!(self.kind.0.as_str(), "e2b" | "docker") {
-            if let Some(instance) = self.recorded_instance(runtime_id).await? {
-                return Ok(Some(instance));
-            }
-        }
-        self.pending_correlated_instance("xgovernor_load_request", &format!("load:{runtime_id}"))
+        self.pending_managed_instance(runtime_id, "load", "xgovernor_load_request")
             .await
     }
 
@@ -872,16 +1642,47 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
-        if self.deployments.is_some() {
-            if let Some(instance) = self.recorded_instance(runtime_id).await? {
-                return Ok(Some(instance));
+        self.pending_managed_instance(runtime_id, "create", "xgovernor_create_request")
+            .await
+    }
+
+    async fn pending_managed_instance(
+        &self,
+        runtime_id: &str,
+        operation: &str,
+        metadata_key: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        let mut request = format!("{operation}:{runtime_id}");
+        if self.kind.0 == "e2b" {
+            let capacity = self.ledger.capacity_reservation(runtime_id).await?;
+            let generation = capacity
+                .as_ref()
+                .filter(|row| row.provider == self.kind)
+                .and_then(|row| row.generation.as_deref())
+                .unwrap_or(&request);
+            let attempt = ProvisionAttempt {
+                runtime: runtime_id,
+                generation,
+                operation,
+            };
+            let dispatch = self
+                .ledger
+                .provision_dispatch(&self.kind, attempt, None)
+                .await?;
+            if let Some(dispatch) = dispatch {
+                self.ledger
+                    .verify_provision_correlation(&self.kind, attempt, &dispatch.request)
+                    .await?;
+                request = dispatch.request;
+            } else {
+                // Recovery of older leases uses only their established name.
+                self.ledger
+                    .verify_provision_correlation(&self.kind, attempt, &request)
+                    .await?;
             }
         }
-        self.pending_correlated_instance(
-            "xgovernor_create_request",
-            &format!("create:{runtime_id}"),
-        )
-        .await
+        self.pending_correlated_instance(metadata_key, &request)
+            .await
     }
 
     async fn pending_correlated_instance(
@@ -912,11 +1713,12 @@ impl InstanceManager {
 
     /// Retire an exact provider identity after the caller has persisted and
     /// verified its owner and operation correlation.
-    pub async fn reclaim_provisioned_instance(
+    async fn reclaim_provisioned_instance(
         &self,
         backend_id: BackendId,
         instance_id: platform_contracts_sandbox::ProviderInstanceId,
     ) -> Result<(), ProviderControlError> {
+        let subject = instance_id.0.clone();
         let (instance_id, correlation) = if self.kind.0 == "e2b" {
             (
                 None,
@@ -936,72 +1738,69 @@ impl InstanceManager {
             })
             .await
         {
-            Ok(_) | Err(ProviderControlError::NotFound { .. }) => Ok(()),
+            Ok(_) => Ok(()),
+            Err(ProviderControlError::NotFound { resource_ref }) if resource_ref == subject => {
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
 
-    /// Delete only an identity already persisted by the owning restore intent.
-    pub async fn abort_pending_snapshot_load(
-        &self,
-        runtime_id: &str,
-        resolved: Option<ProviderInstance>,
-    ) -> Result<(), ProviderControlError> {
-        if self.kind.0 == "e2b" {
-            let instance = resolved.ok_or_else(|| ProviderControlError::Conflict {
-                message: "E2B restore identity remains unresolved".into(),
-            })?;
-            self.lifecycle
-                .delete(ProviderDeleteRequest {
-                    backend_id: instance.backend_id,
-                    instance_id: None,
-                    snapshot_id: None,
-                    reason: ProviderLifecycleReason::ErrorCleanup,
-                    correlation: serde_json::json!({"abort_load_instance":instance.instance_id.0}),
-                })
-                .await?;
-            return Ok(());
-        }
-        if self.kind.0 != "docker" {
-            return Ok(());
-        }
-        self.lifecycle
-            .delete(ProviderDeleteRequest {
-                backend_id: BackendId(self.kind.0.clone()),
-                instance_id: None,
-                snapshot_id: None,
-                reason: ProviderLifecycleReason::ErrorCleanup,
-                correlation: serde_json::json!({"abort_load_request":format!("load:{runtime_id}")}),
-            })
-            .await
-            .map(|_| ())
-    }
-
     pub async fn stop_instance(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
+        let expected = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(runtime_id)
+            .map(|record| record.instance.clone())
+            .ok_or_else(|| ProviderControlError::NotFound {
+                resource_ref: runtime_id.to_owned(),
+            })?;
         let lock = self.get_runtime_lock(runtime_id);
         let guard = lock.clone().lock_owned().await;
-        let result = self.stop_instance_locked(runtime_id).await;
+        let result = match self.stop_instance_locked(runtime_id, &expected).await {
+            Err(ProviderControlError::NotFound { .. }) => Ok(()),
+            result => result,
+        };
         drop(guard);
         self.release_runtime_lock(runtime_id, lock);
         result
     }
 
-    async fn stop_instance_locked(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
+    /// Compensate only the acquisition returned to this operation.
+    pub async fn stop_acquired(
+        &self,
+        acquired: &AcquiredInstance,
+    ) -> Result<(), ProviderControlError> {
+        let runtime_id = &acquired.runtime_id;
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let result = self
+            .stop_instance_locked(runtime_id, &acquired.record.instance)
+            .await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        result
+    }
+
+    async fn stop_instance_locked(
+        &self,
+        runtime_id: &str,
+        expected: &ProviderInstance,
+    ) -> Result<(), ProviderControlError> {
         let record = self
             .instances
             .lock()
             .expect("InstanceManager registry lock poisoned")
             .get(runtime_id)
+            .filter(|record| same_acquisition(&record.instance, expected))
             .cloned()
             .ok_or_else(|| ProviderControlError::NotFound {
                 resource_ref: runtime_id.to_string(),
             })?;
 
-        match self.delete_instance(&record).await {
-            Ok(()) => {
-                self.finish_release(runtime_id, &record).await;
-                Ok(())
-            }
+        match self.delete_and_settle(runtime_id, &record).await {
+            Ok(()) => Ok(()),
             Err(error) => {
                 tracing::warn!(
                     target: "instance_manager",
@@ -1024,9 +1823,18 @@ impl InstanceManager {
         }
     }
 
-    async fn delete_instance(&self, record: &BoundInstance) -> Result<(), ProviderControlError> {
+    async fn delete_and_settle(
+        &self,
+        runtime_id: &str,
+        record: &BoundInstance,
+    ) -> Result<(), ProviderControlError> {
+        self.ledger.capacity_reservation(runtime_id).await?;
         self.verify_instance(&record.instance)?;
-        self.lifecycle
+        self.ledger
+            .mark_pending_cleanup(runtime_id, &record.instance)
+            .await?;
+        match self
+            .lifecycle
             .delete(ProviderDeleteRequest {
                 backend_id: record.instance.backend_id.clone(),
                 instance_id: Some(record.instance.instance_id.clone()),
@@ -1035,29 +1843,21 @@ impl InstanceManager {
                 correlation: Value::Null,
             })
             .await
-            .map(|_| ())
-    }
-
-    /// Common "delete already succeeded" cleanup shared by
-    /// `stop_instance_locked`'s direct path and the pending-release retry
-    /// loop's eventual-success path: record the deletion durably (best
-    /// effort — a ledger write failure here is logged, not propagated,
-    /// matching the ledger's existing "lags reality" tolerance), release the
-    /// quota slot, and drop the registry entry.
-    async fn finish_release(&self, runtime_id: &str, record: &BoundInstance) {
-        if let Err(error) = self.ledger.record_deleted(runtime_id).await {
-            tracing::warn!(
-                target: "instance_manager",
-                runtime_id,
-                %error,
-                "provider instance deleted but ledger record_deleted failed; ledger row will lag reality"
-            );
+        {
+            Ok(_) => {}
+            Err(ProviderControlError::NotFound { resource_ref })
+                if resource_ref == record.instance.instance_id.0 => {}
+            Err(error) => return Err(error),
         }
+        self.ledger
+            .record_deleted(runtime_id, &record.instance)
+            .await?;
         self.release_instance(record.instance.instance_id.0.as_str());
         self.instances
             .lock()
             .expect("InstanceManager registry lock poisoned")
             .remove(runtime_id);
+        Ok(())
     }
 
     /// Runs one sweep of the pending-release queue: every entry whose
@@ -1105,7 +1905,8 @@ impl InstanceManager {
                 .instances
                 .lock()
                 .expect("InstanceManager registry lock poisoned")
-                .contains_key(&runtime_id);
+                .get(&runtime_id)
+                .is_some_and(|current| same_acquisition(&current.instance, &item.record.instance));
             if !still_pending {
                 // A concurrent caller-initiated stop_instance already won
                 // this race and cleaned it up (or start_instance's Conflict
@@ -1116,9 +1917,8 @@ impl InstanceManager {
                 continue;
             }
 
-            match self.delete_instance(&item.record).await {
+            match self.delete_and_settle(&runtime_id, &item.record).await {
                 Ok(()) => {
-                    self.finish_release(&runtime_id, &item.record).await;
                     tracing::info!(
                         target: "instance_manager",
                         runtime_id = %runtime_id,
@@ -1179,24 +1979,34 @@ impl InstanceManager {
     }
 
     pub async fn verified_instances(&self) -> Result<Vec<ProviderInstance>, ProviderControlError> {
-        Ok(self
-            .ledger
-            .list_active(&self.kind)
-            .await?
-            .into_iter()
-            .map(|entry| entry.instance)
-            .filter(|instance| self.verify_instance(instance).is_ok())
-            .collect())
+        let mut instances = Vec::new();
+        for entry in self.ledger.list_active(&self.kind).await? {
+            let validation = self
+                .validate_cleanup_reservation(&entry.runtime_id)
+                .await
+                .and_then(|()| self.verify_instance(&entry.instance));
+            if let Err(error) = validation {
+                tracing::warn!(runtime = %entry.runtime_id, %error, "skipped maintenance of quarantined instance");
+            } else {
+                instances.push(entry.instance);
+            }
+        }
+        Ok(instances)
     }
 
     pub async fn reconcile(&self) -> Result<ReconcileOutcome, ProviderControlError> {
         let active = self.ledger.list_active(&self.kind).await?;
 
-        let mut confirmed = Vec::new();
-        let mut orphaned = Vec::new();
-
+        let mut outcome = ReconcileOutcome {
+            confirmed: Vec::new(),
+            orphaned: Vec::new(),
+        };
         let mut unavailable = None;
         for entry in active {
+            if let Err(error) = self.ledger.capacity_reservation(&entry.runtime_id).await {
+                tracing::warn!(runtime = %entry.runtime_id, %error, "quarantined provider reservation");
+                continue;
+            }
             if let Err(error) = self.verify_instance(&entry.instance) {
                 self.restore_errors
                     .lock()
@@ -1204,92 +2014,190 @@ impl InstanceManager {
                     .insert(entry.runtime_id, error);
                 continue;
             }
-            let registered = self
-                .instances
-                .lock()
-                .expect("instance lock poisoned")
-                .contains_key(&entry.runtime_id);
-            if registered {
-                // Inspect live Docker identities without reattaching: attach may
-                // retire a dirty execution and must never race a running tool.
-                if self.kind.0 == "docker" {
-                    match self
-                        .lifecycle
-                        .inspect(platform_contracts_sandbox::ProviderInspectRequest {
-                            backend_id: entry.instance.backend_id.clone(),
-                            instance_id: Some(entry.instance.instance_id.clone()),
-                            reason: ProviderLifecycleReason::Reconcile,
-                            correlation: Value::Null,
-                        })
-                        .await
-                    {
-                        Err(ProviderControlError::NotFound { .. }) => {
-                            self.instances.lock().unwrap().remove(&entry.runtime_id);
-                            self.release_instance(&entry.instance.instance_id.0);
-                            self.soft_delete_orphan(&entry, "container explicitly missing")
-                                .await;
-                            orphaned.push(entry);
-                        }
-                        Err(error) => unavailable = Some(error),
-                        Ok(_) => {}
-                    }
+            if entry.instance.state == ProviderLifecycleState::Deleting {
+                match self.reconcile_deleting(&entry).await {
+                    Ok(true) => outcome.orphaned.push(entry),
+                    Ok(false) => {}
+                    Err(error) => unavailable = Some(error),
                 }
                 continue;
             }
-            match self.attach.attach(&entry.instance).await {
-                Ok(backend) => {
-                    self.restore_errors
-                        .lock()
-                        .unwrap()
-                        .remove(&entry.runtime_id);
-                    self.instances
-                        .lock()
-                        .expect("InstanceManager registry lock poisoned")
-                        .insert(
-                            entry.runtime_id.clone(),
-                            BoundInstance {
-                                instance: entry.instance.clone(),
-                                backend,
-                            },
-                        );
-                    self.rehydrate_one(entry.instance.instance_id.0.as_str(), &entry.owner_ref);
-                    confirmed.push(entry);
-                }
-                Err(error @ ProviderControlError::NotFound { .. }) => {
-                    self.restore_errors
-                        .lock()
-                        .unwrap()
-                        .remove(&entry.runtime_id);
-                    tracing::warn!(
-                        target: "instance_manager",
-                        runtime_id = %entry.runtime_id,
-                        instance_id = %entry.instance.instance_id,
-                        %error,
-                        "reconcile: re-attach failed; treating as orphaned"
-                    );
-                    self.soft_delete_orphan(&entry, "re-attach failed").await;
-                    orphaned.push(entry);
-                }
-                Err(error) => {
-                    self.restore_errors
-                        .lock()
-                        .unwrap()
-                        .insert(entry.runtime_id.clone(), error.clone());
-                    unavailable = Some(error);
-                }
+            if let Err(error) = self.reconcile_active(&entry, &mut outcome).await {
+                unavailable = Some(error);
             }
         }
         if let Some(error) = unavailable {
             return Err(error);
         }
-        Ok(ReconcileOutcome {
-            confirmed,
-            orphaned,
-        })
+        Ok(outcome)
+    }
+
+    fn registered_acquisition(&self, entry: &ActiveLedgerEntry) -> Option<bool> {
+        self.instances
+            .lock()
+            .expect("instance lock poisoned")
+            .get(&entry.runtime_id)
+            .map(|bound| same_acquisition(&bound.instance, &entry.instance))
+    }
+
+    async fn reconcile_active(
+        &self,
+        entry: &ActiveLedgerEntry,
+        outcome: &mut ReconcileOutcome,
+    ) -> Result<(), ProviderControlError> {
+        let registration = self.registered_acquisition(entry);
+        let result = match registration {
+            Some(true) if self.kind.0 == "docker" => {
+                // Inspect live Docker identities without reattaching: attach may
+                // retire a dirty execution and must never race a running tool.
+                match self
+                    .lifecycle
+                    .inspect(platform_contracts_sandbox::ProviderInspectRequest {
+                        backend_id: entry.instance.backend_id.clone(),
+                        instance_id: Some(entry.instance.instance_id.clone()),
+                        reason: ProviderLifecycleReason::Reconcile,
+                        correlation: Value::Null,
+                    })
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Some(_) => return Ok(()),
+            None => self.attach.attach(&entry.instance).await,
+        };
+
+        // Foreground operations can settle and reuse the runtime ID during provider I/O.
+        let runtime_id = &entry.runtime_id;
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let applied = self
+            .apply_active_observation(entry, registration, result, outcome)
+            .await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        applied
+    }
+
+    async fn apply_active_observation(
+        &self,
+        entry: &ActiveLedgerEntry,
+        registration: Option<bool>,
+        result: Result<Arc<dyn OperationBackend>, ProviderControlError>,
+        outcome: &mut ReconcileOutcome,
+    ) -> Result<(), ProviderControlError> {
+        if self.registered_acquisition(entry) != registration {
+            return Ok(());
+        }
+        let runtime_id = &entry.runtime_id;
+        let expected = &entry.instance;
+        self.ledger.capacity_reservation(runtime_id).await?;
+        let current = self
+            .ledger
+            .recorded_instance(&expected.provider, runtime_id)
+            .await?;
+        if !current.is_some_and(|instance| {
+            !matches!(
+                instance.state,
+                ProviderLifecycleState::Deleted | ProviderLifecycleState::Deleting
+            ) && same_acquisition(&instance, expected)
+        }) {
+            return Ok(());
+        }
+
+        match result {
+            Ok(backend) => {
+                self.restore_errors.lock().unwrap().remove(runtime_id);
+                self.instances.lock().unwrap().insert(
+                    runtime_id.clone(),
+                    BoundInstance {
+                        instance: expected.clone(),
+                        backend,
+                    },
+                );
+                self.rehydrate_one(&expected.instance_id.0, &entry.owner_ref);
+                outcome.confirmed.push(entry.clone());
+            }
+            Err(error @ ProviderControlError::NotFound { .. }) => {
+                let reason = if registration.is_some() {
+                    self.instances.lock().unwrap().remove(runtime_id);
+                    self.release_instance(&expected.instance_id.0);
+                    "container explicitly missing"
+                } else {
+                    self.restore_errors.lock().unwrap().remove(runtime_id);
+                    tracing::warn!(
+                        target: "instance_manager",
+                        %runtime_id,
+                        instance_id = %expected.instance_id,
+                        %error,
+                        "reconcile: re-attach failed; treating as orphaned"
+                    );
+                    "re-attach failed"
+                };
+                self.soft_delete_orphan(entry, reason).await;
+                outcome.orphaned.push(entry.clone());
+            }
+            Err(error) => {
+                if registration.is_none() {
+                    self.restore_errors
+                        .lock()
+                        .unwrap()
+                        .insert(runtime_id.clone(), error.clone());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_deleting(
+        &self,
+        entry: &ActiveLedgerEntry,
+    ) -> Result<bool, ProviderControlError> {
+        let runtime_id = &entry.runtime_id;
+        let lock = self.get_runtime_lock(runtime_id);
+        let guard = lock.clone().lock_owned().await;
+        let result = self.reconcile_deleting_locked(entry).await;
+        drop(guard);
+        self.release_runtime_lock(runtime_id, lock);
+        result
+    }
+
+    async fn reconcile_deleting_locked(
+        &self,
+        entry: &ActiveLedgerEntry,
+    ) -> Result<bool, ProviderControlError> {
+        let runtime_id = &entry.runtime_id;
+        let expected = &entry.instance;
+        let registered = self.registered_acquisition(entry);
+        if registered == Some(false) {
+            return Ok(false);
+        }
+        let current = self
+            .ledger
+            .recorded_instance(&expected.provider, runtime_id)
+            .await?;
+        let Some(current) = current.filter(|current| {
+            current.state == ProviderLifecycleState::Deleting && same_acquisition(current, expected)
+        }) else {
+            return Ok(false);
+        };
+        self.verify_instance(&current)?;
+        if registered == Some(true) {
+            self.stop_instance_locked(runtime_id, expected).await?;
+        } else {
+            self.reclaim_ledger_instance(runtime_id, expected).await?;
+        }
+        Ok(true)
     }
 
     async fn soft_delete_orphan(&self, entry: &ActiveLedgerEntry, reason: &str) {
-        if let Err(error) = self.ledger.record_deleted(&entry.runtime_id).await {
+        if let Err(error) = self
+            .ledger
+            .record_deleted(&entry.runtime_id, &entry.instance)
+            .await
+        {
             tracing::warn!(
                 target: "instance_manager",
                 runtime_id = %entry.runtime_id,
@@ -1300,49 +2208,41 @@ impl InstanceManager {
         }
     }
 
-    pub async fn destroy_by_runtime_id(
+    async fn destroy_recorded_locked(
         &self,
         runtime_id: &str,
+        expected: &ProviderInstance,
     ) -> Result<(), ProviderControlError> {
-        match self.stop_instance(runtime_id).await {
-            Ok(()) => return Ok(()),
-            Err(ProviderControlError::NotFound { .. }) => {}
-            Err(error) => return Err(error),
+        self.ledger.capacity_reservation(runtime_id).await?;
+        let registered = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(runtime_id)
+            .map(|bound| same_acquisition(&bound.instance, expected));
+        match registered {
+            Some(true) => self.stop_instance_locked(runtime_id, expected).await,
+            Some(false) => Ok(()),
+            None => self.reclaim_ledger_instance(runtime_id, expected).await,
         }
-
-        let lock = self.get_runtime_lock(runtime_id);
-        let guard = lock.clone().lock_owned().await;
-        let result = self.destroy_by_ledger_locked(runtime_id).await;
-        drop(guard);
-        self.release_runtime_lock(runtime_id, lock);
-        result
     }
 
-    async fn destroy_by_ledger_locked(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
-        let active = self.ledger.list_active(&self.kind).await?;
-        let Some(entry) = active
-            .into_iter()
-            .find(|entry| entry.runtime_id == runtime_id)
-        else {
-            // Nothing this manager's ledger believes is active under this
-            // runtime_id — already gone (or never existed under this
-            // backend), which is the success case here, not an error.
-            return Ok(());
-        };
-
-        self.verify_instance(&entry.instance)?;
-        self.reclaim_provisioned_instance(entry.instance.backend_id, entry.instance.instance_id)
+    async fn reclaim_ledger_instance(
+        &self,
+        runtime_id: &str,
+        instance: &ProviderInstance,
+    ) -> Result<(), ProviderControlError> {
+        self.ledger.capacity_reservation(runtime_id).await?;
+        self.verify_instance(instance)?;
+        self.ledger
+            .mark_pending_cleanup(runtime_id, instance)
             .await?;
-
-        if let Err(error) = self.ledger.record_deleted(runtime_id).await {
-            tracing::warn!(
-                target: "instance_manager",
-                runtime_id,
-                %error,
-                "destroy_by_runtime_id: delete succeeded but ledger record_deleted failed; ledger row will lag reality"
-            );
-        }
-        Ok(())
+        self.reclaim_provisioned_instance(
+            instance.backend_id.clone(),
+            instance.instance_id.clone(),
+        )
+        .await?;
+        self.ledger.record_deleted(runtime_id, instance).await
     }
 
     /// Look up the attached operation backend for `runtime_id`.

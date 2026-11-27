@@ -7,7 +7,9 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_backend_own::WorkspaceUpload;
 use orchestration_contract::{execution::*, run::*};
-use orchestration_workspace_pack::{BackendTarget, Manifest, PreparedPack, RootIdentity};
+use orchestration_workspace_pack::{
+    BackendTarget, GitMetadataOutsideAllowedRoot, Manifest, PreparedPack, RootIdentity,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -154,7 +156,8 @@ fn endpoint(e2b: &E2bDescriptor) -> Result<(&str, &str, String)> {
 impl ResolvedTarget {
     fn resolve(e2b: &E2bDescriptor, policy: NetworkPolicy, key: &[u8]) -> Result<Self> {
         let (api_base, domain, envd_scheme) = endpoint(e2b)?;
-        let credential = assembly::resolve_credential(&e2b.credential_ref)?;
+        let credential =
+            assembly::resolve_credential(&e2b.credential_ref, assembly::CredentialPurpose::E2b)?;
         let version = mac(key, CREDENTIAL_DOMAIN, credential.as_bytes());
         let target = BackendTarget {
             provider: "e2b".into(),
@@ -195,16 +198,32 @@ fn descriptor(config: &Configuration, kind: BackendKind) -> Result<&E2bDescripto
         })
 }
 
-fn allowed_root(path: &Path) -> Result<PathBuf> {
+fn allowed_roots(path: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     // HTTP deployments require this setting at admission. A direct local
     // invocation can select its own checkout when no restriction is configured.
-    match std::env::var_os("XG_GO_WORKSPACE_ROOTS") {
-        Some(roots) => std::env::split_paths(&roots)
-            .filter(|root| root.is_absolute() && path.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .ok_or_else(|| invalid_root().into()),
-        None => Ok(path.into()),
+    let Some(configured) = std::env::var_os("XG_GO_WORKSPACE_ROOTS") else {
+        return Ok((path.into(), vec![]));
+    };
+    let roots: Vec<_> = std::env::split_paths(&configured)
+        .filter(|root| root.is_absolute())
+        .collect();
+    let workspace_root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .cloned()
+        .ok_or_else(invalid_root)?;
+    Ok((workspace_root, roots))
+}
+
+fn package_error(
+    error: &(dyn std::error::Error + 'static),
+    fallback: impl FnOnce() -> RunError,
+) -> RunError {
+    if let Some(outside) = error.downcast_ref::<GitMetadataOutsideAllowedRoot>() {
+        return RunError::new(RunErrorCode::InvalidRequest, outside.to_string());
     }
+    fallback()
 }
 
 fn proof_directory(config: &Configuration) -> Result<PathBuf> {
@@ -263,14 +282,20 @@ fn load_preview(
     Ok(preview)
 }
 
-fn pack_existing(allowed: &Path, path: &Path, preview: &Preview) -> Result<PreparedPack> {
-    let pack = orchestration_workspace_pack::prepare_scoped(
+fn pack_existing(
+    allowed: &Path,
+    path: &Path,
+    preview: &Preview,
+    git_roots: &[PathBuf],
+) -> Result<PreparedPack> {
+    let pack = orchestration_workspace_pack::prepare_scoped_with_git_roots(
         allowed,
         path,
         Some(&preview.root),
         preview.target.clone(),
+        git_roots,
     )
-    .map_err(|_| mismatch())?;
+    .map_err(|error| package_error(error.as_ref(), mismatch))?;
     if pack.manifest().archive_sha256 != preview.archive
         || pack.binding_sha256()? != preview.manifest
     {
@@ -286,7 +311,7 @@ pub(super) fn admit(
     kind: BackendKind,
     consent: WorkspaceConsent<'_>,
 ) -> Result<Admission> {
-    let allowed = allowed_root(path)?;
+    let (allowed, git_roots) = allowed_roots(path)?;
     let key = signing_key(config)?;
     let target = ResolvedTarget::resolve(
         descriptor(config, kind)?,
@@ -309,13 +334,18 @@ pub(super) fn admit(
         if prior.is_some_and(|prior| prior != &approval) {
             return Err(mismatch().into());
         }
-        pack_existing(&allowed, path, &preview)?;
+        pack_existing(&allowed, path, &preview, &git_roots)?;
         return Ok(Admission::Confirmed(approval));
     }
 
-    let package =
-        orchestration_workspace_pack::prepare_scoped(&allowed, path, None, target.clone())
-            .map_err(|_| invalid_root())?;
+    let package = orchestration_workspace_pack::prepare_scoped_with_git_roots(
+        &allowed,
+        path,
+        None,
+        target.clone(),
+        &git_roots,
+    )
+    .map_err(|error| package_error(error.as_ref(), invalid_root))?;
     let preview = Preview {
         allowed,
         root: package.root_identity().clone(),
@@ -365,7 +395,7 @@ pub(super) fn worker_upload(
     if request.config.backend != BackendSelection::Explicit(approval.backend) {
         return Err(mismatch().into());
     }
-    let allowed = allowed_root(path).map_err(|_| mismatch())?;
+    let (allowed, git_roots) = allowed_roots(path).map_err(|_| mismatch())?;
     let key = signing_key(config)?;
     let descriptor = descriptor(config, approval.backend)?;
     let policy = request.config.network_policy;
@@ -381,7 +411,7 @@ pub(super) fn worker_upload(
     if approval.digest != preview.archive {
         return Err(mismatch().into());
     }
-    let pack = pack_existing(&allowed, path, &preview)?;
+    let pack = pack_existing(&allowed, path, &preview, &git_roots)?;
     let manifest: &Manifest = pack.manifest();
     let expected = WorkspaceUpload {
         api_base: target.api_base.clone(),

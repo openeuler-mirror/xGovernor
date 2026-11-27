@@ -1,5 +1,5 @@
 use super::*;
-use crate::httpserver::session::SessionHttpState;
+use crate::httpserver::{deployment::SessionDeployment, session::SessionHttpState};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -152,7 +152,10 @@ impl SessionEnvironmentNormalizer for UnusedEnvironment {
     }
 }
 
-struct CompletingRuntime;
+#[derive(Default)]
+struct CompletingRuntime {
+    checkpoint_exports: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
 
 #[async_trait]
 impl AgentRuntime for CompletingRuntime {
@@ -162,6 +165,18 @@ impl AgentRuntime for CompletingRuntime {
 
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
         BTreeSet::new()
+    }
+
+    async fn export_checkpoint_state(
+        &self,
+        _runtime_id: &str,
+    ) -> Result<platform_contracts_agent::RuntimeStateSnapshot, RuntimeError> {
+        if let Some(counter) = &self.checkpoint_exports {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Err(RuntimeError::UnsupportedCapability {
+            capability: "checkpoint".into(),
+        })
     }
 
     async fn start(
@@ -214,9 +229,13 @@ impl AgentRuntime for CompletingRuntime {
 }
 
 fn test_router() -> Router {
-    let router = session_router(Arc::new(SessionHttpState::for_test(
+    test_router_with_deployment(SessionDeployment::for_test())
+}
+
+fn test_router_with_deployment(deployment: SessionDeployment) -> Router {
+    let router = session_router(Arc::new(SessionHttpState::with_deployment(
         SessionApplication::new(
-            Arc::new(CompletingRuntime),
+            Arc::new(CompletingRuntime::default()),
             std::collections::HashMap::new(),
             Arc::new(EmptyRepository),
             Arc::new(FixedTurnId),
@@ -224,14 +243,43 @@ fn test_router() -> Router {
             Arc::new(UnusedEnvironment),
             Arc::new(FixedTurnId),
         ),
+        Arc::new(deployment),
     )));
     super::super::auth::security_layer(router, service_token())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn named_session_open_returns_a_redacted_catalog_entry_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    std::fs::write(&path, br#"{"schema":1,"models":{"solver":{
+        "provider":"openai","model":"example","api":"openai-completions",
+        "api_base":"http://user:credential-canary@models.invalid/v1","credential_ref":"env:MODEL_KEY"
+    }}}"#).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let app = test_router_with_deployment(SessionDeployment::for_test_with_model_catalog(&path));
+    let response = app.oneshot(
+        Request::post("/api/v1/sessions/open")
+            .header("authorization", "Bearer service-token")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"conversation_id":"conversation-1","sender_id":"sender-1","llm":{"profile":"solver"}}"#))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("'solver'") && message.contains("api_base must not contain userinfo"));
+    assert!(!message.contains("credential-canary") && !message.contains("models.invalid"));
 }
 
 fn test_router_with_record() -> Router {
     let router = session_router(Arc::new(SessionHttpState::for_test(
         SessionApplication::new(
-            Arc::new(CompletingRuntime),
+            Arc::new(CompletingRuntime::default()),
             std::collections::HashMap::new(),
             Arc::new(ExistingRepository),
             Arc::new(FixedTurnId),
@@ -566,7 +614,7 @@ async fn public_open_requires_a_known_docker_template_before_provider_create() {
     let (docker, docker_calls) = recording_manager();
     let router = session_router(Arc::new(SessionHttpState::for_test(
         SessionApplication::new(
-            Arc::new(CompletingRuntime),
+            Arc::new(CompletingRuntime::default()),
             std::collections::HashMap::from([("local".into(), local), ("docker".into(), docker)]),
             Arc::new(NoRecordRepository),
             Arc::new(FixedTurnId),
@@ -695,7 +743,7 @@ async fn malformed_path_and_query_use_session_error_shape() {
 /// it indirectly through HTTP responses.
 fn test_router_with_state() -> (Router, Arc<SessionHttpState>) {
     let state = Arc::new(SessionHttpState::for_test(SessionApplication::new(
-        Arc::new(CompletingRuntime),
+        Arc::new(CompletingRuntime::default()),
         std::collections::HashMap::new(),
         Arc::new(EmptyRepository),
         Arc::new(FixedTurnId),
@@ -947,7 +995,7 @@ impl AgentRuntime for CloseTestRuntime {
     }
 
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
-        CompletingRuntime.capabilities()
+        CompletingRuntime::default().capabilities()
     }
 
     async fn start(
@@ -955,7 +1003,7 @@ impl AgentRuntime for CloseTestRuntime {
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        CompletingRuntime.start(request, context).await
+        CompletingRuntime::default().start(request, context).await
     }
 
     async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError> {
@@ -966,7 +1014,7 @@ impl AgentRuntime for CloseTestRuntime {
                 retryable: true,
             })
         } else {
-            CompletingRuntime.stop(runtime_id).await
+            CompletingRuntime::default().stop(runtime_id).await
         }
     }
 
@@ -975,26 +1023,28 @@ impl AgentRuntime for CloseTestRuntime {
         runtime_id: &str,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        CompletingRuntime.attach(runtime_id, context).await
+        CompletingRuntime::default()
+            .attach(runtime_id, context)
+            .await
     }
 
     async fn check_alive(&self, runtime_id: &str) -> Result<bool, RuntimeError> {
-        CompletingRuntime.check_alive(runtime_id).await
+        CompletingRuntime::default().check_alive(runtime_id).await
     }
 
     async fn submit_turn(
         &self,
         input: RuntimeTurnInput,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        CompletingRuntime.submit_turn(input).await
+        CompletingRuntime::default().submit_turn(input).await
     }
 
     async fn answer_interaction(&self, input: RuntimeInteractionInput) -> Result<(), RuntimeError> {
-        CompletingRuntime.answer_interaction(input).await
+        CompletingRuntime::default().answer_interaction(input).await
     }
 
     async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
-        CompletingRuntime.cancel(request).await
+        CompletingRuntime::default().cancel(request).await
     }
 }
 
@@ -1206,12 +1256,33 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.sqlite");
     let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
-    records.save(test_record()).await.unwrap();
+    let mut source = test_record();
+    source.capabilities.runtime.extend([
+        session_core::RuntimeCapability::Checkpoint,
+        session_core::RuntimeCapability::StateExport,
+    ]);
+    source
+        .capabilities
+        .sandbox
+        .insert(session_core::SandboxCapability::Snapshot);
+    source.isolation.metadata = json!({"backend_id":"local"});
+    records.save(source).await.unwrap();
+    let local = Arc::new(platform_sandbox::local::LocalProvider::new());
+    let manager = platform_sandbox::quota::InstanceManager::new(
+        local.clone(),
+        local,
+        Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+        platform_contracts_sandbox::ProviderKind("local".into()),
+        platform_sandbox::quota::InstanceManagerConfig::new(1),
+    );
+    let checkpoint_exports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let leases = Arc::new(SessionLeaseTable::new());
     leases.acquire("runtime-1", "owner", None, None).await;
     let sessions = SessionApplication::new(
-        Arc::new(CompletingRuntime),
-        Default::default(),
+        Arc::new(CompletingRuntime {
+            checkpoint_exports: Some(checkpoint_exports.clone()),
+        }),
+        [("local".into(), Arc::new(manager))].into(),
         records,
         Arc::new(FixedTurnId),
         Arc::new(FixedTurnId),
@@ -1298,9 +1369,16 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     costly["ext"]["xg_go"]["config"]["budget"]["max_cost_microunits"] = json!(1);
     let (status, rejected) = send(first.clone(), turns, costly).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
-    assert!(rejected.to_string().contains("monetary budget"));
+    assert!(
+        rejected.to_string().contains("monetary budget"),
+        "{rejected}"
+    );
     // No durable preparation means there is nothing for the snapshot worker to claim.
     assert_eq!(count(), 0);
+    assert_eq!(
+        checkpoint_exports.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
 
     let mut retired = slash.clone();
     retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});

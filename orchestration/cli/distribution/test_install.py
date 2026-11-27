@@ -21,6 +21,10 @@ class InstallTest(unittest.TestCase):
             bundle.mkdir()
             for name in ('bin', 'wheelhouse', 'plugins', 'skills', 'examples'):
                 (bundle / name).mkdir()
+            bootstrap = bundle / 'share/xgovernor/docker-bootstrap'
+            bootstrap.mkdir(parents=True)
+            (bootstrap / 'bootstrap.py').write_text('# distribution initializer')
+            (bootstrap / 'helper.py').write_text('# distribution helper')
             (bundle / 'bin/xg-go').touch()
             (bundle / 'distribution.json').write_text(json.dumps({
                 'python': list(sys.version_info[:2]), 'machine': os.uname().machine,
@@ -41,6 +45,9 @@ class InstallTest(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
                     install.main()
+                installed = prefix / 'share/xgovernor/docker-bootstrap'
+                for helper in bootstrap.iterdir():
+                    self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())
                 settings = json.loads(config.read_text())
                 key = Path(settings['workspace_approval_key_ref'].removeprefix('file:'))
                 self.assertEqual(key.parent, config.parent / 'credentials')

@@ -60,7 +60,7 @@ impl OwnBackend {
                     && matches!(backend.run_live(), Ok(false))
                 {
                     if backend
-                        .reclaim_resources(Duration::from_secs(30), true)
+                        .reclaim_resources(Duration::from_secs(30), true, &[])
                         .await
                         .is_ok_and(|r| r.status == ReclaimStatus::Complete)
                     {
@@ -254,7 +254,15 @@ for parent, dirs, files in os.walk('.', onerror=fail):
     }
     async fn remaining_resources(&self) -> BackendResult<Vec<ResourceIdentity>> {
         let mut remaining = Vec::new();
-        for (id, branch) in self.0.store.list::<BranchRecord>("branch")? {
+        let protect = |kind, ids: Vec<String>| {
+            ids.into_iter().map(move |id| ResourceIdentity {
+                kind: "quarantined".into(),
+                id: format!("{kind}:{id}"),
+            })
+        };
+        let (records, damaged) = self.0.store.scan::<BranchRecord>("branch")?;
+        remaining.extend(protect("branch", damaged));
+        for (id, branch) in records {
             if !branch.released {
                 remaining.push(ResourceIdentity {
                     kind: "branch".into(),
@@ -262,25 +270,33 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 });
             }
         }
-        for (id, _) in self.0.store.list::<StateRecord>("state")? {
+        let (records, damaged) = self.0.store.scan::<StateRecord>("state")?;
+        remaining.extend(protect("state", damaged));
+        for (id, _) in records {
             remaining.push(ResourceIdentity {
                 kind: "snapshot".into(),
                 id,
             });
         }
-        for (id, _) in self.0.store.list::<runtime::CaptureIntent>("capture")? {
+        let (records, damaged) = self.0.store.scan::<runtime::CaptureIntent>("capture")?;
+        remaining.extend(protect("capture", damaged));
+        for (id, _) in records {
             remaining.push(ResourceIdentity {
                 kind: "intent".into(),
                 id,
             });
         }
-        for (id, _) in self.0.store.list::<runtime::ProvisionIntent>("provision")? {
+        let (records, damaged) = self.0.store.scan::<runtime::ProvisionIntent>("provision")?;
+        remaining.extend(protect("provision", damaged));
+        for (id, _) in records {
             remaining.push(ResourceIdentity {
                 kind: "intent".into(),
                 id,
             });
         }
-        for (job, record) in self.0.store.list::<JobRecord>("job")? {
+        let (records, damaged) = self.0.store.scan::<JobRecord>("job")?;
+        remaining.extend(protect("job", damaged));
+        for (job, record) in records {
             if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
                 remaining.push(ResourceIdentity {
                     kind: "job".into(),
@@ -304,7 +320,17 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         &self,
         budget: Duration,
         expired_only: bool,
+        unverified_capacity: &[String],
     ) -> BackendResult<RunReclaimed> {
+        let retained = || {
+            unverified_capacity
+                .iter()
+                .cloned()
+                .map(|id| ResourceIdentity {
+                    kind: "quarantined".into(),
+                    id,
+                })
+        };
         let _serial = self.0.reclaim_gate.lock().await;
         let lease = self
             .0
@@ -317,7 +343,12 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         if expired_only && self.run_live()? {
             return Ok(RunReclaimed {
                 status: ReclaimStatus::Unknown,
-                remaining: self.remaining_resources().await?,
+                remaining: self
+                    .remaining_resources()
+                    .await?
+                    .into_iter()
+                    .chain(retained())
+                    .collect(),
                 message: "run lease was renewed".into(),
             });
         }
@@ -333,7 +364,12 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         else {
             return Ok(RunReclaimed {
                 status: ReclaimStatus::Unknown,
-                remaining: self.remaining_resources().await?,
+                remaining: self
+                    .remaining_resources()
+                    .await?
+                    .into_iter()
+                    .chain(retained())
+                    .collect(),
                 message: "in-flight mutations have not stopped or run lease changed".into(),
             });
         };
@@ -341,9 +377,9 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         let mut cleanup_confirmed = false;
         loop {
             let cleanup = if expired_only && budget.is_zero() {
-                Ok(self.cleanup().await)
+                Ok(self.cleanup_except(unverified_capacity).await)
             } else {
-                tokio::time::timeout_at(deadline, self.cleanup()).await
+                tokio::time::timeout_at(deadline, self.cleanup_except(unverified_capacity)).await
             };
             match cleanup {
                 Ok(Ok(())) => {
@@ -381,7 +417,10 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             .await;
         }
         let remaining = self.remaining_resources().await?;
-        if cleanup_confirmed && remaining.iter().all(|r| r.kind == "operation") {
+        if cleanup_confirmed
+            && unverified_capacity.is_empty()
+            && remaining.iter().all(|r| r.kind == "operation")
+        {
             let proof = async {
                 if self
                     .0
@@ -408,7 +447,8 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 message = e.to_string();
             }
         }
-        let remaining = self.remaining_resources().await?;
+        let mut remaining = self.remaining_resources().await?;
+        remaining.extend(retained());
         Ok(RunReclaimed {
             status: if remaining.is_empty() {
                 ReclaimStatus::Complete
@@ -428,7 +468,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         let budget = Duration::from_millis(r.context.call.timeout_ms.saturating_sub(100));
         match self
             .mutation(&r.context, "host.reclaim_run", &r, async move {
-                b.reclaim_resources(budget, false)
+                b.reclaim_resources(budget, false, &[])
                     .await
                     .map(MutationResult::ReclaimRun)
                     .map_err(Into::into)

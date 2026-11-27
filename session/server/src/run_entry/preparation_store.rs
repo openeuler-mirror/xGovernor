@@ -94,7 +94,7 @@ impl PreparationStore {
             )
             .optional()?;
         let job = if let Some(prior) = prior {
-            let prior: Preparation = serde_json::from_str(&prior)?;
+            let prior = decode_preparation(&job.id, &prior)?;
             if prior.request != job.request {
                 return Ok(None);
             }
@@ -117,49 +117,61 @@ impl PreparationStore {
     }
 
     pub fn reconcile_uncertain_feedback(&self) -> Result<()> {
-        let connection = self.connection()?;
-        let mut query = connection.prepare(
-            "SELECT record FROM hosted_run_preparations
-             WHERE json_extract(record, '$.feedback.status') = 'submitting'",
-        )?;
-        let rows = query
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(query);
-        for value in rows {
-            let mut job: Preparation = serde_json::from_str(&value)?;
-            job.feedback = Feedback::Undelivered {
-                reason: "summary submission outcome unknown after restart".into(),
-            };
-            self.save(&job)?;
+        for (mut job, _) in self.scan(false)? {
+            if matches!(job.feedback, Feedback::Submitting) {
+                job.feedback = Feedback::Undelivered {
+                    reason: "summary submission outcome unknown after restart".into(),
+                };
+                self.save(&job)?;
+            }
         }
         Ok(())
     }
 
     pub fn pending(&self) -> Result<Vec<(Preparation, String)>> {
+        self.scan(true)
+    }
+
+    fn scan(&self, active_only: bool) -> Result<Vec<(Preparation, String)>> {
         let connection = self.connection()?;
         let mut query = connection.prepare(
-            "SELECT record,client_id FROM hosted_run_preparations WHERE active=1
-             ORDER BY checked_at,id LIMIT 32",
+            "SELECT id,record,client_id FROM hosted_run_preparations WHERE (?1=0 OR active=1)
+             ORDER BY checked_at,id",
         )?;
-        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
-        rows.map(|row| {
-            let (body, client) = row?;
-            Ok((serde_json::from_str(&body)?, client))
-        })
-        .collect()
+        let mut rows = query.query([active_only])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let parsed = (|| -> Result<_> {
+                let id: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                let client: String = row.get(2)?;
+                Ok((decode_preparation(&id, &body)?, client))
+            })();
+            match parsed {
+                Ok(job) => jobs.push(job),
+                Err(_) => {
+                    tracing::warn!(preparation = ?row.get::<_, String>(0), "skipped unreadable hosted run preparation")
+                }
+            }
+            if active_only && jobs.len() == 32 {
+                break;
+            }
+        }
+        Ok(jobs)
     }
 
     pub fn by_run(&self, run_id: &str) -> Result<Option<Preparation>> {
-        let record: Option<String> = self
+        let record: Option<(String, String)> = self
             .connection()?
             .query_row(
-                "SELECT record FROM hosted_run_preparations WHERE run_id=?1",
+                "SELECT id,record FROM hosted_run_preparations WHERE run_id=?1",
                 [run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        Ok(record.map(|body| serde_json::from_str(&body)).transpose()?)
+        record
+            .map(|(id, body)| decode_preparation(&id, &body))
+            .transpose()
     }
 
     pub fn save(&self, job: &Preparation) -> Result<()> {
@@ -175,4 +187,12 @@ impl PreparationStore {
         )?;
         Ok(())
     }
+}
+
+fn decode_preparation(id: &str, body: &str) -> Result<Preparation> {
+    let record: Preparation = serde_json::from_str(body)?;
+    if record.id != id || id.is_empty() || record.runtime_id.is_empty() {
+        return Err("hosted run preparation identity differs".into());
+    }
+    Ok(record)
 }

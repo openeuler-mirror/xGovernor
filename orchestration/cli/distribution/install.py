@@ -36,7 +36,7 @@ def main():
     try:
         prefix.mkdir(parents=True, mode=0o700)
         prefix_created = True
-        for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples']:
+        for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples', 'share']:
             shutil.copytree(source / name, prefix / name)
         shutil.copy2(source / 'distribution.json', prefix / 'distribution.json')
         subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)

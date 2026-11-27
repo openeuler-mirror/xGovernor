@@ -139,16 +139,10 @@ impl WorktreeProvider {
         self.config.snapshot_ttl
     }
 
-    /// Reclaim expired resources and retry removals whose previous attempt failed.
-    /// The caller schedules this on the host holding the run's state directory.
-    pub async fn reap_expired(&self) -> Result<usize> {
-        self.with_ledger(|provider, ledger| reap(&provider.config.state_dir, ledger, now_ms()))
-            .await
-    }
-
     /// Sweep an existing run journal without consulting its Git source or starting a worker.
-    pub async fn reap_expired_in(run_dir: &Path) -> Result<Option<usize>> {
+    pub async fn reap_expired_in(run_dir: &Path, owner: &str) -> Result<Option<usize>> {
         let root = run_dir.join("worktree");
+        let owner = owner.to_owned();
         tokio::task::spawn_blocking(move || {
             if !is_directory(&root)? {
                 return Ok(None);
@@ -158,7 +152,7 @@ impl WorktreeProvider {
             let Some(ledger) = Ledger::open_existing(&root)? else {
                 return Ok(None);
             };
-            reap(&root, &ledger, now_ms()).map(Some)
+            reap(&root, &ledger, &owner, now_ms()).map(Some)
         })
         .await
         .map_err(io)?
@@ -403,7 +397,13 @@ impl WorktreeProvider {
         correlation: Value,
     ) -> Result<ProviderSnapshot> {
         self.verify_ready(&branch)?;
-        let _lease = operations::branch_lease(&self.scratch(branch.id))?;
+        let _lease =
+            operations::branch_lease(&self.scratch(branch.id)).map_err(|error| match error {
+                ProviderControlError::Conflict { .. } => {
+                    unsupported("checkpoint with an active command")
+                }
+                other => other,
+            })?;
         let mut record = new_record(
             branch.backend,
             branch.owner,
@@ -497,12 +497,29 @@ fn retire(root: &Path, ledger: &Ledger, mut record: Record) -> Result<()> {
     ledger.remove(record.id)
 }
 
-fn reap(root: &Path, ledger: &Ledger, at: u64) -> Result<usize> {
+fn reap(root: &Path, ledger: &Ledger, owner: &str, at: u64) -> Result<usize> {
     let mut removed = 0;
     let mut failed = None;
     for record in ledger.list()? {
         if record.phase == Phase::Deleting || record.expires_at_ms <= at {
-            match retire(root, ledger, record) {
+            let result = (|| {
+                if record.owner != owner || record.backend.0 != KIND {
+                    return Err(conflict(
+                        "worktree resource belongs to a different run owner",
+                    ));
+                }
+                let workspace = root.join("worktrees").join(record.id.to_string());
+                if is_instance(&record)
+                    && is_directory(&workspace)?
+                    && !repository(root).owns_worktree(&workspace)?
+                {
+                    return Err(conflict(
+                        "worktree directory has no matching private Git registration",
+                    ));
+                }
+                retire(root, ledger, record)
+            })();
+            match result {
                 Ok(()) => removed += 1,
                 Err(error) => failed = Some(error),
             }

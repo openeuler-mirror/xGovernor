@@ -16,6 +16,11 @@
 //! are deferred to a future phase, to be picked up once a `AgentRuntime`
 //! implementation actually needs multi-session sandbox sharing.
 
+/// Identifiers shared by provider records and recovery intents.
+pub fn valid_resource_identifier(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
+}
+
 pub mod docker;
 pub mod e2b;
 pub mod execution;

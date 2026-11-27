@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash git ca-cer
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 agent \
     && mkdir /workspace && chown agent:agent /workspace
-COPY helper.py bootstrap.py /usr/local/lib/xgovernor/
+COPY helper.py /usr/local/lib/xgovernor/
 RUN chmod 0555 /usr/local/lib/xgovernor/*.py
 USER 10001:10001
 WORKDIR /workspace

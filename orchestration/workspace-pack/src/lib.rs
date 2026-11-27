@@ -8,13 +8,13 @@ use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod git_index;
 mod root;
-pub use root::RootIdentity;
 use root::{open_at, Root};
+pub use root::{GitMetadataOutsideAllowedRoot, RootIdentity};
 
 pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_CONTENT_BYTES: u64 = 200 * 1024 * 1024;
@@ -146,6 +146,21 @@ pub fn prepare_scoped(
     target: BackendTarget,
 ) -> Result<PreparedPack> {
     pack(Root::open(allowed, repository, expected)?, target, || {})
+}
+
+/// Allow linked worktree metadata under any explicitly approved deployment root.
+pub fn prepare_scoped_with_git_roots(
+    allowed: &Path,
+    repository: &Path,
+    expected: Option<&RootIdentity>,
+    target: BackendTarget,
+    git_roots: &[PathBuf],
+) -> Result<PreparedPack> {
+    pack(
+        Root::open(allowed, repository, expected)?.with_git_roots(git_roots),
+        target,
+        || {},
+    )
 }
 
 fn prepare_inner(

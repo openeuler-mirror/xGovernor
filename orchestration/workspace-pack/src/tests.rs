@@ -74,6 +74,16 @@ fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
         .unwrap()
         .to_string()
         .contains("Git metadata is outside the allowed workspace root"));
+    let linked_pack = prepare_scoped_with_git_roots(&linked, &linked, None, target(), &[main])?;
+    assert_eq!(
+        linked_pack
+            .manifest()
+            .files
+            .iter()
+            .map(|record| record.path.as_str())
+            .collect::<Vec<_>>(),
+        ["tracked.txt", "untracked.txt"],
+    );
     Ok(())
 }
 

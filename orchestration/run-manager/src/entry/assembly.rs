@@ -68,7 +68,7 @@ pub(super) async fn assemble(
             api: LlmApi::OpenaiCompletions,
             capabilities: None,
             credential: ModelCredential::new(
-                resolve_credential(&model.credential_ref)?.into_bytes(),
+                resolve_credential(&model.credential_ref, CredentialPurpose::Model)?.into_bytes(),
             ),
         })
     } else {
@@ -253,7 +253,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 continue;
             }
             let path = directory.path();
-            match OwnBackend::reap_expired_worktree(&path, id).await {
+            match OwnBackend::reap_expired_worktree(&path, id, OWN_BACKEND_OWNER).await {
                 Ok(Some(reaped)) if reaped > 0 => {
                     results.push(json!({"run_id": id, "backend": "worktree", "reaped": reaped}));
                 }
@@ -352,15 +352,27 @@ pub(super) fn read_credential_file(path: &Path) -> Result<String> {
     Ok(value.to_owned())
 }
 
-pub(super) fn resolve_credential(reference: &str) -> Result<String> {
+#[derive(Clone, Copy)]
+pub(super) enum CredentialPurpose {
+    Model,
+    E2b,
+}
+
+pub(super) fn resolve_credential(reference: &str, purpose: CredentialPurpose) -> Result<String> {
+    let name = match purpose {
+        CredentialPurpose::Model => "model",
+        CredentialPurpose::E2b => "E2B",
+    };
     if let Some(file) = reference.strip_prefix("file:") {
-        return read_credential_file(Path::new(file));
+        return read_credential_file(Path::new(file))
+            .map_err(|error| format!("configured {name} credential: {error}").into());
     }
-    let name = credential_environment(reference, "", false)?;
-    std::env::var(name)
+    let variable = credential_environment(reference, "", false)
+        .map_err(|error| format!("configured {name} credential: {error}"))?;
+    std::env::var(variable)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "configured E2B credential is unavailable".into())
+        .ok_or_else(|| format!("configured {name} credential is unavailable").into())
 }
 
 fn credential_environment(
@@ -390,6 +402,28 @@ fn credential_environment(
         return Err("invalid credential environment reference".into());
     }
     Ok(name.into())
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn missing_credentials_identify_their_deployment_purpose() {
+        let reference = "env:XGOVERNOR_TEST_UNSET_CREDENTIAL_PURPOSE";
+        assert_eq!(
+            resolve_credential(reference, CredentialPurpose::Model)
+                .unwrap_err()
+                .to_string(),
+            "configured model credential is unavailable",
+        );
+        assert_eq!(
+            resolve_credential(reference, CredentialPurpose::E2b)
+                .unwrap_err()
+                .to_string(),
+            "configured E2B credential is unavailable",
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -499,6 +533,58 @@ mod tests {
         assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
         assert!(workspace.join(".git").is_file());
         drop(worker);
+
+        let reports = reap(&config).await.unwrap();
+        assert!(reports["runs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("ledger is missing"));
+        assert!(workspace.join(".git").is_file());
+
+        let store = rusqlite::Connection::open(run.join("backend.sqlite")).unwrap();
+        store.execute_batch(
+            "CREATE TABLE own_objects (kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(kind,id));",
+        ).unwrap();
+        store
+            .execute(
+                "INSERT INTO own_objects VALUES('admission','run',?1)",
+                [json!({
+                    "run": id.to_string(), "plugin": "fixture", "owner": OWN_BACKEND_OWNER,
+                    "grants": [], "network_policy": "allow_internet", "environment": "worktree",
+                })
+                .to_string()],
+            )
+            .unwrap();
+        store
+            .execute(
+                "INSERT INTO own_objects VALUES('lease','run',?1)",
+                [json!({"expires_at": "2099-01-01T00:00:00Z", "reclaiming": false}).to_string()],
+            )
+            .unwrap();
+        assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
+        assert!(workspace.join(".git").is_file());
+        store
+            .execute(
+                "UPDATE own_objects SET body=?1 WHERE kind='lease'",
+                [json!({"expires_at": "2000-01-01T00:00:00Z", "reclaiming": false}).to_string()],
+            )
+            .unwrap();
+
+        let resources = rusqlite::Connection::open(&db_path).unwrap();
+        let mut foreign = record.clone();
+        foreign["owner"] = json!("foreign");
+        resources
+            .execute("UPDATE resources SET body=?1", [foreign.to_string()])
+            .unwrap();
+        let reports = reap(&config).await.unwrap();
+        assert!(reports["runs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("different run owner"));
+        assert!(workspace.join(".git").is_file());
+        resources
+            .execute("UPDATE resources SET body=?1", [record.to_string()])
+            .unwrap();
 
         assert_eq!(
             reap(&config).await.unwrap(),

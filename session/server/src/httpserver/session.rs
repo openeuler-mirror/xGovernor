@@ -105,7 +105,7 @@ impl SessionHttpState {
         &self.application
     }
 
-    pub(super) fn deployment_error(&self) -> Option<&'static str> {
+    pub(super) fn deployment_error(&self) -> Option<&str> {
         self.deployment.model_configuration_error()
     }
 

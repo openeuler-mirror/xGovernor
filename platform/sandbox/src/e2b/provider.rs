@@ -239,7 +239,7 @@ impl E2bProvider {
                 .to_string()
         });
 
-        let workspace_root = backend_path(
+        let workspace_root = workspace_path(
             options
                 .workspace_root
                 .as_deref()
@@ -482,8 +482,8 @@ impl E2bProvider {
                     .ok_or_else(|| ProviderControlError::InvalidRequest {
                         message: "recorded E2B workspace root must be a path".into(),
                     })?;
-                let normalized = backend_path(root)?;
-                if normalized.0 != root || root.chars().any(char::is_control) {
+                let normalized = workspace_path(root)?;
+                if normalized.0 != root {
                     return Err(ProviderControlError::InvalidRequest {
                         message: "recorded E2B workspace root must be a normalized absolute path"
                             .into(),
@@ -491,7 +491,7 @@ impl E2bProvider {
                 }
                 normalized
             }
-            None => backend_path(
+            None => workspace_path(
                 options
                     .workspace_root
                     .as_deref()
@@ -1658,6 +1658,15 @@ fn resolve_api_key(options: &E2bProviderOptions) -> Result<String, ProviderContr
         })
 }
 
+fn workspace_path(value: &str) -> Result<BackendPath, ProviderControlError> {
+    if value.chars().any(char::is_control) {
+        return Err(ProviderControlError::InvalidRequest {
+            message: "E2B workspace root must not contain control characters".into(),
+        });
+    }
+    backend_path(value)
+}
+
 fn backend_path(value: &str) -> Result<BackendPath, ProviderControlError> {
     normalize_backend_path(std::path::Path::new(value)).map_err(|error| {
         ProviderControlError::InvalidRequest {
@@ -2165,7 +2174,46 @@ mod tests {
     use std::future::ready;
 
     #[tokio::test]
+    async fn workspace_paths_with_control_characters_are_rejected_before_provider_io() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deployment = json!({
+            "api_base": format!("http://{}", listener.local_addr().unwrap()),
+            "api_key": "fixture",
+        });
+        let provider = E2bProvider::new().with_cleanup_options(deployment.clone());
+        let root = "/home/user/work\tspace/repo";
+        let mut options = deployment;
+        options["workspace_root"] = json!(root);
+        let mut instance = provider_instance_from_listed_sandbox(
+            &e2b_kind(),
+            listed_entry("fixture", "running", None),
+        );
+        instance.metadata["workspace_root"] = json!(root);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let created = provider.create(ProviderCreateRequest {
+                backend_id: BackendId("e2b".into()),
+                owner_ref: "fixture".into(),
+                reason: ProviderLifecycleReason::UserRequested,
+                resource_limits: Default::default(),
+                provider_options: options,
+                correlation: Value::Null,
+            }).await;
+            let attached = provider.attach(&instance).await;
+            let expected = "E2B workspace root must not contain control characters";
+            assert!(matches!(created, Err(ProviderControlError::InvalidRequest { message }) if message == expected));
+            assert!(matches!(attached, Err(ProviderControlError::InvalidRequest { message }) if message == expected));
+        }).await.unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
     async fn reattachment_renews_lease_and_activity_retries_failed_refresh() {
+        use crate::ProviderInstanceLedger;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -2184,8 +2232,9 @@ mod tests {
                 r#"{"code":"unavailable","message":"synthetic-lease-secret"}"#,
             );
             let accepted = (renew, "204 No Content", "");
-            for (expected, status, body) in [detail, rejected, detail, accepted, rejected, accepted]
-            {
+            for (expected, status, body) in [
+                detail, rejected, detail, accepted, rejected, accepted, detail, accepted,
+            ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
@@ -2227,6 +2276,19 @@ mod tests {
         instance.metadata["provider_options"] = json!({
             "api_base": "https://untrusted.invalid", "api_key": "ignored", "timeout_secs": 3600,
         });
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("provider.db");
+        crate::SqliteProviderInstanceLedger::open(&journal)
+            .unwrap()
+            .record_created("session-fixture", "fixture-owner", &instance)
+            .await
+            .unwrap();
+        let mut invalid = instance.clone();
+        invalid.metadata["workspace_root"] = json!("/home/user/../outside");
+        assert!(matches!(
+            provider.attach(&invalid).await,
+            Err(ProviderControlError::InvalidRequest { .. })
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             assert!(matches!(
                 provider.attach(&instance).await,
@@ -2250,6 +2312,20 @@ mod tests {
             assert!(state.last_refresh.lock().await.is_some());
             state.touch_activity();
             assert!(state.last_refresh.try_lock().is_ok());
+            let ledger = crate::SqliteProviderInstanceLedger::open(&journal).unwrap();
+            let persisted = ledger.recorded_instance(&e2b_kind(), "session-fixture").await.unwrap().unwrap();
+            let restarted = E2bProvider::new().with_cleanup_options(json!({
+                "api_base": api_base, "api_key": "test",
+            }));
+            let cold = restarted.attach(&persisted).await.unwrap();
+            assert_eq!(cold.paths().workspace_root(), attached.paths().workspace_root());
+            assert_eq!(
+                cold.paths().resolve_path(platform_contracts_operation::capability::path::ResolvePathRequest {
+                    raw_path: "changed.txt".into(),
+                    base: platform_contracts_operation::capability::path::ResolveBase::WorkspaceRoot,
+                }).await.unwrap().0,
+                "/home/user/workspace/repo/changed.txt",
+            );
             server.await.unwrap();
         })
         .await

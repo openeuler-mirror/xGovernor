@@ -76,7 +76,8 @@ fn worker_reports_empty_credential_as_a_clean_initialization_failure(
         std::thread::sleep(Duration::from_millis(25));
     };
     let result = call(&["result", id])?;
-    let message = "backend initialization failed: credential file is empty";
+    let message =
+        "backend initialization failed: configured model credential: credential file is empty";
     assert_eq!(status["run"]["summary"], message);
     assert_eq!(result["failure"]["message"], message);
     assert_eq!(result["run"]["cleanup"], "complete");

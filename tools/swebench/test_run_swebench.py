@@ -92,30 +92,14 @@ class InputTests(unittest.TestCase):
 
 
 class ImageTests(unittest.TestCase):
-    def test_agent_builds_local_initialization_layer_from_pinned_image(self):
+    def test_official_image_is_pinned_to_its_local_content_id(self):
         instance = runner.Runner.__new__(runner.Runner)
-        instance.args = types.SimpleNamespace(prepare_timeout=60)
-        instance.ensure_image = Mock(return_value="sha256:official")
         instance.docker_cmd = Mock(return_value=types.SimpleNamespace(
-            stdout='[{"Id":"sha256:prepared"}]'))
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            spec = types.SimpleNamespace(instance_image_key="swebench/official:latest")
-            with instance.agent_image(spec, folder) as prepared:
-                self.assertEqual(prepared, "sha256:prepared")
-                context = folder / "agent-image"
-                self.assertEqual({p.name for p in context.iterdir()},
-                                 {"Dockerfile", "bootstrap.py", "helper.py"})
-                tag, image, source_id, base = instance.docker_cmd.call_args_list[0].args
-                self.assertEqual((tag, image, source_id), ("image", "tag", "sha256:official"))
-                self.assertIn(f"FROM {base}\n", (context / "Dockerfile").read_text())
-                build = instance.docker_cmd.call_args_list[1].args
-                self.assertEqual(build[:4], ("build", "--pull=false", "--network=none", "--tag"))
-                self.assertEqual(build[-1], str(context))
-            instance.ensure_image.assert_called_once_with("swebench/official:latest", folder)
-            self.assertEqual(instance.docker_cmd.call_args_list[2].args, ("image", "inspect", build[4]))
-            self.assertEqual([call.args for call in instance.docker_cmd.call_args_list[3:]],
-                             [("image", "rm", build[4]), ("image", "rm", base)])
+            returncode=0, stdout='[{"Id":"sha256:official"}]'))
+        image = "swebench/official:latest"
+        self.assertEqual(instance.ensure_image(image, Path(".")), "sha256:official")
+        self.assertEqual([call.args for call in instance.docker_cmd.call_args_list],
+                         [("image", "inspect", image), ("image", "inspect", image)])
 
 
 class BatchTests(unittest.TestCase):
@@ -136,10 +120,9 @@ class BatchTests(unittest.TestCase):
             def docker_cmd(self, *args, **kwargs):
                 return None
 
-            @contextlib.contextmanager
-            def agent_image(self, spec, folder):
+            def ensure_image(self, image, folder):
                 (folder / "image-pull.log").write_text("pull output")
-                yield "image"
+                return "image"
 
             def run_agent(self, row, image, folder):
                 (folder / "trace.jsonl").write_text('{"message":{"role":"user","content":"issue"}}\n')
@@ -164,7 +147,7 @@ class BatchTests(unittest.TestCase):
                 return {"resolved": value, "baseline_valid": not value}
 
         module = types.ModuleType("swebench.harness.test_spec.test_spec")
-        module.make_test_spec = lambda row, **kwargs: row
+        module.make_test_spec = lambda row, **kwargs: types.SimpleNamespace(instance_image_key=f"fixture:{row['instance_id']}")
         arguments = ["--mode", mode, "--dataset-file", str(dataset), "--output-dir", str(root),
                      "--run-id", run_id, "--jobs", str(jobs), "--instance-ids", FIRST, SECOND, "--skip-model-check"]
         if mode == "run":
@@ -331,8 +314,14 @@ class AgentLifecycleTests(unittest.TestCase):
 
         def docker(*args, **kwargs):
             if args[0] == "inspect":
+                source = (runner.REPO / "platform/sandbox/src/docker/image").resolve()
+                mounts = [
+                    {"Type": "bind", "RW": False, "Propagation": "rprivate",
+                     "Source": str(source / name), "Destination": f"/opt/xgovernor-bootstrap/{name}"}
+                    for name in ("bootstrap.py", "helper.py")
+                ]
                 return types.SimpleNamespace(stdout=json.dumps([{"HostConfig": {"NetworkMode": network},
-                    "Config": {"User": "0:0", "WorkingDir": workspace}, "Mounts": []}]))
+                    "Config": {"User": "0:0", "WorkingDir": workspace}, "Mounts": mounts}]))
             return types.SimpleNamespace(stdout="container-test\n" if "-q" in args else "")
 
         def export(*args):

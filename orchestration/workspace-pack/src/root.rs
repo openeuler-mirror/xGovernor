@@ -33,11 +33,25 @@ pub struct RootIdentity {
     repository: DirectoryId,
 }
 
+#[derive(Debug)]
+pub struct GitMetadataOutsideAllowedRoot;
+
+impl std::fmt::Display for GitMetadataOutsideAllowedRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Git metadata is outside the allowed workspace roots; add the main repository root to XG_GO_WORKSPACE_ROOTS",
+        )
+    }
+}
+
+impl std::error::Error for GitMetadataOutsideAllowedRoot {}
+
 pub(crate) struct Root {
     allowed: PathBuf,
     repository: PathBuf,
     identity: RootIdentity,
     anchor: File,
+    git_roots: Vec<PathBuf>,
     pub(crate) directory: File,
 }
 
@@ -74,6 +88,7 @@ impl Root {
             repository: repository.into(),
             identity,
             anchor,
+            git_roots: Vec::new(),
             directory,
         })
     }
@@ -82,11 +97,28 @@ impl Root {
         &self.repository
     }
 
+    pub(crate) fn with_git_roots(mut self, roots: &[PathBuf]) -> Self {
+        self.git_roots = roots.to_vec();
+        self
+    }
+
     pub(crate) fn git_directory(&self, base: &Path, target: &Path) -> Result<(PathBuf, File)> {
         let path = self.scoped_path(base, target)?;
-        let relative = path.strip_prefix(&self.allowed)?;
-        let opened = descend(self.anchor.try_clone()?, relative.components())?;
+        let allowed = self.git_root(&path).ok_or(GitMetadataOutsideAllowedRoot)?;
+        let anchor = if allowed == self.allowed {
+            self.anchor.try_clone()?
+        } else {
+            descend(File::open("/")?, allowed.components().skip(1))?
+        };
+        let opened = descend(anchor, path.strip_prefix(allowed)?.components())?;
         Ok((path, opened))
+    }
+
+    fn git_root(&self, path: &Path) -> Option<&Path> {
+        std::iter::once(self.allowed.as_path())
+            .chain(self.git_roots.iter().map(PathBuf::as_path))
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .max_by_key(|root| root.components().count())
     }
 
     pub(crate) fn scoped_path(&self, base: &Path, target: &Path) -> Result<PathBuf> {
@@ -95,19 +127,19 @@ impl Root {
         } else {
             base.join(target)
         };
-        let relative = path
-            .strip_prefix(&self.allowed)
-            .context("Git metadata is outside the allowed workspace root")?;
-        let mut clean = PathBuf::new();
-        for part in relative.components() {
+        let mut clean = PathBuf::from("/");
+        for part in path.components().skip(1) {
             match part {
                 Component::Normal(name) => clean.push(name),
                 Component::CurDir => {}
                 Component::ParentDir if clean.pop() => {}
-                _ => anyhow::bail!("Git metadata is outside the allowed workspace root"),
+                _ => return Err(GitMetadataOutsideAllowedRoot.into()),
             }
         }
-        Ok(self.allowed.join(clean))
+        if self.git_root(&clean).is_none() {
+            return Err(GitMetadataOutsideAllowedRoot.into());
+        }
+        Ok(clean)
     }
 
     pub(crate) fn identity(&self) -> &RootIdentity {

@@ -1,5 +1,7 @@
 """Container-only initialization, invoked by the provider before exposing tools."""
 import os
+import shutil
+import tempfile
 import sys
 from pathlib import Path
 
@@ -20,8 +22,15 @@ if not workspace.is_dir():
     raise ValueError('workspace is not a directory')
 
 helper = Path('/usr/local/lib/xgovernor/helper.py')
-if not helper.is_file():
-    raise FileNotFoundError('the image must include the xGovernor helper')
+helper.parent.mkdir(parents=True, exist_ok=True)
+fd, temporary_helper = tempfile.mkstemp(prefix='.helper.py.', dir=helper.parent)
+try:
+    with os.fdopen(fd, 'wb') as stream, Path('/opt/xgovernor-bootstrap/helper.py').open('rb') as source:
+        shutil.copyfileobj(source, stream)
+    os.chmod(temporary_helper, 0o555)
+    os.replace(temporary_helper, helper)
+finally:
+    Path(temporary_helper).unlink(missing_ok=True)
 python = Path('/usr/local/bin/python3')
 python.parent.mkdir(parents=True, exist_ok=True)
 if os.path.realpath(python) != os.path.realpath(sys.executable):

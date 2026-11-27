@@ -27,6 +27,7 @@ use platform_sandbox::{
     quota::InstanceManager,
     worktree::{WorktreeDeployment, WorktreeProvider},
 };
+use runtime::{CaptureIntent, ProvisionIntent};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -311,7 +312,6 @@ impl OwnBackend {
                 _execution_lock: execution_lock,
             }),
         )?;
-        reap::bind_worktree_store(&directory, path)?;
         backend.start_reaper();
         Ok(backend)
     }
@@ -653,23 +653,74 @@ impl OwnBackend {
     /// Retry run-owned cleanup and expire published snapshots.
     pub async fn heartbeat(&self) -> BackendResult<()> {
         let _run = self.0.run_gate.read().await;
-        self.reconcile_diff_baselines()?;
-        self.reconcile_provisions().await?;
-        self.reconcile_capture_intents().await?;
-        self.expire_snapshots().await
+        let blocked = self.quarantined_runtimes(&[]).await?;
+        let diff = self.reconcile_diff_baselines(&blocked);
+        let provisions = self.reconcile_provisions(&blocked).await;
+        let captures = self.reconcile_capture_intents_except(&blocked).await;
+        let snapshots = self.expire_snapshots(&blocked).await;
+        diff.and(provisions).and(captures).and(snapshots)
     }
 
     /// Reclaim only run-owned resources. Failed or uncertain identities
     /// remain durable until the provider confirms settlement.
     pub async fn cleanup(&self) -> BackendResult<()> {
+        self.cleanup_except(&[]).await
+    }
+
+    async fn quarantined_runtimes(&self, unverified: &[String]) -> BackendResult<Vec<String>> {
+        let (branches, mut blocked) = self.0.store.scan::<BranchRecord>("branch")?;
+        let (provisions, damaged_provisions) = self.0.store.scan::<ProvisionIntent>("provision")?;
+        let (baselines, damaged_baselines) = self.0.store.scan::<bool>(diff::BASELINE)?;
+        blocked.extend_from_slice(unverified);
+        blocked.extend(damaged_provisions);
+        blocked.extend(damaged_baselines);
+        if blocked.iter().any(String::is_empty) {
+            return Err(internal(
+                "cannot identify the runtime of a quarantined record",
+            ));
+        }
+        let mut runtimes = branches
+            .into_iter()
+            .map(|(runtime, _)| runtime)
+            .chain(provisions.into_iter().map(|(runtime, _)| runtime))
+            .chain(baselines.into_iter().map(|(runtime, _)| runtime))
+            .collect::<std::collections::HashSet<_>>();
+        runtimes.extend(
+            self.0
+                .store
+                .list::<CaptureIntent>("capture")?
+                .into_iter()
+                .map(|(_, capture)| capture.source),
+        );
+        runtimes.extend(
+            self.0
+                .store
+                .list::<StateRecord>("state")?
+                .into_iter()
+                .map(|(_, state)| state.manifest.workspace.workspace_id),
+        );
+        for runtime in runtimes.into_iter().filter(|runtime| !runtime.is_empty()) {
+            if let Err(error) = self.0.manager.validate_cleanup_reservation(&runtime).await {
+                eprintln!("retained unverified runtime {runtime:?}: {error}");
+                blocked.push(runtime);
+            }
+        }
+        Ok(blocked)
+    }
+
+    async fn cleanup_except(&self, unverified: &[String]) -> BackendResult<()> {
+        let blocked = self.quarantined_runtimes(unverified).await?;
+        let branches = self.0.store.list::<BranchRecord>("branch")?;
         for (job, record) in self.0.store.list::<JobRecord>("job")? {
-            if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
+            if !blocked.contains(&record.branch)
+                && !matches!(record.state, JobState::Completed(_) | JobState::Failed(_))
+            {
                 let _ = self.cancel_inner(&job).await;
             }
         }
         let mut failure = None;
-        for (branch, record) in self.0.store.list::<BranchRecord>("branch")? {
-            if !record.released {
+        for (branch, record) in branches {
+            if !record.released && !blocked.contains(&branch) {
                 let result = if self.0.store.get::<bool>(diff::BASELINE, &branch)?.is_some() {
                     self.reclaim_diff_baseline(&branch).await
                 } else {
@@ -680,13 +731,21 @@ impl OwnBackend {
                 }
             }
         }
-        for (snapshot, _) in self.0.store.list::<StateRecord>("state")? {
+        for (snapshot, record) in self.0.store.list::<StateRecord>("state")? {
+            let source = &record.manifest.workspace.workspace_id;
+            if blocked.contains(source) || (source.is_empty() && !blocked.is_empty()) {
+                continue;
+            }
             if let Err(error) = self.delete_snapshot(&snapshot).await {
                 failure.get_or_insert(error);
             }
         }
-        if let Err(error) = self.reconcile_capture_intents().await {
+        if let Err(error) = self.reconcile_capture_intents_except(&blocked).await {
             failure.get_or_insert(error);
+        }
+        if !blocked.is_empty() {
+            failure
+                .get_or_insert_with(|| internal("managed recovery retained quarantined runtimes"));
         }
         failure.map_or(Ok(()), Err)
     }
