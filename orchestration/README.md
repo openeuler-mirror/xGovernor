@@ -155,7 +155,10 @@ polling script's unit (see [worker lifetime](run-manager/README.md)).
 and `events.jsonl` after completion. Review the patch before applying it yourself;
 the tool never applies it automatically. Cancellation acceptance is separate
 from a confirmed cancelled terminal and cleanup. Interrupted/unknown cleanup
-requires resource investigation, not assuming success.
+requires resource investigation. Run `mcts reconcile-usage RUN_ID` to query
+the recorded backend for interrupted Agent turns and refresh `usage.json`.
+The command can be repeated while receipts or usage are pending. It leaves
+the run interrupted and does not start an algorithm or change cleanup status.
 
 ## Run from OpenCode
 

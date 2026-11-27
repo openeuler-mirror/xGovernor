@@ -20,6 +20,8 @@ class JobState:
     failure: dict[str, str] | None = None
     exit_code: int | None = None
     truncated: bool = False
+    outcome: str | None = None
+    token_usage_incomplete: bool = False
     progress: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -69,10 +71,13 @@ class JobRegistry:
                 job.usage = dict(params["usage"])
                 job.exit_code = params.get("exit_code")
                 job.truncated = params.get("truncated", False)
+                job.outcome = params.get("outcome")
+                job.token_usage_incomplete = params.get("token_usage_incomplete", False)
             elif method == "host.job.failed":
                 job.status = "failed"
                 job.failure = dict(params["failure"])
                 job.usage = dict(params["usage"])
+                job.token_usage_incomplete = params.get("token_usage_incomplete", False)
             return job
 
     def progress_since(self, run_id: str, job_id: str, after_sequence: int = 0) -> list[dict[str, Any]]:

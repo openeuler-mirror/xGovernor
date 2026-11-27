@@ -503,7 +503,7 @@
       "type": "object",
       "properties": {
         "api_version": {
-          "const": "mcts.rpc.v1"
+          "enum": ["mcts.rpc.v1", "mcts.rpc.v1.1"]
         },
         "plugin_version": {
           "$ref": "#/$defs/nonEmptyString"
@@ -1484,6 +1484,12 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "outcome": {
+          "const": "budget_exhausted"
+        },
+        "token_usage_incomplete": {
+          "const": true
         }
       },
       "required": [
@@ -1513,6 +1519,9 @@
         },
         "usage": {
           "$ref": "#/$defs/usage"
+        },
+        "token_usage_incomplete": {
+          "const": true
         }
       },
       "required": [

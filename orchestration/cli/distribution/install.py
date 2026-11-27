@@ -38,7 +38,7 @@ def main():
         subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)
         python = prefix / 'python/bin/python3'
         subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', '--find-links', str(prefix / 'wheelhouse'),
-                        'xgovernor-mcts==0.1.0', 'xgovernor-tasks==0.1.0', 'xgovernor-opencode-host==0.1.0'], check=True)
+                        'xgovernor-mcts==0.1.1', 'xgovernor-tasks==0.1.1', 'xgovernor-opencode-host==0.1.1'], check=True)
         algorithm = prefix / 'algorithms/mcts'
         algorithm.mkdir(parents=True)
         (algorithm / '__main__.py').write_text('from xgovernor_mcts.bridge.managed import main\nmain()\n')

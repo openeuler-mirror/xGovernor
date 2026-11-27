@@ -19,6 +19,7 @@ from xgovernor_mcts.engine.mcts_coordinator import (
     Coordinator,
     Expansion,
     ExpansionFailed,
+    ExpansionStopped,
     Node,
     SolverInput,
     iter_tree,
@@ -35,6 +36,7 @@ from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.paths import paths_for
 from xgovernor_mcts.bridge.memory_host import AuthorWorker, HostMergeClient
 from xgovernor_sdk.host_client import RpcHostCapabilities
+from xgovernor_sdk.protocol import AgentTurnBudgetExhausted, AgentTurnUsageIncomplete
 
 
 # Host RPC still requires a finite operation timeout for runs without a deadline.
@@ -228,7 +230,8 @@ class BenchmarkStrategy:
             prompt_path = f"{getattr(self.task, 'prompt_repo', paths.repository)}/{oracle_rel_path}"
             data = b""
             author_output = author_output or ""
-            for attempt in range(1, author_materialize_attempts() + 1):
+            attempts = author_materialize_attempts()
+            for attempt in range(1, attempts + 2):
                 try:
                     data = host.file_read(branch_id, repo_path, timeout_ms=executor.remaining_ms())
                 except Exception as exc:
@@ -236,13 +239,14 @@ class BenchmarkStrategy:
                         "plugin.progress",
                         {
                             "summary": (
-                                f"Author file missing on attempt {attempt}; "
-                                f"will request a file-writing retry ({exc})"
+                                f"Author file unavailable after {attempt - 1} repair turns ({exc})"
                             )
                         },
                     )
                     data = b""
                 if _oracle_is_valid(self.task, data):
+                    break
+                if attempt > attempts or _job_field(author_job, "outcome") == "budget_exhausted":
                     break
                 if _oracle_kind(self.task) == "python":
                     problem = "does not exist" if not data.strip() else "exists but is not syntactically valid Python"
@@ -279,6 +283,8 @@ class BenchmarkStrategy:
                         idempotency_key=f"{executor.context.run_id}:author:init:materialize",
                     )
                     executor.emit("plugin.progress", {"summary": "Materialized Author-generated oracle from response text"})
+                elif _job_field(author_job, "outcome") == "budget_exhausted":
+                    raise ExpansionStopped("budget cutoff before Author produced an oracle")
                 else:
                     detail = author_output[-4000:] if author_output else "(no author turn output captured)"
                     executor.emit("plugin.progress", {"summary": f"Author produced no valid oracle. Output: {detail}"})
@@ -307,6 +313,8 @@ class BenchmarkStrategy:
     def _sync_author(self, executor: "RunExecutor", query: str) -> None:
         try:
             self._sync_author_once(executor, query)
+        except (AgentTurnBudgetExhausted, AgentTurnUsageIncomplete) as exc:
+            executor.note_turn_stop(exc)
         except HostJobFailed as exc:
             executor.event("node", node_id="author", parents=["root"], role="author", status="failed")
             executor.extension("turn_failed", node_id="author", reason=str(exc))
@@ -441,6 +449,7 @@ class BenchmarkStrategy:
         solver_output: str,
         *,
         profile: str | None = None,
+        budget_cutoff: bool = False,
     ) -> str:
         """Guarantee the Solver deliverable exists in its branch before scoring.
 
@@ -454,7 +463,8 @@ class BenchmarkStrategy:
         host = executor.host
         require_python = target.endswith(".py")
         data = b""
-        for attempt in range(1, solver_materialize_attempts() + 1):
+        attempts = solver_materialize_attempts()
+        for attempt in range(1, attempts + 2):
             try:
                 data = host.file_read(child.branch_id, target, timeout_ms=executor.remaining_ms())
             except Exception:
@@ -462,6 +472,8 @@ class BenchmarkStrategy:
             valid = _is_valid_python_source(data) if require_python else bool(data.strip())
             if valid:
                 return solver_output
+            if attempt > attempts or budget_cutoff:
+                break
             problem = (
                 "does not exist" if not data.strip()
                 else "exists but is not syntactically valid Python"
@@ -487,6 +499,7 @@ class BenchmarkStrategy:
             )
             job = executor.wait_job(receipt)
             solver_output = _job_field(job, "output", "") or solver_output
+            budget_cutoff = _job_field(job, "outcome") == "budget_exhausted"
         generated = _extract_python_source(solver_output)
         if generated and (not require_python or _is_valid_python_source(generated.encode("utf-8"))):
             host.file_write(
@@ -497,6 +510,8 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve:materialize",
             )
             executor.emit("plugin.progress", {"summary": f"Materialized Solver-generated {target} from response text"})
+        elif budget_cutoff:
+            raise ExpansionStopped("budget cutoff before Solver produced a deliverable")
         elif require_python and not generated:
             executor.emit(
                 "plugin.progress",
@@ -586,7 +601,8 @@ class BenchmarkStrategy:
             job = executor.wait_job(receipt)
         harvested = harvest_triplet(job)
         self._ensure_solver_artifact(
-            executor, child, _job_field(job, "output", ""), profile=solver_profile
+            executor, child, _job_field(job, "output", ""), profile=solver_profile,
+            budget_cutoff=_job_field(job, "outcome") == "budget_exhausted",
         )
         # Snapshot the product immediately after the solver turn.  Destructive
         # benchmark evaluation happens on a fork of this immutable snapshot.
@@ -648,6 +664,8 @@ class RunExecutor:
         self.reason = "cancelled by host"
         self.deadline = 0.0
         self.tokens = 0
+        self.token_cutoff = threading.Event()
+        self.token_usage_incomplete = threading.Event()
         self._accounted_jobs: set[str | tuple[str, int]] = set()
         self._usage_lock = threading.Lock()
         self._search_lock = threading.Lock()
@@ -721,13 +739,26 @@ class RunExecutor:
         usage = job.usage or {}
         fallback = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
         if self.managed_parameters is not None:
-            fallback = usage.get("tokens", fallback)
+            fallback = usage.get("tokens", usage.get("observed_total_tokens", fallback))
         delta = int(usage.get("total_tokens", fallback))
         with self._usage_lock:
             if key in self._accounted_jobs:
                 return
             self._accounted_jobs.add(key)
             self.tokens += delta
+            if _job_field(job, "token_usage_incomplete") or "observed_total_tokens" in usage:
+                self.token_usage_incomplete.set()
+            if _job_field(job, "outcome") == "budget_exhausted":
+                self.token_cutoff.set()
+
+    def note_turn_stop(self, error: BaseException | None) -> bool:
+        if isinstance(error, AgentTurnUsageIncomplete):
+            self.token_usage_incomplete.set()
+        elif isinstance(error, AgentTurnBudgetExhausted):
+            self.token_cutoff.set()
+        else:
+            return isinstance(error, ExpansionStopped)
+        return True
 
     @property
     def token_limit(self) -> int | None:
@@ -747,6 +778,8 @@ class RunExecutor:
         return env_limit if env_limit > 0 else None
 
     def _token_exhausted(self) -> bool:
+        if self.token_cutoff.is_set():
+            return True
         limit = self.token_limit
         if self.managed_parameters is not None:
             reserve = math.ceil(limit * self.managed_parameters.get("finish_reserve_ratio", 0.1))
@@ -761,9 +794,11 @@ class RunExecutor:
         return (self.deadline - time.monotonic()) * 1000 <= reserve_ms
 
     def _exploration_exhausted(self) -> bool:
-        return self._token_exhausted() or self._time_exhausted()
+        return self.token_usage_incomplete.is_set() or self._token_exhausted() or self._time_exhausted()
 
     def _stop_reason(self) -> str:
+        if self.token_usage_incomplete.is_set():
+            return "token_usage_incomplete"
         if self._token_exhausted():
             return "token_budget"
         return "time_budget" if self._time_exhausted() else "node_budget"
@@ -867,7 +902,7 @@ class RunExecutor:
         artifact = (artifact or "").strip()
         if not artifact:
             return ""
-        out_dir = Path("output") / spec.id / task.instance_id
+        out_dir = Path("output") / task.spec.id / task.instance_id
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / "artifact.txt"
         out_file.write_text(artifact + "\n", encoding="utf-8")
@@ -916,6 +951,10 @@ class RunExecutor:
         self.extension("expansion", node_id=child.node_id, parent_id=parent.node_id)
         try:
             expansion = self.strategy.expand(self, parent, child, host)
+        except (AgentTurnBudgetExhausted, AgentTurnUsageIncomplete, ExpansionStopped) as exc:
+            self.note_turn_stop(exc)
+            self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="stopped")
+            raise ExpansionStopped(str(exc)) from exc
         except HostJobFailed as exc:
             self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="failed")
             self.extension("turn_failed", node_id=child.node_id, reason=str(exc))
@@ -1029,8 +1068,9 @@ class RunExecutor:
             def initialize_author():
                 self.event("node", node_id="author", parents=["root"], role="author", status="running")
                 author_init(self)
+                stopped = self.note_turn_stop(strategy.author_error)
                 self.event("node", node_id="author", parents=["root"], role="author",
-                           status="failed" if getattr(strategy, "author_error", None) else "completed")
+                           status="stopped" if stopped else "failed" if strategy.author_error else "completed")
                 if isinstance(strategy.author_error, HostJobFailed):
                     self.extension("turn_failed", node_id="author", reason=str(strategy.author_error))
                 self.extension("oracle", node_id="author", revision=getattr(strategy, "oracle_version", None))
@@ -1057,10 +1097,12 @@ class RunExecutor:
             author_thread.join(timeout=30.0)
             if author_thread.is_alive():
                 raise TimeoutError("author init did not complete after search")
-            if strategy.author_error is not None and not isinstance(strategy.author_error, HostJobFailed):
+            stopped_author = self.note_turn_stop(strategy.author_error)
+            if strategy.author_error is not None and not (stopped_author or isinstance(strategy.author_error, HostJobFailed)):
                 raise strategy.author_error
             nodes = [n for n in iter_tree(root) if n is not root and n.state_id]
             selected = None
+            selection_reason = "No evaluated candidates available"
             if nodes:
                 best_score = max(n.score for n in nodes)
                 tied = [n for n in nodes if n.score == best_score]
@@ -1069,8 +1111,15 @@ class RunExecutor:
                 tied.sort(key=lambda n: n.node_id)
                 fallback = tied[0]
                 task = getattr(self.strategy, "task", None)
-                if task is None:
+                if self.token_usage_incomplete.is_set():
                     selected = fallback
+                    selection_reason = "highest score; stable tie-break while model usage is incomplete"
+                elif self.token_cutoff.is_set():
+                    selected = fallback
+                    selection_reason = "highest score; stable tie-break after model budget cutoff"
+                elif task is None:
+                    selected = fallback
+                    selection_reason = "highest score; stable tie-break"
                 else:
                     selected = select_node(
                         root, task, fallback,
@@ -1078,10 +1127,12 @@ class RunExecutor:
                         host=self.host, wait_job=self.wait_job,
                         on_event=self.emit,
                     )
+                    selection_reason = "highest score; submission selector with stable fallback"
             self.event("selection", candidate_ids=[selected.node_id] if selected else [],
-                       reason="highest score; submission selector with stable fallback" if selected else "No evaluated candidates available")
+                       reason=selection_reason)
             self.extension("search_stopped", reason=self._stop_reason(),
-                           remaining_tokens=self.remaining_tokens if self.managed_parameters is not None else None)
+                           remaining_tokens=self.remaining_tokens if self.managed_parameters is not None
+                           and not self.token_usage_incomplete.is_set() else None)
             final_artifact = ""
             final_files = {}
             if selected is not None and self._official_target() is None:
@@ -1108,7 +1159,7 @@ class RunExecutor:
             for node in iter_tree(root):
                 if node.failed:
                     limitations.append(f"Failed node {node.node_id}: {node.feedback}")
-            if strategy.author_error is not None:
+            if strategy.author_error is not None and not stopped_author:
                 limitations.append(f"Author failed: {strategy.author_error}")
             if self._official_target() is not None and official_result is None:
                 limitations.append("official evaluation not run: no candidate" if not nodes else "official evaluation was not configured")
@@ -1123,7 +1174,7 @@ class RunExecutor:
             result = ResultBuilder(root_state_id=self.context.root_state_id).build(
                 answer=final_artifact or (selected.solution if selected else ""),
                 summary=f"Evaluated {len(nodes)} candidates" if nodes else "No candidates: all evaluation paths failed or search stopped before evaluation",
-                stop_reason=self._stop_reason() if nodes else "no_candidates",
+                stop_reason=self._stop_reason() if nodes or self.token_usage_incomplete.is_set() else "no_candidates",
                 candidates=candidates, evidence=evidence,
                 selected_candidate_id=selected.node_id if selected else None,
                 apply_plan={"kind": "continue_from_state", "state_id": selected.state_id, "base_state_id": root.state_id} if selected else None,

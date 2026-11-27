@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any, Mapping
 
-from xgovernor_sdk.protocol import PluginManifest, ProtocolError, PROTOCOL_VERSION, result, notification, validate_params
+from xgovernor_sdk.protocol import BUDGET_OUTCOME_PROTOCOL_VERSION, PluginManifest, ProtocolError, PROTOCOL_VERSION, result, notification, validate_params
 
 
 @dataclass
@@ -38,14 +38,17 @@ class RunRegistry:
 
     def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         validate_params("plugin.initialize", params)
-        if PROTOCOL_VERSION not in params["supported_api_versions"]:
+        versions = params["supported_api_versions"]
+        version = next((version for version in (BUDGET_OUTCOME_PROTOCOL_VERSION, PROTOCOL_VERSION)
+                        if version in versions), None)
+        if version is None:
             raise ProtocolError("no compatible protocol version")
         required = set(self.manifest.required_capabilities)
         available = set(params["available_capabilities"])
         if not required <= available:
             raise ProtocolError(f"missing required capabilities: {sorted(required - available)}")
         self.initialized = True
-        return {"api_version": PROTOCOL_VERSION, "plugin_version": self.manifest.version, "required_host_capabilities": list(self.manifest.required_capabilities), "optional_host_capabilities": list(self.manifest.optional_capabilities)}
+        return {"api_version": version, "plugin_version": self.manifest.version, "required_host_capabilities": list(self.manifest.required_capabilities), "optional_host_capabilities": list(self.manifest.optional_capabilities)}
 
     def start(self, params: Mapping[str, Any]) -> dict[str, Any]:
         validate_params("plugin.start", params)

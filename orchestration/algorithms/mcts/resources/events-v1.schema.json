@@ -287,12 +287,13 @@
                   "reason": {
                     "enum": [
                       "token_budget",
+                      "token_usage_incomplete",
                       "node_budget",
                       "time_budget"
                     ]
                   },
                   "remaining_tokens": {
-                    "type": "integer",
+                    "type": ["integer", "null"],
                     "minimum": 0
                   }
                 }

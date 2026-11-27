@@ -10,6 +10,7 @@ use crate::execution::*;
 use crate::run::RunConfig;
 
 pub const API_VERSION: &str = "mcts.rpc.v1";
+pub const BUDGET_OUTCOME_API_VERSION: &str = "mcts.rpc.v1.1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -78,7 +79,7 @@ impl TryFrom<BackendError> for RpcError {
                 ErrorCode::IdempotencyConflict => -32007,
                 ErrorCode::Unsupported => -32008,
                 ErrorCode::BranchBusy => -32009,
-                ErrorCode::BudgetExhausted => -32010,
+                ErrorCode::BudgetExhausted | ErrorCode::TokenUsageIncomplete => -32010,
                 ErrorCode::JobNotFound | ErrorCode::Internal => -32603,
             },
             BackendError::OutcomeUnknown { .. } => unreachable!(),
@@ -123,6 +124,7 @@ impl WireCapability {
             Capability::Release => Self::Release,
             Capability::PrepareRoot
             | Capability::PrepareWorkspacePackage
+            | Capability::AgentTurnTokenBudget
             | Capability::RenewRunLease
             | Capability::ReclaimRun
             | Capability::ExportWorkspace => return None,

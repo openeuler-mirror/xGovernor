@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -22,6 +23,8 @@ use crate::Result;
 pub struct Usage {
     pub tokens: u64,
     pub cost_microunits: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_usage_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +66,10 @@ struct Record {
     accepted_ms: u64,
     started_ms: Option<u64>,
     usage: Usage,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_token_turns: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    accounted_jobs: BTreeSet<String>,
     result: Option<RunResult>,
     #[serde(default)]
     failure: Option<orchestration_contract::execution::Failure>,
@@ -291,6 +298,8 @@ impl RunManager {
             accepted_ms: now_ms(),
             started_ms: None,
             usage: Usage::default(),
+            pending_token_turns: BTreeSet::new(),
+            accounted_jobs: BTreeSet::new(),
             result: None,
             failure: None,
         };
@@ -483,18 +492,76 @@ impl RunManager {
             require_owner(record)?;
             if usage.tokens < record.usage.tokens
                 || usage.cost_microunits < record.usage.cost_microunits
+                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
             {
                 return Err("usage cannot decrease".into());
             }
             record.usage = usage;
             let budget = &record.request.config.budget;
             Ok(record.summary.status == RunStatus::Running
+                && !record.usage.token_usage_incomplete
                 && record.usage.tokens < budget.max_tokens
                 && now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms))
                     < budget.max_time_ms
                 && budget
                     .max_cost_microunits
                     .is_none_or(|limit| record.usage.cost_microunits < limit))
+        })
+    }
+
+    pub(crate) fn reserve_token_turn(&self, run_id: &str, key: &str) -> Result<()> {
+        self.update(run_id, |_, record| {
+            require_owner(record)?;
+            record.pending_token_turns.insert(key.into());
+            Ok(())
+        })
+    }
+
+    pub(crate) fn interrupted_usage(&self, run_id: &str) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            if record.summary.status != RunStatus::Interrupted {
+                return Err("usage reconciliation requires an interrupted run".into());
+            }
+            Ok(record.usage.clone())
+        })
+    }
+
+    pub(crate) fn confirm_rejected_turn(&self, run_id: &str, key: &str) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            require_accountant(record)?;
+            settle_token_turn(record, key);
+            Ok(record.usage.clone())
+        })
+    }
+
+    pub(crate) fn account_job_usage(
+        &self,
+        run_id: &str,
+        job: &str,
+        delta: Usage,
+        turn: Option<(&str, bool)>,
+    ) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            require_accountant(record)?;
+            // A missing pending key can also be a settled turn written by a
+            // worker predating per-job deduplication.
+            let already_settled =
+                turn.is_some_and(|(key, _)| !record.pending_token_turns.contains(key));
+            if record.accounted_jobs.insert(job.into()) && !already_settled {
+                record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
+                record.usage.cost_microunits = record
+                    .usage
+                    .cost_microunits
+                    .saturating_add(delta.cost_microunits);
+            }
+            if let Some((key, known)) = turn {
+                if known {
+                    settle_token_turn(record, key);
+                } else if !already_settled {
+                    record.usage.token_usage_incomplete = true;
+                }
+            }
+            Ok(record.usage.clone())
         })
     }
 
@@ -578,7 +645,11 @@ impl RunManager {
         fs::create_dir_all(&directory)?;
         atomic_json(&directory.join("config.json"), &record.request)?;
         atomic_json(&directory.join("state.json"), &record.summary)?;
-        atomic_json(&directory.join("usage.json"), &record.usage)?;
+        let mut usage = record.usage;
+        // Mark the projected total as a lower bound before any model work can
+        // start. This also covers the interval before a vanished owner is observed.
+        usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
+        atomic_json(&directory.join("usage.json"), &usage)?;
         atomic_json(&directory.join("result.json"), &record.result)?;
         let mut query = tx.prepare("SELECT event FROM events WHERE run_id=?1 ORDER BY sequence")?;
         let mut events = Vec::new();
@@ -618,6 +689,7 @@ fn observe_interruption(record: &mut Record) -> bool {
         record.summary.status = RunStatus::Interrupted;
         record.summary.cleanup = CleanupStatus::Unknown;
         record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
+        record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
         true
     } else {
         false
@@ -629,6 +701,23 @@ fn require_owner(record: &Record) -> Result<()> {
         return Err("only the owning worker may update execution state".into());
     }
     Ok(())
+}
+
+fn require_accountant(record: &Record) -> Result<()> {
+    if record.summary.status == RunStatus::Interrupted {
+        Ok(())
+    } else {
+        require_owner(record)
+    }
+}
+
+fn settle_token_turn(record: &mut Record, key: &str) {
+    if record.pending_token_turns.remove(key)
+        && record.pending_token_turns.is_empty()
+        && record.summary.status == RunStatus::Interrupted
+    {
+        record.usage.token_usage_incomplete = false;
+    }
 }
 
 fn terminal(status: RunStatus) -> bool {

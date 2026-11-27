@@ -745,6 +745,11 @@ impl ExecutionBackend for OwnBackend {
             independent_branches: true,
             can_reset_history: true,
         };
+        if execution::supports_turn_token_budget(self.0.runtime.as_ref()) {
+            declaration
+                .capabilities
+                .insert(Capability::AgentTurnTokenBudget);
+        }
         if self.supports_workspace_packages() {
             declaration
                 .capabilities
@@ -1061,6 +1066,7 @@ impl ExecutionBackend for OwnBackend {
                             usage: BTreeMap::new(),
                             exit_code: v.exit_code.map(i64::from),
                             truncated: false,
+                            outcome: None,
                         }),
                         (Ok(_), _) => {
                             failed("deadline_exceeded", "command timed out", BTreeMap::new())
@@ -1090,6 +1096,14 @@ impl ExecutionBackend for OwnBackend {
     }
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
         self.check(&r.context.call, Some(Capability::AgentTurn))?;
+        if r.token_budget.is_some()
+            && !execution::supports_turn_token_budget(self.0.runtime.as_ref())
+        {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "runtime does not enforce a turn token budget",
+            ));
+        }
         if r.profile.is_some() {
             return Err(error(
                 ErrorCode::Unsupported,
@@ -1115,7 +1129,9 @@ impl ExecutionBackend for OwnBackend {
                 text: request.input, entry: Default::default(), llm: None,
                 reasoning_effort: None, ext: Default::default(),
             };
-            let mut events = execution::submit_turn(&b.0.turns, b.0.runtime.as_ref(), input)
+            let mut events = execution::submit_turn_with_budget(
+                &b.0.turns, b.0.runtime.as_ref(), input, request.token_budget,
+            )
                 .await.map_err(|e| match e {
                     execution::SubmitTurnError::Busy(active) => error(ErrorCode::BranchBusy, active),
                     execution::SubmitTurnError::Runtime(e) => internal(format!("{e:?}")),
@@ -1142,10 +1158,25 @@ impl ExecutionBackend for OwnBackend {
                                 let usage = usage_counts(usage);
                                 break if expired { failed("deadline_exceeded", "Agent deadline expired", usage) }
                                 else if outcome == RuntimeTurnOutcome::Cancelled { failed("cancelled", "Agent turn cancelled", usage) }
-                                else { JobState::Completed(JobCompleted { output, usage, exit_code: None, truncated: false }) };
+                                else {
+                                    let budget_outcome = (request.token_budget.is_some()
+                                        && outcome == RuntimeTurnOutcome::BudgetExhausted)
+                                        .then_some(AgentTurnOutcome::BudgetExhausted);
+                                    JobState::Completed(JobCompleted {
+                                        output, usage, exit_code: None, truncated: false, outcome: budget_outcome,
+                                    })
+                                };
                             }
                             Some(RuntimeEvent::Failed { error, usage }) => {
-                                let usage = if error.details["usage_complete"] == false { BTreeMap::new() } else { usage_counts(usage) };
+                                let usage = if error.details["usage_complete"] == false {
+                                    if request.token_budget.is_some() {
+                                        [("observed_total_tokens".into(), usage.total_tokens)].into()
+                                    } else {
+                                        BTreeMap::new()
+                                    }
+                                } else {
+                                    usage_counts(usage)
+                                };
                                 break failed(&error.code, &error.message, usage);
                             }
                             None => {

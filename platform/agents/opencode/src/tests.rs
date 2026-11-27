@@ -475,3 +475,109 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     checked(runtime.stop("restored").await)?;
     result
 }
+
+#[tokio::test]
+async fn model_token_allowance_blocks_the_next_provider_request() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let token_limit = 1024;
+    let first = json!({"messages":[{"role":"user","content":"ready"}],"max_tokens":4096});
+    let expected_output = token_limit - serde_json::to_vec(&first).unwrap().len() as u64 - 256;
+    let provider = Router::new().route(
+        "/chat/completions",
+        post(move |Json(value): Json<Value>| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(value["max_tokens"], expected_output);
+                Json(json!({"usage":{"prompt_tokens":250,"completion_tokens":50,"total_tokens":300}}))
+            }
+        }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir().unwrap();
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    *bridge.token_budget.lock().await = Some(token_limit);
+    let (url, proxy) = bridge.listen().await.unwrap();
+    let client = reqwest::Client::new();
+    let send = |body: Value| {
+        client
+            .post(format!("{url}/model/chat/completions"))
+            .bearer_auth(&bridge.token)
+            .json(&body)
+            .send()
+    };
+    let response = send(first).await.unwrap();
+    assert!(response.status().is_success());
+    response.bytes().await.unwrap();
+    let response = send(json!({"messages":[{"role":"user","content":"x".repeat(500)}]}))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert!(bridge.token_cutoff.load(Ordering::Acquire));
+    assert_eq!(bridge.usage.lock().await.total_tokens, 300);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    proxy.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_model_request_before_headers_fences_turn_balance() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post, Router};
+    use tokio::sync::Notify;
+
+    let received = Arc::new(Notify::new());
+    let provider = Router::new().route(
+        "/chat/completions",
+        post({
+            let received = received.clone();
+            move || {
+                let received = received.clone();
+                async move {
+                    received.notify_one();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }
+        }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir().unwrap();
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    *bridge.token_budget.lock().await = Some(1024);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", bridge.token).parse().unwrap(),
+    );
+    let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"ready"}]}"#);
+
+    let request = tokio::spawn(crate::bridge::model(
+        State(bridge.clone()),
+        headers.clone(),
+        body.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), received.notified())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(!bridge.usage_complete.load(Ordering::Acquire));
+    let next = crate::bridge::model(State(bridge.clone()), headers, body).await;
+    assert_eq!(next.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(bridge.model_requests.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.usage.lock().await.total_tokens, 0);
+    server.abort();
+}

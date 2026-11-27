@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
+import tomllib
 import unittest
 
 from xgovernor_mcts.bridge import launch_spec
 
 
 class LaunchCommandTest(unittest.TestCase):
+    def test_install_requires_sdk_with_turn_budget_errors(self) -> None:
+        mcts = Path(__file__).resolve().parents[1]
+        orchestration = mcts.parents[1]
+        plugin = tomllib.loads((mcts / "pyproject.toml").read_text())["project"]
+        version = tomllib.loads((orchestration / "sdk/pyproject.toml").read_text())["project"]["version"]
+        tasks = tomllib.loads((orchestration / "tasks/pyproject.toml").read_text())["project"]
+        self.assertNotEqual(version, "0.1.0")
+        self.assertIn(f"xgovernor-sdk=={version}", plugin["dependencies"])
+        self.assertIn(f"xgovernor-tasks=={tasks['version']}", plugin["dependencies"])
+        self.assertNotEqual(tasks["version"], "0.1.0")
+
     def test_zsoft_command_injects_task_id(self) -> None:
         command = launch_spec.build_command(
             "zsoft", {"task_id": "civetweb-002-websocket-deflate-oob"}

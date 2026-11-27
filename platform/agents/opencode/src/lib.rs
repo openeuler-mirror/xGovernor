@@ -850,6 +850,16 @@ impl AgentRuntime for OpenCodeRuntime {
                 "Model and reasoning overrides are not supported during a turn",
             ));
         }
+        let token_budget = request
+            .ext
+            .get("xgovernor.turn_token_budget")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("Turn token budget must be positive"))
+            })
+            .transpose()?;
         let s = self.session(&request.runtime_id).await?;
         let gate = s.gate.clone().try_lock_owned().map_err(|_| busy())?;
         if s.poisoned.load(Ordering::Acquire) {
@@ -861,6 +871,8 @@ impl AgentRuntime for OpenCodeRuntime {
             .await
             .map_err(|_| failure("Sandbox turn could not begin"))?;
         *s.bridge.usage.lock().await = RuntimeUsage::default();
+        *s.bridge.token_budget.lock().await = token_budget;
+        s.bridge.token_cutoff.store(false, Ordering::Release);
         s.bridge.usage_complete.store(true, Ordering::Release);
         s.bridge.model_requests.store(0, Ordering::Release);
         s.bridge.limit_reached.store(false, Ordering::Release);
@@ -871,7 +883,13 @@ impl AgentRuntime for OpenCodeRuntime {
             let _gate = gate;
             let driven = tokio::time::timeout(s.turn_timeout, drive_turn(&s, &request, &tx)).await;
             let timed_out = driven.is_err();
-            let mut result = driven.unwrap_or(Ok(RuntimeTurnOutcome::BudgetExhausted));
+            let mut result = driven.unwrap_or_else(|_| {
+                if token_budget.is_some() {
+                    Err(failure("OpenCode turn timed out"))
+                } else {
+                    Ok(RuntimeTurnOutcome::BudgetExhausted)
+                }
+            });
             let _cancel = s.cancellation.lock().await;
             if timed_out || result.is_err() {
                 if !timed_out {
@@ -1020,7 +1038,8 @@ async fn drive_turn(
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
             _ = s.bridge.limit_notify.notified(), if !limit_interrupted => {
-                if s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
+                if s.bridge.token_cutoff.load(Ordering::Acquire)
+                    || s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
                     limit_interrupted = true;
                     s.api.post(&format!("/api/session/{id}/interrupt"), json!({})).await?;
                 }
@@ -1124,6 +1143,9 @@ async fn drive_turn(
                     }
                     "session.execution.succeeded" => break 'events RuntimeTurnOutcome::Complete,
                     "session.execution.interrupted" => break 'events RuntimeTurnOutcome::Cancelled,
+                    "session.execution.failed" if s.bridge.token_cutoff.load(Ordering::Acquire) => {
+                        break 'events RuntimeTurnOutcome::BudgetExhausted;
+                    }
                     "session.execution.failed"
                         if s.bridge.model_requests.load(Ordering::Acquire)
                             > s.bridge.max_requests.load(Ordering::Acquire) =>
@@ -1158,6 +1180,13 @@ async fn drive_turn(
         .await
         .map_err(|_| failure("Runtime receiver closed"))?;
     }
+    if *cancelled.borrow() {
+        return Ok(RuntimeTurnOutcome::Cancelled);
+    }
+    if s.bridge.token_cutoff.load(Ordering::Acquire) {
+        s.check_logs().await?;
+        return Ok(RuntimeTurnOutcome::BudgetExhausted);
+    }
     let outcome = if limit_interrupted
         || (outcome == RuntimeTurnOutcome::Complete
             && s.bridge.limit_reached.load(Ordering::Acquire))
@@ -1166,10 +1195,9 @@ async fn drive_turn(
     } else {
         outcome
     };
-    if outcome == RuntimeTurnOutcome::Cancelled {
-        return Ok(outcome);
+    if outcome != RuntimeTurnOutcome::Cancelled {
+        s.check_logs().await?;
     }
-    s.check_logs().await?;
     Ok(outcome)
 }
 

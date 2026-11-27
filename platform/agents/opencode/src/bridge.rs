@@ -23,7 +23,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 pub(crate) const TOOLS: &[&str] = &["shell", "read", "write", "edit", "glob", "grep"];
 
@@ -35,6 +35,8 @@ pub(crate) struct Bridge {
     pub activity: RwLock<()>,
     pub model_activity: Arc<RwLock<()>>,
     pub usage: Mutex<RuntimeUsage>,
+    pub token_budget: Arc<Mutex<Option<u64>>>,
+    pub token_cutoff: AtomicBool,
     pub usage_complete: AtomicBool,
     mutations: Mutex<()>,
     pub ready: AtomicBool,
@@ -65,6 +67,8 @@ impl Bridge {
             activity: RwLock::new(()),
             model_activity: Arc::new(RwLock::new(())),
             usage: Mutex::new(RuntimeUsage::default()),
+            token_budget: Arc::new(Mutex::new(None)),
+            token_cutoff: AtomicBool::new(false),
             usage_complete: AtomicBool::new(true),
             mutations: Mutex::new(()),
             ready: AtomicBool::new(false),
@@ -317,19 +321,49 @@ async fn tool(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value>) 
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let result = with_operation_context(
-            OperationContext {
-                turn_id: turn.into(),
-                operation_id: op.into(),
-            },
-            b.execute(v["tool"].as_str().unwrap_or(""), &v["args"]),
-        )
-        .await;
+        OperationContext {
+            turn_id: turn.into(),
+            operation_id: op.into(),
+        },
+        b.execute(v["tool"].as_str().unwrap_or(""), &v["args"]),
+    )
+    .await;
     match result {
         Ok(output) => Json(json!({"output":output})).into_response(),
         Err(message) => Json(json!({"error":message})).into_response(),
     }
 }
-async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Response {
+struct ModelMetering {
+    bridge: Arc<Bridge>,
+    budget: Option<OwnedMutexGuard<Option<u64>>>,
+    _activity: OwnedRwLockReadGuard<()>,
+    metered: bool,
+}
+
+impl ModelMetering {
+    async fn record(mut self, usage: RuntimeUsage) {
+        let mut total = self.bridge.usage.lock().await;
+        total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+        total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+        total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+        if let Some(remaining) = self.budget.as_deref_mut().and_then(Option::as_mut) {
+            *remaining = remaining.saturating_sub(usage.total_tokens);
+        }
+        self.metered = true;
+    }
+}
+
+impl Drop for ModelMetering {
+    fn drop(&mut self) {
+        if !self.metered {
+            // A forwarded request may have consumed tokens even if no response
+            // arrived. Fence admission before releasing the reserved balance.
+            self.bridge.usage_complete.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Response {
     let activity = b.model_activity.clone().read_owned().await;
     if !b.authorized(&h) || b.turn.read().await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -337,6 +371,9 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
     let Ok(mut value) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if !value.is_object() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if [&b.token, &b.control_password, &b.model_key]
         .iter()
         .any(|s| !s.is_empty() && body.windows(s.len()).any(|w| w == s.as_bytes()))
@@ -360,6 +397,41 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
     {
         *b.model_tools.lock().await = names.iter().map(|s| s.to_string()).collect();
     }
+    // Keep the turn's allowance until the provider stream has been metered.
+    let budget = b.token_budget.clone().lock_owned().await;
+    let mut budget = budget.is_some().then_some(budget);
+    if let Some(remaining) = budget.as_deref_mut() {
+        if b.turn.read().await.is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if !b.usage_complete.load(Ordering::Acquire) {
+            return (StatusCode::CONFLICT, "Turn model usage is incomplete").into_response();
+        }
+        // Reserve at least one output token. UTF-8 request bytes account for
+        // history, tool definitions and results, with a margin for framing.
+        let estimated_input = (body.len() as u64).saturating_add(256);
+        let output = remaining.unwrap_or(0).saturating_sub(estimated_input);
+        if output == 0 || b.token_cutoff.load(Ordering::Acquire) {
+            b.token_cutoff.store(true, Ordering::Release);
+            b.limit_notify.notify_one();
+            return (StatusCode::CONFLICT, "Turn token budget exhausted").into_response();
+        }
+        let requested = value["max_tokens"]
+            .as_u64()
+            .into_iter()
+            .chain(value["max_completion_tokens"].as_u64())
+            .min()
+            .unwrap_or(output);
+        if requested == 0 {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        value["max_tokens"] = json!(requested.min(output));
+        value["n"] = json!(1);
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("max_completion_tokens");
+    }
     // Count logical requests, not rate-limit retries. The native final step may
     // request continuations after truncated output; those must not extend a turn.
     let count = b.model_requests.fetch_add(1, Ordering::AcqRel) + 1;
@@ -375,6 +447,12 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
         value["stream_options"] = json!({"include_usage":true});
     }
     let body = serde_json::to_vec(&value).unwrap();
+    let metering = ModelMetering {
+        bridge: b.clone(),
+        budget,
+        _activity: activity,
+        metered: false,
+    };
     let mut attempt = 0;
     let response = loop {
         let result = b
@@ -413,7 +491,6 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
             let content_type = r.headers().get(header::CONTENT_TYPE).cloned();
             let (tx, rx) = tokio::sync::mpsc::channel(16);
             tokio::spawn(async move {
-                let _activity = activity;
                 let mut stream = r.bytes_stream();
                 let mut pending = Vec::new();
                 let mut reported = None;
@@ -454,13 +531,8 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
                         reported = Some(u);
                     }
                 }
-                if let Some(u) = reported {
-                    let mut total = b.usage.lock().await;
-                    total.input_tokens += u.input_tokens;
-                    total.output_tokens += u.output_tokens;
-                    total.total_tokens += u.total_tokens;
-                } else {
-                    b.usage_complete.store(false, Ordering::Release);
+                if let Some(usage) = reported {
+                    metering.record(usage).await;
                 }
             });
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -472,10 +544,7 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
             }
             out
         }
-        _ => {
-            b.usage_complete.store(false, Ordering::Release);
-            (StatusCode::BAD_GATEWAY, "Model request failed").into_response()
-        }
+        _ => (StatusCode::BAD_GATEWAY, "Model request failed").into_response(),
     }
 }
 

@@ -129,3 +129,55 @@ workspace, container, sandbox: bare worktrees have no security isolation, Docker
 shares the host kernel (container), E2B supplies the sandbox boundary. Declarations
 must reflect deployment guarantees. Requirements include `can_reset_history`;
 false-history scoring must be rejected at admission if the backend lacks it.
+
+## Agent turn token budgets
+
+`AgentTurnTokenBudget` advertises per-turn model token admission. It is a
+host-only capability. The worker supplies an optional positive `token_budget`
+in the backend request, charged against total input and output tokens.
+Algorithm RPC requests cannot set it. Backends without the capability reject
+a supplied budget as unsupported. Run management records the soft limit mode
+when dispatching through a backend that omits the capability.
+
+Reserve from the run's remaining tokens before dispatch, excluding other
+in-flight reservations. Reuse the original reservation on an idempotent retry.
+A confirmed rejection releases it. An unknown outcome retains it until
+reconciliation. Settle known usage once per accepted job. The worker can
+queue a concurrent request while the balance is reserved. That wait counts
+against its deadline. When any budgeted job's usage is unknown, retain the
+outstanding reservation and disallow new Agent turns. The run's recorded
+token total is then a measured lower bound, marked by
+`token_usage_incomplete`. Project that flag while a reservation is in flight,
+including if the worker dies. During cleanup, reconcile an unknown turn
+using its original operation identity and account for its job only once.
+Cleanup can confirm reclamation while the usage record retains unresolved turns.
+An interrupted run can reconcile its durable operation identities and job usage
+independently of resource recovery. Job totals are deduplicated in the same
+transaction that settles the corresponding reservation.
+
+The adapter admits each provider request using a conservative estimate of its
+complete input plus a positive output limit. It clamps the provider's output
+limit to the amount left after estimated input. The estimate cannot guarantee
+exact provider tokenization. A capable adapter preserves reported usage,
+prevents concurrent requests from spending the same reservation, and fences
+further provider requests when usage is unavailable or the estimate and minimum
+output no longer fit. The output bound relies on the provider enforcing the
+requested limit. Any excess with an enforcing provider comes from input
+estimation error.
+
+A confirmed budget cutoff is `JobCompleted` with
+`outcome: "budget_exhausted"`, preserved output and actual usage. The
+host offers `mcts.rpc.v1.1` alongside `mcts.rpc.v1` at initialization when the
+backend supports token admission. Only a plugin that selects `mcts.rpc.v1.1`
+receives the optional `outcome` in `host.job.completed`. It should use this
+signal to stop exploration even when the measured total is below the limit.
+Plugins selecting `mcts.rpc.v1` receive the original notification shape. In
+either version, run management prevents new model work and allows selection,
+export and resource reclamation. User cancellation, failure to confirm cleanup,
+and unknown usage retain their distinct terminal and accounting semantics.
+An Agent turn refused because usage is incomplete carries
+`data.code: "token_usage_incomplete"` in the budget RPC error. A search stopped
+for this reason must not report an exact remaining balance.
+Version 1.1 job terminals also carry `token_usage_incomplete: true` when the
+host cannot settle the turn's token usage, including when there is no observed
+token total.

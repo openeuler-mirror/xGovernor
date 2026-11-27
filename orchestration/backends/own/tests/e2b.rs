@@ -339,6 +339,7 @@ async fn execution_interface_on_e2b() {
                 branch_id: seed.clone(),
                 input: "Remember the exact marker restored-cedar-741. Use the write tool to write it into /home/user/workspace/seed.txt, then reply OK.".into(),
                 profile: None,
+                token_budget: None,
             }).await.unwrap();
             assert!(matches!(
                 backend
@@ -496,7 +497,7 @@ async fn execution_interface_on_e2b() {
                 first_instance.unwrap().unwrap().instance_id,
                 second_instance.unwrap().unwrap().instance_id
             );
-            let job = backend.agent_turn(AgentTurnRequest { context: mutation("restored-turn"), branch_id: first.branch_id.clone(), input: "Use the write tool with path /home/user/workspace/remembered.txt and content equal to the exact marker from our earlier conversation. This is an absolute sandbox path. Do not use shell.".into(), profile: None }).await.unwrap();
+            let job = backend.agent_turn(AgentTurnRequest { context: mutation("restored-turn"), branch_id: first.branch_id.clone(), input: "Use the write tool with path /home/user/workspace/remembered.txt and content equal to the exact marker from our earlier conversation. This is an absolute sandbox path. Do not use shell.".into(), profile: None, token_budget: None }).await.unwrap();
             assert!(matches!(
                 backend
                     .wait_job(context.clone(), &job.job_id)

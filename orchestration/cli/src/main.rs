@@ -51,6 +51,10 @@ enum Action {
     Mcp,
     /// Settle expired own E2B resources from durable run journals.
     Reap,
+    /// Reconcile the recorded model usage of an interrupted run.
+    ReconcileUsage {
+        run_id: String,
+    },
     Install {
         #[arg(long)]
         target: String,
@@ -190,6 +194,10 @@ async fn run() -> Result<()> {
                 .await?;
             return Ok(());
         }
+        Action::ReconcileUsage { run_id } => serde_json::to_value(
+            orchestration_run_manager::entry::reconcile_usage(&service.manager, &config, &run_id)
+                .await?,
+        )?,
         Action::Install { .. } | Action::Reap => unreachable!(),
     };
     println!("{}", serde_json::to_string(&value)?);

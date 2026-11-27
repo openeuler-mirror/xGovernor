@@ -8,7 +8,10 @@ import time
 from hashlib import sha256
 from typing import Any
 
-from xgovernor_sdk.protocol import ProtocolError, require_capability, validate_result
+from xgovernor_sdk.protocol import (
+    AgentTurnBudgetExhausted, AgentTurnUsageIncomplete, ProtocolError, RpcErrorCode,
+    require_capability, validate_result,
+)
 from xgovernor_sdk.job_registry import JobRegistry
 from xgovernor_sdk.rpc_transport import MessageTransport, RpcPeer
 
@@ -41,7 +44,12 @@ class RpcHostCapabilities:
         response = self.peer.call(method, {**common, **params}, timeout=params.get("timeout_ms", 30000) / 1000)
         if "error" in response:
             error = response["error"]
-            raise ProtocolError(f"host RPC {method} failed: {error['code']} {error['message']}")
+            message = f"host RPC {method} failed: {error['code']} {error['message']}"
+            if method == "host.agent_turn" and error["code"] == RpcErrorCode.BUDGET_EXHAUSTED:
+                if error.get("data", {}).get("code") == "token_usage_incomplete":
+                    raise AgentTurnUsageIncomplete(message)
+                raise AgentTurnBudgetExhausted(message)
+            raise ProtocolError(message)
         validate_result(method, response["result"])
         return response["result"]
 

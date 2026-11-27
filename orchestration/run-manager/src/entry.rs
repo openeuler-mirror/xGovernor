@@ -10,10 +10,14 @@ pub use hosted::{
 use crate::{
     config::{configured_backend, BackendRegistration, Configuration},
     service::Service,
-    Result, RunManager,
+    Result, RunManager, Usage,
 };
-use orchestration_contract::{execution::CallContext, run::*};
+use orchestration_contract::{
+    execution::{CallContext, ExecutionBackend},
+    run::*,
+};
 use serde_json::{json, Value};
+use std::{fs::File, sync::Arc};
 
 /// Probe actual configured capabilities before accepting a run or offering upload consent.
 pub async fn admitted_service(
@@ -133,13 +137,43 @@ pub async fn start(
 
 /// Assemble and run the recorded backend under its exclusive worker/recovery lock.
 pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &str) -> Result<()> {
-    let selected = manager
+    let (provider, _lock) =
+        open_run_backend(manager, config, run_id, RunOperation::Execute).await?;
+    crate::worker::execute(manager, config, provider, run_id).await
+}
+
+/// Settle recorded usage under the run lock after its worker has disappeared.
+pub async fn reconcile_usage(
+    manager: &RunManager,
+    config: &Configuration,
+    run_id: &str,
+) -> Result<Usage> {
+    let (provider, _lock) =
+        open_run_backend(manager, config, run_id, RunOperation::ReconcileUsage).await?;
+    crate::worker::reconcile_interrupted_usage(manager, config, provider, run_id).await
+}
+
+enum RunOperation {
+    Execute,
+    ReconcileUsage,
+}
+
+async fn open_run_backend(
+    manager: &RunManager,
+    config: &Configuration,
+    run_id: &str,
+    operation: RunOperation,
+) -> Result<(Arc<dyn ExecutionBackend>, Option<File>)> {
+    let summary = manager
         .result_run(ResultRequest {
             run_id: run_id.into(),
         })?
-        .run
-        .backend
-        .ok_or("run has no selected backend")?;
+        .run;
+    let execute = matches!(operation, RunOperation::Execute);
+    if !execute && summary.status != RunStatus::Interrupted {
+        return Err("usage reconciliation requires an interrupted run".into());
+    }
+    let selected = summary.backend.ok_or("run has no selected backend")?;
     let descriptor = config
         .backends
         .iter()
@@ -147,7 +181,7 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         .ok_or("recorded backend is no longer configured")?;
     let request = manager.request(run_id)?;
     let directory = manager.run_directory(run_id)?;
-    let _execution_lock = if selected == BackendKind::E2b {
+    let execution_lock = if selected == BackendKind::E2b || !execute {
         Some(
             orchestration_backend_own::lock_run(&directory)?
                 .ok_or("run is locked by its worker or recovery process")?,
@@ -155,11 +189,15 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
     } else {
         None
     };
-    let handoff = manager.hosted_root(run_id)?;
-    let seed = handoff
-        .as_ref()
-        .map(|handoff| handoff.borrow_seed(&request, descriptor))
-        .transpose()?;
+    let seed = if execute {
+        manager
+            .hosted_root(run_id)?
+            .as_ref()
+            .map(|handoff| handoff.borrow_seed(&request, descriptor))
+            .transpose()?
+    } else {
+        None
+    };
     let provider = assembly::assemble(
         descriptor,
         config,
@@ -170,9 +208,9 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
             timeout_ms: 1000,
         },
         request.config.network_policy,
-        true,
+        execute,
         seed,
     )
     .await?;
-    crate::worker::execute(manager, config, provider, run_id).await
+    Ok((provider, execution_lock))
 }
