@@ -6,12 +6,21 @@ use orchestration_contract::run::{
 };
 use orchestration_run_manager::{
     config::Configuration,
-    entry::{start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot, HostedStartError},
+    entry::{
+        resume_hosted, start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot,
+        HostedStartError,
+    },
     service::Service,
     Result, RunManager,
 };
 use session_contract::SessionLeaseClaim;
 use session_core::{SecurityContext, SessionApplication};
+
+mod application;
+mod feedback;
+mod preparation_store;
+pub(crate) use application::EntryError;
+pub use application::SessionRunApplication;
 
 /// Assembly uses operator-owned paths. Neither the client nor its selected
 /// algorithm chooses which program receives the private checkpoint binding.
@@ -36,6 +45,15 @@ impl HostedRunEntry {
             },
             config,
         })
+    }
+
+    fn resume(
+        &self,
+        runtime_id: &str,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<Option<StartResponse>> {
+        resume_hosted(&self.service, runtime_id, checkpoint_id, start_key)
     }
 
     pub async fn start_checkpoint(

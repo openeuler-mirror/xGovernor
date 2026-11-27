@@ -586,6 +586,27 @@ impl RunManager {
         read_hosted_root(&self.reader_connection()?, run_id)
     }
 
+    pub(crate) fn find_start(&self, start_key: &str) -> Result<Option<StartResponse>> {
+        let connection = self.reader_connection()?;
+        let record = connection
+            .query_row(
+                "SELECT record FROM runs WHERE start_key=?1",
+                [start_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record
+            .map(|body| {
+                let mut record: Record = serde_json::from_str(&body)?;
+                observe_interruption(&mut record);
+                Ok(StartResponse {
+                    run_id: record.summary.run_id,
+                    status: record.summary.status,
+                })
+            })
+            .transpose()
+    }
+
     pub fn request(&self, run_id: &str) -> Result<StartRequest> {
         self.read(run_id, |_, record| Ok(record.request.clone()))
     }

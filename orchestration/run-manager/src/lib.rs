@@ -2,6 +2,7 @@
 //! worker; constructing this client does not start or simulate an executor.
 pub mod config;
 pub mod entry;
+mod lease;
 mod recording;
 pub mod service;
 mod store;

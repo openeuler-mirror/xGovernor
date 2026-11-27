@@ -26,3 +26,44 @@
 local 与 E2B 分别读取 `XGOVERNOR_LOCAL_MAX_SANDBOXES_GLOBAL`、`XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL`，默认 1024。Docker 使用 `XGOVERNOR_DOCKER_MAX_CONTAINERS`（默认 2）。上限对该进程内同一 backend manager 的全部实例生效，服务身份与内部运行身份均无豁免；关闭并确认资源释放后恢复额度。owner 仅记录资源归属，不产生单独的上限。
 
 各进程/独立 manager 的计数互不共享；当前上限不是跨进程或外部平台账号配额。命令行运行的 manager 同样执行其配置的全局上限。
+
+## Hosted MCTS entry
+
+The service discovers the CLI configuration at `~/.config/mcts/config.json`.
+It looks for `mcts` next to the server executable, then at
+`~/.local/share/mcts/bin/mcts` from the
+[default CLI installation](../../orchestration/README.md).
+Use `XGOVERNOR_MCTS_CONFIG` and `XGOVERNOR_MCTS_EXECUTABLE` to override either
+path with an absolute path. Missing default installation files leave ordinary
+sessions available and MCTS requests return HTTP 503. Install both programs
+under the same host account and use the same `XGOVERNOR_DATA_DIR`, E2B
+deployment and credentials. The session database persists preparation and
+writeback progress. Use one session service per database. Enable the
+[E2B reaper](../../orchestration/cli/README.md#schedule-e2b-expiry-cleanup)
+for the independent worker.
+
+Drain runs submitted through the legacy HTTP API before upgrading. Retain
+their archived results. Use the CLI or MCP for new runs and approve the
+budget explicitly when starting from `/mcts`.
+
+The same service bearer protects ordinary and session-bound MCP. Use loopback,
+HTTPS or a trusted TLS tunnel. When an HTTP client sends an Origin header, it
+must match the exact origin in `XGOVERNOR_MCTS_ALLOWED_ORIGIN`. Leave the setting
+unset for native clients that omit Origin. To allow local repository packaging
+at the ordinary endpoint, set `XGOVERNOR_MCTS_WORKSPACE_ROOTS` to a list of
+absolute host directories separated by the host path separator. There is no
+local repository access by default.
+
+The bound entry uses a live writer lease on a hosted E2B session and its
+existing workspace. For a generic task, prepare `/home/user/workspace/repo`
+before confirming the run. Keep sending session heartbeats through result
+delivery. If the session service restarts, the client resumes heartbeats
+and can repeat its original request to recover the receipt. An authorized
+replacement writer can repeat the same request to resume pending delivery.
+The OpenCode solver uses the run's configured model and starts with a fresh
+conversation. Supply a session model configuration for the feedback turn.
+The optional host model at `XGOVERNOR_LLM_API_BASE` summarizes recent session
+context into the goal, without selecting a new repository or files.
+
+See the [session HTTP API](../docs/http_api.md#hosted-mcts) and
+[OpenCode installation](../../orchestration/plugins/opencode/README.md#remote-session-service).

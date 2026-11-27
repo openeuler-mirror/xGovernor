@@ -5,12 +5,9 @@ The workspace retains the following dependencies during migration.
 | Dependency | Reason | Removal |
 | --- | --- | --- |
 | Root workspace → pinned xiaoO Git libraries | The existing xiaoO worker still links those libraries. | Versioned external xiaoO adapter. |
-| `session/server` → `session/legacy/mcts-host` → `session/legacy/mcts-plugin` | The session `/mcts` entry still uses the legacy manifest/profile contract. The in-tree algorithm uses a different manifest layout. | Session entry migration to run management. |
 
-The legacy host and its protocol remain under `session/legacy/mcts-host`;
-`orchestration/run-manager` is the independently evolved run authority. The
-legacy OpenCode host stays within `orchestration/legacy`; its algorithm and task
-dependencies retire with that host.
+The legacy OpenCode host stays within `orchestration/legacy`. Its algorithm
+and task dependencies retire with that host.
 
 The adapters use `platform/agents/support` for the host bridge and execution
 context. The Pi and xiaoO regression suites use test-only dependencies on

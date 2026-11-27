@@ -259,6 +259,22 @@ pub async fn start_hosted(
         .map_err(HostedStartError::Uncertain)
 }
 
+/// Reconcile admission committed before the source host saved its receipt.
+pub fn resume_hosted(
+    service: &Service,
+    runtime_id: &str,
+    checkpoint_id: &str,
+    start_key: &str,
+) -> Result<Option<StartResponse>> {
+    let Some(receipt) = service.manager.find_start(start_key)? else {
+        return Ok(None);
+    };
+    service
+        .manager
+        .verify_hosted_root(&receipt.run_id, runtime_id, checkpoint_id, start_key)?;
+    service.spawn_accepted(receipt).map(Some)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostedRootStatus {
     /// Restore may still be in progress or its outcome may be unknown.
@@ -268,14 +284,55 @@ pub enum HostedRootStatus {
 }
 
 impl RunManager {
-    /// A host may release its pin only for the same admitted handoff.
-    pub fn hosted_root_status(
+    /// Export only the registered selected patch for session feedback. The
+    /// workspace archive remains a run artifact.
+    pub fn hosted_selected_patch(&self, response: &ResultResponse) -> Result<Option<Vec<u8>>> {
+        use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
+
+        const LIMIT: u64 = 256 * 1024;
+        let has_patch = response.result.as_ref().is_some_and(|result| {
+            result.artifacts.iter().any(|artifact| {
+                artifact.artifact_id == "selected.patch"
+                    && artifact.kind == "patch"
+                    && artifact.media_type == "text/x-diff"
+            })
+        });
+        if !has_patch {
+            return Ok(None);
+        }
+        let run_id = &response.run.run_id;
+        if uuid::Uuid::parse_str(run_id).is_err() {
+            return Err("invalid run identity for patch export".into());
+        }
+        let directory = self.run_directory(run_id)?;
+        if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+            return Err("run directory is not an ordinary directory".into());
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory.join("selected.patch"))?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() || metadata.len() > LIMIT {
+            return Err(
+                "selected patch is not a regular file within the feedback size limit".into(),
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("selected patch exceeded the feedback size limit".into());
+        }
+        Ok(Some(bytes))
+    }
+
+    fn verify_hosted_root(
         &self,
         run_id: &str,
         source_session: &str,
         checkpoint_id: &str,
         start_key: &str,
-    ) -> Result<HostedRootStatus> {
+    ) -> Result<HostedRoot> {
         let root = self
             .hosted_root(run_id)?
             .ok_or_else(|| invalid("run has no hosted checkpoint"))?;
@@ -285,6 +342,18 @@ impl RunManager {
         {
             return Err(invalid("run checkpoint differs from the source pin"));
         }
+        Ok(root)
+    }
+
+    /// A host may release its pin only for the same admitted handoff.
+    pub fn hosted_root_status(
+        &self,
+        run_id: &str,
+        source_session: &str,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<HostedRootStatus> {
+        let root = self.verify_hosted_root(run_id, source_session, checkpoint_id, start_key)?;
         let directory = self.run_directory(run_id)?;
         if borrowed_root_ready(&directory.join("backend.sqlite"), root.digest())? {
             return Ok(HostedRootStatus::Release);

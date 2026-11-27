@@ -4,7 +4,8 @@ pub(crate) mod hosted;
 
 pub use assembly::reap;
 pub use hosted::{
-    start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot, HostedStartError,
+    resume_hosted, start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot,
+    HostedStartError,
 };
 
 use crate::{

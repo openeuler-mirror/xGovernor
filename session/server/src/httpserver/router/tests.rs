@@ -230,6 +230,40 @@ async fn removed_tenant_management_endpoint_is_not_found() {
 }
 
 #[tokio::test]
+async fn retired_mcts_run_routes_return_route_not_found() {
+    use http_body_util::BodyExt;
+
+    let router = create_router(test_state(), service_token());
+    for (method, path) in [
+        ("POST", "/api/v1/mcts/runs"),
+        ("GET", "/api/v1/mcts/runs/old-run"),
+        ("POST", "/api/v1/mcts/runs/old-run/cancel"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", "Bearer service-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert!(response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
 async fn oversized_request_bodies_are_rejected_before_reaching_the_handler() {
     // A body over MAX_REQUEST_BODY_BYTES must be rejected by the
     // RequestBodyLimitLayer (413) before session::open_session's Json

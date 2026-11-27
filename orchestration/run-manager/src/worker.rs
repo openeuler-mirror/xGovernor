@@ -19,6 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::Configuration;
+use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::store::{atomic_json, atomic_write};
 use crate::{Result, RunManager, Usage};
@@ -195,7 +196,6 @@ struct Worker<'a> {
     usage: Usage,
     sequence: u64,
     next_key: u64,
-    last_renewal: Instant,
     root: String,
     notified_jobs: BTreeSet<String>,
     started: Instant,
@@ -336,7 +336,6 @@ impl<'a> Worker<'a> {
             usage: Usage::default(),
             sequence: 0,
             next_key: 0,
-            last_renewal: Instant::now(),
             root: String::new(),
             notified_jobs: BTreeSet::new(),
             started: Instant::now(),
@@ -397,15 +396,8 @@ impl<'a> Worker<'a> {
             .operations
             .insert(key.clone(), identity.clone());
         self.persist()?;
-        let outcome = if context.idempotency_key.starts_with("manager-selected-")
-            || context.idempotency_key.starts_with("manager-export-")
-        {
-            self.delivery_call(context.call.timeout_ms, call).await
-        } else {
-            tokio::time::timeout(Duration::from_millis(context.call.timeout_ms), call)
-                .await
-                .map_err(Into::into)
-        };
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(context.call.timeout_ms), call).await;
         let result = match outcome {
             Ok(Ok(value)) => Ok(serde_json::to_value(value)?),
             Ok(Err(BackendError::Rejected { code, message })) => {
@@ -466,30 +458,6 @@ impl<'a> Worker<'a> {
         }
         self.persist()?;
         result.map_err(Into::into)
-    }
-
-    async fn renew(&mut self) -> Result<()> {
-        if !self
-            .backend
-            .capabilities()
-            .capabilities
-            .contains(&Capability::RenewRunLease)
-        {
-            return Ok(());
-        }
-        let request = RenewRunLeaseRequest {
-            context: self.mutation("lease"),
-            ttl_ms: self.config.lease_ttl_ms,
-        };
-        let backend = self.backend.clone();
-        self.mutation_call(
-            "host.renew_run_lease",
-            &request.context.clone(),
-            backend.renew_run_lease(request),
-        )
-        .await?;
-        self.last_renewal = Instant::now();
-        Ok(())
     }
 
     async fn cleanup(&mut self) -> CleanupStatus {
@@ -667,21 +635,27 @@ impl<'a> Worker<'a> {
                 data: json!({"mode": "soft", "reason": "backend_missing_turn_token_budget"}),
             })?;
         }
-        self.renew().await?;
+        let heartbeat = Heartbeat::start(
+            self.backend.clone(),
+            self.context(),
+            self.config.lease_ttl_ms,
+        )
+        .await?
+        .failure();
+        tokio::pin!(heartbeat);
         let mut root = PrepareRootRequest {
             context: self.mutation("root"),
             root: self.config.root_description(&self.request)?,
         };
         root.context.call.timeout_ms = self.call_timeout("host.prepare_root");
         let backend = self.backend.clone();
-        let snapshot: Snapshot = serde_json::from_value(
-            self.mutation_call(
-                "host.prepare_root",
-                &root.context.clone(),
-                backend.prepare_root(root),
-            )
-            .await?,
-        )?;
+        let context = root.context.clone();
+        let prepared = tokio::select! {
+            biased;
+            error = &mut heartbeat => return Err(error),
+            result = self.mutation_call("host.prepare_root", &context, backend.prepare_root(root)) => result?,
+        };
+        let snapshot: Snapshot = serde_json::from_value(prepared)?;
         self.root = snapshot.state_id;
         let entry = self
             .config
@@ -717,7 +691,11 @@ impl<'a> Worker<'a> {
         }
         let launched_at = Instant::now();
         let mut child = command.spawn()?;
-        let outcome = self.algorithm(&mut child, launched_at).await;
+        let outcome = tokio::select! {
+            biased;
+            error = &mut heartbeat => Err(error),
+            result = self.algorithm(&mut child, launched_at) => result,
+        };
         // Terminate the complete algorithm process group, including descendants.
         if let Some(pid) = child.id() {
             unsafe {
@@ -990,7 +968,6 @@ impl<'a> Worker<'a> {
                     }
                 }, if earliest.is_some() && ready.is_none() => {}
                 _ = tick.tick() => {
-                    if self.last_renewal.elapsed().as_millis() >= u128::from(self.config.lease_ttl_ms / 3) { self.renew().await?; }
                     let state = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status;
                     self.manager.account_usage(&self.run_id, self.usage.clone())?;
                     let within_budget = self.non_token_budget_available();
@@ -1406,23 +1383,6 @@ impl<'a> Worker<'a> {
             .max(1)
     }
 
-    async fn delivery_call<T, F: Future<Output = BackendResult<T>>>(
-        &mut self,
-        timeout_ms: u64,
-        call: F,
-    ) -> Result<BackendResult<T>> {
-        let call = tokio::time::timeout(Duration::from_millis(timeout_ms), call);
-        tokio::pin!(call);
-        let mut heartbeat =
-            tokio::time::interval(Duration::from_millis(self.config.lease_ttl_ms / 3));
-        loop {
-            tokio::select! {
-                result = &mut call => return result.map_err(Into::into),
-                _ = heartbeat.tick() => Box::pin(self.renew()).await?,
-            }
-        }
-    }
-
     async fn deliver(&mut self, mut value: Value) -> Result<(RunStatus, RunResult)> {
         if self.usage.token_usage_incomplete {
             value["stop_reason"] = json!("token_usage_incomplete");
@@ -1493,19 +1453,18 @@ impl<'a> Worker<'a> {
         if let Some(branch_id) = selected {
             let timeout_ms = self.delivery_timeout();
             let backend = self.backend.clone();
-            let patch = self
-                .delivery_call(
-                    timeout_ms,
-                    backend.diff(DiffRequest {
-                        context: CallContext {
-                            timeout_ms,
-                            ..self.context()
-                        },
-                        branch_id: branch_id.clone(),
-                        base_state_id: self.root.clone(),
-                    }),
-                )
-                .await??;
+            let patch = tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                backend.diff(DiffRequest {
+                    context: CallContext {
+                        timeout_ms,
+                        ..self.context()
+                    },
+                    branch_id: branch_id.clone(),
+                    base_state_id: self.root.clone(),
+                }),
+            )
+            .await??;
             let patch = self.filter_selected_patch(&patch.content).await?;
             atomic_write(&self.directory.join("selected.patch"), &patch)?;
             result
@@ -1641,6 +1600,7 @@ mod tests {
     #[derive(Default)]
     struct TestBackend {
         turn_recovery: Option<TurnRecovery>,
+        lease: Option<Mutex<Option<tokio::time::Instant>>>,
     }
 
     struct TurnRecovery {
@@ -1659,7 +1619,16 @@ mod tests {
     impl ExecutionBackend for TestBackend {
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
-                capabilities: BTreeSet::new(),
+                capabilities: if self.lease.is_some() {
+                    [
+                        Capability::RenewRunLease,
+                        Capability::Fork,
+                        Capability::Diff,
+                    ]
+                    .into()
+                } else {
+                    BTreeSet::new()
+                },
                 network_policies: [NetworkPolicy::Offline].into(),
                 isolation: Isolation::None,
                 joint_snapshots: false,
@@ -1680,11 +1649,28 @@ mod tests {
                 message: String::new(),
             })
         }
+        async fn renew_run_lease(&self, request: RenewRunLeaseRequest) -> BackendResult<RunLease> {
+            let mut expiry = self.lease.as_ref().unwrap().lock().unwrap();
+            let now = tokio::time::Instant::now();
+            if expiry.is_some_and(|deadline| deadline <= now) {
+                return Err(BackendError::Rejected {
+                    code: ErrorCode::RunNotFound,
+                    message: "lease expired".into(),
+                });
+            }
+            *expiry = Some(now + Duration::from_millis(request.ttl_ms));
+            Ok(RunLease {
+                expires_at: "2099-01-01T00:00:00Z".into(),
+            })
+        }
         async fn snapshot(&self, _: SnapshotRequest) -> BackendResult<Snapshot> {
             unreachable!()
         }
         async fn fork(&self, _: ForkRequest) -> BackendResult<Branch> {
-            unreachable!()
+            assert!(self.lease.is_some());
+            Ok(Branch {
+                branch_id: "candidate".into(),
+            })
         }
         async fn agent_turn(&self, request: AgentTurnRequest) -> BackendResult<JobReceipt> {
             assert!(self.turn_recovery.is_some());
@@ -1750,6 +1736,22 @@ mod tests {
             Ok(OperationResolution::Unknown)
         }
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
+            if let Some(lease) = &self.lease {
+                tokio::time::sleep(Duration::from_millis(1250)).await;
+                if !lease
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|expiry| expiry > tokio::time::Instant::now())
+                {
+                    return Err(BackendError::Rejected {
+                        code: ErrorCode::RunNotFound,
+                        message: "lease expired during diff".into(),
+                    });
+                }
+                return Ok(Content {
+                    content: "candidate diff".into(),
+                });
+            }
             assert!(r.context.timeout_ms > 30_000 && r.context.timeout_ms <= 90_000);
             Ok(Content {
                 content: format!(
@@ -1783,6 +1785,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_survives_an_algorithm_diff_longer_than_its_ttl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let algorithms = dir.path().join("algorithms");
+        std::fs::create_dir_all(algorithms.join("test"))?;
+        std::fs::write(
+            algorithms.join("test/__main__.py"),
+            r#"
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def send(**message): print(json.dumps({'jsonrpc': '2.0', **message}), flush=True)
+
+init = read()
+send(id=init['id'], result={'api_version': 'mcts.rpc.v1', 'plugin_version': '1',
+     'required_host_capabilities': ['fork', 'diff'], 'optional_host_capabilities': []})
+start = read()
+p = start['params']
+send(id=start['id'], result={'run_id': p['run_id'], 'status': 'accepted'})
+ctx = {k: p[k] for k in ('run_id', 'plugin_id')}
+ctx['timeout_ms'] = 5000
+send(id=1, method='host.fork', params={**ctx, 'parent_state_id': p['root_state_id'], 'idempotency_key': 'candidate'})
+branch = read()['result']['branch_id']
+send(id=2, method='host.diff', params={**ctx, 'branch_id': branch, 'base_state_id': p['root_state_id']})
+assert read()['result']['content'] == 'candidate diff'
+send(method='plugin.completed', params={**ctx, 'sequence': 1, 'result': {'summary': 'diff completed'}})
+read()
+"#,
+        )?;
+        let backend = Arc::new(TestBackend {
+            lease: Some(Mutex::new(None)),
+            ..Default::default()
+        });
+        let manager = RunManager::open(
+            dir.path().join("runs"),
+            vec![BackendRegistration {
+                kind: BackendKind::Docker,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": dir.path().join("runs"), "algorithms_dir": algorithms,
+            "models": {}, "lease_ttl_ms": 600,
+        }))?;
+        let mut request = test_request("test");
+        request.config.algorithm.parameters.extend([
+            ("max_iters".into(), json!(1)),
+            ("branching".into(), json!(1)),
+        ]);
+        let run_id = manager.start_run(request)?.run_id;
+        execute(&manager, &config, backend, &run_id).await?;
+        let result = manager.result_run(ResultRequest { run_id })?;
+        assert_eq!(
+            result.run.status,
+            RunStatus::Completed,
+            "{:?}",
+            result.failure
+        );
+        assert_eq!(result.run.cleanup, CleanupStatus::Complete);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_worker_between_receipt_writes_can_reconcile_usage() -> Result<()> {
         const CHILD_RUN: &str = "XG_TEST_INTERRUPTED_USAGE_RUN";
         const CHILD_DIR: &str = "XG_TEST_INTERRUPTED_USAGE_DIR";
@@ -1794,6 +1857,7 @@ mod tests {
                 recover_receipt: true,
                 receipt_checks: std::sync::atomic::AtomicUsize::new(1),
             }),
+            ..Default::default()
         });
         let manager = RunManager::open(
             &root,
@@ -1920,6 +1984,7 @@ mod tests {
                     recover_receipt,
                     receipt_checks: std::sync::atomic::AtomicUsize::new(0),
                 }),
+                ..Default::default()
             });
             let manager = RunManager::open(
                 directory.path(),
@@ -1945,7 +2010,6 @@ mod tests {
                 usage: Usage::default(),
                 sequence: 0,
                 next_key: 0,
-                last_renewal: Instant::now(),
                 root: "root".into(),
                 notified_jobs: BTreeSet::new(),
                 started: Instant::now(),
@@ -2136,7 +2200,6 @@ mod tests {
             usage: Usage::default(),
             sequence: 0,
             next_key: 0,
-            last_renewal: Instant::now(),
             root: "root".into(),
             notified_jobs: BTreeSet::new(),
             started: Instant::now(),

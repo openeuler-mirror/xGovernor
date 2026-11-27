@@ -6,6 +6,14 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const PROTOCOL: &str = "2025-11-25";
+/// Use the same version set at transport validation and initialization.
+pub fn supports_protocol(version: &str) -> bool {
+    matches!(
+        version,
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | PROTOCOL
+    )
+}
+
 const MAX_MESSAGE: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +50,9 @@ pub trait RunClient: Send + Sync {
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
     async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
+    async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
+        self.result(request).await.map(encode)
+    }
     async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
 }
 
@@ -71,9 +82,10 @@ impl<C: RunClient> McpServer<C> {
         let result = match request["method"].as_str().unwrap() {
             "initialize" => {
                 let requested = params["protocolVersion"].as_str().unwrap_or(PROTOCOL);
-                let version = match requested {
-                    "2024-11-05" | "2025-03-26" | "2025-06-18" | PROTOCOL => requested,
-                    _ => PROTOCOL,
+                let version = if supports_protocol(requested) {
+                    requested
+                } else {
+                    PROTOCOL
                 };
                 json!({
                     "protocolVersion": version,
@@ -104,7 +116,7 @@ impl<C: RunClient> McpServer<C> {
                     RunAction::Start => forward!(start_entry, StartRequest),
                     RunAction::Status => forward!(status, StatusRequest),
                     RunAction::Cancel => forward!(cancel, CancelRequest),
-                    RunAction::Result => forward!(result, ResultRequest),
+                    RunAction::Result => forward!(result_entry, ResultRequest),
                     RunAction::List => forward!(list, ListRequest),
                 };
                 match response {

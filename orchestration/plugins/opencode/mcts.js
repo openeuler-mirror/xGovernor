@@ -1,12 +1,40 @@
 // OpenCode loads this entry as a local plugin. Runs belong to the MCP application.
 const command = ["mcts", "mcp"];
 
+function connection() {
+  const endpoint = process.env.XGOVERNOR_MCTS_MCP_URL;
+  if (endpoint === undefined) return { type: "local", command };
+
+  const url = new URL(endpoint);
+  const bound = /^\/api\/v1\/sessions\/[^/]+\/mcp$/.test(url.pathname);
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (
+    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
+    url.username || url.password || url.search || url.hash ||
+    (!bound && url.pathname !== "/api/v1/mcp")
+  ) {
+    throw new Error("Configure a secure xGovernor MCP endpoint");
+  }
+
+  const token = process.env.XGOVERNOR_BEARER_TOKEN;
+  if (!token || /\s/.test(token)) throw new Error("Configure XGOVERNOR_BEARER_TOKEN");
+  const headers = { Authorization: `Bearer ${token}` };
+  if (bound) {
+    const clientId = process.env.XGOVERNOR_MCTS_CLIENT_ID;
+    if (!clientId || !/^[\x20-\x7e]{1,256}$/.test(clientId) || clientId !== clientId.trim()) {
+      throw new Error("Configure XGOVERNOR_MCTS_CLIENT_ID with the session lease holder");
+    }
+    headers["X-XGovernor-Client-Id"] = clientId;
+  }
+  return { type: "remote", url: url.href, oauth: false, headers };
+}
+
 export default {
   id: "xgovernor.mcts",
   async setup(ctx) {
     await ctx.mcp.transform((editor) => {
       if (editor.get("mcts")) throw new Error("MCP server mcts is already configured");
-      editor.set("mcts", { type: "local", command, codemode: false });
+      editor.set("mcts", { ...connection(), codemode: false });
     });
   },
   async server() {
@@ -16,7 +44,7 @@ export default {
         if (Object.hasOwn(config.mcp, "mcts")) {
           throw new Error("MCP server mcts is already configured");
         }
-        config.mcp.mcts = { type: "local", command, enabled: true };
+        config.mcp.mcts = { ...connection(), enabled: true };
       },
     };
   },

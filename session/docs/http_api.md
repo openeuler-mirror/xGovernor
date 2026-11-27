@@ -463,3 +463,16 @@ open 默认值可逐轮覆盖，未提供字段继承，数组整体替换，合
   注册工具，返回分类后的安全错误，抑制 SDK 可能包含响应正文的预检 trace。
   Responses 支持流式文本/推理摘要、function tools 和用量解析，并随 checkpoint
   保存继续工具链所需的 encrypted reasoning 数据；不保存 API key。
+
+## Hosted MCTS
+
+[会话服务](../server/README.md#hosted-mcts-entry)默认发现 CLI 安装。缺少运行配置或 worker 时，MCTS 请求返回 HTTP 503。
+
+- `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方允许的本机 Git 工作区。本机上传仍需确认 manifest。可选来源标签使用 `plugin:<name>:<id>`。
+- `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。启动时使用 `"code_source": {"kind":"snapshot","state_id":"session_workspace"}`，由服务准备快照。无需传入 provider ID 或上传审批。
+- 两个端点都使用带 bearer 的 MCP Streamable HTTP。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `mcts_start`、`mcts_status`、`mcts_cancel`、`mcts_result` 和 `mcts_list`。用 `next_sequence` 增量读取事件。
+- `mcts_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度，受理后返回运行 ID。不同请求不能复用同一启动键。准备确定失败时返回 `rejected` 和原因。
+- `POST /api/v1/sessions/turns` 的 `/mcts <目标>` 使用 `client_request_id` 作为启动键。 `ext.mcts` 使用与 `mcts_start` 相同的 `config` 与 `approval`。缺少审批返回 HTTP 200 和 `budget_confirmation_required`，批准后返回 HTTP 202 及准备或受理回执。同键异参返回 409，确定拒绝返回 422。普通回合仍使用原回合回执和 SSE。
+- 运行终态由运行管理器记录。绑定端点的 `mcts_result` 带 `writeback` 字段。回写把短摘要及可用的选中补丁存到源工作区的 `.mcts/runs/<run_id>/`，补丁上限为 256 KiB。工作区归档留在运行存储。摘要回合通过稳定请求 ID 提交，结果不明时报告待核对。若会话关闭、代际变化或失去写者租约，运行结果仍可从普通入口获取。
+
+三条旧运行 HTTP 路由已退役，返回 HTTP 404。用 MCP 或 `mcts` CLI 发起和查询新运行。

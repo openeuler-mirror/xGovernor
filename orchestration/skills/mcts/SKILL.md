@@ -9,6 +9,12 @@ Before starting, agree with the user on the task, code source, budget limits and
 
 Call `mcts_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Put the agreed limits in both `config.budget` and `approval.budget`; they must match exactly. Reuse that key if acceptance is uncertain. Save the returned run ID. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
 
+For a bound xGovernor session, use the already prepared workspace with
+`code_source: {"kind":"snapshot","state_id":"session_workspace"}`. The service
+checks the session writer lease and prepares the snapshot in the background.
+If the receipt is `preparing`, repeat the same request and start key until a run
+ID or rejection is returned. Query writeback progress via `mcts_result`.
+
 For a local Git checkout, set `code_source.kind` to `local_repository` and supply the repository path. Omit `approval.workspace` on the first call. When `mcts_start` returns `workspace_confirmation_required`, show the user the upload manifest, including the target provider, included files, exclusions and warnings. After the user confirms, repeat the request with the same start key and copy the returned `workspace_approval` to `approval.workspace`. Request a new manifest and confirmation if the contents or upload target changes.
 
 Use `mcts_status` with the run ID to report progress, budget use, selected backend and any cleanup issues. Pass `next_sequence` as `after_sequence` with an explicit event `limit`; do not repeatedly fetch all logs. Use `mcts_list` to find previous runs. If the user asks to stop, call `mcts_cancel` with the run ID and a reason, and report whether cancellation has taken effect; continue checking until the run reaches a terminal state when needed.

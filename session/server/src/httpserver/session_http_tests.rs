@@ -1047,3 +1047,136 @@ async fn failed_close_on_persistence_preserves_owner_streams_after_runtime_stop(
     )
     .await;
 }
+
+#[tokio::test]
+async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
+    use crate::run_entry::SessionRunApplication;
+    use serde_json::{json, Value};
+    use session_core::{SessionLeaseTable, SqliteSessionRepository};
+    use std::path::PathBuf;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sessions.sqlite");
+    let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
+    records.save(test_record()).await.unwrap();
+    let leases = Arc::new(SessionLeaseTable::new());
+    leases.acquire("runtime-1", "owner", None, None).await;
+    let sessions = SessionApplication::new(
+        Arc::new(CompletingRuntime),
+        Default::default(),
+        records,
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    )
+    .with_lease_table(leases);
+    let config = directory.path().join("config.json");
+    std::fs::write(
+        &config,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+    )
+    .unwrap();
+    let router = || {
+        let hosted = SessionRunApplication::open(
+            sessions.clone(),
+            &config,
+            PathBuf::from("/bin/true"),
+            &database,
+            Vec::new(),
+        )
+        .unwrap();
+        crate::create_router(
+            SessionHttpState::new(sessions.clone()).with_hosted_runs(Arc::new(hosted), None),
+            service_token(),
+        )
+    };
+
+    async fn send(router: Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .oneshot(
+                Request::post(path)
+                    .header("authorization", "Bearer service-token")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("x-xgovernor-client-id", "owner")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    let repo_config = json!({
+        "budget": {"max_tokens": 1000, "max_time_ms": 30000},
+        "network_policy": "offline",
+        "backend": {"selection":"explicit", "backend":"e2b"},
+        "requirements": {"capabilities": [], "isolation": "sandbox",
+                         "joint_snapshots": true, "independent_branches": true},
+        "algorithm": {"namespace":"mcts", "version":"1", "schema":"1","parameters": {}}
+    });
+    let mut slash = json!({
+        "runtime_id":"runtime-1", "text":"/mcts fix it", "client_request_id":"one-start",
+        "lease":{"client_id":"owner"}, "ext":{"mcts":{"config":repo_config}}
+    });
+    let first = router();
+    let turns = "/api/v1/sessions/turns";
+    let (status, preview) = send(first.clone(), turns, slash.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["status"], "budget_confirmation_required");
+    let count = || {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row("SELECT count(*) FROM hosted_run_preparations", [], |row| {
+                row.get::<_, u32>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    slash["ext"]["mcts"]["approval"] = json!({"budget":repo_config["budget"]});
+    let (status, receipt) = send(first.clone(), turns, slash.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["status"], "preparing");
+    assert!(receipt.get("run_id").is_none());
+    drop(first);
+
+    let restarted = router();
+    let mut call = json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
+        "name":"mcts_start", "arguments":{
+            "start_key":"one-start", "goal":"fix it", "content":"",
+            "code_source":{"kind":"snapshot","state_id":"session_workspace"},
+            "config":repo_config, "approval":slash["ext"]["mcts"]["approval"]
+        }
+    }});
+    let bound = "/api/v1/sessions/runtime-1/mcp";
+    let (status, initialized) = send(
+        restarted.clone(),
+        bound,
+        json!({
+            "jsonrpc":"2.0", "id":41, "method":"initialize",
+            "params":{"protocolVersion":"2024-11-05"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    let (status, replay) = send(restarted.clone(), bound, call.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["result"]["structuredContent"]["result"], receipt);
+    call["params"]["arguments"]["goal"] = json!("different goal");
+    let (_, conflict) = send(restarted.clone(), bound, call).await;
+    assert_eq!(conflict["result"]["isError"], true);
+    assert_eq!(count(), 1);
+
+    let response = restarted
+        .oneshot(Request::post(bound).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

@@ -13,7 +13,7 @@ use session_core::{
 use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
@@ -298,6 +298,80 @@ where
     }
 }
 
+fn hosted_worker_paths(
+    home: Option<&Path>,
+    server: &Path,
+    config: Option<PathBuf>,
+    worker: Option<PathBuf>,
+) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+    let explicit = config.is_some() || worker.is_some();
+    let config = config.or_else(|| home.map(|home| home.join(".config/mcts/config.json")));
+    let Some(config) = config else {
+        return if explicit {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "set XGOVERNOR_MCTS_CONFIG to the worker configuration path",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if !explicit && !config.try_exists()? {
+        return Ok(None);
+    }
+    let worker = worker.unwrap_or_else(|| {
+        let sibling = server.with_file_name("mcts");
+        if sibling.is_file() {
+            sibling
+        } else {
+            home.map_or(sibling, |home| home.join(".local/share/mcts/bin/mcts"))
+        }
+    });
+    if !explicit && !worker.is_file() {
+        tracing::warn!(path = %worker.display(), "MCTS worker installation is unavailable");
+        return Ok(None);
+    }
+    Ok(Some((config, worker)))
+}
+
+fn configured_hosted_runs(
+    state: SessionHttpState,
+    database: &std::path::Path,
+) -> Result<SessionHttpState, Box<dyn std::error::Error + Send + Sync>> {
+    use session_server::run_entry::SessionRunApplication;
+
+    let Some((config, executable)) = hosted_worker_paths(
+        dirs::home_dir().as_deref(),
+        &std::env::current_exe()?,
+        std::env::var_os("XGOVERNOR_MCTS_CONFIG").map(PathBuf::from),
+        std::env::var_os("XGOVERNOR_MCTS_EXECUTABLE").map(PathBuf::from),
+    )?
+    else {
+        return Ok(state);
+    };
+    let workspace_roots = std::env::var_os("XGOVERNOR_MCTS_WORKSPACE_ROOTS")
+        .map(|roots| std::env::split_paths(&roots).collect())
+        .unwrap_or_default();
+    let origin = std::env::var("XGOVERNOR_MCTS_ALLOWED_ORIGIN").ok();
+    if let Some(origin) = &origin {
+        let url = reqwest::Url::parse(origin)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.origin().ascii_serialization() != *origin
+        {
+            return Err("XGOVERNOR_MCTS_ALLOWED_ORIGIN must be an HTTP(S) origin".into());
+        }
+    }
+    let app = Arc::new(SessionRunApplication::open(
+        state.application().clone(),
+        &config,
+        executable,
+        database,
+        workspace_roots,
+    )?);
+    let _progress = app.spawn();
+    Ok(state.with_hosted_runs(app, origin))
+}
+
 #[tokio::main]
 async fn main() {
     if std::env::args_os().any(|arg| arg == "--pi-worker") {
@@ -529,6 +603,10 @@ async fn main() {
 
     let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
     let state = SessionHttpState::new(application).with_stream_entry_ttl(stream_entry_ttl);
+    let state = configured_hosted_runs(state, &db_path).unwrap_or_else(|error| {
+        eprintln!("refusing to start hosted run service: {error}");
+        std::process::exit(1);
+    });
     let _stream_sweeper = state.spawn_stream_sweeper();
     let router = create_router(state, token);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -570,5 +648,27 @@ async fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_runs_discover_the_default_cli_installation() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let server = home.join("server/bin/xgovernor-server");
+        let config = home.join(".config/mcts/config.json");
+        let worker = home.join(".local/share/mcts/bin/mcts");
+        for path in [&config, &worker] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        assert_eq!(
+            hosted_worker_paths(Some(home), &server, None, None).unwrap(),
+            Some((config, worker))
+        );
     }
 }

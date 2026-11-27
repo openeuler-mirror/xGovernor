@@ -14,8 +14,6 @@ members = [
     "session/contract",
     "platform/contracts/operation",
     "platform/contracts/agent",
-    "session/legacy/mcts-host/protocol",
-    "session/legacy/mcts-host",
     "platform/sandbox",
     "session/core",
     "orchestration/contract",
