@@ -381,13 +381,6 @@ async fn main() {
         }
         return;
     }
-    if std::env::args_os().any(|arg| arg == "--worker") {
-        if let Err(error) = platform_agent_xiaoo::worker::run_worker_from_env().await {
-            eprintln!("xiaoo worker failed: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let _log_guard = install_logging(&xgovernor_data_dir());
 
     let bind_addr =

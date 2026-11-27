@@ -9,7 +9,7 @@ use base64::Engine;
 use platform_contracts_agent::{
     AgentRuntime, RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext,
     RuntimeFailure, RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
-    RuntimeTurnRequest as RuntimeTurnInput,
+    RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput,
 };
 use platform_contracts_operation::capability::{
     exec::ExecRequest,
@@ -800,7 +800,10 @@ impl SessionApplication {
         runtime
             .validate_llm_config(runtime_llm.as_ref())
             .map_err(map_runtime_error)?;
-        self.ensure_runtime_attached(ctx, &record).await?;
+        let controlled = runtime.runtime_kind() == "xiaoo";
+        if !controlled {
+            self.ensure_runtime_attached(ctx, &record).await?;
+        }
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         if request.llm.is_some()
@@ -845,31 +848,57 @@ impl SessionApplication {
 
         let turn_id = self.turn_ids.next_turn_id();
 
-        let runtime_events = execution::submit_turn(
-            &self.turn_gate,
-            runtime.as_ref(),
-            RuntimeTurnInput {
-                runtime_id: runtime_id.clone(),
-                turn_id: turn_id.clone(),
-                text: request.text,
-                entry: RuntimeEntryContext {
-                    kind: request.entry.entry_kind,
-                    instance_id: request.entry.instance_id,
-                    message_id: request.entry.message_id,
-                    reply_to_message_id: request.entry.reply_to_message_id,
-                },
-                llm: runtime_llm,
-                reasoning_effort: request.reasoning_effort,
-                ext: request.ext,
+        let input = RuntimeTurnInput {
+            runtime_id: runtime_id.clone(),
+            turn_id: turn_id.clone(),
+            text: request.text,
+            entry: RuntimeEntryContext {
+                kind: request.entry.entry_kind,
+                instance_id: request.entry.instance_id,
+                message_id: request.entry.message_id,
+                reply_to_message_id: request.entry.reply_to_message_id,
             },
-        )
-        .await
-        .map_err(|error| match error {
-            SubmitTurnError::Busy(active_turn_id) => SessionDomainError::Conflict {
-                message: format!("another turn is active on this session: {active_turn_id}"),
-            },
-            SubmitTurnError::Runtime(error) => map_runtime_error(error),
-        })?;
+            llm: runtime_llm,
+            reasoning_effort: request.reasoning_effort,
+            ext: request.ext,
+        };
+        let (runtime_events, turn_guard) = if controlled {
+            let guard = self
+                .turn_gate
+                .claim_operation(&runtime_id, turn_id.clone())
+                .map_err(|id| SessionDomainError::Conflict {
+                    message: format!("another turn is active on this session: {id}"),
+                })?;
+            let previous = self.require_session(ctx, &runtime_id).await?;
+            self.ensure_runtime_attached(ctx, &previous).await?;
+            // Fence lazy recovery before ACP can change the workspace. A crash
+            // or failed terminal save must leave the old snapshot unusable.
+            let mut in_flight = previous.clone();
+            in_flight.runtime.state = serde_json::Value::Null;
+            in_flight.status = SessionStatus::Running;
+            in_flight.updated_at_ms = self.clock.now_ms();
+            self.records.save(in_flight).await?;
+            let events = match runtime.submit_turn(input).await {
+                Ok(events) => events,
+                Err(error) => {
+                    self.records.save(previous).await?;
+                    return Err(map_runtime_error(error));
+                }
+            };
+            (events, Some(guard))
+        } else {
+            let events = execution::submit_turn(&self.turn_gate, runtime.as_ref(), input)
+                .await
+                .map_err(|error| match error {
+                    SubmitTurnError::Busy(active_turn_id) => SessionDomainError::Conflict {
+                        message: format!(
+                            "another turn is active on this session: {active_turn_id}"
+                        ),
+                    },
+                    SubmitTurnError::Runtime(error) => map_runtime_error(error),
+                })?;
+            (events, None)
+        };
 
         // Only a submission the runtime actually accepted is remembered for
         // replay — a rejected one should be retried for real.
@@ -887,7 +916,7 @@ impl SessionApplication {
         let clock = Arc::clone(&self.clock);
         let missing_runtime_id = runtime_id.clone();
         let missing_turn_id = turn_id.clone();
-        tokio::spawn(execution::forward_turn(
+        let forwarding = execution::forward_turn(
             gate,
             runtime,
             runtime_id.clone(),
@@ -908,24 +937,36 @@ impl SessionApplication {
                     // a reliable restart-recovery point for every adapter that
                     // implements state export.
                     if terminal {
+                        let incomplete_turn = match &event {
+                            RuntimeEvent::Completed { outcome, .. } => {
+                                *outcome == RuntimeTurnOutcome::Cancelled
+                            }
+                            RuntimeEvent::Failed { .. } => true,
+                            _ => unreachable!("guarded by terminal match"),
+                        };
                         let persisted = async {
-                            let state = match state_runtime
-                                .export_state(&event_runtime_id)
-                                .await
-                                .map_err(map_runtime_error)
-                            {
-                                Ok(state) => Some(state),
-                                Err(SessionDomainError::UnsupportedCapability { .. }) => None,
-                                Err(error) => return Err(error),
-                            };
+                            let exported = state_runtime.export_state(&event_runtime_id).await;
                             let mut record =
                                 records.get(&event_runtime_id).await?.ok_or_else(|| {
                                     SessionDomainError::NotFound {
                                         runtime_id: event_runtime_id.clone(),
                                     }
                                 })?;
-                            if let Some(state) = state {
-                                record.runtime = state;
+                            let mut export_error = None;
+                            match exported {
+                                Ok(state) => record.runtime = state,
+                                Err(RuntimeError::UnsupportedCapability { .. }) => {}
+                                Err(error) if controlled => {
+                                    // An older transcript may describe a different workspace
+                                    // boundary. It must not be eligible for lazy restoration.
+                                    record.runtime.state = serde_json::Value::Null;
+                                    record.last_error = Some(
+                                        "ACP state could not be saved at this workspace boundary"
+                                            .into(),
+                                    );
+                                    export_error = Some(map_runtime_error(error));
+                                }
+                                Err(error) => return Err(map_runtime_error(error)),
                             }
                             if let Some(llm) = state_runtime
                                 .describe_llm(&event_runtime_id)
@@ -935,15 +976,46 @@ impl SessionApplication {
                                 record.llm = Some(llm.into());
                             }
                             record.status = match &event {
+                                _ if export_error.is_some() => SessionStatus::Failed,
                                 RuntimeEvent::Completed { .. } => SessionStatus::Idle,
+                                RuntimeEvent::Failed { error, .. }
+                                    if controlled && error.code == "cancelled" =>
+                                {
+                                    SessionStatus::Idle
+                                }
                                 RuntimeEvent::Failed { .. } => SessionStatus::Failed,
                                 _ => unreachable!("guarded by terminal match"),
                             };
                             record.updated_at_ms = clock.now_ms();
-                            records.save(record).await
+                            records.save(record).await?;
+                            Ok::<_, SessionDomainError>(export_error)
                         }
                         .await;
-                        if let Err(error) = persisted {
+                        let error = match persisted {
+                            Ok(None) => None,
+                            Ok(Some(_)) if controlled && incomplete_turn => None,
+                            Ok(Some(error)) | Err(error) => Some(error),
+                        };
+                        if let Some(error) = error {
+                            let details = if controlled {
+                                let (original, usage_observation) = match &event {
+                                    RuntimeEvent::Failed { error, .. } => {
+                                        (error.code.clone(), error.details.clone())
+                                    }
+                                    RuntimeEvent::Completed { outcome, .. } => (
+                                        format!("{outcome:?}").to_ascii_lowercase(),
+                                        serde_json::Value::Null,
+                                    ),
+                                    _ => unreachable!("guarded by terminal match"),
+                                };
+                                let mut details =
+                                    usage_observation.as_object().cloned().unwrap_or_default();
+                                details.insert("original_terminal".into(), original.into());
+                                details.insert("previous_state_invalidated".into(), true.into());
+                                serde_json::Value::Object(details)
+                            } else {
+                                serde_json::Value::Null
+                            };
                             let usage = match &event {
                                 RuntimeEvent::Completed { usage, .. }
                                 | RuntimeEvent::Failed { usage, .. } => *usage,
@@ -953,8 +1025,8 @@ impl SessionApplication {
                                 error: RuntimeFailure {
                                     code: "runtime_state_persist_failed".into(),
                                     message: error.to_string(),
-                                    retryable: true,
-                                    details: serde_json::Value::Null,
+                                    retryable: !controlled,
+                                    details,
                                 },
                                 usage,
                             };
@@ -969,12 +1041,24 @@ impl SessionApplication {
                 error: session_contract::SessionTurnFailure {
                     code: "event_stream_closed".into(),
                     message: "runtime event stream closed before a terminal event".into(),
-                    retryable: true,
-                    details: serde_json::Value::Null,
+                    retryable: !controlled,
+                    details: if controlled {
+                        serde_json::json!({"previous_state_invalidated": true})
+                    } else {
+                        serde_json::Value::Null
+                    },
                 },
-                usage: session_contract::SessionUsage::default().into(),
+                usage: if controlled {
+                    session_contract::SessionUsageReport::Unknown
+                } else {
+                    session_contract::SessionUsage::default().into()
+                },
             },
-        ));
+        );
+        tokio::spawn(async move {
+            let _turn_guard = turn_guard;
+            forwarding.await;
+        });
         Ok(SessionSubmission {
             receipt: SessionSubmitReceipt {
                 runtime_id,
@@ -1004,6 +1088,8 @@ impl SessionApplication {
         request: SessionInteractionRequest,
     ) -> Result<SessionSubmitReceipt, SessionDomainError> {
         let record = self.require_session(ctx, &request.runtime_id).await?;
+        self.check_lease_holder(&request.runtime_id, &request.lease)
+            .await?;
         self.ensure_runtime_attached(ctx, &record).await?;
         if !record
             .capabilities
@@ -1370,9 +1456,15 @@ impl SessionApplication {
                 message: "workspace is read-only".into(),
             });
         }
-        let guard = self.claim_operation(runtime_id)?;
         let registration = self.registration_for_record(&record)?;
-        let (_, manager) = provider_for_isolation(registration, &record.isolation)?;
+        let (provider, manager) = provider_for_isolation(registration, &record.isolation)?;
+        if record.runtime.runtime_kind == "xiaoo" && provider == "local" {
+            return Err(SessionDomainError::UnsupportedCapability {
+                family: crate::CapabilityFamily::Sandbox,
+                capability: format!("{capability:?}"),
+            });
+        }
+        let guard = self.claim_operation(runtime_id)?;
         Ok((
             manager
                 .backend_for(runtime_id)
@@ -2685,7 +2777,7 @@ impl SessionApplication {
 
     async fn ensure_runtime_attached(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
         let registration = self.registration_for_record(record)?;
@@ -2723,6 +2815,14 @@ impl SessionApplication {
             Err(SessionDomainError::NotFound { .. }) => {}
             Err(error) => return Err(error),
         }
+
+        let refreshed;
+        let record = if runtime.runtime_kind() == "xiaoo" {
+            refreshed = self.require_session(ctx, &record.runtime_id).await?;
+            &refreshed
+        } else {
+            record
+        };
 
         if record.runtime.state == serde_json::Value::Null {
             return Err(SessionDomainError::NotFound {

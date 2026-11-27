@@ -178,16 +178,30 @@ pub(crate) fn project_runtime_event(
             },
             usage: session_usage(usage),
         },
+        agent::RuntimeEvent::Failed { error, .. }
+            if error.code == "cancelled" && error.details["usage_complete"] == false =>
+        {
+            wire::SessionEvent::TurnCompleted {
+                runtime_id: runtime_id.into(),
+                turn_id: turn_id.into(),
+                outcome: wire::SessionTurnOutcome::Cancelled,
+                usage: wire::SessionUsageReport::Unknown,
+            }
+        }
         agent::RuntimeEvent::Failed { error, usage } => wire::SessionEvent::TurnFailed {
             runtime_id: runtime_id.into(),
             turn_id: turn_id.into(),
+            usage: if error.details["usage_complete"] == false {
+                wire::SessionUsageReport::Unknown
+            } else {
+                session_usage(usage)
+            },
             error: wire::SessionTurnFailure {
                 code: error.code,
                 message: error.message,
                 retryable: error.retryable,
                 details: error.details,
             },
-            usage: session_usage(usage),
         },
         agent::RuntimeEvent::Extension { namespace, payload } => wire::SessionEvent::Extension {
             runtime_id: runtime_id.into(),

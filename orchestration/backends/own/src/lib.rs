@@ -1168,16 +1168,7 @@ impl ExecutionBackend for OwnBackend {
                                 };
                             }
                             Some(RuntimeEvent::Failed { error, usage }) => {
-                                let usage = if error.details["usage_complete"] == false {
-                                    if request.token_budget.is_some() {
-                                        [("observed_total_tokens".into(), usage.total_tokens)].into()
-                                    } else {
-                                        BTreeMap::new()
-                                    }
-                                } else {
-                                    usage_counts(usage)
-                                };
-                                break failed(&error.code, &error.message, usage);
+                                break failed_runtime_turn(error, usage, request.token_budget.is_some());
                             }
                             None => {
                                 if worker.stop_branch(&request.branch_id).await.is_err() { return; }
@@ -1349,6 +1340,34 @@ fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
         usage,
     })
 }
+fn failed_runtime_turn(
+    error: platform_contracts_agent::RuntimeFailure,
+    usage: RuntimeUsage,
+    budgeted: bool,
+) -> JobState {
+    let observed = &error.details["observed_usage"];
+    let counts = if error.details["usage_complete"] != false {
+        usage_counts(usage)
+    } else if observed.is_object() {
+        let mut counts = BTreeMap::new();
+        for key in ["input_tokens", "output_tokens"] {
+            if let Some(count) = observed[key].as_u64() {
+                counts.insert(format!("observed_{key}"), count);
+            }
+        }
+        if !counts.is_empty() {
+            let total = counts.values().copied().fold(0u64, u64::saturating_add);
+            counts.insert("observed_total_tokens".into(), total);
+        }
+        counts
+    } else if budgeted {
+        [("observed_total_tokens".into(), usage.total_tokens)].into()
+    } else {
+        BTreeMap::new()
+    };
+    failed(&error.code, &error.message, counts)
+}
+
 fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
     [
         ("input_tokens".into(), usage.input_tokens),
@@ -1362,6 +1381,36 @@ fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
 mod tests {
     use super::*;
     use runtime::classify_restore_error;
+
+    #[test]
+    fn incomplete_runtime_cancellation_preserves_only_observed_counts_in_receipt() {
+        let state = failed_runtime_turn(
+            platform_contracts_agent::RuntimeFailure {
+                code: "cancelled".into(),
+                message: "cancelled".into(),
+                retryable: false,
+                details: serde_json::json!({"usage_complete": false, "observed_usage": {"input_tokens": 7, "output_tokens": null}}),
+            },
+            RuntimeUsage {
+                input_tokens: 7,
+                output_tokens: 0,
+                total_tokens: 7,
+            },
+            false,
+        );
+        let JobState::Failed(receipt) = state else {
+            panic!("expected cancellation receipt")
+        };
+        assert_eq!(receipt.failure.code, "cancelled");
+        assert_eq!(
+            receipt.usage,
+            [
+                ("observed_input_tokens".into(), 7),
+                ("observed_total_tokens".into(), 7)
+            ]
+            .into()
+        );
+    }
 
     #[test]
     fn workspace_diff_applies_empty_additions_and_deletions() {

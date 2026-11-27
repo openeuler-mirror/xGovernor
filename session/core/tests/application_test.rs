@@ -1064,6 +1064,50 @@ async fn submit_turn_rejects_when_another_client_holds_the_lease() {
 }
 
 #[tokio::test]
+async fn interaction_answer_requires_the_active_lease_holder() {
+    let lease_table = Arc::new(SessionLeaseTable::new());
+    lease_table
+        .acquire("runtime-1", "client-a", None, None)
+        .await;
+    let application = SessionApplication::new(
+        Arc::new(CompletingRuntime::default()),
+        test_provider_managers(),
+        Arc::new(EmptyRepository),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    )
+    .with_lease_table(lease_table);
+    let mut request = SessionInteractionRequest {
+        runtime_id: "runtime-1".into(),
+        turn_id: "turn-fixed".into(),
+        interaction_id: "form".into(),
+        answer: SessionInteractionAnswer::Data(serde_json::json!({"question_1": true})),
+        ext: Default::default(),
+        lease: SessionLeaseClaim {
+            client_id: Some("client-b".into()),
+            ..Default::default()
+        },
+    };
+    let result = application
+        .answer_interaction(&service_ctx(), request.clone())
+        .await;
+    assert!(matches!(
+        result,
+        Err(SessionDomainError::LeaseConflict { holder_client_id, .. })
+            if holder_client_id.as_deref() == Some("client-a")
+    ));
+
+    request.lease.client_id = Some("client-a".into());
+    let receipt = application
+        .answer_interaction(&service_ctx(), request)
+        .await
+        .unwrap();
+    assert_eq!(receipt.accepted_kind, SessionAcceptedInputKind::Interaction);
+}
+
+#[tokio::test]
 async fn close_rejects_when_another_client_holds_the_lease() {
     let repository = Arc::new(MemoryRepository(Mutex::new(Some(test_record()))));
     let lease_table = Arc::new(SessionLeaseTable::new());
