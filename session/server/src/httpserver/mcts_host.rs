@@ -331,7 +331,7 @@ impl HostApplication for RealSessionHostApplication {
                 .map(rfc3339_from_unix_ms)
                 .unwrap_or_else(|| STATE_EXPIRES_AT.to_string()),
             expires_at_ms: lease_expires_at_ms,
-            tenant_id: self.ctx.tenant_id().map(str::to_string),
+            tenant_id: None,
         })
     }
 

@@ -43,7 +43,7 @@ async fn execution_interface_on_e2b() {
         provider,
         Arc::new(SqliteProviderInstanceLedger::open(&db).unwrap()),
         platform_contracts_sandbox::ProviderKind("e2b".into()),
-        InstanceManagerConfig::new(6, 6),
+        InstanceManagerConfig::new(6),
     ));
     let runtime = Arc::new(
         PiRuntime::new_with_worker(
@@ -80,7 +80,7 @@ async fn execution_interface_on_e2b() {
         .unwrap()
         .with_lease_table(leases),
     );
-    let owner = SecurityContext::admin("own-compat");
+    let owner = SecurityContext::new("own-compat");
     let llm:session_contract::LlmOverrideRequest=serde_json::from_value(json!({"provider":"deepseek","model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),"api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),"api":"openai-completions","api_key_env":"MODEL_API_KEY","capabilities":{"reasoning":false,"input":["text"],"context_window":32000,"max_tokens":256}})).unwrap();
     let bootstrap:session_contract::SessionExtensions=serde_json::from_value(json!({"runtime_pi":{"backend_id":"e2b","executable":"/usr/local/bin/pi","tools_enabled":false,"discovery":{"extensions":false,"skills":false,"context_files":false}}})).unwrap();
     let lease: session_contract::SessionLeaseClaim =

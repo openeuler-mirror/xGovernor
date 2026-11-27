@@ -13,9 +13,10 @@ use platform_contracts_agent::{
     RuntimeError, WorkerRequest, WorkerResponse,
 };
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeCapability, RuntimeCapabilityContext, RuntimeEvent, RuntimeEventReceiver,
-    RuntimeExecutionContext, RuntimeInteractionRequest as RuntimeInteractionInput,
-    RecentTurnText, RuntimeStartRequest, RuntimeTurnRequest as RuntimeTurnInput,
+    AgentRuntime, RecentTurnText, RuntimeCapability, RuntimeCapabilityContext, RuntimeEvent,
+    RuntimeEventReceiver, RuntimeExecutionContext,
+    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
+    RuntimeTurnRequest as RuntimeTurnInput,
 };
 use platform_contracts_operation::capability::exec::ExecRequest;
 use platform_contracts_operation::OperationBackend;
@@ -26,10 +27,9 @@ use session_contract::{
     SessionUsage,
 };
 use session_core::{
-    enforce_workspace_axiom, IsolationBoundary, IsolationFacts, NetworkIsolation,
-    NormalizedSessionEnvironment, OpaqueRuntimeState, ResolvedLlm, SandboxCapability,
-    SecurityContext, SessionDomainError, SessionEnvironmentNormalizer, WorkspaceAccess,
-    WorkspaceFacts,
+    IsolationBoundary, IsolationFacts, NetworkIsolation, NormalizedSessionEnvironment,
+    OpaqueRuntimeState, ResolvedLlm, SandboxCapability, SecurityContext, SessionDomainError,
+    SessionEnvironmentNormalizer, WorkspaceAccess, WorkspaceFacts,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -647,7 +647,7 @@ impl PiSessionEnvironment {
 impl SessionEnvironmentNormalizer for PiSessionEnvironment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: &session_contract::SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
         let ext = read_pi_runtime_ext(&request.ext)?;
@@ -661,11 +661,6 @@ impl SessionEnvironmentNormalizer for PiSessionEnvironment {
         }
 
         let docker_options = if ext.backend_id == DOCKER_BACKEND_ID {
-            if !ctx.is_admin() {
-                return Err(SessionDomainError::InvalidRequest {
-                    message: "Docker prototype is administrator-only".into(),
-                });
-            }
             Some(
                 platform_sandbox::docker::DockerProviderOptions::parse(
                     &request.deployment.options["provider_options"],
@@ -699,17 +694,17 @@ impl SessionEnvironmentNormalizer for PiSessionEnvironment {
         } else {
             E2B_WORKSPACE_ROOT
         };
-        let provider_is_sandbox = match ext.backend_id.as_str() {
-            LOCAL_BACKEND_ID => false,
-            E2B_BACKEND_ID | DOCKER_BACKEND_ID => true,
-            other => {
-                return Err(SessionDomainError::InvalidRequest {
-                    message: format!("backend_id '{other}' has no declared PI isolation profile"),
-                })
-            }
-        };
-        enforce_workspace_axiom(ctx, &request.workspace, provider_is_sandbox)?;
-
+        if !matches!(
+            ext.backend_id.as_str(),
+            LOCAL_BACKEND_ID | E2B_BACKEND_ID | DOCKER_BACKEND_ID
+        ) {
+            return Err(SessionDomainError::InvalidRequest {
+                message: format!(
+                    "backend_id '{}' has no declared PI isolation profile",
+                    ext.backend_id
+                ),
+            });
+        }
         let (root, revision, metadata) = match (&request.workspace, ext.backend_id.as_str()) {
             (session_contract::WorkspaceSpec::DaemonDefault, LOCAL_BACKEND_ID) => {
                 (self.default_local_root.clone(), None, Value::Null)

@@ -1,8 +1,8 @@
 use crate::{
     project_session, project_session_summary, CheckpointLineage, EffectiveCapabilities,
-    IsolationBoundary, IsolationFacts, LeaseCheckFailure, OpaqueRuntimeState, RuntimeCapability,
-    SecurityContext, SessionDomainError, SessionLease, SessionLeaseTable, SessionRecord,
-    SessionStatus, WorkspaceFacts,
+    IsolationFacts, LeaseCheckFailure, OpaqueRuntimeState, RuntimeCapability, SecurityContext,
+    SessionDomainError, SessionLease, SessionLeaseTable, SessionRecord, SessionStatus,
+    WorkspaceFacts,
 };
 use base64::Engine;
 use platform_contracts_agent::{
@@ -23,7 +23,7 @@ use session_contract::{
     SessionControlResponse, SessionEvent, SessionForkRequest, SessionHeartbeatResponse,
     SessionInteractionRequest, SessionLeaseClaim, SessionLifecycleStatus, SessionListResponse,
     SessionLoadRequest, SessionOpenRequest, SessionOpenResponse, SessionSubmitReceipt,
-    SessionTurnRequest, TenantQuotaSnapshot,
+    SessionTurnRequest,
 };
 use session_contract::{
     SessionExecRequest, SessionExecResult, SessionFileReadRequest, SessionFileReadResult,
@@ -69,7 +69,9 @@ fn map_provider_error(
             capability,
         },
         platform_contracts_sandbox::ProviderControlError::ResourceLimitExceeded {
-            max, owner_ref, ..
+            max,
+            owner_ref,
+            ..
         } => {
             let scope = if owner_ref == "snapshot storage" {
                 "snapshot storage"
@@ -485,8 +487,6 @@ pub struct SessionApplication {
     intent_reconciliation: Arc<tokio::sync::Mutex<()>>,
     active_intents: Arc<Mutex<std::collections::HashSet<String>>>,
     snapshot_publication: Arc<tokio::sync::Mutex<()>>,
-    /// tenant_id → count of sessions currently open for that tenant.
-    tenant_sessions: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl SessionApplication {
@@ -556,7 +556,6 @@ impl SessionApplication {
             intent_reconciliation: Default::default(),
             active_intents: Default::default(),
             snapshot_publication: Default::default(),
-            tenant_sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -630,57 +629,7 @@ impl SessionApplication {
         self
     }
 
-    /// Rebuild the in-memory admission counter from durable active session
-    /// rows. Assembly must call this before serving requests and fail closed
-    /// if it fails; otherwise a daemon restart would temporarily reset every
-    /// tenant's `max_sessions` usage to zero.
-    pub async fn restore_tenant_session_counts(&self) -> Result<(), SessionDomainError> {
-        let counts = self.records.active_session_counts_by_tenant().await?;
-        let mut current = self
-            .tenant_sessions
-            .lock()
-            .expect("tenant session counter lock poisoned");
-        *current = counts;
-        Ok(())
-    }
-
-    /// Track one more active session for `tenant_id`, rejecting it when an
-    /// optional limit is already reached. Counts are maintained even when
-    /// `limit` is `None`: tenant configuration can be hot-reloaded, and a
-    /// later close must never decrement some other restored session merely
-    /// because this session was opened while quota was unlimited.
-    fn reserve_tenant_session(&self, tenant_id: &str, limit: Option<u32>) -> Result<(), u32> {
-        let mut counts = self
-            .tenant_sessions
-            .lock()
-            .expect("tenant session counter lock poisoned");
-        let current = counts.get(tenant_id).copied().unwrap_or(0);
-        if let Some(limit) = limit {
-            if current >= limit as usize {
-                return Err(limit);
-            }
-        }
-        *counts.entry(tenant_id.to_string()).or_insert(0) += 1;
-        Ok(())
-    }
-
-    /// Release one tracked active-session slot. A missing or already-zero
-    /// entry is a no-op, which keeps rollback and legacy-record close paths
-    /// safe.
-    fn release_tenant_session(&self, tenant_id: &str) {
-        let mut counts = self
-            .tenant_sessions
-            .lock()
-            .expect("tenant session counter lock poisoned");
-        if let Some(count) = counts.get_mut(tenant_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(tenant_id);
-            }
-        }
-    }
-
-    /// Thin audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// Thin audit-logging wrapper around
     /// [`Self::open_impl`] — see [`audit_log`].
     pub async fn open(
         &self,
@@ -709,14 +658,6 @@ impl SessionApplication {
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::require_non_empty_runtime_id(&runtime_id)?;
         if let Some(mut record) = self.records.get(&runtime_id).await? {
-            // Re-attach branch: an existing `runtime_id` belonging to another
-            // tenant must 404, not silently attach the caller to it
-            // (`session/docs/tenancy_design.md` §3.2 — same 404-not-403 rule as
-            // `require_session`, since this is the same ownership check on a
-            // different code path).
-            if !ctx.owns(record.tenant_id.as_deref()) {
-                return Err(SessionDomainError::NotFound { runtime_id });
-            }
             if let Some(requested_kind) = request.runtime_kind.as_deref() {
                 if requested_kind != record.runtime.runtime_kind {
                     return Err(SessionDomainError::Conflict {
@@ -769,33 +710,6 @@ impl SessionApplication {
             );
         }
 
-        // Fail-closed second gate (`session/docs/tenancy_design.md` §0/§7 step 2):
-        // deliberately independent of whatever `self.environment.normalize`
-        // just did. Even if some future normalizer forgets — or gets wrong —
-        // the `(role, workspace, provider)` admission check
-        // (`enforce_workspace_axiom`), a non-admin session that normalized to
-        // a host boundary or a local-path workspace is refused here, before
-        // `runtime.start` below ever spins up a real process.
-        if !ctx.is_admin() {
-            if normalized.isolation.boundary == IsolationBoundary::Host {
-                return Err(SessionDomainError::InvalidRequest {
-                    message: "fail-closed: non-admin session normalized to a host isolation \
-                              boundary — refusing to start (session/docs/tenancy_design.md §0)"
-                        .to_string(),
-                });
-            }
-            if matches!(
-                request.workspace,
-                session_contract::WorkspaceSpec::LocalPath { .. }
-            ) {
-                return Err(SessionDomainError::InvalidRequest {
-                    message: "fail-closed: non-admin session requested a local-path workspace \
-                              — refusing to start (session/docs/tenancy_design.md §0)"
-                        .to_string(),
-                });
-            }
-        }
-
         let mut runtime_wire_capabilities: std::collections::BTreeSet<_> = runtime
             .capabilities_for_context(&platform_contracts_agent::RuntimeCapabilityContext {
                 ext: request.ext.clone(),
@@ -833,15 +747,6 @@ impl SessionApplication {
             }
         }
 
-        let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
-        if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
-                .map_err(|limit| SessionDomainError::QuotaExceeded {
-                    scope: "sessions".to_string(),
-                    limit,
-                })?;
-        }
-
         // LLM connectivity probe: abort the session open *before* the sandbox
         // is provisioned so a misconfigured endpoint (wrong URL, bad key,
         // unreachable host, unknown model) surfaces as an immediate error
@@ -860,9 +765,6 @@ impl SessionApplication {
             .await
             .map_err(map_runtime_error)
         {
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
 
@@ -889,7 +791,6 @@ impl SessionApplication {
                 platform_contracts_sandbox::BackendId(provider_id.clone()),
                 ctx.owner_ref(),
                 options,
-                ctx.quota.sandbox_limit(&provider_id),
             )
             .await
         {
@@ -897,9 +798,6 @@ impl SessionApplication {
             Err(error) => {
                 if creation_rejected(&error) {
                     self.records.delete_operation_intent(&create_intent).await?;
-                }
-                if let Some(tenant_id) = &tenant_id_for_quota {
-                    self.release_tenant_session(tenant_id);
                 }
                 return Err(map_provider_error(error));
             }
@@ -915,9 +813,6 @@ impl SessionApplication {
             .map_err(map_runtime_error)
         {
             let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
 
@@ -936,9 +831,6 @@ impl SessionApplication {
                 Err(error) => {
                     let _ = runtime.stop(&runtime_id).await;
                     let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(tenant_id) = &tenant_id_for_quota {
-                        self.release_tenant_session(tenant_id);
-                    }
                     return Err(error);
                 }
             };
@@ -964,15 +856,12 @@ impl SessionApplication {
             lease: normalized.lease,
             lineage: None,
             last_error: None,
-            tenant_id: ctx.tenant_id().map(str::to_string),
+            tenant_id: None,
             created_by: ctx.principal.clone(),
         };
         if let Err(error) = self.records.save(record.clone()).await {
             let _ = runtime.stop(&record.runtime_id).await;
             let _ = manager.stop_instance(&record.runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
         if let Some(lease_table) = &self.lease_table {
@@ -994,9 +883,6 @@ impl SessionApplication {
                     {
                         let _ = runtime.stop(&record.runtime_id).await;
                         let _ = manager.stop_instance(&record.runtime_id).await;
-                        if let Some(tenant_id) = &tenant_id_for_quota {
-                            self.release_tenant_session(tenant_id);
-                        }
                         return Err(lease_check_failure_to_domain_error(
                             &record.runtime_id,
                             failure,
@@ -1015,7 +901,7 @@ impl SessionApplication {
         Ok(project_session(&record))
     }
 
-    /// Thin audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// Thin audit-logging wrapper around
     /// [`Self::submit_turn_impl`] — see [`audit_log`].
     pub async fn submit_turn(
         &self,
@@ -1260,7 +1146,7 @@ impl SessionApplication {
         })
     }
 
-    /// Thin audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// Thin audit-logging wrapper around
     /// [`Self::answer_interaction_impl`] — see [`audit_log`].
     pub async fn answer_interaction(
         &self,
@@ -1311,7 +1197,7 @@ impl SessionApplication {
     /// `docs/session_orchestration_skeleton.md`, Open decision 2), and drop
     /// any lease. Lease-gated the same way `submit_turn`/`heartbeat` are:
     /// a no-op when `lease_table` is `None`. Thin audit-logging wrapper
-    /// (`session/docs/tenancy_design.md` §6) around [`Self::close_impl`] — see
+    /// around [`Self::close_impl`] — see
     /// [`audit_log`].
     pub async fn close(
         &self,
@@ -1342,7 +1228,7 @@ impl SessionApplication {
     /// skips `check_lease_holder` — unlike `close`, there is no live runtime
     /// left for a lease to protect, so a fresh/active lease must not block
     /// this from recording what the provider already did. Thin
-    /// audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// audit-logging wrapper around
     /// [`Self::reclaim_impl`] — see [`audit_log`].
     pub async fn reclaim(
         &self,
@@ -1385,7 +1271,7 @@ impl SessionApplication {
     /// Shared tail for `close`/`reclaim`: stop the runtime (tolerating the
     /// no-in-memory-instance case the same way for both — see the §1.4
     /// comment below), tombstone the record as `Closed`, and drop
-    /// lease/turn-gate/tenant-slot bookkeeping. `note`, when present,
+    /// lease/turn-gate bookkeeping. `note`, when present,
     /// overwrites `last_error` — used by `reclaim` to record why the session
     /// was force-closed; `close` passes `None` and leaves any prior error
     /// untouched.
@@ -1414,7 +1300,6 @@ impl SessionApplication {
         if note.is_some() {
             record.last_error = note;
         }
-        let tenant_id = record.tenant_id.clone();
         self.records.save(record).await?;
 
         if let Some(lease_table) = &self.lease_table {
@@ -1422,12 +1307,6 @@ impl SessionApplication {
         }
         // Drop the closed session's active-turn slot and idempotency window.
         self.turn_gate.forget_session(runtime_id);
-        // `session/docs/tenancy_design.md` §7 step 4: release this tenant's tracked
-        // active-session slot. Tracking is unconditional for tenant
-        // sessions, even when the admission limit itself is unset.
-        if let Some(tenant_id) = &tenant_id {
-            self.release_tenant_session(tenant_id);
-        }
 
         Ok(SessionControlResponse {
             runtime_id: runtime_id.to_string(),
@@ -1466,7 +1345,7 @@ impl SessionApplication {
     /// so it stays warm for the next `open`. A no-op (beyond the existence
     /// check) when lease enforcement is off or the claim carries no
     /// `client_id` — there is nothing in `SessionLeaseTable` to release.
-    /// Thin audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// Thin audit-logging wrapper around
     /// [`Self::detach_impl`] — see [`audit_log`].
     pub async fn detach(
         &self,
@@ -1503,7 +1382,7 @@ impl SessionApplication {
     /// `close`/`submit_turn`'s off-by-default behavior. When enforcement is
     /// on, a claim with no `client_id` is rejected with `LeaseRequired`
     /// (there is no holder identity to record a heartbeat for). Thin
-    /// audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// audit-logging wrapper around
     /// [`Self::heartbeat_impl`] — see [`audit_log`].
     pub async fn heartbeat(
         &self,
@@ -1560,7 +1439,7 @@ impl SessionApplication {
     /// Deliberately not lease-gated:
     /// cancelling your own in-flight turn should not require holding the
     /// write lease (see `docs/session_orchestration_skeleton.md`, Component
-    /// B). Thin audit-logging wrapper (`session/docs/tenancy_design.md` §6) around
+    /// B). Thin audit-logging wrapper around
     /// [`Self::cancel_impl`] — see [`audit_log`].
     pub async fn cancel(
         &self,
@@ -1610,7 +1489,7 @@ impl SessionApplication {
     /// `AgentRuntime` that hasn't opted in —
     /// so this correctly fails closed rather than faking a feature no
     /// adapter implements yet. Thin audit-logging wrapper
-    /// (`session/docs/tenancy_design.md` §6) around [`Self::fork_impl`] — see
+    /// around [`Self::fork_impl`] — see
     /// [`audit_log`].
     pub async fn fork(
         &self,
@@ -1864,14 +1743,13 @@ impl SessionApplication {
     /// to send e2b-specific provider options or leave docker options to core.
     pub async fn checkpoint_backend(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         checkpoint_id: &str,
     ) -> Result<Option<String>, SessionDomainError> {
         let record = self
             .records
             .get_checkpoint(checkpoint_id)
             .await?
-            .filter(|record| ctx.owns(record.tenant_id.as_deref()))
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: checkpoint_id.to_string(),
             })?;
@@ -1881,8 +1759,8 @@ impl SessionApplication {
     /// Read-only, most-recent conversational turns owned by `runtime_id`
     /// (user/assistant text, oldest first). This bypasses core's own record
     /// store on purpose: core keeps no transcript, so the host must ask the
-    /// runtime adapter, which owns the full conversation history. Only tenant
-    /// ownership and adapter attachment are validated here.
+    /// runtime adapter, which owns the full conversation history. Session existence
+    /// and adapter attachment are validated here.
     pub async fn conversation_context(
         &self,
         ctx: &SecurityContext,
@@ -2133,7 +2011,6 @@ impl SessionApplication {
             .records
             .get_checkpoint(&request.checkpoint_id)
             .await?
-            .filter(|record| ctx.owns(record.tenant_id.as_deref()))
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: request.checkpoint_id.clone(),
             })?;
@@ -2142,14 +2019,6 @@ impl SessionApplication {
         runtime
             .validate_llm_config(request.llm.as_ref())
             .map_err(map_runtime_error)?;
-        let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
-        if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
-                .map_err(|limit| SessionDomainError::QuotaExceeded {
-                    scope: "sessions".into(),
-                    limit,
-                })?;
-        }
         let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
         let intent_id = format!("load:{runtime_id}");
         let _intent_guard =
@@ -2179,7 +2048,6 @@ impl SessionApplication {
                     checkpoint.provider_snapshot_id.clone(),
                 ),
                 isolation_options,
-                ctx.quota.sandbox_limit(&provider_id),
             )
             .await
         {
@@ -2187,9 +2055,6 @@ impl SessionApplication {
             Err(error) => {
                 if creation_rejected(&error) {
                     self.records.delete_operation_intent(&intent_id).await?;
-                }
-                if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
                 }
                 return Err(map_provider_error(error));
             }
@@ -2230,9 +2095,6 @@ impl SessionApplication {
             self.record_failed_restore(runtime.as_ref(), &runtime_id, &intent_id)
                 .await;
             let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(id) = &tenant_id_for_quota {
-                self.release_tenant_session(id);
-            }
             return Err(error);
         }
         let (durable_state, runtime_llm) =
@@ -2242,9 +2104,6 @@ impl SessionApplication {
                     self.record_failed_restore(runtime.as_ref(), &runtime_id, &intent_id)
                         .await;
                     let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(id) = &tenant_id_for_quota {
-                        self.release_tenant_session(id);
-                    }
                     return Err(error);
                 }
             };
@@ -2269,16 +2128,13 @@ impl SessionApplication {
                 source_checkpoint_id: Some(request.checkpoint_id),
             }),
             last_error: None,
-            tenant_id: ctx.tenant_id().map(str::to_string),
+            tenant_id: None,
             created_by: ctx.principal.clone(),
         };
         if let Err(error) = self.records.save(record.clone()).await {
             self.record_failed_restore(runtime.as_ref(), &runtime_id, &intent_id)
                 .await;
             let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(id) = &tenant_id_for_quota {
-                self.release_tenant_session(id);
-            }
             return Err(error);
         }
         self.records.delete_operation_intent(&intent_id).await?;
@@ -2314,8 +2170,7 @@ impl SessionApplication {
         result
     }
 
-    /// Lists checkpoints visible to the caller. Tenant callers are restricted
-    /// to their own tenant; admin callers see all checkpoints.
+    /// Lists persisted checkpoints.
     pub async fn list_checkpoints(
         &self,
         ctx: &SecurityContext,
@@ -2329,14 +2184,11 @@ impl SessionApplication {
 
     async fn list_checkpoints_impl(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         limit: usize,
         offset: usize,
     ) -> Result<SessionCheckpointListResponse, SessionDomainError> {
-        let page = self
-            .records
-            .list_checkpoints(ctx.tenant_id(), limit, offset)
-            .await?;
+        let page = self.records.list_checkpoints(None, limit, offset).await?;
         let returned = page.checkpoints.len();
         let has_more = (offset as u64).saturating_add(returned as u64) < page.total;
         Ok(SessionCheckpointListResponse {
@@ -2359,7 +2211,7 @@ impl SessionApplication {
 
     async fn delete_checkpoint_impl(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: SessionCheckpointDeleteRequest,
     ) -> Result<SessionCheckpointDeleteResult, SessionDomainError> {
         let _transaction = self.snapshot_transactions.lock().await;
@@ -2367,7 +2219,6 @@ impl SessionApplication {
             .records
             .get_checkpoint(&request.checkpoint_id)
             .await?
-            .filter(|record| ctx.owns(record.tenant_id.as_deref()))
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: request.checkpoint_id.clone(),
             })?;
@@ -2463,18 +2314,6 @@ impl SessionApplication {
             .unwrap_or_else(|| parent.sender_id.clone());
         let now = self.clock.now_ms();
 
-        // `session/docs/tenancy_design.md` §7 step 4: a fork opens a new session
-        // owned by `ctx`'s tenant just like `open` does, so it counts against
-        // the same `max_sessions` ceiling.
-        let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
-        if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
-                .map_err(|limit| SessionDomainError::QuotaExceeded {
-                    scope: "sessions".to_string(),
-                    limit,
-                })?;
-        }
-
         let intent_id = format!("fork:{runtime_id}");
         let _intent_guard =
             self.claim_intent(&intent_id)
@@ -2498,9 +2337,6 @@ impl SessionApplication {
         {
             Ok(state) => state,
             Err(error) => {
-                if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
-                }
                 return Err(error);
             }
         };
@@ -2516,9 +2352,6 @@ impl SessionApplication {
             Ok(pair) => pair,
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
-                }
                 return Err(error);
             }
         };
@@ -2533,9 +2366,6 @@ impl SessionApplication {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
-                }
                 return Err(error);
             }
         };
@@ -2550,7 +2380,6 @@ impl SessionApplication {
                 ctx.owner_ref(),
                 snapshot.snapshot_id.clone(),
                 provider_options(&parent.workspace, &parent.isolation, &provider_id),
-                ctx.quota.sandbox_limit(&provider_id),
             )
             .await
             .map_err(map_provider_error);
@@ -2564,9 +2393,6 @@ impl SessionApplication {
             Ok(backend) => backend,
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
-                }
                 return Err(error);
             }
         };
@@ -2590,9 +2416,6 @@ impl SessionApplication {
         {
             let _ = runtime.delete_checkpoint_state(&exported).await;
             let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
 
@@ -2603,33 +2426,39 @@ impl SessionApplication {
                 Err(error) => {
                     let _ = runtime.stop(&runtime_id).await;
                     let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(id) = &tenant_id_for_quota {
-                        self.release_tenant_session(id);
-                    }
                     return Err(error);
                 }
             };
         let _publication = self.snapshot_publication.lock().await;
-        if self
-            .records
-            .get(&request.parent_runtime_id)
-            .await?
-            .is_none_or(|r| matches!(r.status, SessionStatus::Closed | SessionStatus::Failed))
-        {
-            return Err(SessionDomainError::Conflict {
-                message: "parent closed during fork".into(),
-            });
+        let source_ready = async {
+            if self
+                .records
+                .get(&request.parent_runtime_id)
+                .await?
+                .is_none_or(|r| matches!(r.status, SessionStatus::Closed | SessionStatus::Failed))
+            {
+                return Err(SessionDomainError::Conflict {
+                    message: "parent closed during fork".into(),
+                });
+            }
+            if manager
+                .inspect_instance(&request.parent_runtime_id)
+                .await
+                .map_err(map_provider_error)?
+                .state
+                != platform_contracts_sandbox::ProviderLifecycleState::Active
+            {
+                return Err(SessionDomainError::Unavailable {
+                    message: "fork source is no longer active".into(),
+                });
+            }
+            Ok(())
         }
-        if manager
-            .inspect_instance(&request.parent_runtime_id)
-            .await
-            .map_err(map_provider_error)?
-            .state
-            != platform_contracts_sandbox::ProviderLifecycleState::Active
-        {
-            return Err(SessionDomainError::Unavailable {
-                message: "fork source is no longer active".into(),
-            });
+        .await;
+        if let Err(error) = source_ready {
+            let _ = runtime.stop(&runtime_id).await;
+            let _ = manager.stop_instance(&runtime_id).await;
+            return Err(error);
         }
         let record = SessionRecord {
             runtime_id: runtime_id.clone(),
@@ -2649,15 +2478,12 @@ impl SessionApplication {
                 source_checkpoint_id: None,
             }),
             last_error: None,
-            tenant_id: ctx.tenant_id().map(str::to_string),
+            tenant_id: None,
             created_by: ctx.principal.clone(),
         };
         if let Err(error) = self.records.save(record.clone()).await {
             let _ = runtime.stop(&record.runtime_id).await;
             let _ = manager.stop_instance(&record.runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
         Ok(project_session(&record))
@@ -2684,17 +2510,7 @@ impl SessionApplication {
             .map_err(|failure| lease_check_failure_to_domain_error(runtime_id, failure))
     }
 
-    /// Look up `runtime_id` and enforce that `ctx` owns it. A session that
-    /// does not exist and a session that exists but belongs to a different
-    /// tenant are indistinguishable to the caller — both return `NotFound`
-    /// (never `Forbidden`), so cross-tenant probing gets no distinguishing
-    /// echo (`session/docs/tenancy_design.md` §3.2). This is the single ownership
-    /// check point every session-lookup path in this crate funnels through.
-    /// An empty `runtime_id` can never name a real session: `open` fills a
-    /// missing id from the generator, and the generator never returns one.
-    /// Rows carrying `runtime_id = ''` are leftovers, but `require_session`
-    /// decides "does this session exist?" by asking the repository, so such a
-    /// row would otherwise be treated as a live session and accept turns.
+    /// Empty runtime IDs cannot identify a session.
     fn require_non_empty_runtime_id(runtime_id: &str) -> Result<(), SessionDomainError> {
         if runtime_id.is_empty() {
             return Err(SessionDomainError::InvalidRequest {
@@ -2706,7 +2522,7 @@ impl SessionApplication {
 
     async fn require_session(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         runtime_id: &str,
     ) -> Result<SessionRecord, SessionDomainError> {
         Self::require_non_empty_runtime_id(runtime_id)?;
@@ -2717,11 +2533,6 @@ impl SessionApplication {
                 .ok_or_else(|| SessionDomainError::NotFound {
                     runtime_id: runtime_id.into(),
                 })?;
-        if !ctx.owns(record.tenant_id.as_deref()) {
-            return Err(SessionDomainError::NotFound {
-                runtime_id: runtime_id.into(),
-            });
-        }
         Ok(record)
     }
 
@@ -2919,32 +2730,21 @@ impl SessionApplication {
         ctx: &SecurityContext,
         limit: usize,
     ) -> Result<SessionListResponse, SessionDomainError> {
-        let result = self.list_sessions_impl(ctx, limit).await;
+        let result = self.list_sessions_impl(limit).await;
         audit_log(ctx, "list_sessions", None, &result);
         result
     }
 
-    /// v1 self-service query (`session/docs/tenancy_design.md` §4 closing line):
-    /// most-recent-N active sessions visible to `ctx` plus a quota snapshot.
-    /// Ownership scoping is the same `ctx.tenant_id()` passthrough used
-    /// elsewhere (`None` = admin's global view, `Some(id)` = that tenant's
-    /// own sessions only) — no separate admin-only branch.
+    /// The most recently updated active sessions.
     async fn list_sessions_impl(
         &self,
-        ctx: &SecurityContext,
         limit: usize,
     ) -> Result<SessionListResponse, SessionDomainError> {
-        let page = self.records.list_active(ctx.tenant_id(), limit).await?;
+        let page = self.records.list_active(None, limit).await?;
         let has_more = page.total_active as usize > page.sessions.len();
         Ok(SessionListResponse {
             sessions: page.sessions.iter().map(project_session_summary).collect(),
             has_more,
-            quota: TenantQuotaSnapshot {
-                max_sessions: ctx.quota.max_sessions,
-                max_sandboxes: ctx.quota.max_sandboxes.clone(),
-                active_sessions: page.total_active,
-                max_requests_per_minute: ctx.quota.max_requests_per_minute,
-            },
         })
     }
 
@@ -3161,20 +2961,7 @@ impl SessionApplication {
         Ok(())
     }
 
-    pub async fn tenant_has_active_sessions(
-        &self,
-        tenant_id: &str,
-    ) -> Result<bool, SessionDomainError> {
-        let page = self.records.list_active(Some(tenant_id), 1).await?;
-        Ok(page.total_active > 0)
-    }
-
-    /// All non-terminal sessions across every tenant, most-recently-updated
-    /// first, capped at `limit` — candidate source for the reclaim sweep
-    /// (`reclaim_sweeper.rs`). Deliberately tenant-unscoped (`None`): unlike
-    /// `list_sessions` (a self-service query gated by the caller's own
-    /// `ctx.tenant_id()`), the sweep is server-internal trusted code that
-    /// must see every tenant's sessions to do its job.
+    /// All non-terminal sessions, most recently updated first, for the reclaim sweep.
     pub async fn list_active_sessions_for_reclaim_sweep(
         &self,
         limit: usize,
@@ -3187,7 +2974,7 @@ impl SessionApplication {
 /// caller-supplied `limit` (most-recently-updated first), `total_active` is
 /// the true count matching the filter, uncapped — callers derive `has_more`
 /// from the two (`total_active > sessions.len()`) and can report an accurate
-/// quota-usage number even when the list itself is truncated.
+/// session count even when the list itself is truncated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionListPage {
     pub sessions: Vec<SessionRecord>,
@@ -3268,11 +3055,6 @@ pub trait SessionRepository: Send + Sync {
             source: None,
         })
     }
-    async fn active_session_counts_by_tenant(
-        &self,
-    ) -> Result<HashMap<String, usize>, SessionDomainError> {
-        Ok(HashMap::new())
-    }
 }
 
 pub trait TurnIdGenerator: Send + Sync {
@@ -3302,68 +3084,6 @@ pub trait SessionEnvironmentNormalizer: Send + Sync {
         ctx: &SecurityContext,
         request: &SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError>;
-}
-
-/// `session/docs/tenancy_design.md` §5.4's `(role, workspace_spec, provider)` triple,
-/// collapsed into one reusable call so every `SessionEnvironmentNormalizer`
-/// impl enforces the same rule instead of hand-rolling its own version:
-///
-/// ```text
-/// (Admin,  _,          _      ) => allow
-/// (Tenant, Git(url),   sandbox) => allow iff the url passes hygiene checks
-/// (Tenant, _,          _      ) => reject
-/// ```
-///
-/// `provider_is_sandbox` names whether the caller's runtime/normalizer
-/// pair actually provides an isolation boundary (container/VM/remote) rather
-/// than running on the host directly. A normalizer backing a host-only
-///
-/// This function only performs the *admission* check — it does not clone or
-/// touch a git url in any way; actual sandboxed clone/bootstrap is `docs/
-/// tenancy_design.md` §7 step 3's scope.
-pub fn enforce_workspace_axiom(
-    ctx: &SecurityContext,
-    workspace: &session_contract::WorkspaceSpec,
-    provider_is_sandbox: bool,
-) -> Result<(), SessionDomainError> {
-    if ctx.is_admin() {
-        return Ok(());
-    }
-    match (workspace, provider_is_sandbox) {
-        (session_contract::WorkspaceSpec::Git { url, .. }, true) => validate_git_url_hygiene(url),
-        _ => Err(SessionDomainError::InvalidRequest {
-            message:
-                "tenant sessions require a sandboxed provider and a git workspace source (see \
-                 session/docs/tenancy_design.md §0/§5.4)"
-                    .to_string(),
-        }),
-    }
-}
-
-/// Minimal URL hygiene for the `(Tenant, Git(url), sandbox)` admission arm:
-/// only `https://` is accepted (no `file://`/`ssh://`/`git://` — those either
-/// reach the host filesystem directly or carry key-based auth this control
-/// plane doesn't manage), and the URL must not carry an embedded
-/// `user:password@host` credential (those leak into logs/records verbatim
-/// since `WorkspaceSpec` round-trips through `SessionRecord`).
-///
-/// This is deliberately narrow: it is an admission gate, not a full URL
-/// validator. Widen it if a real sandboxed clone step (§7 step 3) turns up a
-/// concrete bypass this doesn't catch.
-fn validate_git_url_hygiene(url: &str) -> Result<(), SessionDomainError> {
-    let reject = |reason: &str| {
-        Err(SessionDomainError::InvalidRequest {
-            message: format!("git workspace url rejected: {reason}"),
-        })
-    };
-    let Some(rest) = url.strip_prefix("https://") else {
-        return reject("only https:// git urls are allowed for tenant sessions");
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
-        return reject("git urls must not embed credentials (user:password@host)");
-    }
-    Ok(())
 }
 
 fn domain_runtime_capability(
@@ -3444,11 +3164,11 @@ fn lease_check_failure_to_domain_error(
     }
 }
 
-/// `session/docs/tenancy_design.md` §6: one structured event per control-plane
-/// operation, carrying `principal`/`tenant`/`operation`/`runtime_id`/
+/// One structured event per control-plane
+/// operation, carrying `principal`/`operation`/`runtime_id`/
 /// `result`. Emitted as a `tracing::info!` under the `"audit"` target rather
 /// than a bespoke persistence subsystem — this crate already depends on
-/// `tracing`, and §6 only asks that these facts be recorded somewhere
+/// `tracing`, and these facts can be recorded somewhere
 /// queryable, not that this crate own storage/rotation/querying for them.
 /// Whoever operates the daemon wires a `tracing` subscriber (file, syslog,
 /// OTel, ...) onto the `"audit"` target the same way they would for any
@@ -3457,7 +3177,7 @@ fn lease_check_failure_to_domain_error(
 /// Every `SessionApplication` public method that changes or reveals
 /// control-plane state funnels through this — see each method's thin
 /// `pub async fn` wrapper around its `*_impl`. `check_visible` is the one
-/// exception: it is a read-only ownership probe used internally by
+/// exception: it is a read-only session lookup used internally by
 /// transport-layer code, not a control-plane operation in its own right.
 fn audit_log<T>(
     ctx: &SecurityContext,
@@ -3470,7 +3190,6 @@ fn audit_log<T>(
             tracing::info!(
                 target: "audit",
                 principal = %ctx.principal,
-                tenant = ctx.tenant_id().unwrap_or("-"),
                 operation,
                 runtime_id = runtime_id.unwrap_or("-"),
                 result = "ok",
@@ -3480,7 +3199,6 @@ fn audit_log<T>(
             tracing::info!(
                 target: "audit",
                 principal = %ctx.principal,
-                tenant = ctx.tenant_id().unwrap_or("-"),
                 operation,
                 runtime_id = runtime_id.unwrap_or("-"),
                 result = "error",

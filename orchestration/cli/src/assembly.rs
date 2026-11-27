@@ -63,7 +63,7 @@ pub fn assemble(
             &directory.join("platform.sqlite"),
         )?),
         platform_contracts_sandbox::ProviderKind("e2b".into()),
-        InstanceManagerConfig::new(6, 6),
+        InstanceManagerConfig::new(6),
     ));
     let leases = Arc::new(SessionLeaseTable::default());
     let app = Arc::new(
@@ -84,7 +84,7 @@ pub fn assemble(
         app.clone(),
         manager.clone(),
         repository,
-        SecurityContext::admin("mcts-local-user"),
+        SecurityContext::new("mcts-local-user"),
         context,
         grants(),
         policy,
@@ -187,10 +187,9 @@ struct Environment {
 impl SessionEnvironmentNormalizer for Environment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: &SessionOpenRequest,
     ) -> std::result::Result<NormalizedSessionEnvironment, SessionDomainError> {
-        enforce_workspace_axiom(ctx, &request.workspace, true)?;
         let invalid = || SessionDomainError::InvalidRequest {
             message: "own root provisioning requires backend support".into(),
         };
@@ -290,7 +289,7 @@ mod tests {
         }))
         .unwrap();
         request.deployment.options = json!({"provider_options":{"template_id":"template","workspace_root":"/testbed","allow_internet_access":false}});
-        let ctx = SecurityContext::admin("host");
+        let ctx = SecurityContext::new("host");
         let resolved = environment.normalize(&ctx, &request).await.unwrap();
         assert_eq!(
             resolved.isolation.metadata["provider_options"]["allow_internet_access"],

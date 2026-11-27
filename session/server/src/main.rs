@@ -7,13 +7,10 @@ use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
 use session_core::{
     spawn_orphan_reaper_with_config, spawn_reclaim_sweeper_with_config, Clock, OrphanReaperConfig,
-    ReclaimSweeperConfig, Role, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
+    ReclaimSweeperConfig, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
     SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
 };
-use session_server::{
-    create_router, load_tenants_file, SessionHttpState, TenantAdminState, TenantConfigError,
-    TokenTable,
-};
+use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -25,7 +22,6 @@ use tracing_subscriber::EnvFilter;
 
 const FORCED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-const DEFAULT_MAX_SANDBOXES_PER_OWNER: usize = 20;
 const DEFAULT_MAX_SANDBOXES_GLOBAL: usize = 1024;
 
 fn configured_sandbox_limit(name: &str, default: usize) -> usize {
@@ -80,19 +76,12 @@ fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderIns
 
 fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManager> {
     let prefix = format!("XGOVERNOR_{}", backend_id.to_ascii_uppercase());
-    let config = InstanceManagerConfig::new(
-        configured_sandbox_limit(
-            &format!("{prefix}_MAX_SANDBOXES_PER_OWNER"),
-            DEFAULT_MAX_SANDBOXES_PER_OWNER,
-        ),
-        configured_sandbox_limit(
-            &format!("{prefix}_MAX_SANDBOXES_GLOBAL"),
-            DEFAULT_MAX_SANDBOXES_GLOBAL,
-        ),
-    );
+    let config = InstanceManagerConfig::new(configured_sandbox_limit(
+        &format!("{prefix}_MAX_SANDBOXES_GLOBAL"),
+        DEFAULT_MAX_SANDBOXES_GLOBAL,
+    ));
     tracing::info!(
         backend_id,
-        default_max_sandboxes_per_owner = config.max_sandboxes_per_owner,
         max_sandboxes_global = config.max_sandboxes_global,
         "configured sandbox limits"
     );
@@ -132,7 +121,7 @@ fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManag
 /// quota/registry state. Returns the retry loop's `JoinHandle` so `main` can
 /// keep it alive for the process's lifetime (dropping it does not stop the
 /// loop, but the binding must still outlive `main`'s local scope — same
-/// convention as `_orphan_reaper`/`_admin_stream_sweeper` below).
+/// convention as `_orphan_reaper`/`_stream_sweeper` below).
 async fn reconcile_and_spawn_retry_loop(
     label: &str,
     manager: &Arc<InstanceManager>,
@@ -157,121 +146,6 @@ fn xgovernor_data_dir() -> std::path::PathBuf {
 
 fn xgovernor_db_path() -> std::path::PathBuf {
     xgovernor_data_dir().join("xgovernor.db")
-}
-
-/// Resolves the `tenants.toml` path (`session/docs/tenancy_design.md` §4) and
-/// whether it was explicitly requested via `XGOVERNOR_TENANTS_CONFIG_PATH`
-/// (as opposed to falling back to the default `$XGOVERNOR_DATA_DIR/tenants.toml`).
-/// The distinction matters to [`load_token_table_at_startup`]: a *default*
-/// path that doesn't exist means "auth not configured, run in dev mode"; an
-/// *explicit* path that doesn't exist means "operator asked for a specific
-/// file and it isn't there" — a fail-closed startup error, not a silent
-/// downgrade to dev mode.
-fn xgovernor_tenants_config_path() -> (std::path::PathBuf, bool) {
-    if let Ok(path) = std::env::var("XGOVERNOR_TENANTS_CONFIG_PATH") {
-        (std::path::PathBuf::from(path), true)
-    } else {
-        (xgovernor_data_dir().join("tenants.toml"), false)
-    }
-}
-
-fn load_token_table_at_startup(path: &Path, path_is_explicit: bool) -> Option<TokenTable> {
-    match load_tenants_file(path) {
-        Ok(entries) if entries.is_empty() => {
-            tracing::warn!(
-                path = %path.display(),
-                "tenants config file parsed but contains zero admin/tenant tokens; running in \
-                 dev mode (every request resolves to implicit admin) — if this wasn't \
-                 intentional, check for a stray empty [admin]/[[tenant]] block"
-            );
-            None
-        }
-        Ok(entries) => {
-            tracing::info!(
-                path = %path.display(),
-                tokens = entries.len(),
-                "loaded tenants config"
-            );
-            Some(TokenTable::new(entries))
-        }
-        Err(TenantConfigError::Read(io_error))
-            if io_error.kind() == std::io::ErrorKind::NotFound && !path_is_explicit =>
-        {
-            tracing::info!(
-                path = %path.display(),
-                "no tenants config file at the default path; running in dev mode (every request \
-                 resolves to implicit admin). Write a tenants.toml there, or set \
-                 XGOVERNOR_TENANTS_CONFIG_PATH, to enable auth."
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!(
-                "refusing to start: failed to load tenants config file {}: {error}",
-                path.display()
-            );
-            std::process::exit(1);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn spawn_tenants_reload_task(
-    table: TokenTable,
-    path: std::path::PathBuf,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut signal = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        {
-            Ok(signal) => signal,
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "failed to install the SIGHUP signal handler; tenants config hot-reload \
-                     is disabled for this run"
-                );
-                return;
-            }
-        };
-        loop {
-            signal.recv().await;
-            match load_tenants_file(&path) {
-                Ok(entries) if entries.is_empty() => {
-                    tracing::error!(
-                        path = %path.display(),
-                        "SIGHUP reload produced zero tokens; refusing to apply it and keeping \
-                         the last-good tenants config (to intentionally lock everyone out, stop \
-                         the server rather than emptying this file)"
-                    );
-                }
-                Ok(entries) => {
-                    let tokens = entries.len();
-                    table.reload(entries);
-                    tracing::info!(
-                        path = %path.display(),
-                        tokens,
-                        "reloaded tenants config on SIGHUP"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        %error,
-                        "SIGHUP reload failed to read/parse/validate tenants config; keeping the \
-                         last-good config"
-                    );
-                }
-            }
-        }
-    })
-}
-
-#[cfg(not(unix))]
-fn spawn_tenants_reload_task(
-    _table: TokenTable,
-    _path: std::path::PathBuf,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(std::future::pending())
 }
 
 fn xgovernor_pi_session_root() -> std::path::PathBuf {
@@ -352,44 +226,7 @@ impl Clock for SystemClockAndUuidIds {
     }
 }
 
-/// Resolves `SessionOpenRequest.workspace` and isolation facts for PI
-/// sessions, delegated entirely to `platform_agent_pi::PiSessionEnvironment`
-/// (replacing the old hardcoded host-only `LocalWorkspaceEnvironment`): the
-/// selected `ext.runtime_pi.backend_id` now drives both admission
-/// (`enforce_workspace_axiom` with `provider_is_sandbox` per backend) and the
-/// `isolation.boundary` reported on `open` — `"local"` stays host-boundary,
-/// `"e2b"` is declared `remote`, so tenant + git + e2b sessions can be
-/// admitted instead of being rejected as if there were no sandbox.
-
-/// `session/docs/tenancy_design.md` §3.1: "admin 面只绑 loopback / unix socket，不随
-/// 租户 API 暴露在网络上" — recognizes loopback host literals in a
-/// `host:port` (or bare host) bind-address string. Deliberately string-based
-/// rather than a real DNS/`ToSocketAddrs` resolution: this is a startup
-/// fail-closed guard, not a general-purpose address validator, and it must
-/// not depend on network access to decide whether to refuse to start.
-fn is_loopback_bind_addr(addr: &str) -> bool {
-    let host = if let Some(rest) = addr.strip_prefix('[') {
-        // "[::1]:8787" or a bare "[::1]".
-        rest.split(']').next().unwrap_or(rest)
-    } else {
-        match addr.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-                host
-            }
-            _ => addr,
-        }
-    };
-    host == "localhost" || host == "::1" || host.starts_with("127.")
-}
-
-/// Resolves once an OS shutdown signal (`Ctrl+C`/`SIGINT`, or `SIGTERM` — the
-/// signal `systemd`/`docker stop`/most process supervisors send) is
-/// received. Fed to both listeners' `with_graceful_shutdown` via a shared
-/// `broadcast` channel in `main` (a plain `tokio::select!` between the two
-/// `serve()` futures and this signal would *cancel* whichever server hadn't
-/// finished yet instead of letting it drain — `with_graceful_shutdown` is
-/// what makes `axum::serve` keep running to let in-flight requests complete
-/// after this future resolves, rather than being torn down immediately).
+/// Resolves on SIGINT or SIGTERM; graceful shutdown drains in-flight requests.
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -418,24 +255,21 @@ async fn shutdown_signal() {
 /// turns this into logging and (for [`ShutdownOutcome::TimedOut`]) a forced
 /// process exit.
 enum ShutdownOutcome {
-    /// Both listeners stopped accepting new connections and finished
+    /// The listener stopped accepting new connections and finished
     /// draining every in-flight request before the forced-exit deadline.
     Drained,
-    /// One of the two `axum::serve(..)` futures itself returned an error
+    /// The `axum::serve(..)` future returned an error
     /// (e.g. the underlying `TcpListener::accept` failed).
     ServerError(std::io::Error),
-    /// The task driving both servers panicked.
+    /// The task driving the server panicked.
     ServerTaskPanicked(tokio::task::JoinError),
     /// [`FORCED_SHUTDOWN_TIMEOUT`] elapsed before the servers finished
     /// draining — `main` force-exits on this outcome.
     TimedOut,
 }
 
-/// Waits for `shutdown_signal` to resolve, fans that out to both listeners
-/// via `shutdown_tx` (see the doc comment on `main`'s broadcast channel setup
-/// for why a `broadcast` channel rather than a plain `select!` against the
-/// serve futures themselves), then gives `serve_both` up to `forced_timeout`
-/// to finish draining before reporting [`ShutdownOutcome::TimedOut`].
+/// Signals the listener, then waits up to `forced_timeout` for in-flight
+/// requests to drain before reporting [`ShutdownOutcome::TimedOut`].
 ///
 /// Generic over `shutdown_signal` (rather than always being the real
 /// [`shutdown_signal`] function) so tests can trigger shutdown deterministically
@@ -443,7 +277,7 @@ enum ShutdownOutcome {
 async fn wait_for_shutdown<S>(
     shutdown_signal: S,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
-    serve_both: tokio::task::JoinHandle<Result<((), ()), std::io::Error>>,
+    server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
     forced_timeout: Duration,
 ) -> ShutdownOutcome
 where
@@ -456,8 +290,8 @@ where
     );
     let _ = shutdown_tx.send(());
 
-    match tokio::time::timeout(forced_timeout, serve_both).await {
-        Ok(Ok(Ok(((), ())))) => ShutdownOutcome::Drained,
+    match tokio::time::timeout(forced_timeout, server).await {
+        Ok(Ok(Ok(()))) => ShutdownOutcome::Drained,
         Ok(Ok(Err(error))) => ShutdownOutcome::ServerError(error),
         Ok(Err(join_error)) => ShutdownOutcome::ServerTaskPanicked(join_error),
         Err(_) => ShutdownOutcome::TimedOut,
@@ -482,29 +316,15 @@ async fn main() {
     }
     let _log_guard = install_logging(&xgovernor_data_dir());
 
-    let admin_bind_addr =
+    let bind_addr =
         std::env::var("XGOVERNOR_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let Ok(tenant_bind_addr) = std::env::var("XGOVERNOR_TENANT_BIND_ADDR") else {
-        eprintln!(
-            "refusing to start: XGOVERNOR_TENANT_BIND_ADDR is not set. xgovernor-server always \
-             runs two listeners — an admin-only surface (XGOVERNOR_BIND_ADDR, must be loopback) \
-             and a tenant-only surface (XGOVERNOR_TENANT_BIND_ADDR, may be public) — per \
-             session/docs/tenancy_design.md §3.1. Set XGOVERNOR_TENANT_BIND_ADDR to the address tenant \
-             traffic should reach (e.g. 0.0.0.0:8788)."
-        );
-        std::process::exit(1);
-    };
-    if !is_loopback_bind_addr(&admin_bind_addr) {
-        eprintln!(
-            "refusing to start: XGOVERNOR_BIND_ADDR={admin_bind_addr} is not loopback. It is the \
-             admin-only surface (session/docs/tenancy_design.md §3.1) and must always bind \
-             127.0.0.1/::1/localhost."
-        );
-        std::process::exit(1);
-    }
-    let (tenants_config_path, tenants_config_path_is_explicit) = xgovernor_tenants_config_path();
-    let token_table =
-        load_token_table_at_startup(&tenants_config_path, tenants_config_path_is_explicit);
+    let token = std::env::var("XGOVERNOR_BEARER_TOKEN")
+        .map_err(|_| "XGOVERNOR_BEARER_TOKEN is required")
+        .and_then(ServiceToken::new)
+        .unwrap_or_else(|error| {
+            eprintln!("refusing to start: {error}");
+            std::process::exit(1);
+        });
     let default_workspace_root = std::env::var("XGOVERNOR_DEFAULT_WORKSPACE_ROOT")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
 
@@ -562,7 +382,7 @@ async fn main() {
             provider.clone(),
             open_provider_ledger(&db_path, "docker"),
             ProviderKind("docker".into()),
-            InstanceManagerConfig::new(max, max),
+            InstanceManagerConfig::new(max),
         ));
         if let Err(error) = manager.reconcile().await {
             tracing::warn!(%error,"Docker recovery pending");
@@ -663,14 +483,6 @@ async fn main() {
         std::process::exit(1);
     })
     .with_lease_table(lease_table.clone());
-    application
-        .restore_tenant_session_counts()
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("refusing to start: failed to restore tenant session quotas: {error}");
-            std::process::exit(1);
-        });
-
     let snapshot_recovery = application.clone();
     let _snapshot_recovery = tokio::spawn(async move {
         loop {
@@ -715,89 +527,35 @@ async fn main() {
         },
     );
 
-    // Each listener gets its own `SessionHttpState` (and therefore its own,
-    // independent `streams` table of pending turn-event subscriptions) — see
-    // `SessionHttpState::spawn_stream_sweeper`'s doc comment. Same
-    // dropped-handle convention as `_orphan_reaper` above: the sweepers run
-    // for the life of this process.
-    let tenant_admin_state = token_table.clone().map(|table| {
-        TenantAdminState::new(table, tenants_config_path.clone(), application.clone())
-    });
-
     let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
-    let admin_state =
-        SessionHttpState::new(application.clone()).with_stream_entry_ttl(stream_entry_ttl);
-    let _admin_stream_sweeper = admin_state.spawn_stream_sweeper();
-    let admin_router = create_router(
-        admin_state,
-        token_table.clone(),
-        Some(Role::Admin),
-        tenant_admin_state,
-    );
-
-    let tenant_state = SessionHttpState::new(application).with_stream_entry_ttl(stream_entry_ttl);
-    let _tenant_stream_sweeper = tenant_state.spawn_stream_sweeper();
-    let tenant_router = create_router(tenant_state, token_table.clone(), Some(Role::Tenant), None);
-
-    // SIGHUP-triggered tenants.toml hot reload — only wired up when the
-    // server actually started with a real token table (see
-    // spawn_tenants_reload_task's doc comment for why a dev-mode server gets
-    // no reload capability).
-    let _tenants_reload_task =
-        token_table.map(|table| spawn_tenants_reload_task(table, tenants_config_path));
-
-    let admin_listener = tokio::net::TcpListener::bind(&admin_bind_addr)
+    let state = SessionHttpState::new(application).with_stream_entry_ttl(stream_entry_ttl);
+    let _stream_sweeper = state.spawn_stream_sweeper();
+    let router = create_router(state, token);
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
-        .unwrap_or_else(|error| panic!("failed to bind admin listener {admin_bind_addr}: {error}"));
-    let tenant_listener = tokio::net::TcpListener::bind(&tenant_bind_addr)
-        .await
-        .unwrap_or_else(|error| {
-            panic!("failed to bind tenant listener {tenant_bind_addr}: {error}")
-        });
-    tracing::info!(addr = %admin_bind_addr, "admin surface listening (loopback-only)");
-    tracing::info!(addr = %tenant_bind_addr, "tenant surface listening");
+        .unwrap_or_else(|error| panic!("failed to bind listener {bind_addr}: {error}"));
+    tracing::info!(addr = %bind_addr, "session service listening");
 
-    // One shared shutdown signal fans out to both listeners via a broadcast
-    // channel (each `serve()` needs its own `Future`, and `Future`s aren't
-    // `Clone`) — see `shutdown_signal`'s doc comment for why this must not
-    // be a plain `tokio::select!` between the two `serve()` futures and the
-    // signal itself.
-    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let admin_shutdown = {
-        let mut rx = shutdown_tx.subscribe();
-        async move {
-            let _ = rx.recv().await;
-        }
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
+    let shutdown = async move {
+        let _ = shutdown_rx.recv().await;
     };
-    let tenant_shutdown = {
-        let mut rx = shutdown_tx.subscribe();
-        async move {
-            let _ = rx.recv().await;
-        }
-    };
-
-    let admin_serve =
-        axum::serve(admin_listener, admin_router).with_graceful_shutdown(admin_shutdown);
-    let tenant_serve =
-        axum::serve(tenant_listener, tenant_router).with_graceful_shutdown(tenant_shutdown);
-
-    // Spawned (not awaited inline) so the servers keep draining independently
-    // of `wait_for_shutdown`'s `shutdown_signal.await` — awaiting them
-    // directly in the same `select!`/`join!` as the signal would race the
-    // signal against the servers themselves rather than against a bounded
-    // drain window.
-    let serve_both = tokio::spawn(async move { tokio::try_join!(admin_serve, tenant_serve) });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await
+    });
 
     match wait_for_shutdown(
         shutdown_signal(),
         shutdown_tx,
-        serve_both,
+        server,
         FORCED_SHUTDOWN_TIMEOUT,
     )
     .await
     {
         ShutdownOutcome::Drained => {
-            tracing::info!("graceful shutdown complete; all listeners drained")
+            tracing::info!("graceful shutdown complete; listener drained")
         }
         ShutdownOutcome::ServerError(error) => {
             tracing::error!(%error, "http server exited with an error during shutdown")

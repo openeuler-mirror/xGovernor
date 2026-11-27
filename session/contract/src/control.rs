@@ -153,34 +153,11 @@ pub struct SessionSummary {
     pub updated_at_ms: u64,
 }
 
-/// Quota snapshot for the caller's own scope: an admin token sees the global
-/// count (no `max_sessions` ceiling), a tenant token sees its own tenant's
-/// count against its own ceiling (`session/docs/tenancy_design.md` §4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TenantQuotaSnapshot {
-    #[serde(default)]
-    pub max_sessions: Option<u32>,
-    /// Configured per-backend overrides; absent entries inherit defaults.
-    #[serde(default)]
-    pub max_sandboxes: crate::SandboxLimits,
-    pub active_sessions: u32,
-    #[serde(default)]
-    pub max_requests_per_minute: Option<u32>,
-}
-
-/// Response for `GET /api/v1/sessions`. Deliberately not paginated (v1 scope,
-/// `session/docs/tenancy_design.md` §4): `sessions` holds up to some server-chosen
-/// cap of the most-recently-updated *active* sessions (never `failed`/
-/// `closed`) visible to the caller — admin sees every tenant, a tenant sees
-/// only its own. `has_more` is true when the caller's true active-session
-/// count exceeds what's returned; `quota.active_sessions` always reflects the
-/// true count, uncapped, so the quota snapshot stays accurate even when the
-/// list itself is truncated.
+/// Active sessions, capped by the server. `has_more` indicates truncation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionListResponse {
     pub sessions: Vec<SessionSummary>,
     pub has_more: bool,
-    pub quota: TenantQuotaSnapshot,
 }
 
 /// Response shared by close, cancel and detach control operations.

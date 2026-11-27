@@ -16,10 +16,9 @@ pub mod turn_cancellation;
 pub use platform_contracts_agent as runtime_protocol;
 
 pub use application::{
-    enforce_workspace_axiom, CheckpointListEntry, CheckpointListPage, Clock,
-    NormalizedSessionEnvironment, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
-    SessionEnvironmentNormalizer, SessionListPage, SessionRepository, SessionSubmission,
-    TurnIdGenerator,
+    CheckpointListEntry, CheckpointListPage, Clock, NormalizedSessionEnvironment,
+    RuntimeIdGenerator, RuntimeRegistration, SessionApplication, SessionEnvironmentNormalizer,
+    SessionListPage, SessionRepository, SessionSubmission, TurnIdGenerator,
 };
 pub use domain::*;
 pub use orphan_reaper::{spawn_orphan_reaper, spawn_orphan_reaper_with_config, OrphanReaperConfig};
@@ -30,7 +29,7 @@ pub use prompt_utils::{
 pub use reclaim_sweeper::{
     spawn_reclaim_sweeper, spawn_reclaim_sweeper_with_config, ReclaimSweeperConfig,
 };
-pub use security::{Role, SecurityContext, TenantQuota, ADMIN_OWNER_REF};
+pub use security::SecurityContext;
 // NOTE: `session_lease::SessionLease` (the operational, heartbeat-bearing
 // lease-table entry: client_id/pid/hostname + last_heartbeat_ms + is_stale())
 // is a different type from `domain::SessionLease` (the lightweight snapshot

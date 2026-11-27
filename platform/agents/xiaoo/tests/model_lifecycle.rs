@@ -193,7 +193,7 @@ async fn rejected_preflight_never_allocates_a_sandbox() {
         provider,
         Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
         platform_contracts_sandbox::ProviderKind("local".into()),
-        InstanceManagerConfig::new(20, 1024),
+        InstanceManagerConfig::new(1024),
     ));
     let app = SessionApplication::new(
         Arc::new(XiaooRuntime::new()),
@@ -221,7 +221,7 @@ async fn rejected_preflight_never_allocates_a_sandbox() {
         let request=serde_json::from_value(json!({"runtime_kind":"xiaoo","conversation_id":"test","sender_id":"test",
             "llm":{"provider":"gateway","model":"model","api":api,"api_base":base,"api_key_env":"PATH"},"ext":{"xiaoo":{"backend_id":"local"}}})).unwrap();
         let error = app
-            .open(&SecurityContext::admin("test"), request)
+            .open(&SecurityContext::new("test"), request)
             .await
             .unwrap_err()
             .to_string();

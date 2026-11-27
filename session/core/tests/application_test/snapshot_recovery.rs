@@ -137,7 +137,7 @@ async fn failed_delete_stays_hidden_and_retry_deadline_survives_reopen() {
     );
     assert!(matches!(
         app.delete_checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionCheckpointDeleteRequest {
                 checkpoint_id: checkpoint.checkpoint_id.clone(),
                 lease: Default::default(),
@@ -171,11 +171,7 @@ async fn failed_delete_stays_hidden_and_retry_deadline_survives_reopen() {
         .unwrap()
         .is_none());
     assert_eq!(
-        records
-            .list_checkpoints(Some("tenant-a"), 10, 0)
-            .await
-            .unwrap()
-            .total,
+        records.list_checkpoints(None, 10, 0).await.unwrap().total,
         0
     );
     let app = recovery_application(
@@ -186,7 +182,7 @@ async fn failed_delete_stays_hidden_and_retry_deadline_survives_reopen() {
     );
     assert!(matches!(
         app.load_checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionLoadRequest {
                 checkpoint_id: checkpoint.checkpoint_id.clone(),
                 runtime_id: Some("rejected-load".into()),
@@ -261,11 +257,7 @@ async fn published_checkpoint_is_preserved_when_recovering_a_stale_publication_i
         Some(checkpoint.clone())
     );
     assert_eq!(
-        records
-            .list_checkpoints(Some("tenant-a"), 10, 0)
-            .await
-            .unwrap()
-            .total,
+        records.list_checkpoints(None, 10, 0).await.unwrap().total,
         1
     );
     assert!(records.operation_intents().await.unwrap().is_empty());
@@ -288,7 +280,7 @@ async fn published_checkpoint_is_preserved_when_recovering_a_stale_publication_i
 async fn abandoned_checkpoint_cleanup_preserves_published_sibling_and_source() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");
-    let source = tenant_test_record();
+    let source = test_record();
     let sibling = checkpoint_manager_record();
     let mut abandoned = sibling.clone();
     abandoned.checkpoint_id = "checkpoint-abandoned".into();
@@ -343,7 +335,7 @@ async fn load_recovery_reclaims_only_the_unpublished_target() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");
     let checkpoint = checkpoint_manager_record();
-    let source = tenant_test_record();
+    let source = test_record();
     let mut sibling = source.clone();
     sibling.runtime_id = "sibling".into();
     {
@@ -422,7 +414,7 @@ async fn archive_cleanup_failure_remains_durable_after_provider_delete_succeeds(
     );
     assert!(app
         .delete_checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionCheckpointDeleteRequest {
                 checkpoint_id: checkpoint.checkpoint_id.clone(),
                 lease: Default::default(),
@@ -530,7 +522,7 @@ fn intent_fault_managers(faults: Arc<IntentFaults>) -> HashMap<String, Arc<Insta
             local,
             Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
             platform_contracts_sandbox::ProviderKind("e2b".into()),
-            platform_sandbox::quota::InstanceManagerConfig::new(10, 10),
+            platform_sandbox::quota::InstanceManagerConfig::new(10),
         )),
     )])
 }
@@ -551,7 +543,7 @@ async fn lost_create_response_retains_intent_until_correlated_cleanup_after_reop
         clock.clone(),
     );
     let request = sandbox_request("lost-create", "e2b");
-    assert!(app.open(&tenant_ctx(), request).await.is_err());
+    assert!(app.open(&service_ctx(), request).await.is_err());
     assert!(records.get("lost-create").await.unwrap().is_none());
     let pending = records.operation_intents().await.unwrap();
     assert_eq!(pending[0].0, "create:lost-create");
@@ -596,7 +588,7 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
         providers.clone(),
         clock.clone(),
     ));
-    let mut record = tenant_test_record();
+    let mut record = test_record();
     record.isolation.metadata = serde_json::json!({"backend_id":"e2b"});
     record.capabilities.runtime.extend([
         RuntimeCapability::StateExport,
@@ -612,7 +604,6 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
             platform_contracts_sandbox::BackendId("e2b".into()),
             "test".into(),
             serde_json::json!({"workspace_root":directory.path()}),
-            None,
         )
         .await
         .unwrap();
@@ -620,7 +611,7 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
     faults.reject_checkpoint.store(true, Ordering::SeqCst);
     assert!(app
         .checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionCheckpointRequest {
                 runtime_id: record.runtime_id.clone(),
                 name: None,
@@ -642,7 +633,7 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
     let foreground = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         app.checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionCheckpointRequest {
                 runtime_id: record.runtime_id,
                 name: None,
@@ -710,7 +701,7 @@ async fn restore_cleanup_recovers_deleted_ledger_identity_without_guessing_absen
         local,
         Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open(&database).unwrap()),
         platform_contracts_sandbox::ProviderKind("e2b".into()),
-        platform_sandbox::quota::InstanceManagerConfig::new(10, 10),
+        platform_sandbox::quota::InstanceManagerConfig::new(10),
     ));
     let clock = Arc::new(RecoveryClock(AtomicU64::new(100)));
     let app = recovery_application(

@@ -183,7 +183,7 @@ async fn rejected_probe_allocates_no_sandbox_and_redacts_provider_errors() {
     )
     .unwrap();
     let error = app
-        .open(&session_core::SecurityContext::admin("test"), request)
+        .open(&session_core::SecurityContext::new("test"), request)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("authentication"), "{error}");

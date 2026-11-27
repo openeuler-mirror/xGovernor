@@ -1,6 +1,6 @@
 # HTTP / SSE API 参考
 
-> 性质：descriptive。本文从 `crates/session-contract` 源码逐字段推导，描述当前已接线的 wire 面。协议的规范性设计见 [protocol_boundaries.md](../../docs/protocol_boundaries.md)。
+> 性质：descriptive。本文从 `session/contract` 源码逐字段推导，描述当前已接线的 wire 面。协议的规范性设计见 [protocol_boundaries.md](../../docs/protocol_boundaries.md)。
 > 任何与本文不符的行为都应视为 bug——要么改代码，要么改本文。
 
 ---
@@ -8,8 +8,7 @@
 ## 1. 约定
 
 - Base path：`/api/v1`，请求与响应均为 JSON（`content-type: application/json`）。
-- **鉴权**：凭证与身份来自 `tenants.toml` 声明式策略文件（[tenancy_design.md](tenancy_design.md) §4，默认路径 `$XGOVERNOR_DATA_DIR/tenants.toml`，可用 `XGOVERNOR_TENANTS_CONFIG_PATH` 覆盖，支持 `SIGHUP` 热重载）——`[admin]` 节的 `tokens` 签发 admin 身份，`[[tenant]]` 节的 `tokens` 签发对应 `tenant_id` 的 tenant 身份。配置了该文件（且非空）时，所有路由要求 `Authorization: Bearer <token>`，未知/缺失 token 返回 401。**默认路径**下该文件不存在时视为单机 dev 模式：每个请求隐式获得 admin 身份，行为与历史版本一致；**显式**设置 `XGOVERNOR_TENANTS_CONFIG_PATH` 却指向不存在的文件，或文件存在但解析/校验失败，则 fail-closed 拒绝启动。鉴权解析出的身份是服务端事实（[tenancy_design.md](tenancy_design.md) §1/§2/§3.1），wire 请求体中不存在、也不接受 tenant_id 字段。
-- **跨租户所有权**：非 admin 身份访问不属于自己租户的 `runtime_id` 时，一律返回 `not_found`（404）而非 403——存在性对无权限的调用方不可见（[tenancy_design.md](tenancy_design.md) §3.2 "404 不泄露存在性信息"）。admin 身份不受此约束。
+- **鉴权**：服务启动必须设置非空 `XGOVERNOR_BEARER_TOKEN`；所有已挂载路由要求 `Authorization: Bearer <token>`，缺失或错误返回 401。服务端凭据检查产生服务身份，请求体或自定义身份 header 不提供授权身份。监听与配置见 [服务部署](../server/README.md)。
 - **未知字段**：请求 DTO 一律 `deny_unknown_fields`——多传字段是 400 错误，不是静默忽略。唯一例外是 `ext` 扩展袋内部。
 - **ext 扩展袋**：`ext` 是 `{命名空间: 任意 JSON}` 的映射，核心协议不解释其内容，由对应 `AgentRuntime` 消费（例如 `ext.runtime_mock`、`ext.runtime_pi`、`ext.xiaoo`）。
 - **lease 声明**：所有控制请求可携带 `lease` 对象：
@@ -18,7 +17,7 @@
 { "client_id": "tui-1234", "client_pid": 1234, "client_hostname": "my-host" }
 ```
 
-  三个字段均可省略。语义见 [session_orchestration_skeleton.md](./session_orchestration_skeleton.md) §4：带 `client_id` 即参与单写者租约；匿名请求在无活跃租约时放行；`daemon:` 前缀保留给 daemon 内部 principal。
+  三个字段均可省略。带 `client_id` 即参与单写者租约；匿名请求在无活跃租约时放行；`daemon:` 前缀保留给 daemon 内部 principal。
 
 ## 2. 路由总表
 
@@ -40,9 +39,6 @@
 | `/api/v1/sessions/checkpoint`                         | POST | SessionCheckpointRequest  | 200 SessionCheckpointResult  |
 | `/api/v1/sessions/checkpoint/delete`                  | POST | SessionCheckpointDeleteRequest | 200 SessionCheckpointDeleteResult |
 | `/api/v1/sessions/load`                               | POST | SessionLoadRequest        | 200 SessionOpenResponse      |
-| `/api/v1/admin/tenants`                                | POST | TenantCreateRequest       | 201 TenantCreateResponse     |
-| `/api/v1/admin/tenants/{tenant_id}`                    | PATCH| TenantPatchRequest        | 200 TenantPatchResponse      |
-| `/api/v1/admin/tenants/{tenant_id}`                    | DELETE | —                        | 200 TenantDeleteResponse     |
 
 
 ### 功能一览
@@ -51,8 +47,8 @@
 | 路由                                                     | 方法   | 用途                             |
 | ------------------------------------------------------ | ---- | ------------------------------ |
 | `/api/v1/health`                                       | GET  | 存活探测                           |
-| `/api/v1/sessions`                                     | GET  | 自助查询：调用方可见的活跃会话列表 + 配额快照       |
-| `/api/v1/checkpoints`                                  | GET  | 查看调用方可见的持久化 checkpoint（tenant 隔离，admin 全部可见） |
+| `/api/v1/sessions`                                     | GET  | 活跃会话列表       |
+| `/api/v1/checkpoints`                                  | GET  | 查看持久化 checkpoint |
 | `/api/v1/sessions/open`                                | POST | 打开会话（携带 `runtime_id` 时为幂等重附着）  |
 | `/api/v1/sessions/turns`                               | POST | 提交 turn → 回执携带服务端签发的 `turn_id` |
 | `/api/v1/sessions/{runtime_id}/turns/{turn_id}/events` | GET  | 单个 turn 的 SSE 事件流              |
@@ -65,9 +61,6 @@
 | `/api/v1/sessions/checkpoint`                         | POST | 创建持久化 checkpoint（沙箱快照 + runtime 状态） |
 | `/api/v1/sessions/checkpoint/delete`                  | POST | 用户主动删除 checkpoint 及其归档资源      |
 | `/api/v1/sessions/load`                               | POST | 从 checkpoint 创建新会话                 |
-| `/api/v1/admin/tenants`                                | POST | 新建租户（生成 token，仅明文返回一次）         |
-| `/api/v1/admin/tenants/{tenant_id}`                    | PATCH | 修改租户配额（部分字段更新）                 |
-| `/api/v1/admin/tenants/{tenant_id}`                    | DELETE | 删除租户（存在活跃会话则拒绝）               |
 
 
 
@@ -76,9 +69,9 @@
 
 
 
-### 会话列表 / 配额自助查询
+### 会话列表
 
-`GET /api/v1/sessions`，无请求体。与其余路由同一条共享路由，按调用方身份自动过滤（[tenancy_design.md](tenancy_design.md) §4）：tenant 身份只看到自己名下的活跃会话，admin 身份看到全部租户。
+`GET /api/v1/sessions`，无请求体，返回全部活跃会话。服务不返回租户配额。
 
 ```json
 {
@@ -89,14 +82,13 @@
       "created_at_ms": 0, "updated_at_ms": 0
     }
   ],
-  "has_more": false,
-  "quota": { "max_sessions": 10, "active_sessions": 1, "max_sandboxes": { "e2b": 3, "docker": 5 }, "max_requests_per_minute": null }
+  "has_more": false
 }
 ```
 
 ### checkpoint 列表
 
-`GET /api/v1/checkpoints?limit=100&offset=0` 返回持久化 checkpoint 的分页元数据。tenant 身份只能看到自己租户创建的 checkpoint，admin 身份看到全部。`limit` 默认为 `100`，服务端最大为 `200`；`offset` 默认为 `0`，结果按 `created_at_ms DESC, checkpoint_id DESC` 稳定排序。
+`GET /api/v1/checkpoints?limit=100&offset=0` 返回持久化 checkpoint 的分页元数据。服务身份可查看全部 checkpoint。`limit` 默认为 `100`，服务端最大为 `200`；`offset` 默认为 `0`，结果按 `created_at_ms DESC, checkpoint_id DESC` 稳定排序。
 
 ```json
 {
@@ -104,8 +96,8 @@
     {
       "checkpoint_id": "checkpoint-…",
       "source_runtime_id": "runtime-…",
-      "tenant_id": "tenant-a",
-      "created_by": "tenant-token",
+      "tenant_id": null,
+      "created_by": "service",
       "created_at_ms": 0
     }
   ],
@@ -119,10 +111,7 @@
 
 - `sessions` 只含**活跃**会话（`opening | idle | running | paused`），从不包含 `failed`/`closed`；按 `updated_at_ms` 降序排列。
 - v1 无真正分页：`sessions` 最多返回服务端固定上限（当前 100）条最近更新的记录；`has_more` 为 true 表示调用方真实活跃会话数超过了这个上限。
-- `quota.active_sessions` 是调用方可见范围内的**真实计数**（来自 SQLite 查询），不受 `sessions` 截断影响。session 准入计数在 daemon 启动时也从同一 SQLite 聚合恢复；恢复失败时服务拒绝启动，避免重启绕过 `max_sessions`。
-- `quota.max_sessions` / `max_requests_per_minute` 直接取自调用方自身的配额配置；admin 身份没有配额上限，两个字段为 `null`。
-- `quota.max_sandboxes` 返回租户按 backend 配置的覆盖值映射，不是用量计数或容量预留。缺席的 backend 继承服务端默认值，空对象表示全部继承；admin 通常返回空对象且豁免 manager 的配额准入。共享总量和平台额度独立生效。
-- 不返回历史/已关闭会话，也不暴露审计日志——这两者是 v1 明确排除的范围（[tenancy_design.md](tenancy_design.md) §4）。
+- 不返回历史/已关闭会话或审计日志。
 
 ### open
 
@@ -192,9 +181,9 @@
 
 ### checkpoint / load / checkpoint delete
 
-`POST /api/v1/sessions/checkpoint` 创建一个 checkpoint。完整 checkpoint 同时包含 provider 快照和 runtime opaque state，成功响应携带 `checkpoint_id`。checkpoint 本身不占用 active session 配额。
+`POST /api/v1/sessions/checkpoint` 创建一个 checkpoint。完整 checkpoint 同时包含 provider 快照和 runtime opaque state，成功响应携带 `checkpoint_id`。checkpoint 本身不创建执行实例。
 
-`POST /api/v1/sessions/load` 根据 `checkpoint_id` 创建一个新的 session；load 按 open/fork 规则计入租户 `max_sessions`，provider load 前同时检查 sandbox 配额，失败会回滚已预占的配额和已创建资源。
+`POST /api/v1/sessions/load` 根据 `checkpoint_id` 创建一个新的 session；provider load 前检查 sandbox 配额，失败会回滚已预占的配额和已创建资源。
 
 ```json
 { "checkpoint_id": "checkpoint-…", "conversation_id": null, "sender_id": null, "llm": null }
@@ -206,57 +195,11 @@
 { "checkpoint_id": "checkpoint-…", "lease": {} }
 ```
 
-删除会先通过 `InstanceManager` 清理 provider snapshot，再删除 SQLite checkpoint 记录。tenant 只能删除自己的 checkpoint，admin 可删除任意 checkpoint；无权限与不存在统一返回 404。provider 清理失败时保留 SQLite 记录，便于重试。当前不运行自动 GC，也不会因 session close 自动删除 checkpoint；重复删除已不存在的记录返回 404。
+删除会先通过 `InstanceManager` 清理 provider snapshot，再删除 SQLite checkpoint 记录。服务身份可删除任意 checkpoint；不存在时返回 404。provider 清理失败时保留 SQLite 记录，便于重试。当前不运行自动 GC，也不会因 session close 自动删除 checkpoint；重复删除已不存在的记录返回 404。
 
-### 租户管理（管控面，admin-only）
+### 已删除的管理接口
 
-三条路由，仅 admin 身份可达（§3.1 的角色闸；tenant 身份访问一律 403）。且仅当服务端启动时加载了真实 `tenants.toml`（[tenancy_design.md](tenancy_design.md) §4）才存在——dev 模式（无 `tenants.toml`，隐式 admin 全开）下这三条路由整体不挂载，请求直接 404，而不是任何 handler 内部判断"鉴权是否已配置"。持久化直接改写 `tenants.toml`（原子写：临时文件 + rename）并复用既有 `SIGHUP` 重载逻辑同一份代码路径热更新内存中的 `TokenTable`，不是另一张 SQLite 表。
-
-**`POST /api/v1/admin/tenants`** — 新建租户。
-
-```json
-{ "tenant_id": "acme", "principal": null, "max_sessions": 6, "max_sandboxes": { "e2b": 3, "docker": 3 }, "max_requests_per_minute": null }
-```
-
-- `tenant_id` 必填、非空（去除首尾空白后仍为空则 400）；与已有 `[[tenant]]` 块的 `tenant_id` 冲突则 409。
-- `principal`、`max_sessions`、`max_requests_per_minute` 均可省略；`principal` 缺省为 `"tenant"`，配额字段缺省为 `null`（不设上限）——与 `tenants.toml` 文件本身的字段缺省语义一致。
-- `max_sandboxes` 是可选映射，键为 `local` / `e2b` / `docker`，值为 0–4294967295 的整数，0 禁止该 backend 新建实例。缺席的 backend 使用对应默认值，显式值可以高于默认值，但仍受 backend 共享总量约束。POST 缺席或 `{}` 表示全部继承，未知键或非法值会被拒绝；不接受旧的单个数字格式。
-- token **由服务端生成**（`xgt_` 前缀 + 40 位随机字母数字，约 238 bit 熵），不接受客户端传入。
-
-响应 201 `TenantCreateResponse`：
-
-```json
-{ "tenant_id": "acme", "token": "xgt_...", "principal": "tenant", "max_sessions": 6, "max_sandboxes": { "e2b": 3, "docker": 3 }, "max_requests_per_minute": null }
-```
-
-- `token` **仅在这一次响应中以明文返回**——之后任何接口（含未来可能出现的租户查询接口）都不会再回显它；遗失即只能删除重建该租户，当前没有单独的 token 轮换接口。
-
-**`PATCH /api/v1/admin/tenants/{tenant_id}`** — 修改租户配额，**部分字段更新语义**：请求体中缺席的字段保持原值不变；`max_sessions` / `max_requests_per_minute` 为 `null` 表示清空为不设上限，为数字表示设置该值。`max_sandboxes` 按 backend 合并更新：数字设置对应上限，某个键为 `null` 删除该覆盖值并恢复默认；整个 `max_sandboxes` 为 `null` 清空全部覆盖。缺席的键和空对象不会修改已有 backend 配置。
-
-```json
-{ "max_sessions": 20 }
-```
-
-```json
-{ "max_sessions": null }
-```
-
-```json
-{ "max_sandboxes": { "e2b": 3, "docker": 5, "local": 0 } }
-```
-
-修改会原子写入 `tenants.toml` 并热更新，后续请求无需重启；手工编辑文件后发送 `SIGHUP`。调低额度保留存量，只限制后续创建，已受理请求可以按原配额完成。open/load/fork 按目标或来源 backend 选择对应配额，在 manager 同一把锁内检查并预占，失败回滚，close 释放。配额由服务端管理员维护，不从租户请求的 provider options 或 ext 读取。
-
-local/E2B 默认每租户 20，可分别通过 `XGOVERNOR_LOCAL_MAX_SANDBOXES_PER_OWNER` / `XGOVERNOR_E2B_MAX_SANDBOXES_PER_OWNER` 设置缺省值；对应 `..._MAX_SANDBOXES_GLOBAL` 设置各自共享总量（默认 1024），环境变量修改后重启生效。Docker 的默认值和共享总量由 `XGOVERNOR_DOCKER_MAX_CONTAINERS` 控制，缺省 2，因此允许租户创建 3 个 Docker 实例时也需提高该共享容量。E2B 平台配额独立生效。
-
-目标 `tenant_id` 不存在返回 404 `tenant_not_found`。响应 200 `TenantPatchResponse`，形态同 `TenantCreateResponse` 但不含 `token` 字段。
-
-**`DELETE /api/v1/admin/tenants/{tenant_id}`** — 删除租户。
-
-- 该租户存在**活跃会话**（`opening | idle | running | paused`）时拒绝，返回 409 `conflict`——不会强制关闭会话；需先关闭所有会话再删除。
-- 删除后若会导致 `tenants.toml` 中**零凭证**（既无 `[admin]` 也无其余 `[[tenant]]`），同样拒绝并返回 409——与 `SIGHUP` 重载路径"reload 产出空表永不应用"的不变式一致，这里是同一条不变式的主动前置检查。
-- 目标 `tenant_id` 不存在返回 404 `tenant_not_found`。
-- 成功返回 200 `TenantDeleteResponse`：`{ "tenant_id": "acme" }`。
+`POST /api/v1/admin/tenants` 与 `PATCH` / `DELETE /api/v1/admin/tenants/{tenant_id}` 不再挂载，返回 404。
 
 ## 4. 会话交互面
 
@@ -328,8 +271,7 @@ local/E2B 默认每租户 20，可分别通过 `XGOVERNOR_LOCAL_MAX_SANDBOXES_PE
 | `invalid_request`        | 400  | 请求形态/字段非法（含未知字段、未支持的 workspace 种类）                                           |
 | `lease_required`         | 401  | 需要租约身份（如匿名 heartbeat）                                                        |
 | `not_found`              | 404  | 会话或 turn 流不存在                                                                |
-| `tenant_not_found`       | 404  | 管控面按 `tenant_id` 查找的租户不存在（与 `not_found` 分属不同标识符空间，见 §3 租户管理）                |
-| `conflict`               | 409  | 会话状态冲突，或管控面删除租户被拒绝（存在活跃会话 / 会清空全部凭证）                                        |
+| `conflict`               | 409  | 会话状态冲突                                        |
 | `lease_conflict`         | 409  | 他人活跃持有租约（附 holder_client_id / holder_pid / holder_hostname）                  |
 | `unsupported_capability` | 422  | 能力门控拒绝（附 family: sandbox/runtime 与 capability 名，capability 保持字符串以便客户端解码未来能力） |
 | `internal`               | 500  | 内部错误                                                                         |

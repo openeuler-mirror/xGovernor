@@ -12,14 +12,18 @@ use platform_contracts_agent::{
     RuntimeStartRequest, RuntimeTurnRequest as RuntimeTurnInput,
 };
 use session_contract::SessionSubmitReceipt;
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use tower::ServiceExt;
 use session_core::application::{SessionRepository, TurnIdGenerator};
 use session_core::{
     Clock, NormalizedSessionEnvironment, RuntimeIdGenerator, SecurityContext, SessionApplication,
     SessionDomainError, SessionEnvironmentNormalizer, SessionListPage, SessionRecord,
 };
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use tower::ServiceExt;
+fn service_token() -> super::super::auth::ServiceToken {
+    super::super::auth::ServiceToken::new("service-token".into()).unwrap()
+}
+
 struct EmptyRepository;
 #[async_trait]
 impl SessionRepository for EmptyRepository {
@@ -88,17 +92,13 @@ fn test_record() -> SessionRecord {
     }
 }
 
-/// A repository whose single record is owned by `tenant_id: "tenant-a"`,
-/// for exercising the cross-tenant 404 path over real HTTP requests
-/// (`security_layer` → `Extension<SecurityContext>` →
-/// `SessionApplication::require_session`'s `ctx.owns(...)` check).
-struct TenantARepository;
+/// A repository containing a pre-existing session.
+struct ExistingRepository;
 
 #[async_trait]
-impl SessionRepository for TenantARepository {
+impl SessionRepository for ExistingRepository {
     async fn get(&self, _runtime_id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
-        let mut record = test_record();
-        record.tenant_id = Some("tenant-a".to_string());
+        let record = test_record();
         Ok(Some(record))
     }
 
@@ -222,41 +222,20 @@ fn test_router() -> Router {
         Arc::new(UnusedEnvironment),
         Arc::new(FixedTurnId),
     ))));
-    // No token table: `security_layer` still injects an implicit admin
-    // `SecurityContext` (see `auth.rs`), which every handler below now
-    // requires via `Extension<SecurityContext>`.
-    super::super::auth::security_layer(router, None)
+    super::super::auth::security_layer(router, service_token())
 }
 
-/// A router backed by [`TenantARepository`] (single record owned by
-/// `tenant-a`), guarded by a real [`TokenTable`] mapping `t-a`/`t-b` to
-/// distinct tenant `SecurityContext`s and `t-admin` to admin — used to
-/// exercise the actual cross-tenant 404 behavior over HTTP.
-fn test_router_with_tenant_a_record() -> Router {
-    use super::super::auth::TokenTable;
-    use session_core::SecurityContext;
-    use std::collections::HashMap as StdHashMap;
-
+fn test_router_with_record() -> Router {
     let router = session_router(Arc::new(SessionHttpState::new(SessionApplication::new(
         Arc::new(CompletingRuntime),
         std::collections::HashMap::new(),
-        Arc::new(TenantARepository),
+        Arc::new(ExistingRepository),
         Arc::new(FixedTurnId),
         Arc::new(FixedTurnId),
         Arc::new(UnusedEnvironment),
         Arc::new(FixedTurnId),
     ))));
-    let mut entries = StdHashMap::new();
-    entries.insert(
-        "t-a".to_string(),
-        SecurityContext::tenant("tenant-a", "alice"),
-    );
-    entries.insert(
-        "t-b".to_string(),
-        SecurityContext::tenant("tenant-b", "bob"),
-    );
-    entries.insert("t-admin".to_string(), SecurityContext::admin("root"));
-    super::super::auth::security_layer(router, Some(TokenTable::new(entries)))
+    super::super::auth::security_layer(router, service_token())
 }
 
 #[test]
@@ -300,6 +279,7 @@ async fn http_receipt_links_to_sse_terminal_event() {
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/turns")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1","text":"hello"}"#))
                 .unwrap(),
@@ -317,6 +297,7 @@ async fn http_receipt_links_to_sse_terminal_event() {
                 "/api/v1/sessions/{}/turns/{}/events",
                 receipt.runtime_id, receipt.turn_id
             ))
+            .header("authorization", "Bearer service-token")
             .body(Body::empty())
             .unwrap(),
         )
@@ -338,6 +319,7 @@ async fn close_detach_and_heartbeat_are_reachable_over_http() {
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/heartbeat")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -357,6 +339,7 @@ async fn close_detach_and_heartbeat_are_reachable_over_http() {
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/detach")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -368,6 +351,7 @@ async fn close_detach_and_heartbeat_are_reachable_over_http() {
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/close")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -384,7 +368,7 @@ async fn close_detach_and_heartbeat_are_reachable_over_http() {
 }
 
 #[tokio::test]
-async fn external_operation_routes_are_ownership_checked() {
+async fn external_operation_routes_reach_the_application() {
     for (route, body) in [
         ("exec", r#"{"runtime_id":"runtime-1","command":["true"]}"#),
         ("files/read", r#"{"runtime_id":"runtime-1","path":"file"}"#),
@@ -393,22 +377,11 @@ async fn external_operation_routes_are_ownership_checked() {
             r#"{"runtime_id":"runtime-1","path":"file","content_base64":""}"#,
         ),
     ] {
-        let response = test_router_with_tenant_a_record()
+        let response = test_router_with_record()
             .oneshot(
                 Request::post(format!("/api/v1/sessions/{route}"))
+                    .header("authorization", "Bearer service-token")
                     .header("content-type", "application/json")
-                    .header("authorization", "Bearer t-b")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let response = test_router_with_tenant_a_record()
-            .oneshot(
-                Request::post(format!("/api/v1/sessions/{route}"))
-                    .header("content-type", "application/json")
-                    .header("authorization", "Bearer t-a")
                     .body(Body::from(body))
                     .unwrap(),
             )
@@ -424,6 +397,7 @@ async fn cancel_accepts_without_requiring_a_lease() {
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/cancel")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -439,6 +413,7 @@ async fn fork_surfaces_unsupported_capability_when_the_adapter_cannot_export_sta
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/fork")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"parent_runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -448,74 +423,6 @@ async fn fork_surfaces_unsupported_capability_when_the_adapter_cannot_export_sta
     // CompletingRuntime does not override `export_state`, so the trait's
     // default `UnsupportedCapability` should surface as a 422 over HTTP.
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-}
-
-#[tokio::test]
-async fn no_bearer_token_is_rejected_when_a_token_table_is_configured() {
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::post("/api/v1/sessions/heartbeat")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn a_foreign_tenant_gets_not_found_not_forbidden_on_someone_elses_session() {
-    // `session/docs/tenancy_design.md` §3: cross-tenant probing must not get a
-    // distinguishing echo. tenant-b has a valid token but does not own
-    // the tenant-a record `TenantARepository` always returns, so
-    // `require_session`'s `ctx.owns(...)` check must fail closed as a
-    // plain 404 — never a 403 that would confirm the record exists.
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::post("/api/v1/sessions/heartbeat")
-                .header("content-type", "application/json")
-                .header("authorization", "Bearer t-b")
-                .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn the_owning_tenant_can_reach_its_own_session() {
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::post("/api/v1/sessions/heartbeat")
-                .header("content-type", "application/json")
-                .header("authorization", "Bearer t-a")
-                .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn admin_bypasses_tenant_ownership() {
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::post("/api/v1/sessions/heartbeat")
-                .header("content-type", "application/json")
-                .header("authorization", "Bearer t-admin")
-                .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
 }
 
 /// `get` always misses — models a fresh deployment with no prior
@@ -551,10 +458,9 @@ struct HostOnlyEnvironment;
 impl SessionEnvironmentNormalizer for HostOnlyEnvironment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: &SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        session_core::enforce_workspace_axiom(ctx, &request.workspace, false)?;
         Ok(NormalizedSessionEnvironment {
             workspace: session_core::WorkspaceFacts {
                 workspace_id: request.conversation_id.clone(),
@@ -596,23 +502,15 @@ fn test_local_provider_managers(
             attach,
             ledger,
             ProviderKind("local".into()),
-            InstanceManagerConfig::new(10, 10),
+            InstanceManagerConfig::new(10),
         )),
     )]
     .into_iter()
     .collect()
 }
 
-/// A router over [`HostOnlyEnvironment`] + [`NoRecordRepository`], guarded
-/// by the same three-token `TokenTable` shape as
-/// [`test_router_with_tenant_a_record`], for exercising `/sessions/open`
-/// admission (§5.4/§0) over real HTTP requests rather than calling
-/// `SessionApplication::open` directly.
+/// A router for opening sessions on the local backend.
 fn test_router_for_open() -> Router {
-    use super::super::auth::TokenTable;
-    use session_core::SecurityContext;
-    use std::collections::HashMap as StdHashMap;
-
     let router = session_router(Arc::new(SessionHttpState::new(SessionApplication::new(
         Arc::new(CompletingRuntime),
         test_local_provider_managers(),
@@ -622,45 +520,17 @@ fn test_router_for_open() -> Router {
         Arc::new(HostOnlyEnvironment),
         Arc::new(FixedTurnId),
     ))));
-    let mut entries = StdHashMap::new();
-    entries.insert(
-        "t-a".to_string(),
-        SecurityContext::tenant("tenant-a", "alice"),
-    );
-    entries.insert("t-admin".to_string(), SecurityContext::admin("root"));
-    super::super::auth::security_layer(router, Some(TokenTable::new(entries)))
+    super::super::auth::security_layer(router, service_token())
 }
 
 #[tokio::test]
-async fn tenant_open_with_a_local_path_workspace_is_rejected_over_http() {
-    // §0/§5.4 over the real HTTP path, against a host-only provider (the
-    // only one this deployment has today): a tenant token requesting a
-    // local_path workspace must be rejected — not silently downgraded,
-    // not allowed through.
+async fn open_with_a_local_path_workspace_succeeds_over_http() {
     let app = test_router_for_open();
     let response = app
             .oneshot(
                 Request::post("/api/v1/sessions/open")
+                    .header("authorization", "Bearer service-token")
                     .header("content-type", "application/json")
-                    .header("authorization", "Bearer t-a")
-                    .body(Body::from(
-                        r#"{"conversation_id":"c1","sender_id":"s1","workspace":{"kind":"local_path","path":"/etc"}}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn admin_open_with_a_local_path_workspace_still_succeeds_over_http() {
-    let app = test_router_for_open();
-    let response = app
-            .oneshot(
-                Request::post("/api/v1/sessions/open")
-                    .header("content-type", "application/json")
-                    .header("authorization", "Bearer t-admin")
                     .body(Body::from(
                         r#"{"conversation_id":"c1","sender_id":"s1","workspace":{"kind":"local_path","path":"/etc"}}"#,
                     ))
@@ -669,44 +539,6 @@ async fn admin_open_with_a_local_path_workspace_still_succeeds_over_http() {
             .await
             .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn stream_turn_events_is_ownership_checked_before_touching_the_stream_table() {
-    // No stream was ever registered for this runtime/turn pair, so
-    // without the ownership guard this would already 404 via the "no
-    // receiver in the table" branch — that would make the guard
-    // untested. Assert on tenant-a (the owner) instead: a 404 here means
-    // the guard let the owner through to the real "not found" branch,
-    // not that it wrongly rejected them.
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::get("/api/v1/sessions/runtime-1/turns/turn-missing/events")
-                .header("authorization", "Bearer t-a")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    // A foreign tenant must be rejected by the ownership guard itself
-    // (same 404, but for a different reason — verified indirectly here
-    // since the wire response is deliberately indistinguishable; the
-    // `require_session`-level distinction is covered by
-    // `a_foreign_tenant_gets_not_found_not_forbidden_on_someone_elses_session`).
-    let app = test_router_with_tenant_a_record();
-    let response = app
-        .oneshot(
-            Request::get("/api/v1/sessions/runtime-1/turns/turn-missing/events")
-                .header("authorization", "Bearer t-b")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 /// Like [`test_router`], but also returns the [`Arc<SessionHttpState>`]
@@ -723,7 +555,7 @@ fn test_router_with_state() -> (Router, Arc<SessionHttpState>) {
         Arc::new(UnusedEnvironment),
         Arc::new(FixedTurnId),
     )));
-    let router = super::super::auth::security_layer(session_router(state.clone()), None);
+    let router = super::super::auth::security_layer(session_router(state.clone()), service_token());
     (router, state)
 }
 
@@ -735,6 +567,7 @@ async fn close_session_sweeps_any_unclaimed_stream_for_that_runtime_id() {
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/turns")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1","text":"hello"}"#))
                 .unwrap(),
@@ -757,6 +590,7 @@ async fn close_session_sweeps_any_unclaimed_stream_for_that_runtime_id() {
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/close")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -776,186 +610,6 @@ async fn close_session_sweeps_any_unclaimed_stream_for_that_runtime_id() {
         "close_session must sweep unclaimed streams for the closed runtime_id, \
              not wait out Duration::from_secs(300)"
     );
-}
-
-async fn quota_http_json(
-    app: &Router,
-    method: axum::http::Method,
-    path: &str,
-    token: &str,
-    body: serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-    )
-}
-
-#[tokio::test]
-async fn admin_backend_quota_updates_merge_persist_and_reload_for_tenants() {
-    use crate::httpserver::{create_router, load_tenants_file, TenantAdminState, TokenTable};
-    use axum::http::Method;
-    use serde_json::{json, Value};
-    use session_core::Role;
-
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("tenants.toml");
-    std::fs::write(&path, "[admin]\ntokens = ['admin']\n").unwrap();
-    let table = TokenTable::new(load_tenants_file(&path).unwrap());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime),
-        std::collections::HashMap::new(),
-        Arc::new(EmptyRepository),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(UnusedEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let admin_app = create_router(
-        SessionHttpState::new(application.clone()),
-        Some(table.clone()),
-        Some(Role::Admin),
-        Some(TenantAdminState::new(
-            table.clone(),
-            path.clone(),
-            application.clone(),
-        )),
-    );
-    let tenant_app = create_router(
-        SessionHttpState::new(application),
-        Some(table),
-        Some(Role::Tenant),
-        None,
-    );
-    let mut tokens = Vec::new();
-    for (tenant, limits) in [
-        ("a", json!({"e2b": 3, "docker": 5, "local": 0})),
-        ("b", json!({"e2b": 50})),
-        ("c", json!({})),
-    ] {
-        let mut body = json!({"tenant_id": tenant, "max_sessions": 10});
-        if tenant != "c" {
-            body["max_sandboxes"] = limits.clone();
-        }
-        let (status, created) = quota_http_json(
-            &admin_app,
-            Method::POST,
-            "/api/v1/admin/tenants",
-            "admin",
-            body,
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        assert_eq!(created["max_sandboxes"], limits);
-        let token = created["token"].as_str().unwrap().to_string();
-        let (status, listed) = quota_http_json(
-            &tenant_app,
-            Method::GET,
-            "/api/v1/sessions",
-            &token,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed["quota"]["max_sandboxes"], limits);
-        tokens.push(token);
-    }
-    let tenant_a = &tokens[0];
-    let patch_path = "/api/v1/admin/tenants/a";
-    for (patch, expected) in [
-        (
-            json!({"max_sessions": 15}),
-            json!({"e2b": 3, "docker": 5, "local": 0}),
-        ),
-        (
-            json!({"max_sandboxes": {"e2b": 1}}),
-            json!({"e2b": 1, "docker": 5, "local": 0}),
-        ),
-        (
-            json!({"max_sandboxes": {"docker": 3}}),
-            json!({"e2b": 1, "docker": 3, "local": 0}),
-        ),
-        (
-            json!({"max_sandboxes": {"e2b": null}}),
-            json!({"docker": 3, "local": 0}),
-        ),
-        (
-            json!({"max_sandboxes": {}}),
-            json!({"docker": 3, "local": 0}),
-        ),
-        (json!({"max_sandboxes": null}), json!({})),
-        (
-            json!({"max_sandboxes": {"e2b": 3, "docker": 3}}),
-            json!({"e2b": 3, "docker": 3}),
-        ),
-    ] {
-        let (status, patched) =
-            quota_http_json(&admin_app, Method::PATCH, patch_path, "admin", patch).await;
-        assert_eq!(status, StatusCode::OK, "{patched}");
-        assert_eq!(patched["max_sandboxes"], expected);
-        assert_eq!(patched["max_sessions"], 15);
-        assert!(patched.get("token").is_none());
-        let (_, listed) = quota_http_json(
-            &tenant_app,
-            Method::GET,
-            "/api/v1/sessions",
-            tenant_a,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(listed["quota"]["max_sandboxes"], expected);
-        let entries = load_tenants_file(&path).unwrap();
-        assert_eq!(
-            serde_json::to_value(&entries[tenant_a].quota.max_sandboxes).unwrap(),
-            expected
-        );
-        assert_eq!(entries[&tokens[1]].quota.sandbox_limit("e2b"), Some(50));
-        assert!(entries[&tokens[2]].quota.max_sandboxes.is_empty());
-    }
-    let before = std::fs::read(&path).unwrap();
-    let (status, _) = quota_http_json(
-        &admin_app,
-        Method::PATCH,
-        patch_path,
-        tenant_a,
-        json!({"max_sandboxes": {"e2b": 100}}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    for invalid in [
-        json!(3),
-        json!({"e2bb": 3}),
-        json!({"e2b": -1}),
-        json!({"docker": 4294967296_u64}),
-        json!({"local": 1.5}),
-        json!({"e2b": "3"}),
-    ] {
-        let (status, _) = quota_http_json(
-            &admin_app,
-            Method::PATCH,
-            patch_path,
-            "admin",
-            json!({"max_sandboxes": invalid}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[tokio::test]
@@ -1062,6 +716,7 @@ async fn successful_close_preserves_other_sessions_pending_streams() {
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/close")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -1084,6 +739,7 @@ async fn successful_close_preserves_an_already_claimed_terminal_stream() {
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/turns")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1","text":"hello"}"#))
                 .unwrap(),
@@ -1100,6 +756,7 @@ async fn successful_close_preserves_an_already_claimed_terminal_stream() {
                 "/api/v1/sessions/{}/turns/{}/events",
                 receipt.runtime_id, receipt.turn_id
             ))
+            .header("authorization", "Bearer service-token")
             .body(Body::empty())
             .unwrap(),
         )
@@ -1111,6 +768,7 @@ async fn successful_close_preserves_an_already_claimed_terminal_stream() {
     let response = app
         .oneshot(
             Request::post("/api/v1/sessions/close")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"runtime_id":"runtime-1"}"#))
                 .unwrap(),
@@ -1200,7 +858,7 @@ struct CloseTestRepository {
 #[async_trait]
 impl SessionRepository for CloseTestRepository {
     async fn get(&self, runtime_id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
-        TenantARepository.get(runtime_id).await
+        ExistingRepository.get(runtime_id).await
     }
 
     async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
@@ -1212,7 +870,7 @@ impl SessionRepository for CloseTestRepository {
                 source: None,
             })
         } else {
-            TenantARepository.save(record).await
+            ExistingRepository.save(record).await
         }
     }
 
@@ -1221,12 +879,12 @@ impl SessionRepository for CloseTestRepository {
         tenant_id: Option<&str>,
         limit: usize,
     ) -> Result<SessionListPage, SessionDomainError> {
-        TenantARepository.list_active(tenant_id, limit).await
+        ExistingRepository.list_active(tenant_id, limit).await
     }
 }
 
 async fn failed_close_preserves_streams(
-    token: &str,
+    _token: &str,
     writer: &str,
     fail_stop: bool,
     fail_save: bool,
@@ -1234,7 +892,7 @@ async fn failed_close_preserves_streams(
     expected_stops: u32,
     expected_saves: u32,
 ) {
-    use super::super::auth::{security_layer, TokenTable};
+    use super::super::auth::security_layer;
     use session_core::session_lease::SessionLeaseTable;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1260,15 +918,7 @@ async fn failed_close_preserves_streams(
         )
         .with_lease_table(leases),
     ));
-    let tokens = TokenTable::new(
-        [
-            ("owner".into(), SecurityContext::tenant("tenant-a", "alice")),
-            ("foreign".into(), SecurityContext::tenant("tenant-b", "bob")),
-        ]
-        .into_iter()
-        .collect(),
-    );
-    let app = security_layer(session_router(state.clone()), Some(tokens));
+    let app = security_layer(session_router(state.clone()), service_token());
     let (sender, receiver) = mpsc::channel(1);
     let (expiring_sender, expiring_receiver) = mpsc::channel(1);
     let (other_sender, other_receiver) = mpsc::channel(1);
@@ -1287,8 +937,8 @@ async fn failed_close_preserves_streams(
         .clone()
         .oneshot(
             Request::post("/api/v1/sessions/close")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {token}"))
                 .body(Body::from(
                     serde_json::json!({"runtime_id":"runtime-1", "lease":{"client_id":writer}})
                         .to_string(),
@@ -1322,7 +972,7 @@ async fn failed_close_preserves_streams(
     let stream = app
         .oneshot(
             Request::get("/api/v1/sessions/runtime-1/turns/turn-owner/events")
-                .header("authorization", "Bearer owner")
+                .header("authorization", "Bearer service-token")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1354,20 +1004,6 @@ async fn failed_close_preserves_streams(
     assert_eq!(streams["runtime-2"].len(), 1);
     assert!(expiring_sender.is_closed());
     assert!(!other_sender.is_closed());
-}
-
-#[tokio::test]
-async fn failed_close_from_foreign_tenant_preserves_owner_streams() {
-    failed_close_preserves_streams(
-        "foreign",
-        "writer-a",
-        false,
-        false,
-        StatusCode::NOT_FOUND,
-        0,
-        0,
-    )
-    .await;
 }
 
 #[tokio::test]

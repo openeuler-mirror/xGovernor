@@ -105,7 +105,7 @@ async fn session_contract_local_open_does_not_admit_snapshot_capability() {
         .requested_capabilities
         .sandbox
         .insert(::session_contract::SessionSandboxCapability::Snapshot);
-    assert!(matches!(app.open(&admin_ctx(), request).await,
+    assert!(matches!(app.open(&service_ctx(), request).await,
         Err(SessionDomainError::UnsupportedCapability { capability, .. }) if capability == "snapshot"));
     assert!(records.get("runtime-fixed").await.unwrap().is_none());
     assert_eq!(runtime.submissions.load(Ordering::SeqCst), 0);
@@ -127,7 +127,7 @@ async fn session_contract_real_local_full_is_rejected_and_session_stays_usable()
         Arc::new(FixedTurnId),
     );
     let opened = app
-        .open(&admin_ctx(), open_request(Default::default()))
+        .open(&service_ctx(), open_request(Default::default()))
         .await
         .unwrap();
     assert!(!opened
@@ -140,14 +140,14 @@ async fn session_contract_real_local_full_is_rejected_and_session_stays_usable()
         .contains(&::session_contract::SessionRuntimeCapability::Checkpoint));
     for scope in [Some(SessionCheckpointScope::Full), None] {
         assert!(
-            matches!(app.checkpoint(&admin_ctx(), SessionCheckpointRequest {
+            matches!(app.checkpoint(&service_ctx(), SessionCheckpointRequest {
             runtime_id: opened.runtime_id.clone(), name: None, requested_scope: scope, lease: Default::default(),
         }).await, Err(SessionDomainError::UnsupportedCapability { capability, .. }) if capability == "checkpoint")
         );
     }
     assert!(matches!(
         app.checkpoint(
-            &admin_ctx(),
+            &service_ctx(),
             SessionCheckpointRequest {
                 runtime_id: opened.runtime_id.clone(),
                 name: None,
@@ -161,7 +161,7 @@ async fn session_contract_real_local_full_is_rejected_and_session_stays_usable()
     let mut request = plain_turn_request(None);
     request.runtime_id = opened.runtime_id.clone();
     drain(submit_when_gate_frees(&app, request).await).await;
-    app.close(&admin_ctx(), &opened.runtime_id, Default::default())
+    app.close(&service_ctx(), &opened.runtime_id, Default::default())
         .await
         .unwrap();
     assert_eq!(

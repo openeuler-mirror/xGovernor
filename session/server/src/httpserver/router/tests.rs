@@ -177,110 +177,35 @@ async fn long_operations_outlive_control_timeout() {
     }
 }
 
-#[tokio::test]
-async fn health_is_reachable_without_a_token_table() {
-    let router = create_router(test_state(), None, None, None);
-    let response = router
-        .oneshot(Request::get("/api/v1/health").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+fn service_token() -> ServiceToken {
+    ServiceToken::new("service-token".into()).unwrap()
 }
 
 #[tokio::test]
-async fn a_token_table_gates_every_route_including_health() {
-    // Auth is applied to the whole composed router, not just the session
-    // routes — a configured token table must also cover /health, so a
-    // caller without credentials can't even probe liveness.
-    use super::super::auth::TokenTable;
-    use std::collections::HashMap;
-
-    let mut entries = HashMap::new();
-    entries.insert("root-token".to_string(), SecurityContext::admin("root"));
-    let router = create_router(test_state(), Some(TokenTable::new(entries)), None, None);
-
-    let response = router
+async fn service_credential_is_required_and_does_not_accept_client_identity() {
+    let router = create_router(test_state(), service_token());
+    let rejected = router
         .clone()
         .oneshot(Request::get("/api/v1/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-    let response = router
-        .oneshot(
-            Request::get("/api/v1/health")
-                .header("authorization", "Bearer root-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn role_gate_none_preserves_the_legacy_no_restriction_behavior() {
-    // A tenant token must still reach every route when role_gate is None
-    // — this is the single-listener backward-compat path
-    // (XGOVERNOR_TENANT_BIND_ADDR unset), unchanged by adding the
-    // parameter.
-    use super::super::auth::TokenTable;
-    use std::collections::HashMap;
-
-    let mut entries = HashMap::new();
-    entries.insert(
-        "tenant-token".to_string(),
-        SecurityContext::tenant("tenant-a", "alice"),
-    );
-    let router = create_router(test_state(), Some(TokenTable::new(entries)), None, None);
-
-    let response = router
-        .oneshot(
-            Request::get("/api/v1/health")
-                .header("authorization", "Bearer tenant-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn role_gate_admin_rejects_a_tenant_token_with_403() {
-    use super::super::auth::TokenTable;
-    use session_core::Role;
-    use std::collections::HashMap;
-
-    let mut entries = HashMap::new();
-    entries.insert(
-        "tenant-token".to_string(),
-        SecurityContext::tenant("tenant-a", "alice"),
-    );
-    entries.insert("admin-token".to_string(), SecurityContext::admin("root"));
-    let router = create_router(
-        test_state(),
-        Some(TokenTable::new(entries)),
-        Some(Role::Admin),
-        None,
-    );
-
-    let response = router
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    let rejected = router
         .clone()
         .oneshot(
             Request::get("/api/v1/health")
-                .header("authorization", "Bearer tenant-token")
+                .header("authorization", "Bearer another-token")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
     let response = router
         .oneshot(
-            Request::get("/api/v1/health")
-                .header("authorization", "Bearer admin-token")
+            Request::get("/api/v1/sessions")
+                .header("authorization", "Bearer service-token")
+                .header("x-tenant-id", "client-identity")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -290,19 +215,18 @@ async fn role_gate_admin_rejects_a_tenant_token_with_403() {
 }
 
 #[tokio::test]
-async fn role_gate_tenant_rejects_the_implicit_admin_fallback_with_403() {
-    // The most important case: with no token table at all, every request
-    // resolves to implicit admin (today's dev-mode behavior). A tenant
-    // listener must still reject it — "no auth configured" must never
-    // silently become "admin reachable on the public listener".
-    use session_core::Role;
-
-    let router = create_router(test_state(), None, Some(Role::Tenant), None);
-    let response = router
-        .oneshot(Request::get("/api/v1/health").body(Body::empty()).unwrap())
+async fn removed_tenant_management_endpoint_is_not_found() {
+    let response = create_router(test_state(), service_token())
+        .oneshot(
+            Request::post("/api/v1/admin/tenants")
+                .header("authorization", "Bearer service-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"tenant_id":"removed"}"#))
+                .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -314,10 +238,11 @@ async fn oversized_request_bodies_are_rejected_before_reaching_the_handler() {
     // throwaway one) so this exercises the actual production
     // composition in create_router, not an isolated body-limit layer.
     let big_body = "x".repeat(MAX_REQUEST_BODY_BYTES + 1);
-    let router = create_router(test_state(), None, None, None);
+    let router = create_router(test_state(), service_token());
     let response = router
         .oneshot(
             Request::post("/api/v1/sessions/open")
+                .header("authorization", "Bearer service-token")
                 .header("content-type", "application/json")
                 .body(Body::from(big_body))
                 .unwrap(),
@@ -395,10 +320,11 @@ async fn sse_route_is_still_reachable_through_create_router_after_the_split() {
     // Arc<SessionHttpState>, preserving ownership/lookup checks. No
     // stream was registered, so this reaches the ordinary "session not
     // found" branch and proves the real handler is mounted.
-    let router = create_router(test_state(), None, None, None);
+    let router = create_router(test_state(), service_token());
     let response = router
         .oneshot(
             Request::get("/api/v1/sessions/runtime-x/turns/turn-y/events")
+                .header("authorization", "Bearer service-token")
                 .body(Body::empty())
                 .unwrap(),
         )

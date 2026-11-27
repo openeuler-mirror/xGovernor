@@ -3,7 +3,7 @@ use platform_contracts_operation::capability::exec::ExecRequest;
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::*;
 use platform_sandbox::local::LocalProvider;
-use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig, ADMIN_OWNER_REF};
+use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{ActiveLedgerEntry, OperationAttach, ProviderInstanceLedger};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -327,10 +327,7 @@ impl ProviderInstanceLedger for FakeLedger {
     }
 }
 
-fn manager_with(
-    max_per_owner: usize,
-    max_global: usize,
-) -> (Arc<InstanceManager>, Arc<FakeLifecycle>, Arc<FakeLedger>) {
+fn manager_with(max_global: usize) -> (Arc<InstanceManager>, Arc<FakeLifecycle>, Arc<FakeLedger>) {
     let lifecycle = Arc::new(FakeLifecycle::new());
     let attach = Arc::new(FakeAttach::new());
     let ledger = Arc::new(FakeLedger::default());
@@ -339,7 +336,7 @@ fn manager_with(
         attach as Arc<dyn OperationAttach>,
         ledger.clone() as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(max_per_owner, max_global),
+        InstanceManagerConfig::new(max_global),
     ));
     (manager, lifecycle, ledger)
 }
@@ -349,138 +346,16 @@ async fn start(
     runtime_id: &str,
     owner_ref: &str,
 ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
-    start_with_limit(manager, runtime_id, owner_ref, None).await
-}
-
-async fn start_with_limit(
-    manager: &InstanceManager,
-    runtime_id: &str,
-    owner_ref: &str,
-    owner_limit: Option<u32>,
-) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
     manager
         .start_instance(
             runtime_id.to_string(),
-            BackendId("fake".to_string()),
+            BackendId("fake".into()),
             owner_ref.to_string(),
             Value::Null,
-            owner_limit,
         )
         .await
 }
 
-#[tokio::test]
-async fn explicit_owner_limits_replace_the_default_and_preserve_usage_when_changed() {
-    let (manager, lifecycle, _) = manager_with(1, 100);
-    for id in ["a1", "a2", "a3"] {
-        start_with_limit(&manager, id, "tenant/a", Some(3))
-            .await
-            .unwrap();
-    }
-    for limit in [Some(0), Some(1), None, Some(3)] {
-        assert!(matches!(
-            expect_err(start_with_limit(&manager, "a4", "tenant/a", limit).await),
-            ProviderControlError::ResourceLimitExceeded { current: 3, .. }
-        ));
-    }
-    assert_eq!(manager.active_count("tenant/a"), 3);
-    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 3);
-    start(&manager, "b1", "tenant/b").await.unwrap();
-    assert!(start(&manager, "b2", "tenant/b").await.is_err());
-    start_with_limit(&manager, "a4", "tenant/a", Some(4))
-        .await
-        .unwrap();
-    for id in ["a1", "a2", "a3", "a4"] {
-        manager.stop_instance(id).await.unwrap();
-    }
-    start(&manager, "a5", "tenant/a").await.unwrap();
-    assert!(start(&manager, "a6", "tenant/a").await.is_err());
-}
-
-#[tokio::test]
-async fn explicit_owner_limit_still_obeys_the_shared_global_limit() {
-    let (manager, _, _) = manager_with(1, 2);
-    start_with_limit(&manager, "a1", "tenant/a", Some(50))
-        .await
-        .unwrap();
-    start_with_limit(&manager, "b1", "tenant/b", Some(50))
-        .await
-        .unwrap();
-    assert!(matches!(
-        expect_err(start_with_limit(&manager, "b2", "tenant/b", Some(50)).await),
-        ProviderControlError::ResourceLimitExceeded { owner_ref, current: 2, max: 2, .. }
-            if owner_ref.contains("global cap")
-    ));
-    start_with_limit(&manager, "admin1", ADMIN_OWNER_REF, Some(0))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn concurrent_creates_reserve_explicit_owner_quota_before_provider_creation() {
-    let (manager, lifecycle, _) = manager_with(20, 100);
-    let gate = Arc::new(CreateGate {
-        entered: tokio::sync::Notify::new(),
-        proceed: tokio::sync::Notify::new(),
-    });
-    lifecycle.set_gate(Arc::clone(&gate));
-    let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..20 {
-        let manager = Arc::clone(&manager);
-        tasks.spawn(async move {
-            start_with_limit(&manager, &format!("r{index}"), "tenant/a", Some(3))
-                .await
-                .is_ok()
-        });
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while lifecycle.create_calls.load(Ordering::SeqCst) < 3 {
-            tokio::task::yield_now().await;
-        }
-        for _ in 0..17 {
-            assert!(!tasks.join_next().await.unwrap().unwrap());
-        }
-    })
-    .await
-    .expect("excess requests must fail while admitted creates remain in flight");
-    assert_eq!(manager.active_count("tenant/a"), 3);
-    gate.proceed.notify_waiters();
-    while let Some(result) = tasks.join_next().await {
-        assert!(result.unwrap());
-    }
-    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
-async fn snapshot_load_checks_zero_owner_quota_before_calling_the_provider() {
-    let (manager, _, _) = manager_with(20, 100);
-    let error = expect_err(
-        manager
-            .load_instance_from_snapshot(
-                "loaded".into(),
-                BackendId("fake".into()),
-                "tenant/a".into(),
-                ProviderSnapshotId("snapshot".into()),
-                Value::Null,
-                Some(0),
-            )
-            .await,
-    );
-    assert!(matches!(
-        error,
-        ProviderControlError::ResourceLimitExceeded {
-            current: 0,
-            max: 0,
-            ..
-        }
-    ));
-    assert_eq!(manager.global_active_count(), 0);
-}
-
-/// `Result<Arc<dyn OperationBackend>, _>::unwrap_err()` doesn't compile
-/// (`dyn OperationBackend` isn't `Debug`, which `unwrap_err` requires
-/// purely to format the *Ok* value in its panic message). This sidesteps
-/// that without adding a `Debug` impl to the trait just for tests.
 fn expect_err<T>(result: Result<T, ProviderControlError>) -> ProviderControlError {
     match result {
         Ok(_) => panic!("expected Err, got Ok"),
@@ -489,13 +364,11 @@ fn expect_err<T>(result: Result<T, ProviderControlError>) -> ProviderControlErro
 }
 
 #[tokio::test]
-async fn allows_up_to_owner_cap_then_rejects() {
-    let (manager, _lifecycle, _ledger) = manager_with(2, 100);
-    start(&manager, "r1", "owner-a").await.unwrap();
-    start(&manager, "r2", "owner-a").await.unwrap();
-    assert_eq!(manager.active_count("owner-a"), 2);
-
-    let error = expect_err(start(&manager, "r3", "owner-a").await);
+async fn global_cap_applies_to_session_and_run_owners_and_releases_capacity() {
+    let (manager, lifecycle, _) = manager_with(2);
+    start(&manager, "session-1", "service").await.unwrap();
+    start(&manager, "run-1", "admin").await.unwrap();
+    let error = expect_err(start(&manager, "run-2", "admin").await);
     assert!(matches!(
         error,
         ProviderControlError::ResourceLimitExceeded {
@@ -504,49 +377,15 @@ async fn allows_up_to_owner_cap_then_rejects() {
             ..
         }
     ));
-}
-
-#[tokio::test]
-async fn global_cap_rejects_across_different_owners() {
-    let (manager, _lifecycle, _ledger) = manager_with(10, 2);
-    start(&manager, "r1", "owner-a").await.unwrap();
-    start(&manager, "r2", "owner-b").await.unwrap();
+    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 2);
+    manager.stop_instance("session-1").await.unwrap();
+    start(&manager, "run-2", "admin").await.unwrap();
     assert_eq!(manager.global_active_count(), 2);
-
-    // owner-c has plenty of per-owner headroom (cap 10) but the global
-    // ceiling (2) is already exhausted by owner-a + owner-b.
-    let error = expect_err(start(&manager, "r3", "owner-c").await);
-    assert!(matches!(
-        error,
-        ProviderControlError::ResourceLimitExceeded {
-            current: 2,
-            max: 2,
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
-async fn admin_owner_ref_is_exempt_from_both_caps() {
-    let (manager, _lifecycle, _ledger) = manager_with(1, 1);
-    start(&manager, "r1", ADMIN_OWNER_REF).await.unwrap();
-    start(&manager, "r2", ADMIN_OWNER_REF).await.unwrap();
-    start(&manager, "r3", ADMIN_OWNER_REF).await.unwrap();
-    assert_eq!(
-        manager.active_count(ADMIN_OWNER_REF),
-        3,
-        "still counted for diagnostics"
-    );
-    assert_eq!(manager.global_active_count(), 3);
-
-    // A regular tenant at the same caps is still capped, proving this is
-    // an identity-specific exemption, not a global bypass.
-    expect_err(start(&manager, "r4", "tenant/tenant-a").await);
 }
 
 #[tokio::test]
 async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
-    let (manager, _lifecycle, _ledger) = manager_with(1, 10);
+    let (manager, _lifecycle, _ledger) = manager_with(10);
     start(&manager, "r1", "owner-a").await.unwrap();
     assert_eq!(manager.active_count("owner-a"), 1);
 
@@ -564,7 +403,7 @@ async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
 
 #[tokio::test]
 async fn duplicate_start_instance_on_an_already_registered_runtime_id_is_conflict() {
-    let (manager, _lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, _lifecycle, _ledger) = manager_with(10);
     start(&manager, "r1", "owner-a").await.unwrap();
     let error = expect_err(start(&manager, "r1", "owner-a").await);
     assert!(matches!(error, ProviderControlError::Conflict { .. }));
@@ -582,7 +421,7 @@ async fn duplicate_start_instance_on_an_already_registered_runtime_id_is_conflic
 /// before A is allowed to finish.
 #[tokio::test]
 async fn concurrent_start_instance_for_the_same_runtime_id_is_serialized() {
-    let (manager, lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, lifecycle, _ledger) = manager_with(10);
     let gate = Arc::new(CreateGate {
         entered: tokio::sync::Notify::new(),
         proceed: tokio::sync::Notify::new(),
@@ -645,7 +484,7 @@ async fn attach_failure_triggers_compensating_delete_and_quota_rollback() {
         attach as Arc<dyn OperationAttach>,
         ledger as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10, 10),
+        InstanceManagerConfig::new(10),
     );
 
     let error = expect_err(start(&manager, "r1", "owner-a").await);
@@ -674,7 +513,7 @@ async fn ledger_write_failure_triggers_compensating_delete_and_quota_rollback() 
         attach as Arc<dyn OperationAttach>,
         ledger as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10, 10),
+        InstanceManagerConfig::new(10),
     );
 
     let error = expect_err(start(&manager, "r1", "owner-a").await);
@@ -685,7 +524,7 @@ async fn ledger_write_failure_triggers_compensating_delete_and_quota_rollback() 
 
 #[tokio::test]
 async fn create_retries_a_transient_error_then_succeeds() {
-    let (manager, lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, lifecycle, _ledger) = manager_with(10);
     lifecycle.fail_create_remaining.store(2, Ordering::SeqCst);
 
     let backend = start(&manager, "r1", "owner-a").await.unwrap();
@@ -700,7 +539,7 @@ async fn create_retries_a_transient_error_then_succeeds() {
 
 #[tokio::test]
 async fn create_exhausts_retries_and_rolls_back_quota() {
-    let (manager, lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, lifecycle, _ledger) = manager_with(10);
     lifecycle.fail_create_remaining.store(100, Ordering::SeqCst);
 
     let error = expect_err(start(&manager, "r1", "owner-a").await);
@@ -712,7 +551,7 @@ async fn create_exhausts_retries_and_rolls_back_quota() {
 
 #[tokio::test]
 async fn create_does_not_retry_non_retryable_errors() {
-    let (manager, lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, lifecycle, _ledger) = manager_with(10);
     lifecycle
         .fail_create_permanently
         .store(true, Ordering::SeqCst);
@@ -731,7 +570,7 @@ async fn create_does_not_retry_non_retryable_errors() {
 // however long test setup happens to take.
 #[tokio::test(start_paused = true)]
 async fn delete_failure_is_queued_and_a_manual_retry_sweep_eventually_cleans_up() {
-    let (manager, lifecycle, ledger) = manager_with(10, 10);
+    let (manager, lifecycle, ledger) = manager_with(10);
     start(&manager, "r1", "owner-a").await.unwrap();
 
     lifecycle.fail_delete_remaining.store(1, Ordering::SeqCst);
@@ -756,7 +595,7 @@ async fn delete_failure_is_queued_and_a_manual_retry_sweep_eventually_cleans_up(
 
 #[tokio::test]
 async fn retry_sweep_before_backoff_elapses_is_a_noop() {
-    let (manager, lifecycle, _ledger) = manager_with(10, 10);
+    let (manager, lifecycle, _ledger) = manager_with(10);
     start(&manager, "r1", "owner-a").await.unwrap();
 
     lifecycle.fail_delete_remaining.store(100, Ordering::SeqCst);
@@ -803,7 +642,7 @@ async fn reconcile_rehydrates_registry_and_quota_from_the_ledger() {
         attach as Arc<dyn OperationAttach>,
         ledger as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10, 10),
+        InstanceManagerConfig::new(10),
     );
 
     assert_eq!(manager.active_count("owner-a"), 0);
@@ -851,7 +690,7 @@ async fn destroy_by_runtime_id_falls_back_to_a_ledger_driven_delete_when_the_reg
         attach as Arc<dyn OperationAttach>,
         ledger.clone() as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10, 10),
+        InstanceManagerConfig::new(10),
     );
 
     // Deliberately no `reconcile()` call here: the in-memory registry
@@ -921,7 +760,7 @@ async fn reconcile_orphans_a_ledger_row_the_provider_no_longer_reports() {
         attach as Arc<dyn OperationAttach>,
         ledger.clone() as Arc<dyn ProviderInstanceLedger>,
         ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10, 10),
+        InstanceManagerConfig::new(10),
     );
 
     let outcome = manager.reconcile().await.unwrap();
@@ -962,7 +801,7 @@ async fn start_instance_then_backend_for_returns_a_working_backend_against_a_rea
         attach,
         ledger,
         ProviderKind("local".to_string()),
-        InstanceManagerConfig::new(4, 100),
+        InstanceManagerConfig::new(100),
     );
 
     let backend = manager
@@ -971,7 +810,6 @@ async fn start_instance_then_backend_for_returns_a_working_backend_against_a_rea
             BackendId("local".to_string()),
             "test-owner".to_string(),
             serde_json::json!({ "workspace_root": workspace.to_string_lossy() }),
-            None,
         )
         .await
         .expect("start_instance should succeed");
@@ -1050,7 +888,7 @@ async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone
             attach,
             ledger,
             ProviderKind("local".to_string()),
-            InstanceManagerConfig::new(4, 100),
+            InstanceManagerConfig::new(100),
         );
 
         manager
@@ -1059,7 +897,6 @@ async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone
                 BackendId("local".to_string()),
                 "test-owner".to_string(),
                 serde_json::json!({ "workspace_root": workspace.to_string_lossy() }),
-                None,
             )
             .await
             .expect("start_instance should succeed");
@@ -1079,7 +916,7 @@ async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone
         restarted_attach,
         restarted_ledger,
         ProviderKind("local".to_string()),
-        InstanceManagerConfig::new(4, 100),
+        InstanceManagerConfig::new(100),
     );
 
     let outcome = restarted_manager
@@ -1134,7 +971,7 @@ async fn reconcile_preserves_ledger_on_transport_failure_then_recovers() {
         attach.clone(),
         ledger.clone(),
         ProviderKind("fake".into()),
-        InstanceManagerConfig::new(2, 2),
+        InstanceManagerConfig::new(2),
     );
     attach.fail.store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -1175,7 +1012,7 @@ async fn docker_reconcile_preserves_live_registry_on_outage_and_retires_only_mis
         Arc::new(FakeAttach::new()),
         ledger.clone(),
         ProviderKind("docker".into()),
-        InstanceManagerConfig::new(2, 2),
+        InstanceManagerConfig::new(2),
     );
     manager.reconcile().await.unwrap();
     lifecycle.fail_inspect.store(true, Ordering::SeqCst);

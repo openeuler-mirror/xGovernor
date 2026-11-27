@@ -89,7 +89,7 @@ async fn restart_then_submit_turn_triggers_lazy_restoration_and_resumes_the_pers
         .keep();
     let managers = support::build_managers();
     let repository = StdArc::new(support::MemoryRepository::default());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     // "Daemon A": open the session (cold start) exactly like a pre-restart
     // daemon would have.
@@ -228,7 +228,7 @@ async fn resume_fails_closed_and_persists_failure_when_the_provider_instance_is_
         .keep();
     let managers = support::build_managers();
     let repository = StdArc::new(support::MemoryRepository::default());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
@@ -310,7 +310,7 @@ async fn close_after_restart_destroys_provider_without_spawning_pi() {
         .keep();
     let managers = support::build_managers();
     let repository = StdArc::new(support::MemoryRepository::default());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
@@ -397,7 +397,7 @@ async fn restart_with_trailing_compaction_record_still_restores_the_session() {
         .keep();
     let managers = support::build_managers();
     let repository = StdArc::new(support::MemoryRepository::default());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
@@ -482,7 +482,7 @@ async fn restart_with_a_torn_trailing_turn_truncates_the_tail_and_resumes() {
         .keep();
     let managers = support::build_managers();
     let repository = StdArc::new(support::MemoryRepository::default());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())

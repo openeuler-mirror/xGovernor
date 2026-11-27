@@ -1,10 +1,8 @@
-use super::admin_tenants::{admin_tenants_router, TenantAdminState};
-use super::auth::{require_role, security_layer, TokenTable};
+use super::auth::{security_layer, ServiceToken};
 use super::mcts::{mcts_router, MctsHttpState, MctsLaunchConfig};
 use super::session::{session_router, SessionHttpState};
 use axum::{http::StatusCode, routing::get, Json, Router};
 use serde::Serialize;
-use session_core::Role;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -17,8 +15,7 @@ struct HealthResponse {
 }
 
 /// Request body size ceiling for every non-SSE route (item 3 of the
-/// transport-layer defenses, alongside the streams-table TTL/cap and
-/// per-tenant rate limit). `/health` and every `session_router` route today
+/// transport-layer defenses, alongside the streams-table TTL/cap). `/health` and every `session_router` route today
 /// includes base64 file transfers: 2 MiB accommodates a 1 MiB binary chunk.
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -124,44 +121,17 @@ fn apply_transport_defenses(router: Router) -> Router {
 
 /// Compose the daemon HTTP surface. Feature routers are merged here; handlers
 /// do not know about one another or about authentication middleware.
-///
-/// `role_gate`: `None` preserves the historical single-listener behavior —
-/// no role restriction, any resolved `SecurityContext` (admin or tenant) may
-/// reach every route, exactly as before this parameter existed. `Some(role)`
-/// restricts the *entire* composed router (including `/health`, same
-/// rationale as gating it by `security_layer` at all — see
-/// `a_token_table_gates_every_route_including_health` below) to that role
-/// only; `session/server/src/main.rs`'s dual-listener setup
-/// (`session/docs/tenancy_design.md` §3.1) passes `Some(Role::Admin)` for the
-/// loopback-only admin listener and `Some(Role::Tenant)` for the public
-/// tenant listener, so a valid credential of the wrong role gets 403 even if
-/// it reaches the wrong port. `require_role` must be composed *inside*
-/// `security_layer` (applied to `router` before `security_layer` wraps it) —
-/// see that function's doc comment for why the order matters.
-pub fn create_router(
-    session_state: SessionHttpState,
-    token_table: Option<TokenTable>,
-    role_gate: Option<Role>,
-    tenant_admin: Option<TenantAdminState>,
-) -> Router {
+pub fn create_router(session_state: SessionHttpState, token: ServiceToken) -> Router {
     let mcts_state = MctsHttpState::with_session(
         MctsLaunchConfig::default(),
         session_state.application().clone(),
     );
     let state = Arc::new(session_state.with_mcts(mcts_state.clone()));
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/api/v1/health", get(health))
         .merge(session_router(state.clone()))
         .merge(mcts_router(mcts_state));
-    if let Some(tenant_admin_state) = tenant_admin {
-        router = router.merge(admin_tenants_router(tenant_admin_state));
-    }
-    let router = apply_transport_defenses(router);
-    let router = match role_gate {
-        Some(role) => require_role(router, role),
-        None => router,
-    };
-    security_layer(router, token_table)
+    security_layer(apply_transport_defenses(router), token)
 }
 
 async fn health() -> Json<HealthResponse> {

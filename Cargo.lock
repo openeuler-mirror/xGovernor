@@ -2627,7 +2627,6 @@ dependencies = [
 name = "session-server"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "async-trait",
  "axum",
  "base64",
@@ -2640,16 +2639,16 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-sandbox",
  "platform-sandbox",
- "rand 0.8.7",
  "reqwest",
  "serde",
  "serde_json",
  "session-contract",
  "session-core",
+ "sha2",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-stream",
- "toml",
  "tower",
  "tower-http 0.5.2",
  "tracing",

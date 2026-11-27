@@ -18,7 +18,7 @@ flowchart TB
     Client["客户端 TUI / CLI<br/>另一个仓库，只说 session-contract"]
 
     subgraph Host["宿主机"]
-        Server["xgovernor-server<br/>admin :8787 / tenant :8788"]
+        Server["xgovernor-server<br/>127.0.0.1:8787（默认）"]
         Pi["pi --mode rpc 子进程<br/>加载 platform/agents/pi/extension"]
         Bridge["Bridge HTTP<br/>127.0.0.1 随机端口，每会话一个 token"]
     end
@@ -35,7 +35,7 @@ flowchart TB
     Bridge -.->|"local 模式"| Local
 ```
 
-四条边就是全部流量路径：① 客户端 ↔ server 的 session-contract（两个监听端口 + SSE 事件流）；② server 与 pi 子进程之间是
+四条边就是全部流量路径：① 客户端 ↔ server 的 session-contract（单个监听端口 + SSE 事件流）；② server 与 pi 子进程之间是
 **宿主机本机**的 stdin/stdout JSON 对话（pi 进程不在沙箱里，是 daemon 的子进程）；③ pi 的扩展与 Bridge 之间是
 `127.0.0.1` 本机 HTTP（每会话一个 bearer token）；④ Bridge 与沙箱之间走 platform-contracts-operation——e2b 是公网 HTTPS 到远程沙箱，
 local 则是本机目录。
@@ -80,28 +80,18 @@ npm install
 
 ## 2. 启动 xgovernor-server
 
-`xgovernor-server` 总是同时起两个监听器（`session/docs/tenancy_design.md` §3.1）：一个只认 admin token 的回环地址(`XGOVERNOR_BIND_ADDR`，必须是
-127.0.0.1/::1/localhost)，一个可以对外的 tenant 地址(`XGOVERNOR_TENANT_BIND_ADDR`)。两者都要有 token 才允许启动。
+`xgovernor-server` 使用一个监听地址（`XGOVERNOR_BIND_ADDR`），启动时必须配置服务令牌 `XGOVERNOR_BEARER_TOKEN`。所有 HTTP/SSE 请求都携带该令牌。
 
 最小可跑起来的环境变量组合：
 
 ```bash
-export XGOVERNOR_BIND_ADDR=127.0.0.1:8787            # admin 面，默认值就是这个，可省略
-export XGOVERNOR_TENANT_BIND_ADDR=127.0.0.1:8788      # 必须显式设置，没有默认值
-export XGOVERNOR_DATA_DIR=/tmp/xgovernor-pi-demo-home/.xgovernor   # tenants.toml 与 SQLite 都落在这里
+export XGOVERNOR_BIND_ADDR=127.0.0.1:8787            # 默认值，可省略
+export XGOVERNOR_BEARER_TOKEN=demo-service-token
+export XGOVERNOR_DATA_DIR=/tmp/xgovernor-pi-demo-home/.xgovernor   # 保存 SQLite 数据
 export XGOVERNOR_DEFAULT_WORKSPACE_ROOT=/tmp/xgovernor-pi-demo   # 可选；不设则退化为系统临时目录
 export E2B_API_KEY=e2b_...          # 本 demo 用 e2b 后端，必填；只用 local 后端可省略
 export HOME=/tmp/xgovernor-pi-demo-home  # 保证 pi 能写 ~/.pi/agent/sessions（见 §0.2）；本机有正常 HOME 可省略
 mkdir -p "$XGOVERNOR_DEFAULT_WORKSPACE_ROOT" "$HOME" "$XGOVERNOR_DATA_DIR"
-
-cat > "$XGOVERNOR_DATA_DIR/tenants.toml" <<'EOF'
-[admin]
-tokens = ["demo-admin-token"]
-
-[[tenant]]
-tenant_id = "demo-tenant"
-tokens = ["demo-tenant-token"]
-EOF
 
 cargo run -p session-server
 ```
@@ -117,20 +107,13 @@ export E2B_ENVD_SCHEME="http"
 
 此时 sandbox envd URL 为 `http://49983-<sandbox-id>.e2b.app:3002`；修改环境变量后需要重启 xGovernor。
 
-凭证与身份来自 `tenants.toml`（`session/docs/tenancy_design.md` §4），启动时加载，`SIGHUP` 热重载；`[[tenant]]` 节的 `max_sessions`/`max_requests_per_minute` 字段省略即视为不限（`session/server/src/httpserver/tenant_config.rs`）。会话数据（SQLite）默认落在
-`~/.xgovernor/xgovernor.db`，可用 `XGOVERNOR_DATA_DIR` 改路径（`tenants.toml` 的默认路径也跟着搬家，除非另设 `XGOVERNOR_TENANTS_CONFIG_PATH`）——`local`/`e2b` 两个 `InstanceManager` 的 provider-instance ledger 也共享这个文件。
+会话库与 provider 实例账本默认保存在 `~/.xgovernor/xgovernor.db`，可通过 `XGOVERNOR_DATA_DIR` 更改目录。实例上限按服务进程内的 backend 分别计算，打开会话、加载 checkpoint 和 fork 共用对应后端的名额。配置见[会话服务说明](../../session/server/README.md)。
 
 `local` 这个 `backend_id` 总是可用；`e2b` 是否可用取决于启动时是否设置了 `E2B_API_KEY`——没设的话 `session/server` 只会注册 `local`，
 日志里会打一条 info 说明，服务照常启动（不是致命错误）。这份 demo 后面全用 `e2b`（已实测跑通）；离线自测把 §3 里的
 `backend_id` 换成 `local` 即可。
 
-下面的例子都打 admin 面（`127.0.0.1:8787`），用 `Authorization: Bearer demo-admin-token`。为什么不是 tenant 面：
-`session/docs/tenancy_design.md` §5.4 的准入要求 tenant 会话必须「git 工作区 + 沙箱 provider」——`daemon_default` 会被拒
-（`tenant sessions require a sandboxed provider and a git workspace source`）。demo 走 admin 面最省事；tenant 面现在
-也能跑通，但必须同时满足三个条件：`workspace.kind = "git"`（仅 https 通过 URL 卫生检查）、`backend_id = "e2b"`
-（`"local"` 是宿主进程，`PiSessionEnvironment` 对它声明 `provider_is_sandbox = false`，tenant 依然被拒）、且
-`E2B_API_KEY` 已配置——满足时 open 的 `isolation.boundary` 报 `remote`，沙箱内会先 `git clone` 到
-`/home/user/workspace` 再挂桥接层（见 §11 的「隔离事实」一条）。
+下面的请求发往 `127.0.0.1:8787`，携带 `Authorization: Bearer demo-service-token`。
 
 ## 3. 打开一个会话（`POST /api/v1/sessions/open`）
 
@@ -142,7 +125,7 @@ export E2B_ENVD_SCHEME="http"
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/open \
-  -H 'Authorization: Bearer demo-admin-token' \
+  -H 'Authorization: Bearer demo-service-token' \
   -H 'Content-Type: application/json' \
   -d '{
     "conversation_id": "demo-conversation-1",
@@ -187,7 +170,7 @@ turn 的输出、工具活动、终态都走 SSE：`GET /api/v1/sessions/:runtim
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/turns \
-  -H 'Authorization: Bearer demo-admin-token' \
+  -H 'Authorization: Bearer demo-service-token' \
   -H 'Content-Type: application/json' \
   -d '{
     "runtime_id": "<上一步拿到的 runtime_id>",
@@ -208,7 +191,7 @@ curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/turns \
 
 ```bash
 curl -N -sS http://127.0.0.1:8787/api/v1/sessions/<runtime_id>/turns/<turn_id>/events \
-  -H 'Authorization: Bearer demo-admin-token'
+  -H 'Authorization: Bearer demo-service-token'
 ```
 
 会看到一串 `event: message` 的 SSE 帧，`data` 里是归一化后的 `SessionEvent`（`output_delta`、`tool_activity`、`turn_completed`/`turn_failed`
@@ -221,7 +204,7 @@ curl -N -sS http://127.0.0.1:8787/api/v1/sessions/<runtime_id>/turns/<turn_id>/e
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/interactions \
-  -H 'Authorization: Bearer demo-admin-token' \
+  -H 'Authorization: Bearer demo-service-token' \
   -H 'Content-Type: application/json' \
   -d '{
     "runtime_id": "<runtime_id>",
@@ -238,7 +221,7 @@ curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/interactions \
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/cancel \
-  -H 'Authorization: Bearer demo-admin-token' \
+  -H 'Authorization: Bearer demo-service-token' \
   -H 'Content-Type: application/json' \
   -d '{ "runtime_id": "<runtime_id>" }'
 ```
@@ -250,7 +233,7 @@ curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/cancel \
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/close \
-  -H 'Authorization: Bearer demo-admin-token' \
+  -H 'Authorization: Bearer demo-service-token' \
   -H 'Content-Type: application/json' \
   -d '{ "runtime_id": "<runtime_id>" }'
 ```
@@ -260,7 +243,7 @@ curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/close \
 ## 10. 一次已验证的端到端实跑（2026-08-15）
 
 环境：pi 0.84.2（homebrew 全局安装）、node v25.4.0、DeepSeek API key、E2B API key、macOS；流程即本文 §2–§9
-（admin 面 + `backend_id="e2b"` + `daemon_default` 工作区 + 「查看当前目录」）。
+（`backend_id="e2b"` + `daemon_default` 工作区 + 「查看当前目录」）。
 
 实测事件流（SSE，节选）：
 
@@ -279,7 +262,7 @@ pi 自动降级改用 `bash` 工具后 turn 正常 complete，所以整体交互
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/api/v1/sessions/close \
-  -H 'Authorization: Bearer demo-admin-token' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer demo-service-token' -H 'Content-Type: application/json' \
   -d '{ "runtime_id": "<runtime_id>" }'
 # → {"runtime_id":"...","status":"closed","updated_at_ms":...}
 
@@ -335,12 +318,11 @@ turn 不会在重启后自动恢复（它所附着的沙箱本身不受影响，
 `stop()` 时随会话一起注销；它本身没有跨重启持久化，这与"沙箱账本在 InstanceManager 里"是两回事，不冲突。
 - **隔离事实标注与 e2b 不符（已修，见 §2）**：旧实现里 open 的隔离事实由 `session/server/src/main.rs` 的
   `LocalWorkspaceEnvironment` 硬编码——无论 `ext.runtime_pi.backend_id` 选什么，`isolation.boundary` 都报 `host`、
-  `provider_is_sandbox` 恒为 `false`，导致 tenant 面即使请求 e2b 也被 §5.4 拒绝。现在改由
+  `provider_is_sandbox` 恒为 `false`。现在改由
   `platform/agents/pi/src/lib.rs` 的 `PiSessionEnvironment` 按 backend 声明：`"local"` → `boundary=host`、
   `provider_is_sandbox=false`；`"e2b"` → `boundary=remote`、`provider_is_sandbox=true`（`network` 仍报 `none`，
   因为沙箱网络未禁，不夸大隔离；`isolation.metadata` 里带 `tool_backend_id`/`controller_boundary` 说明是
-  「宿主控制进程 + 远程工具后端」的复合部署）。准入矩阵变成：tenant + git + e2b 通过（url 需过 https 卫生检查），
-  tenant + git + local 拒绝，tenant + 非 git 一律拒绝。配套：e2b 的 git 会话在 `PiRuntime::start()` 里先
+  「宿主控制进程 + 远程工具后端」的复合部署）。E2B 的 Git 会话在 `PiRuntime::start()` 里先
   `git clone` 到沙箱 `/home/user/workspace`（失败则回滚删沙箱），与 `apps/runtime-mock` 的 `clone_git_workspace`
   行为一致；e2b 的 workspace root 恒为沙箱内 `/home/user/workspace`，不再把宿主路径当远程事实。
 - **~~daemon 重启后，旧会话的沙箱不会随 close 销毁~~（已修复，2026-08-17，见 §10.5）**：旧实现里

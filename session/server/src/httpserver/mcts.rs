@@ -223,7 +223,7 @@ async fn create_run(
 ) -> Result<(StatusCode, Json<MctsRunView>), MctsApiError> {
     let ctx = context
         .map(|Extension(ctx)| ctx)
-        .unwrap_or_else(|| SecurityContext::admin("system:mcts-worker"));
+        .unwrap_or_else(|| SecurityContext::new("system:mcts-worker"));
     let view = start_mcts_run(&state, &ctx, request, None).await?;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -307,7 +307,7 @@ async fn checkpoint_current_session(
     if backend.as_deref() != Some("docker") {
         let _ = session
             .delete_checkpoint(
-                &SecurityContext::admin("system:mcts-worker"),
+                &SecurityContext::new("system:mcts-worker"),
                 SessionCheckpointDeleteRequest {
                     checkpoint_id: result.checkpoint_id.clone(),
                     lease: lease.clone(),
@@ -398,8 +398,7 @@ pub(super) async fn start_mcts_run(
                 message: "root_state_id must not be empty".to_string(),
             })?;
         let run_map = RunMap::new();
-        let run_tenant_id = ctx.tenant_id().map(str::to_string);
-        if let Err(error) = run_map.register_run_with_tenant(&request.run_id, run_tenant_id) {
+        if let Err(error) = run_map.register_run(&request.run_id) {
             return Err(MctsApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("failed to register MCTS run map: {error}"),
@@ -697,7 +696,7 @@ fn repo_file_path(path: &str) -> Result<String, String> {
 async fn cleanup_prepared_root_state(session: &SessionApplication, run_id: &str, state_id: &str) {
     let result = session
         .delete_checkpoint(
-            &SecurityContext::admin("system:mcts-worker"),
+            &SecurityContext::new("system:mcts-worker"),
             SessionCheckpointDeleteRequest {
                 checkpoint_id: state_id.to_string(),
                 lease: SessionLeaseClaim {

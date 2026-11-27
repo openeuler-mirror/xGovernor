@@ -252,7 +252,7 @@ async fn api_base_creates_a_session_isolated_openai_compatible_provider() {
 async fn open_and_submit_turn_streams_output_from_a_real_pi_process_and_completes() {
     let workspace = TempDir::new().expect("tempdir");
     let (app, repository) = application(workspace.path().to_str().unwrap().to_string());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     let response = app
         .open(
@@ -1088,7 +1088,7 @@ async fn session_descriptor_tracks_confirmed_model_protocol_and_capabilities() {
     use session_core::SessionRepository;
     let workspace = TempDir::new().unwrap();
     let (app, repository) = application(workspace.path().to_str().unwrap().into());
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
     let config = json!({"provider":"gateway","model":"custom-model","api_base":"http://unused.test/v1",
         "api":"openai-responses","capabilities":{"context_window":8192,"max_tokens":1024}});
     let request: SessionOpenRequest = serde_json::from_value(
@@ -1142,7 +1142,7 @@ async fn application_accepts_the_next_turn_after_a_forced_cancel() {
         repository,
         workspace.path().to_str().unwrap().to_string(),
     );
-    let ctx = SecurityContext::admin("test");
+    let ctx = SecurityContext::new("test");
 
     app.open(
         &ctx,

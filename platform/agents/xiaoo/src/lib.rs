@@ -12,14 +12,14 @@ use platform_contracts_operation::capability::exec::ExecRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use session_contract::{SessionToolActivityPhase, SessionToolActivityStatus, SessionUsage};
+use session_core::{
+    IsolationBoundary, IsolationFacts, NetworkIsolation, NormalizedSessionEnvironment,
+    OpaqueRuntimeState, SandboxCapability, SecurityContext, SessionDomainError,
+    SessionEnvironmentNormalizer, WorkspaceAccess,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use session_core::{
-    enforce_workspace_axiom, IsolationBoundary, IsolationFacts, NetworkIsolation,
-    NormalizedSessionEnvironment, OpaqueRuntimeState, SandboxCapability, SecurityContext,
-    SessionDomainError, SessionEnvironmentNormalizer, WorkspaceAccess,
-};
 use xiaoo_api::events::{LoopEndSummary, LoopEventSink, ToolResultEvent};
 use xiaoo_api::runtime::Runtime;
 use xiaoo_core::{EmptySkillRegistry, LoopStateSnapshot};
@@ -222,7 +222,7 @@ fn read_ext(
 impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: &session_contract::SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
         if request
@@ -244,11 +244,6 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
         }
         let mut docker_options = None;
         if ext.backend_id == DOCKER_BACKEND_ID {
-            if !ctx.is_admin() {
-                return Err(SessionDomainError::InvalidRequest {
-                    message: "Docker is administrator-only".into(),
-                });
-            }
             docker_options = Some(
                 platform_sandbox::docker::DockerProviderOptions::parse(
                     &request.deployment.options["provider_options"],
@@ -276,8 +271,6 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
         } else {
             NetworkIsolation::None
         };
-        let sandboxed = matches!(ext.backend_id.as_str(), E2B_BACKEND_ID | DOCKER_BACKEND_ID);
-        enforce_workspace_axiom(ctx, &request.workspace, sandboxed)?;
         let (root, boundary, network, metadata) =
             match (&request.workspace, ext.backend_id.as_str()) {
                 (session_contract::WorkspaceSpec::DaemonDefault, LOCAL_BACKEND_ID) => (
@@ -868,7 +861,7 @@ mod docker_admission_tests {
     use super::*;
 
     #[tokio::test]
-    async fn docker_requires_admin_and_server_controlled_workspace() {
+    async fn docker_uses_server_controlled_workspace() {
         let normalizer = XiaooSessionEnvironment::new("/unused", ["docker".into()]);
         // This test never contacts a model; PATH supplies a nonempty existing env value.
         let mut request: session_contract::SessionOpenRequest = serde_json::from_value(json!({
@@ -876,7 +869,7 @@ mod docker_admission_tests {
             "workspace":{"kind":"daemon_default"},
             "ext":{"xiaoo":{"backend_id":"docker","provider":"openai","model":"test","api_key_env":"PATH"}}
         })).unwrap();
-        let admin = SecurityContext::admin("test");
+        let admin = SecurityContext::new("test");
         let facts = normalizer.normalize(&admin, &request).await.unwrap();
         assert_eq!(facts.workspace.root, "/workspace");
         assert_eq!(facts.isolation.boundary, IsolationBoundary::Container);
@@ -885,10 +878,6 @@ mod docker_admission_tests {
         assert!(!facts
             .sandbox_capabilities
             .contains(&SandboxCapability::Snapshot));
-        assert!(normalizer
-            .normalize(&SecurityContext::tenant("t", "p"), &request)
-            .await
-            .is_err());
         request.workspace = session_contract::WorkspaceSpec::LocalPath {
             path: "/tmp".into(),
         };

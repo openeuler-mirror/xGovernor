@@ -13,15 +13,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-/// Sentinel `owner_ref` exempt from both `max_sandboxes_per_owner` and
-/// `max_sandboxes_global` (`session/docs/tenancy_design.md` §7 step 4: admin is
-/// "百无禁忌"). Must stay in sync with `session_core::security::
-/// ADMIN_OWNER_REF` and `crate::quota`'s (now-deleted) copy of the same
-/// literal — duplicated here rather than adding a dependency edge from this
-/// crate to `xgovernor-core` purely to share one constant, following the
-/// precedent already set for this exact constant.
-pub const ADMIN_OWNER_REF: &str = "admin";
-
 const DEFAULT_MAX_CONCURRENT_CREATES: usize = 16;
 
 /// Backoff policy shared by the create-path retry
@@ -52,20 +43,16 @@ impl Default for RetryPolicy {
 
 #[derive(Debug, Clone)]
 pub struct InstanceManagerConfig {
-    /// Default owner ceiling, replaced by a trusted per-request override.
-    pub max_sandboxes_per_owner: usize,
     pub max_sandboxes_global: usize,
     pub max_concurrent_creates: usize,
     pub retry: RetryPolicy,
 }
 
 impl InstanceManagerConfig {
-    /// Owner/global caps are required inputs (no sensible universal
-    /// default); admission concurrency and retry policy get house defaults,
+    /// The backend global cap is required; admission concurrency and retry policy get defaults,
     /// overridable via the struct's public fields.
-    pub fn new(max_sandboxes_per_owner: usize, max_sandboxes_global: usize) -> Self {
+    pub fn new(max_sandboxes_global: usize) -> Self {
         Self {
-            max_sandboxes_per_owner,
             max_sandboxes_global,
             max_concurrent_creates: DEFAULT_MAX_CONCURRENT_CREATES,
             retry: RetryPolicy::default(),
@@ -114,7 +101,7 @@ struct QuotaState {
     owners_by_instance: HashMap<String, String>,
     /// Total instances tracked across every owner — the global cap's
     /// counter. Kept in the same lock as `counts` so a `reserve()` check
-    /// against both caps is a single atomic check-and-increment.
+    /// is a single atomic check-and-increment.
     total: usize,
 }
 
@@ -139,8 +126,8 @@ pub struct InstanceManager {
     /// Striped per-`runtime_id` locks. Lazily created, opportunistically
     /// removed once unreferenced (see `release_runtime_lock`) so this map
     /// does not grow without bound across a long-running daemon's lifetime
-    /// — `runtime_id` is a fresh UUID per session (`session/docs/tenancy_design.md`
-    /// §3.3), so without cleanup this would be an unbounded leak, not just
+    /// — `runtime_id` is a fresh UUID per instance, so without cleanup this
+    /// would be an unbounded leak, not just
     /// untidy bookkeeping.
     runtime_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     admission: Semaphore,
@@ -169,10 +156,6 @@ impl InstanceManager {
             admission,
             pending_release: Mutex::new(VecDeque::new()),
         }
-    }
-
-    pub fn max_sandboxes_per_owner(&self) -> usize {
-        self.config.max_sandboxes_per_owner
     }
 
     pub fn max_sandboxes_global(&self) -> usize {
@@ -238,48 +221,18 @@ impl InstanceManager {
         }
     }
 
-    /// Reserve a slot for `owner_ref` if under both the per-owner and global
-    /// caps. `owner_ref == ADMIN_OWNER_REF` bypasses both checks entirely
-    /// (still counted, for diagnostics, but never rejected).
-    ///
-    /// A global-cap rejection reuses `ProviderControlError::
-    /// ResourceLimitExceeded` (no new error variant) rather than touching
-    /// `provider-protocol` for a single extra field — `current`/`max` in
-    /// that case describe the *global* count, and `owner_ref` carries a
-    /// `" (global cap)"` suffix so the message stays distinguishable from an
-    /// owner-cap rejection without widening the protocol crate's error
-    /// surface for this one crate's benefit. See
-    /// `docs/protocol_boundaries.md`'s updated architecture note for this
-    /// tradeoff spelled out explicitly.
-    fn reserve(
-        &self,
-        owner_ref: &str,
-        owner_limit: Option<u32>,
-    ) -> Result<(), ProviderControlError> {
+    /// Atomically reserve against this backend manager's global instance limit.
+    fn reserve(&self, owner_ref: &str) -> Result<(), ProviderControlError> {
         let mut state = self.quota_state()?;
-        let current = state.counts.get(owner_ref).copied().unwrap_or(0);
-        let max_per_owner = owner_limit
-            .map(|limit| limit as usize)
-            .unwrap_or(self.config.max_sandboxes_per_owner);
-        if owner_ref != ADMIN_OWNER_REF {
-            if current >= max_per_owner {
-                return Err(ProviderControlError::ResourceLimitExceeded {
-                    provider: self.kind.clone(),
-                    owner_ref: owner_ref.to_string(),
-                    current,
-                    max: max_per_owner,
-                });
-            }
-            if state.total >= self.config.max_sandboxes_global {
-                return Err(ProviderControlError::ResourceLimitExceeded {
-                    provider: self.kind.clone(),
-                    owner_ref: format!("{owner_ref} (global cap)"),
-                    current: state.total,
-                    max: self.config.max_sandboxes_global,
-                });
-            }
+        if state.total >= self.config.max_sandboxes_global {
+            return Err(ProviderControlError::ResourceLimitExceeded {
+                provider: self.kind.clone(),
+                owner_ref: owner_ref.to_string(),
+                current: state.total,
+                max: self.config.max_sandboxes_global,
+            });
         }
-        state.counts.insert(owner_ref.to_string(), current + 1);
+        *state.counts.entry(owner_ref.to_string()).or_insert(0) += 1;
         state.total += 1;
         Ok(())
     }
@@ -419,26 +372,17 @@ impl InstanceManager {
     /// session (never reused for two different logical sessions), so a
     /// second concurrent `start_instance` for the same id is definitionally
     /// a bug in the caller, not a legitimate retry to coalesce.
-    /// `owner_limit` comes from trusted server policy, never provider options.
-    /// None inherits the configured default; Some(0) blocks new instances.
     pub async fn start_instance(
         &self,
         runtime_id: String,
         backend_id: BackendId,
         owner_ref: String,
         provider_options: Value,
-        owner_limit: Option<u32>,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         let lock = self.get_runtime_lock(&runtime_id);
         let guard = lock.clone().lock_owned().await;
         let result = self
-            .start_instance_locked(
-                &runtime_id,
-                backend_id,
-                owner_ref,
-                provider_options,
-                owner_limit,
-            )
+            .start_instance_locked(&runtime_id, backend_id, owner_ref, provider_options)
             .await;
         drop(guard);
         self.release_runtime_lock(&runtime_id, lock);
@@ -558,7 +502,6 @@ impl InstanceManager {
         owner_ref: String,
         snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
         provider_options: Value,
-        owner_limit: Option<u32>,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         let lock = self.get_runtime_lock(&runtime_id);
         let guard = lock.clone().lock_owned().await;
@@ -569,7 +512,6 @@ impl InstanceManager {
                 owner_ref,
                 snapshot_id,
                 provider_options,
-                owner_limit,
             )
             .await;
         drop(guard);
@@ -584,7 +526,6 @@ impl InstanceManager {
         owner_ref: String,
         snapshot_id: platform_contracts_sandbox::ProviderSnapshotId,
         provider_options: Value,
-        owner_limit: Option<u32>,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         if self
             .instances
@@ -598,7 +539,7 @@ impl InstanceManager {
                 ),
             });
         }
-        self.reserve(&owner_ref, owner_limit)?;
+        self.reserve(&owner_ref)?;
         let instance = match self
             .lifecycle
             .load(ProviderLoadRequest {
@@ -655,7 +596,6 @@ impl InstanceManager {
         backend_id: BackendId,
         owner_ref: String,
         provider_options: Value,
-        owner_limit: Option<u32>,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         if self
             .instances
@@ -671,7 +611,7 @@ impl InstanceManager {
             });
         }
 
-        self.reserve(&owner_ref, owner_limit)?;
+        self.reserve(&owner_ref)?;
 
         let instance = match self
             .create_with_retry(backend_id, owner_ref.clone(), provider_options)

@@ -190,7 +190,7 @@ pub enum SessionDomainError {
     Timeout { operation: String, timeout_ms: u64 },
     #[error("session unavailable: {message}")]
     Unavailable { message: String },
-    #[error("tenant quota exceeded: {scope} (limit {limit})")]
+    #[error("resource quota exceeded: {scope} (limit {limit})")]
     QuotaExceeded { scope: String, limit: u32 },
     #[error("internal session failure: {message}")]
     Internal {

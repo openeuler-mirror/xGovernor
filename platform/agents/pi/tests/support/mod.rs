@@ -70,7 +70,7 @@ pub fn build_managers() -> HashMap<String, StdArc<InstanceManager>> {
         attach,
         ledger,
         ProviderKind(LOCAL_BACKEND_ID.to_string()),
-        InstanceManagerConfig::new(20, 1024),
+        InstanceManagerConfig::new(1024),
     ));
     [(LOCAL_BACKEND_ID.to_string(), manager)]
         .into_iter()
@@ -108,7 +108,6 @@ pub async fn runtime_context(root: &str) -> RuntimeExecutionContext {
             platform_contracts_sandbox::BackendId(LOCAL_BACKEND_ID.into()),
             "admin".into(),
             json!({"workspace_root": root}),
-            None,
         )
         .await
         .expect("provider start must succeed");
@@ -268,7 +267,6 @@ pub async fn start_runtime(
             platform_contracts_sandbox::BackendId(LOCAL_BACKEND_ID.into()),
             "admin".into(),
             json!({"workspace_root": workspace_root}),
-            None,
         )
         .await
         .expect("provider start must succeed");

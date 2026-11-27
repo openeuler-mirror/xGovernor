@@ -70,7 +70,7 @@ async fn reap_one_record_with_threshold(
     // `SecurityContext` makes `close`'s ownership check a no-op here, which
     // is correct: whoever the session belongs to, the reaper must be able to
     // force-close it once it is confirmed orphaned.
-    let reaper_ctx = SecurityContext::admin("system:orphan-reaper");
+    let reaper_ctx = SecurityContext::new("system:orphan-reaper");
     match app
         .close(&reaper_ctx, session_id, SessionLeaseClaim::default())
         .await

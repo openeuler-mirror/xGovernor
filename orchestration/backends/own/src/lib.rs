@@ -351,9 +351,7 @@ impl OwnBackend {
             .await
             .map_err(internal)?
             .ok_or_else(|| error(ErrorCode::BranchNotFound, "root execution instance missing"))?;
-        if !self.0.owner.owns(record.tenant_id.as_deref())
-            || record.created_by != self.0.owner.principal
-        {
+        if record.created_by != self.0.owner.principal {
             return Err(error(ErrorCode::CapabilityDenied, "root owner mismatch"));
         }
         self.0
@@ -1266,7 +1264,7 @@ mod tests {
             provider,
             Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
             platform_contracts_sandbox::ProviderKind("e2b".into()),
-            platform_sandbox::quota::InstanceManagerConfig::new(1, 1),
+            platform_sandbox::quota::InstanceManagerConfig::new(1),
         ));
         let app = Arc::new(
             SessionApplication::with_runtime_registry(
@@ -1289,7 +1287,7 @@ mod tests {
             app,
             manager,
             repo,
-            SecurityContext::admin("owner"),
+            SecurityContext::new("owner"),
             context.clone(),
             BTreeSet::new(),
             NetworkPolicy::Offline,

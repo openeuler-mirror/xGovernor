@@ -43,7 +43,7 @@ async fn sweep_one_record(
 }
 
 async fn sweep_once_with_config(app: &SessionApplication, _config: ReclaimSweeperConfig) {
-    let sweeper_ctx = SecurityContext::admin("system:reclaim-sweeper");
+    let sweeper_ctx = SecurityContext::new("system:reclaim-sweeper");
     let page = match app
         .list_active_sessions_for_reclaim_sweep(RECLAIM_SWEEP_MAX_CANDIDATES)
         .await

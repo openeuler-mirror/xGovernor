@@ -277,7 +277,7 @@ fn snapshot_provider_managers_with_deletes(
             attach,
             ledger,
             ProviderKind("local".into()),
-            InstanceManagerConfig::new(100, 100),
+            InstanceManagerConfig::new(100),
         )),
     )]
     .into_iter()
@@ -293,7 +293,6 @@ async fn start_test_provider(providers: &HashMap<String, Arc<InstanceManager>>, 
             serde_json::json!({
                 "workspace_root": std::env::current_dir().unwrap().to_string_lossy()
             }),
-            None,
         )
         .await
         .expect("start test provider instance");
@@ -318,23 +317,41 @@ fn test_provider_managers() -> HashMap<String, Arc<InstanceManager>> {
             attach,
             ledger,
             ProviderKind("local".into()),
-            InstanceManagerConfig::new(100, 100),
+            InstanceManagerConfig::new(100),
         )),
     )]
     .into_iter()
     .collect()
 }
 
-fn admin_ctx() -> SecurityContext {
-    SecurityContext::admin("test")
+struct SnapshotTestEnvironment;
+
+#[async_trait]
+impl SessionEnvironmentNormalizer for SnapshotTestEnvironment {
+    async fn normalize(
+        &self,
+        ctx: &SecurityContext,
+        request: &SessionOpenRequest,
+    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
+        let mut normalized = TestEnvironment.normalize(ctx, request).await?;
+        normalized.isolation.metadata = request
+            .ext
+            .get("test")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"backend_id": "local"}));
+        normalized
+            .sandbox_capabilities
+            .insert(SandboxCapability::Snapshot);
+        Ok(normalized)
+    }
 }
 
-fn tenant_ctx() -> SecurityContext {
-    SecurityContext::tenant("tenant-a", "test")
+fn service_ctx() -> SecurityContext {
+    SecurityContext::new("test")
 }
 
 /// Shared `list_active` logic for the in-memory test doubles below
-/// ([`MemoryRepository`], [`MapRepository`]) so each one only has to
+/// so each repository only has to
 /// supply its records; the filter/sort/cap semantics stay in one place
 /// rather than being duplicated per double.
 fn select_active(
@@ -503,69 +520,6 @@ impl SessionEnvironmentNormalizer for TestEnvironment {
     }
 }
 
-struct SnapshotTestEnvironment;
-
-#[async_trait]
-impl SessionEnvironmentNormalizer for SnapshotTestEnvironment {
-    async fn normalize(
-        &self,
-        ctx: &SecurityContext,
-        request: &SessionOpenRequest,
-    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        let mut normalized = TestEnvironment.normalize(ctx, request).await?;
-        normalized.isolation.metadata = request
-            .ext
-            .get("test")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({"backend_id": "local"}));
-        normalized
-            .sandbox_capabilities
-            .insert(SandboxCapability::Snapshot);
-        Ok(normalized)
-    }
-}
-
-/// Simulates a buggy normalizer that ignores `ctx` entirely and always
-/// grants a host isolation boundary — i.e. it does *not* call
-/// `enforce_workspace_axiom` itself. Used to prove the fail-closed second
-/// gate in `SessionApplication::open` (§0/§7 step 2) rejects a tenant
-/// session on its own, without depending on the normalizer having gotten
-/// the `(role, workspace, provider)` check right.
-struct BuggyHostBoundaryEnvironment;
-
-#[async_trait]
-impl SessionEnvironmentNormalizer for BuggyHostBoundaryEnvironment {
-    async fn normalize(
-        &self,
-        _ctx: &SecurityContext,
-        _request: &SessionOpenRequest,
-    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        Ok(NormalizedSessionEnvironment {
-            workspace: session_core::WorkspaceFacts {
-                workspace_id: "workspace-buggy".into(),
-                root: std::env::current_dir()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                access: session_core::WorkspaceAccess::ReadWrite,
-                revision: None,
-                metadata: serde_json::Value::Null,
-            },
-            isolation: session_core::IsolationFacts {
-                boundary: session_core::IsolationBoundary::Host,
-                workspace_access: session_core::WorkspaceAccess::ReadWrite,
-                network: session_core::NetworkIsolation::None,
-                metadata: serde_json::Value::Null,
-            },
-            sandbox_capabilities: [session_core::SandboxCapability::Exec]
-                .into_iter()
-                .collect(),
-            llm: None,
-            lease: None,
-        })
-    }
-}
-
 #[derive(Default)]
 struct MemoryRepository(Mutex<Option<SessionRecord>>);
 
@@ -682,7 +636,7 @@ async fn receipt_and_stream_share_the_server_assigned_turn_id() {
     );
     let submission = application
         .submit_turn(
-            &admin_ctx(),
+            &service_ctx(),
             SessionTurnRequest {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
@@ -724,7 +678,7 @@ async fn open_normalizes_intent_and_persists_opaque_runtime_state() {
     );
     let response = application
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_id: None,
                 runtime_kind: None,
@@ -827,14 +781,14 @@ async fn runtime_registry_uses_default_and_explicit_kinds() {
     .unwrap();
 
     application
-        .open(&admin_ctx(), open_request(Default::default()))
+        .open(&service_ctx(), open_request(Default::default()))
         .await
         .unwrap();
     assert!(pi.started.lock().await.is_some());
 
     let unknown = application
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_id: Some("other".into()),
                 runtime_kind: Some("unknown".into()),
@@ -865,7 +819,7 @@ async fn runtime_registry_uses_default_and_explicit_kinds() {
     .unwrap();
     explicit
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_kind: Some("xiaoo".into()),
                 ..open_request(Default::default())
@@ -896,150 +850,6 @@ fn open_request(workspace: ::session_contract::WorkspaceSpec) -> SessionOpenRequ
     }
 }
 
-/// §0/§7 step 2, enforcement point 2: the fail-closed assertion in
-/// `open()` must reject a non-admin session even when the normalizer
-/// itself never checks `ctx` — this is the whole point of it being a
-/// second, independent gate rather than trusting the normalizer alone.
-#[tokio::test]
-async fn open_fails_closed_when_a_buggy_normalizer_grants_host_boundary_to_a_tenant() {
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        Arc::new(MemoryRepository::default()),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(BuggyHostBoundaryEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let error = application
-        .open(&tenant_ctx(), open_request(Default::default()))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SessionDomainError::InvalidRequest { .. }));
-}
-
-/// Same buggy normalizer, but an admin caller must still go through —
-/// the fail-closed gate only fires for non-admin `ctx`, admin keeps its
-/// "百无禁忌" bypass (`session/docs/tenancy_design.md` §0).
-#[tokio::test]
-async fn open_still_succeeds_for_admin_even_with_a_host_boundary_normalizer() {
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        Arc::new(MemoryRepository::default()),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(BuggyHostBoundaryEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    application
-        .open(&admin_ctx(), open_request(Default::default()))
-        .await
-        .unwrap();
-}
-
-/// The second half of the §0 invariant — `workspace 来源 ≠ LocalPath` —
-/// fires independently of the isolation-boundary check above, even when
-/// the normalizer (here `TestEnvironment`, `Container` boundary) got the
-/// boundary right.
-#[tokio::test]
-async fn open_fails_closed_when_a_tenant_requests_a_local_path_workspace() {
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        Arc::new(MemoryRepository::default()),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let error = application
-        .open(
-            &tenant_ctx(),
-            open_request(::session_contract::WorkspaceSpec::LocalPath {
-                path: "/etc".into(),
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SessionDomainError::InvalidRequest { .. }));
-}
-
-// --- enforce_workspace_axiom (§5.4 triple) -----------------------------
-
-#[test]
-fn axiom_admin_passes_regardless_of_workspace_or_provider() {
-    let workspace = ::session_contract::WorkspaceSpec::LocalPath {
-        path: "/etc".into(),
-    };
-    assert!(enforce_workspace_axiom(&admin_ctx(), &workspace, false).is_ok());
-    assert!(enforce_workspace_axiom(&admin_ctx(), &workspace, true).is_ok());
-}
-
-#[test]
-fn axiom_tenant_on_a_non_sandbox_provider_is_always_rejected() {
-    let local = ::session_contract::WorkspaceSpec::LocalPath {
-        path: "/etc".into(),
-    };
-    let git = ::session_contract::WorkspaceSpec::Git {
-        url: "https://example.com/repo.git".into(),
-        reference: None,
-        subdirectory: None,
-    };
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &local, false).is_err());
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &git, false).is_err());
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &Default::default(), false).is_err());
-}
-
-#[test]
-fn axiom_tenant_on_a_sandbox_provider_requires_git() {
-    let local = ::session_contract::WorkspaceSpec::LocalPath {
-        path: "/etc".into(),
-    };
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &local, true).is_err());
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &Default::default(), true).is_err());
-}
-
-#[test]
-fn axiom_tenant_git_over_https_with_no_embedded_credentials_is_allowed() {
-    let git = ::session_contract::WorkspaceSpec::Git {
-        url: "https://example.com/org/repo.git".into(),
-        reference: Some("main".into()),
-        subdirectory: None,
-    };
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &git, true).is_ok());
-}
-
-#[test]
-fn axiom_tenant_git_rejects_non_https_schemes() {
-    for url in [
-        "http://example.com/repo.git",
-        "ssh://git@example.com/repo.git",
-        "git://example.com/repo.git",
-        "file:///etc/passwd",
-    ] {
-        let git = ::session_contract::WorkspaceSpec::Git {
-            url: url.into(),
-            reference: None,
-            subdirectory: None,
-        };
-        assert!(
-            enforce_workspace_axiom(&tenant_ctx(), &git, true).is_err(),
-            "expected {url} to be rejected"
-        );
-    }
-}
-
-#[test]
-fn axiom_tenant_git_rejects_embedded_credentials() {
-    let git = ::session_contract::WorkspaceSpec::Git {
-        url: "https://user:secret@example.com/repo.git".into(),
-        reference: None,
-        subdirectory: None,
-    };
-    assert!(enforce_workspace_axiom(&tenant_ctx(), &git, true).is_err());
-}
-
 #[tokio::test]
 async fn capability_gate_rejects_before_runtime_submission() {
     let mut record = test_record();
@@ -1056,7 +866,7 @@ async fn capability_gate_rejects_before_runtime_submission() {
     );
     let error = application
         .submit_turn(
-            &admin_ctx(),
+            &service_ctx(),
             SessionTurnRequest {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
@@ -1093,7 +903,7 @@ async fn turn_entry_is_projected_to_the_runtime_adapter() {
 
     application
         .submit_turn(
-            &admin_ctx(),
+            &service_ctx(),
             SessionTurnRequest {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
@@ -1131,6 +941,8 @@ async fn turn_entry_is_projected_to_the_runtime_adapter() {
 #[derive(Default)]
 struct ForkableRuntime {
     started: Mutex<Option<RuntimeStartRequest>>,
+    close_parent_on_start: Option<Arc<MemoryRepository>>,
+    stopped: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -1151,10 +963,14 @@ impl AgentRuntime for ForkableRuntime {
         _context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
         *self.started.lock().await = Some(request);
+        if let Some(repository) = &self.close_parent_on_start {
+            repository.0.lock().await.as_mut().unwrap().status = SessionStatus::Closed;
+        }
         Ok(())
     }
 
-    async fn stop(&self, _runtime_id: &str) -> Result<(), RuntimeError> {
+    async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+        *self.stopped.lock().await = Some(runtime_id.into());
         Ok(())
     }
 
@@ -1216,7 +1032,7 @@ async fn submit_turn_rejects_when_another_client_holds_the_lease() {
 
     let error = application
         .submit_turn(
-            &admin_ctx(),
+            &service_ctx(),
             SessionTurnRequest {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
@@ -1261,7 +1077,7 @@ async fn close_rejects_when_another_client_holds_the_lease() {
 
     let error = application
         .close(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-b".into()),
@@ -1295,7 +1111,7 @@ async fn close_by_the_lease_holder_stops_the_runtime_and_tombstones_the_record()
 
     let response = application
         .close(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-a".into()),
@@ -1343,7 +1159,7 @@ async fn close_by_a_new_client_succeeds_once_the_prior_holders_lease_goes_stale(
     // `session_lease::check_holder_does_not_take_over_stale_lease`.
     let response = application
         .close(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-b".into()),
@@ -1378,7 +1194,7 @@ async fn detach_releases_only_the_callers_own_lease_and_leaves_the_runtime_runni
     // `SessionLeaseTable::detach`'s "only releases self lease" contract).
     application
         .detach(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-b".into()),
@@ -1397,7 +1213,7 @@ async fn detach_releases_only_the_callers_own_lease_and_leaves_the_runtime_runni
 
     let response = application
         .detach(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-a".into()),
@@ -1435,7 +1251,7 @@ async fn open_rejects_an_explicitly_empty_runtime_id() {
 
     let error = application
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_id: Some(String::new()),
                 runtime_kind: None,
@@ -1471,7 +1287,7 @@ async fn heartbeat_without_lease_enforcement_is_a_no_op_accept() {
     );
 
     let response = application
-        .heartbeat(&admin_ctx(), "runtime-1", SessionLeaseClaim::default())
+        .heartbeat(&service_ctx(), "runtime-1", SessionLeaseClaim::default())
         .await
         .expect("heartbeat must be accepted when lease enforcement is off");
     assert!(response.accepted);
@@ -1492,7 +1308,7 @@ async fn heartbeat_requires_a_client_id_when_lease_enforcement_is_on() {
     .with_lease_table(Arc::new(SessionLeaseTable::new()));
 
     let error = application
-        .heartbeat(&admin_ctx(), "runtime-1", SessionLeaseClaim::default())
+        .heartbeat(&service_ctx(), "runtime-1", SessionLeaseClaim::default())
         .await
         .err()
         .expect("an anonymous heartbeat must be rejected once lease enforcement is on");
@@ -1518,7 +1334,7 @@ async fn heartbeat_auto_reacquires_when_no_lease_is_currently_held() {
 
     let response = application
         .heartbeat(
-            &admin_ctx(),
+            &service_ctx(),
             "runtime-1",
             SessionLeaseClaim {
                 client_id: Some("client-a".into()),
@@ -1563,7 +1379,7 @@ async fn cancel_delegates_to_the_runtime_without_a_lease_check() {
 
     // client-b does not hold the lease, but cancel is not lease-gated.
     application
-        .cancel(&admin_ctx(), "runtime-1", None)
+        .cancel(&service_ctx(), "runtime-1", None)
         .await
         .expect("cancel must not require holding the write lease");
 }
@@ -1593,7 +1409,7 @@ async fn fork_fails_with_unsupported_capability_when_the_adapter_has_not_impleme
 
     let error = application
         .fork(
-            &admin_ctx(),
+            &service_ctx(),
             SessionForkRequest {
                 parent_runtime_id: "runtime-1".into(),
                 runtime_id: None,
@@ -1643,7 +1459,7 @@ async fn fork_starts_a_new_runtime_from_the_parents_exported_state() {
 
     let response = application
         .fork(
-            &admin_ctx(),
+            &service_ctx(),
             SessionForkRequest {
                 parent_runtime_id: "runtime-1".into(),
                 runtime_id: None,
@@ -1680,6 +1496,59 @@ async fn fork_starts_a_new_runtime_from_the_parents_exported_state() {
     );
 }
 
+#[tokio::test]
+async fn fork_releases_the_child_when_the_parent_closes_before_publication() {
+    let mut parent = test_record();
+    parent
+        .capabilities
+        .sandbox
+        .insert(SandboxCapability::Snapshot);
+    parent
+        .capabilities
+        .runtime
+        .extend([RuntimeCapability::StateExport, RuntimeCapability::Fork]);
+    let repository = Arc::new(MemoryRepository(Mutex::new(Some(parent))));
+    let runtime = Arc::new(ForkableRuntime {
+        close_parent_on_start: Some(repository.clone()),
+        ..Default::default()
+    });
+    let providers = snapshot_provider_managers(false);
+    start_test_provider(&providers, "runtime-1").await;
+    let manager = providers["local"].clone();
+    let application = SessionApplication::new(
+        runtime.clone(),
+        providers,
+        repository,
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    );
+
+    let result = application
+        .fork(
+            &service_ctx(),
+            SessionForkRequest {
+                parent_runtime_id: "runtime-1".into(),
+                runtime_id: Some("child".into()),
+                conversation_id: None,
+                sender_id: None,
+                workspace: None,
+                deployment: None,
+                requested_capabilities: Default::default(),
+                lease: Default::default(),
+            },
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(SessionDomainError::Conflict { message }) if message == "parent closed during fork"
+    ));
+    assert_eq!(manager.global_active_count(), 1);
+    assert_eq!(runtime.stopped.lock().await.as_deref(), Some("child"));
+}
+
 fn plain_turn_request(client_request_id: Option<&str>) -> SessionTurnRequest {
     SessionTurnRequest {
         runtime_id: "runtime-1".into(),
@@ -1701,7 +1570,10 @@ async fn submit_when_gate_frees(
     request: SessionTurnRequest,
 ) -> SessionSubmission {
     for _ in 0..200 {
-        match application.submit_turn(&admin_ctx(), request.clone()).await {
+        match application
+            .submit_turn(&service_ctx(), request.clone())
+            .await
+        {
             Ok(submission) => return submission,
             Err(SessionDomainError::Conflict { .. }) => {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1789,12 +1661,12 @@ async fn second_submit_while_a_turn_is_active_is_rejected_with_conflict() {
     );
 
     let mut first = application
-        .submit_turn(&admin_ctx(), plain_turn_request(None))
+        .submit_turn(&service_ctx(), plain_turn_request(None))
         .await
         .expect("first submission must be accepted");
 
     let error = application
-        .submit_turn(&admin_ctx(), plain_turn_request(None))
+        .submit_turn(&service_ctx(), plain_turn_request(None))
         .await
         .err()
         .expect("second submission must be rejected while the first turn is active");
@@ -1925,7 +1797,7 @@ async fn duplicate_client_request_id_replays_the_receipt_without_a_new_turn() {
     );
 
     let mut first = application
-        .submit_turn(&admin_ctx(), plain_turn_request(Some("req-1")))
+        .submit_turn(&service_ctx(), plain_turn_request(Some("req-1")))
         .await
         .expect("first submission must be accepted");
     assert_eq!(first.receipt.turn_id, "turn-1");
@@ -2030,7 +1902,7 @@ async fn gate_is_released_after_a_stream_closes_without_a_terminal_event() {
     );
 
     let mut submission = application
-        .submit_turn(&admin_ctx(), plain_turn_request(None))
+        .submit_turn(&service_ctx(), plain_turn_request(None))
         .await
         .expect("submission must be accepted");
     let mut events = submission
@@ -2093,7 +1965,7 @@ async fn accepted_turn_reports_failed_terminal_when_disk_full_prevents_state_per
     // Disk failure must neither swallow the terminal nor strand the turn gate.
     for _ in 0..2 {
         let submission = application
-            .submit_turn(&admin_ctx(), plain_turn_request(None))
+            .submit_turn(&service_ctx(), plain_turn_request(None))
             .await
             .unwrap();
         let mut events = submission.events.unwrap();
@@ -2117,431 +1989,8 @@ async fn accepted_turn_reports_failed_terminal_when_disk_full_prevents_state_per
     }
 }
 
-// -- Phase 3: quota admission (§7 step 4) --------------------------------
-
-fn quota_tenant_ctx(max_sessions: u32) -> SecurityContext {
-    SecurityContext::tenant("tenant-a", "test").with_quota(TenantQuota {
-        max_sessions: Some(max_sessions),
-        ..Default::default()
-    })
-}
-
-fn backend_quota_ctx(tenant: &str, limits: serde_json::Value) -> SecurityContext {
-    SecurityContext::tenant(tenant, "test").with_quota(TenantQuota {
-        max_sandboxes: serde_json::from_value(limits).unwrap(),
-        ..Default::default()
-    })
-}
-
-fn sandbox_request(id: &str, backend: &str) -> SessionOpenRequest {
-    let mut request = open_request(Default::default());
-    request.runtime_id = Some(id.into());
-    request
-        .ext
-        .insert("test".into(), serde_json::json!({"backend_id": backend}));
-    request
-}
-
-fn backend_test_managers() -> HashMap<String, Arc<InstanceManager>> {
-    ["local", "e2b", "docker"]
-        .into_iter()
-        .map(|backend| {
-            let manager = snapshot_provider_managers(false).remove("local").unwrap();
-            (backend.to_string(), manager)
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn sandbox_quotas_are_selected_by_backend_without_cross_tenant_interference() {
-    let providers = backend_test_managers();
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        providers.clone(),
-        Arc::new(MapRepository::default()),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(SnapshotTestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let a = backend_quota_ctx("a", serde_json::json!({"e2b": 1, "docker": 2, "local": 0}));
-    for (id, backend) in [
-        ("a-e2b", "e2b"),
-        ("a-docker-1", "docker"),
-        ("a-docker-2", "docker"),
-    ] {
-        application
-            .open(&a, sandbox_request(id, backend))
-            .await
-            .unwrap();
-    }
-    for (backend, limit) in [("e2b", 1), ("docker", 2), ("local", 0)] {
-        assert!(matches!(
-            application.open(&a, sandbox_request(&format!("rejected-{backend}"), backend)).await,
-            Err(SessionDomainError::QuotaExceeded { scope, limit: actual })
-                if scope == "provider containers" && actual == limit
-        ));
-    }
-    let b = backend_quota_ctx("b", serde_json::json!({"e2b": 3}));
-    for id in ["b-e2b-1", "b-e2b-2", "b-e2b-3"] {
-        application
-            .open(&b, sandbox_request(id, "e2b"))
-            .await
-            .unwrap();
-    }
-    // An omitted backend inherits its own default rather than another entry.
-    application
-        .open(&b, sandbox_request("b-local", "local"))
-        .await
-        .unwrap();
-    assert_eq!(providers["e2b"].active_count("tenant/a"), 1);
-    assert_eq!(providers["e2b"].active_count("tenant/b"), 3);
-    assert_eq!(providers["docker"].active_count("tenant/a"), 2);
-    assert_eq!(providers["local"].active_count("tenant/a"), 0);
-    application
-        .close(&a, "a-e2b", Default::default())
-        .await
-        .unwrap();
-    application
-        .open(&a, sandbox_request("a-e2b-reused", "e2b"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn checkpoint_load_and_fork_use_the_source_backend_quota_and_rollback_failures() {
-    let repository = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
-    let mut checkpoint = checkpoint_manager_record();
-    checkpoint.isolation.metadata = serde_json::json!({"backend_id": "e2b"});
-    repository.save_checkpoint(checkpoint).await.unwrap();
-    let providers = backend_test_managers();
-    let application = SessionApplication::new(
-        Arc::new(ForkableRuntime::default()),
-        providers.clone(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(SnapshotTestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let mut ctx = backend_quota_ctx(
-        "tenant-a",
-        serde_json::json!({"e2b": 0, "docker": 0, "local": 0}),
-    );
-    ctx.quota.max_sessions = Some(2);
-    assert!(matches!(
-        application
-            .open(&ctx, sandbox_request("runtime-1", "e2b"))
-            .await,
-        Err(SessionDomainError::QuotaExceeded { limit: 0, .. })
-    ));
-    ctx.quota.max_sandboxes.insert(SandboxBackend::E2b, 1);
-    application
-        .open(&ctx, sandbox_request("runtime-1", "e2b"))
-        .await
-        .unwrap();
-    let load = || SessionLoadRequest {
-        checkpoint_id: "checkpoint-1".into(),
-        runtime_id: Some("loaded".into()),
-        conversation_id: None,
-        sender_id: None,
-        requested_capabilities: Default::default(),
-        deployment: Default::default(),
-        lease: Default::default(),
-        llm: None,
-    };
-    let fork = || SessionForkRequest {
-        parent_runtime_id: "runtime-1".into(),
-        runtime_id: Some("forked".into()),
-        conversation_id: None,
-        sender_id: None,
-        workspace: None,
-        deployment: None,
-        requested_capabilities: Default::default(),
-        lease: Default::default(),
-    };
-    for result in [
-        application.load_checkpoint(&ctx, load()).await,
-        application.fork(&ctx, fork()).await,
-    ] {
-        assert!(matches!(result,
-            Err(SessionDomainError::QuotaExceeded { scope, limit: 1 }) if scope == "provider containers"
-        ));
-    }
-    assert_eq!(providers["e2b"].active_count("tenant/tenant-a"), 1);
-    ctx.quota.max_sandboxes.insert(SandboxBackend::E2b, 2);
-    application.load_checkpoint(&ctx, load()).await.unwrap();
-    assert_eq!(providers["e2b"].active_count("tenant/tenant-a"), 2);
-    ctx.quota.max_sandboxes.insert(SandboxBackend::E2b, 0);
-    // Lowered quotas retain existing resources and do not block closing them.
-    application
-        .close(&ctx, "loaded", Default::default())
-        .await
-        .unwrap();
-    ctx.quota.max_sandboxes.insert(SandboxBackend::E2b, 2);
-    application.fork(&ctx, fork()).await.unwrap();
-    assert_eq!(providers["e2b"].active_count("tenant/tenant-a"), 2);
-    assert_eq!(providers["docker"].global_active_count(), 0);
-    assert_eq!(providers["local"].global_active_count(), 0);
-}
-
-fn tenant_test_record() -> SessionRecord {
-    SessionRecord {
-        tenant_id: Some("tenant-a".to_string()),
-        ..test_record()
-    }
-}
-
-/// A `SessionRepository` keyed by `runtime_id`, unlike `MemoryRepository`
-/// (single-slot — overwritten on every `save`). Needed for the fork quota
-/// test, which must keep the parent record addressable while a distinct
-/// child record is saved alongside it.
-#[derive(Default)]
-struct MapRepository(Mutex<HashMap<String, SessionRecord>>);
-
-#[async_trait]
-impl SessionRepository for MapRepository {
-    async fn get(&self, runtime_id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
-        Ok(self.0.lock().await.get(runtime_id).cloned())
-    }
-
-    async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
-        self.0
-            .lock()
-            .await
-            .insert(record.runtime_id.clone(), record);
-        Ok(())
-    }
-
-    async fn list_active(
-        &self,
-        tenant_id: Option<&str>,
-        limit: usize,
-    ) -> Result<SessionListPage, SessionDomainError> {
-        Ok(select_active(
-            self.0.lock().await.values().cloned(),
-            tenant_id,
-            limit,
-        ))
-    }
-
-    async fn active_session_counts_by_tenant(
-        &self,
-    ) -> Result<HashMap<String, usize>, SessionDomainError> {
-        let records = self.0.lock().await;
-        let mut counts = HashMap::new();
-        for record in records.values().filter(|record| {
-            record.tenant_id.is_some()
-                && matches!(
-                    record.status,
-                    SessionStatus::Opening
-                        | SessionStatus::Idle
-                        | SessionStatus::Running
-                        | SessionStatus::Paused
-                )
-        }) {
-            *counts.entry(record.tenant_id.clone().unwrap()).or_insert(0) += 1;
-        }
-        Ok(counts)
-    }
-}
-
-/// Fails `start` exactly once, then succeeds on every subsequent call —
-/// lets a test observe that a failed `open`'s quota reservation was
-/// rolled back, by immediately retrying and expecting success.
-#[derive(Default)]
-struct FirstStartFailsRuntime {
-    already_failed: Mutex<bool>,
-}
-
-#[async_trait]
-impl AgentRuntime for FirstStartFailsRuntime {
-    fn runtime_kind(&self) -> &str {
-        "test"
-    }
-
-    fn capabilities(&self) -> BTreeSet<platform_contracts_agent::RuntimeCapability> {
-        BTreeSet::new()
-    }
-
-    async fn start(
-        &self,
-        _request: RuntimeStartRequest,
-        _context: RuntimeExecutionContext,
-    ) -> Result<(), RuntimeError> {
-        let mut already_failed = self.already_failed.lock().await;
-        if !*already_failed {
-            *already_failed = true;
-            return Err(RuntimeError::Internal {
-                message: "boom".into(),
-            });
-        }
-        Ok(())
-    }
-
-    async fn stop(&self, _runtime_id: &str) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    async fn attach(
-        &self,
-        _runtime_id: &str,
-        _context: RuntimeExecutionContext,
-    ) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-    async fn check_alive(&self, _runtime_id: &str) -> Result<bool, RuntimeError> {
-        Ok(true)
-    }
-
-    async fn submit_turn(
-        &self,
-        _input: RuntimeTurnInput,
-    ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        unreachable!("this test never submits a turn")
-    }
-
-    async fn answer_interaction(
-        &self,
-        _input: RuntimeInteractionInput,
-    ) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    async fn cancel(&self, _request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn open_rejects_a_second_session_once_tenant_max_sessions_is_reached() {
-    let repository = Arc::new(MemoryRepository::default());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let ctx = quota_tenant_ctx(1);
-
-    application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r1".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .expect("first session is within quota");
-
-    let error = application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r2".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        SessionDomainError::QuotaExceeded { scope, limit }
-            if scope == "sessions" && limit == 1
-    ));
-}
-
-#[tokio::test]
-async fn restored_tenant_session_count_enforces_quota_after_restart() {
-    let repository = Arc::new(MapRepository::default());
-    repository
-        .0
-        .lock()
-        .await
-        .insert("existing".into(), tenant_test_record());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    application.restore_tenant_session_counts().await.unwrap();
-
-    let error = application
-        .open(
-            &quota_tenant_ctx(1),
-            SessionOpenRequest {
-                runtime_id: Some("new".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        SessionDomainError::QuotaExceeded { scope, limit }
-            if scope == "sessions" && limit == 1
-    ));
-}
-
-#[tokio::test]
-async fn unlimited_session_tracking_cannot_decrement_a_restored_sessions_slot() {
-    let repository = Arc::new(MapRepository::default());
-    repository
-        .0
-        .lock()
-        .await
-        .insert("runtime-1".into(), tenant_test_record());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    application.restore_tenant_session_counts().await.unwrap();
-    application
-        .open(
-            &tenant_ctx(),
-            SessionOpenRequest {
-                runtime_id: Some("unlimited".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .unwrap();
-    application
-        .close(&tenant_ctx(), "unlimited", Default::default())
-        .await
-        .unwrap();
-
-    let error = application
-        .open(
-            &quota_tenant_ctx(1),
-            SessionOpenRequest {
-                runtime_id: Some("limited".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        SessionDomainError::QuotaExceeded { limit: 1, .. }
-    ));
-}
-
 fn test_checkpoint_record() -> session_core::CheckpointRecord {
-    let record = tenant_test_record();
+    let record = test_record();
     session_core::CheckpointRecord {
         checkpoint_id: "checkpoint-1".into(),
         source_runtime_id: record.runtime_id,
@@ -2564,7 +2013,7 @@ fn checkpoint_manager_record() -> session_core::CheckpointRecord {
 }
 
 #[tokio::test]
-async fn tenant_can_delete_own_checkpoint_and_metadata() {
+async fn service_can_delete_checkpoint_and_metadata() {
     let repository = Arc::new(session_core::SqliteSessionRepository::open_in_memory().unwrap());
     repository
         .save_checkpoint(checkpoint_manager_record())
@@ -2582,7 +2031,7 @@ async fn tenant_can_delete_own_checkpoint_and_metadata() {
 
     let result = application
         .delete_checkpoint(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionCheckpointDeleteRequest {
                 checkpoint_id: "checkpoint-1".into(),
                 lease: Default::default(),
@@ -2619,14 +2068,9 @@ async fn checkpoint_delete_failure_retains_intent_and_hides_checkpoint() {
         checkpoint_id: "checkpoint-1".into(),
         lease: Default::default(),
     };
-    let other = SecurityContext::tenant("tenant-b", "other");
-    assert!(matches!(
-        application.delete_checkpoint(&other, request()).await,
-        Err(SessionDomainError::NotFound { .. })
-    ));
     assert!(matches!(
         application
-            .delete_checkpoint(&tenant_ctx(), request())
+            .delete_checkpoint(&service_ctx(), request())
             .await,
         Err(SessionDomainError::Unavailable { .. })
     ));
@@ -2641,7 +2085,7 @@ async fn checkpoint_delete_failure_retains_intent_and_hides_checkpoint() {
     assert_eq!(intents[0].1["checkpoint"], "checkpoint-1");
     assert!(matches!(
         application
-            .delete_checkpoint(&tenant_ctx(), request())
+            .delete_checkpoint(&service_ctx(), request())
             .await,
         Err(SessionDomainError::NotFound { .. })
     ));
@@ -2654,168 +2098,6 @@ async fn checkpoint_delete_failure_retains_intent_and_hides_checkpoint() {
         repository.operation_intents().await.unwrap()[0].1["retry_count"],
         1
     );
-}
-
-/// An admin `ctx` has no `tenant_id`, so `open` never even reads this
-/// quota — admin bypasses tenant-scoped admission entirely regardless of
-/// what happens to be attached (`session/docs/tenancy_design.md` §0: 百无禁忌).
-#[tokio::test]
-async fn open_admin_ignores_max_sessions_even_if_a_quota_is_attached() {
-    let repository = Arc::new(MemoryRepository::default());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let ctx = SecurityContext::admin("root").with_quota(TenantQuota {
-        max_sessions: Some(0),
-        ..Default::default()
-    });
-
-    application
-        .open(&ctx, open_request(Default::default()))
-        .await
-        .expect("admin is never subject to a tenant session quota");
-}
-
-#[tokio::test]
-async fn close_releases_the_tenant_session_slot_so_a_new_open_can_reuse_it() {
-    let repository = Arc::new(MemoryRepository::default());
-    let application = SessionApplication::new(
-        Arc::new(CompletingRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let ctx = quota_tenant_ctx(1);
-
-    application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r1".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .expect("first session is within quota");
-
-    application
-        .close(&ctx, "r1", SessionLeaseClaim::default())
-        .await
-        .expect("close must succeed");
-
-    application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r2".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .expect("the freed slot must admit a new session");
-}
-
-#[tokio::test]
-async fn open_rolls_back_the_reservation_when_runtime_start_fails() {
-    let repository = Arc::new(MemoryRepository::default());
-    let application = SessionApplication::new(
-        Arc::new(FirstStartFailsRuntime::default()),
-        test_provider_managers(),
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(TestEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let ctx = quota_tenant_ctx(1);
-
-    application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r1".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .expect_err("runtime.start is rigged to fail on its first call");
-
-    // If the failed attempt's reservation had leaked, this second,
-    // independent open would incorrectly bounce off the quota even
-    // though no session actually exists yet.
-    application
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: Some("r2".into()),
-                ..open_request(Default::default())
-            },
-        )
-        .await
-        .expect("the rolled-back slot must be available to a fresh attempt");
-}
-
-#[tokio::test]
-async fn fork_counts_against_the_same_tenant_session_quota() {
-    let repository = Arc::new(MapRepository::default());
-    let mut parent = tenant_test_record();
-    parent
-        .capabilities
-        .sandbox
-        .insert(SandboxCapability::Snapshot);
-    parent
-        .capabilities
-        .runtime
-        .insert(RuntimeCapability::StateExport);
-    parent.capabilities.runtime.insert(RuntimeCapability::Fork);
-    repository
-        .0
-        .lock()
-        .await
-        .insert("runtime-1".to_string(), parent);
-    let providers = snapshot_provider_managers(false);
-    start_test_provider(&providers, "runtime-1").await;
-    let application = SessionApplication::new(
-        Arc::new(ForkableRuntime::default()),
-        providers,
-        repository,
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(UnusedEnvironment),
-        Arc::new(FixedTurnId),
-    );
-    let ctx = quota_tenant_ctx(1);
-    let fork_request = || SessionForkRequest {
-        parent_runtime_id: "runtime-1".into(),
-        runtime_id: None,
-        conversation_id: None,
-        sender_id: None,
-        workspace: None,
-        deployment: None,
-        requested_capabilities: Default::default(),
-        lease: Default::default(),
-    };
-
-    application
-        .fork(&ctx, fork_request())
-        .await
-        .expect("first fork is within quota");
-
-    let error = application.fork(&ctx, fork_request()).await.unwrap_err();
-    assert!(matches!(
-        error,
-        SessionDomainError::QuotaExceeded { scope, limit }
-            if scope == "sessions" && limit == 1
-    ));
 }
 
 // ---- Phase 3b: audit logging (§6) -------------------------------
@@ -2949,7 +2231,7 @@ fn audit_capture() -> AuditCapture {
 }
 
 #[tokio::test]
-async fn open_emits_an_audit_event_with_principal_tenant_and_runtime_id_on_success() {
+async fn open_emits_an_audit_event_with_principal_and_runtime_id_on_success() {
     let application = SessionApplication::new(
         Arc::new(CompletingRuntime::default()),
         test_provider_managers(),
@@ -2963,7 +2245,7 @@ async fn open_emits_an_audit_event_with_principal_tenant_and_runtime_id_on_succe
     capture.drain_events_for_current_thread();
 
     application
-        .open(&tenant_ctx(), open_request(Default::default()))
+        .open(&service_ctx(), open_request(Default::default()))
         .await
         .expect("open must succeed");
 
@@ -2976,7 +2258,6 @@ async fn open_emits_an_audit_event_with_principal_tenant_and_runtime_id_on_succe
     let event = &events[0];
     assert!(event.contains("operation=open"), "{event}");
     assert!(event.contains("principal=test"), "{event}");
-    assert!(event.contains("tenant=tenant-a"), "{event}");
     assert!(event.contains("result=ok"), "{event}");
     assert!(
         event.contains("runtime_id=runtime-fixed"),
@@ -2997,12 +2278,14 @@ async fn open_emits_an_audit_event_with_the_error_on_a_rejected_request() {
     );
     let capture = audit_capture();
     capture.drain_events_for_current_thread();
-    let ctx = quota_tenant_ctx(0);
+    let ctx = service_ctx();
+    let mut request = open_request(Default::default());
+    request.runtime_id = Some(String::new());
 
     application
-        .open(&ctx, open_request(Default::default()))
+        .open(&ctx, request)
         .await
-        .expect_err("zero quota must reject the open");
+        .expect_err("empty runtime id must reject the open");
 
     let events = capture.drain_events_for_current_thread();
     assert_eq!(events.len(), 1, "{events:?}");
@@ -3011,9 +2294,8 @@ async fn open_emits_an_audit_event_with_the_error_on_a_rejected_request() {
     assert!(event.contains("result=error"), "{event}");
     assert!(event.contains("error="), "{event}");
     assert!(
-        event.contains("runtime_id=-"),
-        "a rejected open never reaches the server-assigned id, and the \
-             request itself specified none: {event}"
+        event.contains("runtime_id="),
+        "a rejected open records its requested runtime id: {event}"
     );
 }
 
@@ -3031,14 +2313,18 @@ async fn close_emits_an_audit_event_using_the_caller_supplied_runtime_id() {
     let capture = audit_capture();
 
     application
-        .open(&admin_ctx(), open_request(Default::default()))
+        .open(&service_ctx(), open_request(Default::default()))
         .await
         .expect("open must succeed");
     // Discard the `open`'s own audit event — only `close`'s is under test.
     capture.drain_events_for_current_thread();
 
     application
-        .close(&admin_ctx(), "runtime-fixed", SessionLeaseClaim::default())
+        .close(
+            &service_ctx(),
+            "runtime-fixed",
+            SessionLeaseClaim::default(),
+        )
         .await
         .expect("close must succeed");
 
@@ -3061,7 +2347,6 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
             platform_contracts_sandbox::BackendId("local".into()),
             "test".into(),
             serde_json::json!({"workspace_root":dir.path()}),
-            None,
         )
         .await
         .unwrap();
@@ -3098,22 +2383,17 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
         create_parents: true,
         lease: lease.clone(),
     };
-    assert!(matches!(
-        app.write_file(&SecurityContext::tenant("tenant-b", "other"), write.clone())
-            .await,
-        Err(SessionDomainError::NotFound { .. })
-    ));
     let mut wrong = write.clone();
     wrong.lease.client_id = Some("intruder".into());
     assert!(matches!(
-        app.write_file(&tenant_ctx(), wrong).await,
+        app.write_file(&service_ctx(), wrong).await,
         Err(SessionDomainError::LeaseConflict { .. })
     ));
-    let result = app.write_file(&tenant_ctx(), write.clone()).await.unwrap();
+    let result = app.write_file(&service_ctx(), write.clone()).await.unwrap();
     assert_eq!(result.bytes_written, 4);
     let read = app
         .read_file(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionFileReadRequest {
                 runtime_id: "runtime-1".into(),
                 path: write.path.clone(),
@@ -3125,7 +2405,7 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
     assert_eq!(read.content_base64, write.content_base64);
     let output = app
         .exec(
-            &tenant_ctx(),
+            &service_ctx(),
             SessionExecRequest {
                 runtime_id: "runtime-1".into(),
                 command: vec![
@@ -3147,10 +2427,10 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
     let mut invalid = write.clone();
     invalid.content_base64 = "!!!".into();
     assert!(matches!(
-        app.write_file(&tenant_ctx(), invalid).await,
+        app.write_file(&service_ctx(), invalid).await,
         Err(SessionDomainError::InvalidRequest { .. })
     ));
-    app.write_file(&tenant_ctx(), write.clone()).await.unwrap(); // error released the operation claim
+    app.write_file(&service_ctx(), write.clone()).await.unwrap(); // error released the operation claim
     repository
         .0
         .lock()
@@ -3161,7 +2441,7 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
         .sandbox
         .remove(&SandboxCapability::FileWrite);
     assert!(matches!(
-        app.write_file(&tenant_ctx(), write).await,
+        app.write_file(&service_ctx(), write).await,
         Err(SessionDomainError::UnsupportedCapability { .. })
     ));
 }
@@ -3190,7 +2470,7 @@ async fn active_turn_blocks_external_operations_and_checkpoint() {
         Arc::new(FixedTurnId),
     );
     app.submit_turn(
-        &admin_ctx(),
+        &service_ctx(),
         SessionTurnRequest {
             runtime_id: "runtime-1".into(),
             text: "hold".into(),
@@ -3212,12 +2492,12 @@ async fn active_turn_blocks_external_operations_and_checkpoint() {
         lease: Default::default(),
     };
     assert!(matches!(
-        app.write_file(&admin_ctx(), write).await,
+        app.write_file(&service_ctx(), write).await,
         Err(SessionDomainError::Conflict { .. })
     ));
     assert!(matches!(
         app.checkpoint(
-            &admin_ctx(),
+            &service_ctx(),
             SessionCheckpointRequest {
                 runtime_id: "runtime-1".into(),
                 name: None,
@@ -3260,7 +2540,7 @@ async fn open_registers_the_session_in_the_lease_table_for_the_orphan_reaper() {
 
     let response = application
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_id: None,
                 runtime_kind: None,
@@ -3314,7 +2594,7 @@ async fn open_claims_the_lease_when_the_open_request_carries_a_client_id() {
 
     let response = application
         .open(
-            &admin_ctx(),
+            &service_ctx(),
             SessionOpenRequest {
                 runtime_id: None,
                 runtime_kind: None,
@@ -3365,4 +2645,13 @@ async fn unknown_checkpoint_intent_survives_failed_cleanup_and_retries() {
         "request:lost-checkpoint"
     );
     assert_eq!(intents[0].1["retry_count"], 1);
+}
+
+fn sandbox_request(id: &str, backend: &str) -> SessionOpenRequest {
+    let mut request = open_request(Default::default());
+    request.runtime_id = Some(id.into());
+    request
+        .ext
+        .insert("test".into(), serde_json::json!({"backend_id": backend}));
+    request
 }

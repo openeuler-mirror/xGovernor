@@ -69,18 +69,18 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
     records.save(test_record()).await.unwrap();
     let app = holding_application(runtime.clone(), records, test_provider_managers());
     let first = app
-        .submit_turn(&admin_ctx(), plain_turn_request(None))
+        .submit_turn(&service_ctx(), plain_turn_request(None))
         .await
         .unwrap();
     let first_id = first.receipt.turn_id.clone();
 
     assert!(matches!(
-        app.cancel(&admin_ctx(), "runtime-1", Some("wrong-turn"))
+        app.cancel(&service_ctx(), "runtime-1", Some("wrong-turn"))
             .await,
         Err(SessionDomainError::NotFound { .. })
     ));
     assert!(runtime.cancellations.lock().await.is_empty());
-    app.cancel(&admin_ctx(), "runtime-1", Some(&first_id))
+    app.cancel(&service_ctx(), "runtime-1", Some(&first_id))
         .await
         .unwrap();
     assert_eq!(
@@ -92,7 +92,7 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
     );
     assert!(
         matches!(
-            app.submit_turn(&admin_ctx(), plain_turn_request(None))
+            app.submit_turn(&service_ctx(), plain_turn_request(None))
                 .await,
             Err(SessionDomainError::Conflict { .. })
         ),
@@ -104,7 +104,8 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
     let second_id = second.receipt.turn_id.clone();
     assert_ne!(first_id, second_id);
     assert!(matches!(
-        app.cancel(&admin_ctx(), "runtime-1", Some(&first_id)).await,
+        app.cancel(&service_ctx(), "runtime-1", Some(&first_id))
+            .await,
         Err(SessionDomainError::NotFound { .. })
     ));
     assert_eq!(
@@ -112,7 +113,7 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
         1,
         "a delayed cancel for the old receipt must not reach the runtime"
     );
-    app.cancel(&admin_ctx(), "runtime-1", Some(&second_id))
+    app.cancel(&service_ctx(), "runtime-1", Some(&second_id))
         .await
         .unwrap();
     assert_eq!(
@@ -124,7 +125,7 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
     );
     finish_cancelled_turn(&runtime, second).await;
     assert!(matches!(
-        app.cancel(&admin_ctx(), "runtime-1", Some(&second_id))
+        app.cancel(&service_ctx(), "runtime-1", Some(&second_id))
             .await,
         Err(SessionDomainError::NotFound { .. })
     ));
@@ -132,41 +133,11 @@ async fn exact_cancel_rejects_stale_receipt_without_cancelling_the_new_turn() {
 }
 
 #[tokio::test]
-async fn exact_cancel_rejects_foreign_tenant_without_touching_the_owner_turn() {
-    let runtime = Arc::new(HoldingRuntime::default());
-    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
-    records.save(tenant_test_record()).await.unwrap();
-    let app = holding_application(runtime.clone(), records, test_provider_managers());
-    let submission = app
-        .submit_turn(&tenant_ctx(), plain_turn_request(None))
-        .await
-        .unwrap();
-    let turn_id = submission.receipt.turn_id.clone();
-    let foreign = SecurityContext::tenant("tenant-b", "other");
-    assert!(matches!(
-        app.cancel(&foreign, "runtime-1", Some(&turn_id)).await,
-        Err(SessionDomainError::NotFound { .. })
-    ));
-    assert!(runtime.cancellations.lock().await.is_empty());
-    app.cancel(&tenant_ctx(), "runtime-1", Some(&turn_id))
-        .await
-        .unwrap();
-    assert_eq!(
-        *runtime.cancellations.lock().await,
-        vec![RuntimeCancelRequest {
-            runtime_id: "runtime-1".into(),
-            turn_id: Some(turn_id),
-        }]
-    );
-    finish_cancelled_turn(&runtime, submission).await;
-}
-
-#[tokio::test]
 async fn cancel_and_close_preserve_checkpoint_rows_across_repository_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");
     let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
-    records.save(tenant_test_record()).await.unwrap();
+    records.save(test_record()).await.unwrap();
     let checkpoint = checkpoint_manager_record();
     records.save_checkpoint(checkpoint.clone()).await.unwrap();
     let providers = test_provider_managers();
@@ -174,11 +145,11 @@ async fn cancel_and_close_preserve_checkpoint_rows_across_repository_reopen() {
     let runtime = Arc::new(HoldingRuntime::default());
     let app = holding_application(runtime.clone(), records.clone(), providers);
     let submission = app
-        .submit_turn(&tenant_ctx(), plain_turn_request(None))
+        .submit_turn(&service_ctx(), plain_turn_request(None))
         .await
         .unwrap();
     app.cancel(
-        &tenant_ctx(),
+        &service_ctx(),
         "runtime-1",
         Some(&submission.receipt.turn_id),
     )
@@ -192,7 +163,7 @@ async fn cancel_and_close_preserve_checkpoint_rows_across_repository_reopen() {
             .unwrap(),
         Some(checkpoint.clone())
     );
-    app.close(&tenant_ctx(), "runtime-1", Default::default())
+    app.close(&service_ctx(), "runtime-1", Default::default())
         .await
         .unwrap();
     assert_eq!(

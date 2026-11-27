@@ -24,10 +24,9 @@ pub struct E2bEnvironment;
 impl SessionEnvironmentNormalizer for E2bEnvironment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         request: &session_contract::SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        enforce_workspace_axiom(ctx, &request.workspace, true)?;
         let root = request.deployment.options["provider_options"]["workspace_root"]
             .as_str()
             .unwrap_or("/home/user/workspace");
