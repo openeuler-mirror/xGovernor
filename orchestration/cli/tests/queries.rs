@@ -55,3 +55,117 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     );
     db.execute_batch("ROLLBACK").unwrap();
 }
+
+#[test]
+fn algorithms_list_and_plugin_skills_use_the_same_installed_names() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.json");
+    let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    std::fs::write(
+        &config,
+        json!({"runs_dir":"runs","algorithms_dir":"algorithms","models":{},
+               "package_directory":package})
+        .to_string(),
+    )
+    .unwrap();
+    let command = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .env("HOME", root.path())
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let add = |name: &str| {
+        let directory = root.path().join("algorithms").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("__main__.py"), "").unwrap();
+    };
+    for name in ["mcts", "Uppercase", "xg-go", "-prefix", "with_underscore"] {
+        add(name);
+    }
+    let listed = command(&["algorithms"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+        json!(["mcts"])
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stderr)
+            .matches("Skipping algorithm")
+            .count(),
+        4
+    );
+
+    add("alternate");
+    let listed = command(&["algorithms"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+        json!(["alternate", "mcts"])
+    );
+    let mut reference = None;
+    for target in ["opencode", "xiaoo", "dsh"] {
+        command(&["install", "--target", target, "--config-dir", target]);
+        let skill_root = if target == "xiaoo" { ".xiaoo" } else { target };
+        let skill =
+            std::fs::read_to_string(root.path().join(skill_root).join("skills/xg-go/SKILL.md"))
+                .unwrap();
+        assert!(skill.contains("alternate, mcts") && skill.contains("蒙特卡洛树搜索"));
+        assert!(!skill.contains("Uppercase"));
+        assert_eq!(reference.get_or_insert_with(|| skill.clone()), &skill);
+    }
+}
+
+#[test]
+fn absent_database_is_an_empty_read_only_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .args(["--config", "config.json"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap()
+    };
+    let page = run(&["list"]);
+    assert!(page.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&page.stdout).unwrap(),
+        json!({"runs":[],"next_cursor":null})
+    );
+    for command in ["status", "result"] {
+        let error = run(&[command, "missing"]);
+        assert!(!error.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error.stderr).unwrap()["message"],
+            "run was not found"
+        );
+    }
+    for limit in ["0", "1001"] {
+        let error = run(&["list", "--limit", limit]);
+        assert!(!error.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error.stderr).unwrap()["message"],
+            "limit must be between 1 and 1000"
+        );
+    }
+    assert!(!root.join("runs").exists());
+    std::fs::create_dir(root.join("runs")).unwrap();
+    std::fs::write(root.join("runs/runs.sqlite"), "damaged").unwrap();
+    assert!(!run(&["list"]).status.success());
+}

@@ -1131,11 +1131,10 @@ async fn interaction_answer_requires_the_active_lease_holder() {
     ));
 
     request.lease.client_id = Some("client-a".into());
-    let receipt = application
+    let result = application
         .answer_interaction(&service_ctx(), request)
-        .await
-        .unwrap();
-    assert_eq!(receipt.accepted_kind, SessionAcceptedInputKind::Interaction);
+        .await;
+    assert!(matches!(result, Err(SessionDomainError::Conflict { .. })));
 }
 
 #[tokio::test]
@@ -1700,14 +1699,17 @@ async fn submit_when_gate_frees(
 /// the stashed sender.
 #[derive(Default)]
 struct HoldingRuntime {
+    kind: Option<&'static str>,
     turn_sender: Mutex<Option<mpsc::Sender<RuntimeEvent>>>,
     cancellations: Mutex<Vec<RuntimeCancelRequest>>,
+    cancelled: tokio::sync::Notify,
+    answers: Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl AgentRuntime for HoldingRuntime {
     fn runtime_kind(&self) -> &str {
-        "test"
+        self.kind.unwrap_or("test")
     }
 
     fn capabilities(&self) -> BTreeSet<platform_contracts_agent::RuntimeCapability> {
@@ -1746,16 +1748,127 @@ impl AgentRuntime for HoldingRuntime {
         Ok(rx)
     }
 
-    async fn answer_interaction(
-        &self,
-        _input: RuntimeInteractionInput,
-    ) -> Result<(), RuntimeError> {
+    async fn answer_interaction(&self, input: RuntimeInteractionInput) -> Result<(), RuntimeError> {
+        self.answers.lock().await.push(input.interaction_id);
         Ok(())
     }
 
     async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
         self.cancellations.lock().await.push(request);
+        self.cancelled.notify_one();
         Ok(())
+    }
+}
+
+async fn form(
+    sender: &mpsc::Sender<RuntimeEvent>,
+    events: &mut mpsc::Receiver<SessionEvent>,
+    id: &str,
+) {
+    sender
+        .send(RuntimeEvent::InteractionRequested {
+            interaction_id: id.into(),
+            interaction_kind: "form".into(),
+            prompt: "Continue?".into(),
+            options: Vec::new(),
+            ext: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(SessionEvent::InteractionRequested { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_turn_and_interaction_deadlines_are_shared_by_pi_and_xiaoo() {
+    use std::time::Duration;
+    use tokio::time::{advance, timeout};
+
+    for kind in ["pi", "xiaoo"] {
+        let runtime = Arc::new(HoldingRuntime {
+            kind: Some(kind),
+            ..Default::default()
+        });
+        let mut record = test_record();
+        record.runtime.runtime_kind = kind.into();
+        let application = SessionApplication::new(
+            runtime.clone(),
+            test_provider_managers(),
+            Arc::new(MemoryRepository(Mutex::new(Some(record)))),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(UnusedEnvironment),
+            Arc::new(FixedTurnId),
+        )
+        .with_turn_timeouts(Duration::from_secs(10), Duration::from_secs(20));
+        let ctx = service_ctx();
+        let answer = |id: &str| {
+            application.answer_interaction(
+                &ctx,
+                SessionInteractionRequest {
+                    runtime_id: "runtime-1".into(),
+                    turn_id: "turn-fixed".into(),
+                    interaction_id: id.into(),
+                    answer: SessionInteractionAnswer::Data(serde_json::json!({})),
+                    ext: Default::default(),
+                    lease: Default::default(),
+                },
+            )
+        };
+        let conflict = |result| matches!(result, Err(SessionDomainError::Conflict { .. }));
+        for scenario in ["complete", "work", "resume", "wait"] {
+            let submission = application
+                .submit_turn(&service_ctx(), plain_turn_request(None))
+                .await
+                .unwrap();
+            let mut events = submission.events.unwrap();
+            let sender = runtime.turn_sender.lock().await.clone().unwrap();
+            if scenario == "resume" || scenario == "wait" {
+                advance(Duration::from_secs(6)).await;
+                form(&sender, &mut events, "first").await;
+                advance(Duration::from_secs(12)).await;
+                form(&sender, &mut events, "second").await;
+                answer("first").await.unwrap();
+                assert!(conflict(answer("first").await));
+                if scenario == "resume" {
+                    advance(Duration::from_secs(6)).await;
+                    answer("second").await.unwrap();
+                    advance(Duration::from_secs(3)).await;
+                    assert!(runtime.cancellations.lock().await.is_empty());
+                    advance(Duration::from_secs(1)).await;
+                } else {
+                    advance(Duration::from_secs(8)).await;
+                }
+            } else if scenario == "work" {
+                advance(Duration::from_secs(10)).await;
+            }
+            if scenario != "complete" {
+                timeout(Duration::from_millis(2), runtime.cancelled.notified())
+                    .await
+                    .unwrap();
+                let cancel = runtime.cancellations.lock().await.pop().unwrap();
+                assert_eq!(cancel.turn_id.as_deref(), Some("turn-fixed"));
+            }
+            sender
+                .send(RuntimeEvent::Completed {
+                    outcome: RuntimeTurnOutcome::Complete,
+                    usage: RuntimeUsage::default(),
+                })
+                .await
+                .unwrap();
+            match events.recv().await.unwrap() {
+                SessionEvent::TurnCompleted { .. } if scenario == "complete" => {}
+                SessionEvent::TurnFailed { error, .. } if scenario != "complete" => {
+                    assert_eq!(error.code, "deadline_exceeded")
+                }
+                other => panic!("{kind} {scenario}: {other:?}"),
+            }
+            assert!(events.recv().await.is_none());
+            assert!(conflict(answer("second").await));
+        }
+        assert_eq!(*runtime.answers.lock().await, ["first", "second", "first"]);
     }
 }
 

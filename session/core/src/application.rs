@@ -11,8 +11,8 @@ use crate::{
 };
 use base64::Engine;
 use platform_contracts_agent::{
-    verify_binding, AgentRuntime, BindingMismatch, DeploymentBinding, ResolvedModel,
-    RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext, RuntimeFailure,
+    AdmissionPurpose, AgentRuntime, DeploymentBinding, ResolvedModel, RuntimeEntryContext,
+    RuntimeError, RuntimeEvent, RuntimeExecutionContext, RuntimeFailure,
     RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
     RuntimeTurnRequest as RuntimeTurnInput,
 };
@@ -22,9 +22,10 @@ use platform_contracts_operation::capability::{
     path::{ResolveBase, ResolvePathRequest},
 };
 use platform_contracts_operation::{OperationBackend, OperationError};
+use platform_deployment::model::{deployment_binding, verify_binding, BindingMismatch};
 use platform_execution::{
     self as execution, CaptureCheckpointError, OperationGuard, QuiescentCheckpointError,
-    LegacyStartInstanceError, SubmitTurnError, TurnGate,
+    StartInstanceError, SubmitTurnError, TurnGate,
 };
 use platform_sandbox::quota::{InstanceManager, PROVIDER_BINDING};
 use session_contract::{
@@ -41,7 +42,28 @@ use session_contract::{
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+const DEFAULT_STARTUP_BUDGET: Duration = Duration::from_secs(120);
+
+tokio::task_local! {
+    static REQUEST_DEADLINE: Instant;
+}
+
+/// Run a transport request with its admission deadline.
+pub async fn with_request_deadline<T>(
+    deadline: Instant,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    REQUEST_DEADLINE.scope(deadline, request).await
+}
+
+fn startup_deadline() -> Instant {
+    REQUEST_DEADLINE
+        .try_with(|deadline| *deadline)
+        .unwrap_or_else(|_| Instant::now() + DEFAULT_STARTUP_BUDGET)
+}
 
 async fn export_runtime_snapshot(
     runtime: &dyn AgentRuntime,
@@ -382,6 +404,7 @@ fn is_binding_conflict(error: &SessionDomainError) -> bool {
 #[derive(Clone)]
 pub struct SessionApplication {
     deployment: Option<Arc<dyn SessionDeploymentPolicy>>,
+    turn_timeouts: (Duration, Duration),
     runtimes: Arc<BTreeMap<String, RuntimeRegistration>>,
     default_runtime_kind: Arc<str>,
     records: Arc<dyn SessionRepository>,
@@ -459,6 +482,7 @@ impl SessionApplication {
         }
         Ok(Self {
             deployment: None,
+            turn_timeouts: (Duration::from_secs(600), Duration::from_secs(1800)),
             runtimes: Arc::new(runtimes),
             default_runtime_kind: Arc::from(default_runtime_kind),
             records,
@@ -473,6 +497,15 @@ impl SessionApplication {
             active_intents: Default::default(),
             snapshot_publication: Default::default(),
         })
+    }
+
+    pub fn with_turn_timeouts(
+        mut self,
+        turn_timeout: Duration,
+        interaction_timeout: Duration,
+    ) -> Self {
+        self.turn_timeouts = (turn_timeout, interaction_timeout);
+        self
     }
 
     pub fn with_deployment_policy(mut self, deployment: Arc<dyn SessionDeploymentPolicy>) -> Self {
@@ -714,6 +747,15 @@ impl SessionApplication {
         Ok(())
     }
 
+    async fn mark_provider_dispatched(
+        &self,
+        id: &str,
+        intent: &mut serde_json::Value,
+    ) -> Result<(), SessionDomainError> {
+        intent["provider_dispatched"] = serde_json::json!(true);
+        self.records.save_operation_intent(id, intent.clone()).await
+    }
+
     fn provider_request_id(id: &str, body: &serde_json::Value) -> String {
         match body["generation"].as_str() {
             Some(generation) => format!("{id}:{generation}"),
@@ -827,6 +869,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionOpenRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let deadline = startup_deadline();
         let runtime_id = request
             .runtime_id
             .clone()
@@ -850,7 +893,7 @@ impl SessionApplication {
                     });
                 }
             }
-            self.ensure_runtime_attached(ctx, &record).await?;
+            self.ensure_runtime_attached(ctx, &record, deadline).await?;
             // `ensure_runtime_attached` already persisted a `running` ->
             // `idle` restoration fallback (§1.3); mirror it onto this local
             // copy so the response the caller sees matches what was saved
@@ -889,7 +932,7 @@ impl SessionApplication {
             .as_ref()
             .map(|_| serde_json::json!(binding))
             .unwrap_or_default();
-        let source = DeploymentBinding::from_description(None, &provider_id, None,
+        let source = deployment_binding(None, &provider_id, None,
             &serde_json::json!({"workspace":request.workspace,"conversation":request.conversation_id,"sender":request.sender_id}),
         ).deployment_digest;
         let mut intent = self
@@ -956,9 +999,6 @@ impl SessionApplication {
             if self.deployment.is_some() {
                 normalized.isolation.metadata["binding"] = binding_json;
             }
-            runtime
-                .validate_model(model.as_ref())
-                .map_err(map_runtime_error)?;
             let start_request = RuntimeStartRequest {
                 runtime_id: runtime_id.clone(),
                 conversation_id: request.conversation_id.clone(),
@@ -969,11 +1009,6 @@ impl SessionApplication {
                 binding,
                 ext: request.ext.clone(),
             };
-            runtime
-                .probe_llm(&start_request)
-                .await
-                .map_err(map_runtime_error)?;
-
             let mut options = provider_options(
                 &normalized.workspace,
                 request_options.cloned().unwrap_or_else(|| {
@@ -1002,22 +1037,37 @@ impl SessionApplication {
                 return Err(error);
             }
         };
-        intent["provider_dispatched"] = serde_json::json!(true);
-        self.records
-            .save_operation_intent(&create_intent, intent.clone())
-            .await?;
-        let acquired = match execution::start_instance_legacy(
+        let mut target = execution::StartupTarget::new(
+            platform_contracts_sandbox::BackendId(provider_id.clone()),
+            options,
+            AdmissionPurpose::SessionOpen,
+            deadline,
+        );
+        target.snapshot = normalized
+            .sandbox_capabilities
+            .contains(&crate::SandboxCapability::Snapshot);
+        set_requested_capabilities(&mut target, &request.requested_capabilities.runtime);
+        let (acquired, effective) = match execution::start_instance(
             runtime.as_ref(),
             &manager,
-            platform_contracts_sandbox::BackendId(provider_id.clone()),
             ctx.owner_ref(),
-            options,
             start_request,
+            target,
+            async || {
+                self.mark_provider_dispatched(&create_intent, &mut intent)
+                    .await
+            },
         )
-        .await
+        .await?
         {
-            Ok(acquired) => acquired,
-            Err(LegacyStartInstanceError::Provider(error)) => {
+            Ok(result) => result,
+            Err(StartInstanceError::Preflight(error)) => {
+                self.records
+                    .finish_operation_intent(&create_intent, &intent)
+                    .await?;
+                return Err(map_runtime_error(error));
+            }
+            Err(StartInstanceError::Provider(error)) => {
                 if creation_rejected(&error) {
                     self.records
                         .finish_operation_intent(&create_intent, &intent)
@@ -1025,7 +1075,7 @@ impl SessionApplication {
                 }
                 return Err(map_provider_error(error));
             }
-            Err(LegacyStartInstanceError::Runtime { error, released }) => {
+            Err(StartInstanceError::Runtime { error, released }) => {
                 if released {
                     self.records
                         .finish_operation_intent(&create_intent, &intent)
@@ -1063,13 +1113,16 @@ impl SessionApplication {
             updated_at_ms: now,
             workspace: normalized.workspace,
             isolation: normalized.isolation,
-            capabilities: EffectiveCapabilities {
-                sandbox: normalized.sandbox_capabilities,
-                runtime: runtime_wire_capabilities
-                    .into_iter()
-                    .filter_map(domain_runtime_capability)
-                    .collect(),
-            },
+            capabilities: effective_session_capabilities(
+                EffectiveCapabilities {
+                    sandbox: normalized.sandbox_capabilities,
+                    runtime: runtime_wire_capabilities
+                        .into_iter()
+                        .filter_map(domain_runtime_capability)
+                        .collect(),
+                },
+                effective,
+            ),
             runtime: runtime_state,
             llm: runtime_llm.or(normalized.llm),
             lease: normalized.lease,
@@ -1156,6 +1209,7 @@ impl SessionApplication {
         request: SessionTurnRequest,
         generation: Option<u64>,
     ) -> Result<SessionSubmission, SessionDomainError> {
+        let deadline = startup_deadline();
         let record = self.require_session(ctx, &request.runtime_id).await?;
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
@@ -1183,11 +1237,8 @@ impl SessionApplication {
         } else {
             default_model
         };
-        runtime
-            .validate_model(model.as_ref())
-            .map_err(map_runtime_error)?;
         if !controlled {
-            self.ensure_runtime_attached(ctx, &record).await?;
+            self.ensure_runtime_attached(ctx, &record, deadline).await?;
         }
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
@@ -1240,7 +1291,8 @@ impl SessionApplication {
                     message: format!("another turn is active on this session: {id}"),
                 })?;
             let previous = self.require_session(ctx, &runtime_id).await?;
-            self.ensure_runtime_attached(ctx, &previous).await?;
+            self.ensure_runtime_attached(ctx, &previous, deadline)
+                .await?;
             // Fence lazy recovery before ACP can change the workspace. A crash
             // or failed terminal save must leave the old snapshot unusable.
             let mut in_flight = previous.clone();
@@ -1277,6 +1329,8 @@ impl SessionApplication {
                 .remember_receipt(&runtime_id, request_id, &turn_id);
         }
 
+        self.turn_gate
+            .time_turn(&runtime_id, &turn_id, self.turn_timeouts);
         let (tx, rx) = mpsc::channel(64);
         let event_runtime_id = runtime_id.clone();
         let event_turn_id = turn_id.clone();
@@ -1349,7 +1403,8 @@ impl SessionApplication {
                                 _ if export_error.is_some() => SessionStatus::Failed,
                                 RuntimeEvent::Completed { .. } => SessionStatus::Idle,
                                 RuntimeEvent::Failed { error, .. }
-                                    if controlled && error.code == "cancelled" =>
+                                    if error.code == "cancelled"
+                                        && error.details["usage_complete"] == false =>
                                 {
                                     SessionStatus::Idle
                                 }
@@ -1367,7 +1422,7 @@ impl SessionApplication {
                             Ok(Some(error)) | Err(error) => Some(error),
                         };
                         if let Some(error) = error {
-                            let details = if controlled {
+                            let mut details = if controlled {
                                 let (original, usage_observation) = match &event {
                                     RuntimeEvent::Failed { error, .. } => {
                                         (error.code.clone(), error.details.clone())
@@ -1386,6 +1441,11 @@ impl SessionApplication {
                             } else {
                                 serde_json::Value::Null
                             };
+                            if let RuntimeEvent::Failed { error, .. } = &event {
+                                if error.details["usage_complete"] == false {
+                                    details["usage_complete"] = false.into();
+                                }
+                            }
                             let usage = match &event {
                                 RuntimeEvent::Completed { usage, .. }
                                 | RuntimeEvent::Failed { usage, .. } => *usage,
@@ -1418,11 +1478,7 @@ impl SessionApplication {
                         serde_json::Value::Null
                     },
                 },
-                usage: if controlled {
-                    session_contract::SessionUsageReport::Unknown
-                } else {
-                    session_contract::SessionUsage::default().into()
-                },
+                usage: session_contract::SessionUsageReport::Unknown,
             },
         );
         tokio::spawn(async move {
@@ -1460,7 +1516,6 @@ impl SessionApplication {
         let record = self.require_session(ctx, &request.runtime_id).await?;
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
-        self.ensure_runtime_attached(ctx, &record).await?;
         if !record
             .capabilities
             .runtime
@@ -1469,15 +1524,15 @@ impl SessionApplication {
             return Err(unsupported_runtime_capability("interaction"));
         }
         let registration = self.registration_for_record(&record)?;
-        let runtime = Arc::clone(&registration.runtime);
-        runtime
-            .answer_interaction(RuntimeInteractionInput {
-                runtime_id: request.runtime_id.clone(),
-                turn_id: request.turn_id.clone(),
-                interaction_id: request.interaction_id,
-                answer: runtime_answer(request.answer),
-                ext: request.ext,
-            })
+        let input = RuntimeInteractionInput {
+            runtime_id: request.runtime_id.clone(),
+            turn_id: request.turn_id.clone(),
+            interaction_id: request.interaction_id,
+            answer: runtime_answer(request.answer),
+            ext: request.ext,
+        };
+        self.turn_gate
+            .answer_interaction(registration.runtime.as_ref(), input)
             .await
             .map_err(map_runtime_error)?;
         Ok(SessionSubmitReceipt {
@@ -1805,7 +1860,8 @@ impl SessionApplication {
                 runtime_id: runtime_id.to_string(),
             });
         }
-        self.ensure_runtime_attached(ctx, &record).await?;
+        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+            .await?;
         let registration = self.registration_for_record(&record)?;
         execution::cancel_turn(registration.runtime.as_ref(), runtime_id, turn_id)
             .await
@@ -2094,7 +2150,8 @@ impl SessionApplication {
         limit: usize,
     ) -> Result<Vec<platform_contracts_agent::RecentTurnText>, SessionDomainError> {
         let record = self.require_session(ctx, runtime_id).await?;
-        self.ensure_runtime_attached(ctx, &record).await?;
+        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+            .await?;
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
         runtime
@@ -2317,7 +2374,8 @@ impl SessionApplication {
                 capability: "state_export".into(),
             });
         }
-        self.ensure_runtime_attached(ctx, &record).await?;
+        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+            .await?;
         self.refresh_docker_snapshot_capabilities(&mut record)
             .await?;
         if matches!(
@@ -2579,13 +2637,13 @@ impl SessionApplication {
         request: SessionLoadRequest,
         fresh_runtime: Option<session_contract::SessionExtensions>,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let deadline = startup_deadline();
         let _transaction = self.snapshot_transactions.read().await;
         let runtime_id = request
             .runtime_id
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::validate_runtime_id(&runtime_id)?;
         let _deployment = request.deployment.clone();
-        let _requested_capabilities = request.requested_capabilities.clone();
         let mut checkpoint = self
             .records
             .get_checkpoint(&request.checkpoint_id)
@@ -2600,14 +2658,6 @@ impl SessionApplication {
         let runtime = Arc::clone(&registration.runtime);
         let (binding, model) =
             self.restore_model(&checkpoint.isolation.metadata, &checkpoint.runtime_state)?;
-        execution::verify_restore_request(
-            runtime.as_ref(),
-            &runtime_id,
-            Some(&checkpoint.runtime_state),
-            &binding,
-        )
-        .await
-        .map_err(map_runtime_error)?;
         let _target = self.claim_operation(&runtime_id)?;
         if self.records.get(&runtime_id).await?.is_some() {
             return Err(SessionDomainError::Conflict {
@@ -2619,9 +2669,6 @@ impl SessionApplication {
         }) {
             return Err(binding_conflict());
         }
-        runtime
-            .validate_model(model.as_ref())
-            .map_err(map_runtime_error)?;
         let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
         let request_options = &request.deployment.options["provider_options"];
         if provider_id == "e2b"
@@ -2679,17 +2726,24 @@ impl SessionApplication {
             .await?;
         isolation_options[platform_sandbox::quota::PROVIDER_OPERATION_REQUEST] =
             serde_json::json!(Self::provider_request_id(&intent_id, &intent));
-        intent["provider_dispatched"] = serde_json::json!(true);
-        self.records
-            .save_operation_intent(&intent_id, intent.clone())
-            .await?;
-        let restored = execution::restore_instance(
+        let mut target = execution::StartupTarget::new(
+            platform_contracts_sandbox::BackendId(provider_id),
+            isolation_options,
+            AdmissionPurpose::Restore,
+            deadline,
+        );
+        target.source = Some(platform_contracts_sandbox::ProviderSnapshotId(
+            checkpoint.provider_snapshot_id.clone(),
+        ));
+        target.snapshot = checkpoint
+            .capabilities
+            .sandbox
+            .contains(&crate::SandboxCapability::Snapshot);
+        set_requested_capabilities(&mut target, &request.requested_capabilities.runtime);
+        let restored = execution::start_instance(
             runtime.as_ref(),
             &manager,
-            platform_contracts_sandbox::BackendId(provider_id),
             ctx.owner_ref(),
-            platform_contracts_sandbox::ProviderSnapshotId(checkpoint.provider_snapshot_id.clone()),
-            isolation_options,
             RuntimeStartRequest {
                 runtime_id: runtime_id.clone(),
                 conversation_id: request
@@ -2715,10 +2769,12 @@ impl SessionApplication {
                 binding,
                 ext: fresh_runtime.unwrap_or_default(),
             },
+            target,
+            async || self.mark_provider_dispatched(&intent_id, &mut intent).await,
         )
-        .await;
-        let acquired = match restored {
-            Ok(acquired) => acquired,
+        .await?;
+        let (acquired, effective) = match restored {
+            Ok(result) => result,
             Err(execution::RestoreInstanceError::Provider(error)) => {
                 if creation_rejected(&error) {
                     self.records
@@ -2772,7 +2828,7 @@ impl SessionApplication {
             updated_at_ms: now,
             workspace: checkpoint.workspace,
             isolation: checkpoint.isolation,
-            capabilities: checkpoint.capabilities,
+            capabilities: effective_session_capabilities(checkpoint.capabilities, effective),
             runtime: durable_state,
             llm: runtime_llm,
             lease: None,
@@ -2930,6 +2986,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionForkRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let deadline = startup_deadline().min(Instant::now() + DEFAULT_STARTUP_BUDGET);
         let runtime_id = request
             .runtime_id
             .clone()
@@ -3007,7 +3064,7 @@ impl SessionApplication {
             "binding":parent.isolation.metadata["binding"],
         })).await?;
         let prepared = async {
-            self.ensure_runtime_attached(ctx, &parent).await?;
+            self.ensure_runtime_attached(ctx, &parent, deadline).await?;
             self.refresh_docker_snapshot_capabilities(&mut parent)
                 .await?;
             let runtime = Arc::clone(&registration.runtime);
@@ -3112,17 +3169,24 @@ impl SessionApplication {
         let load_request_id = Self::provider_request_id(&format!("load:{runtime_id}"), &intent);
         options[platform_sandbox::quota::PROVIDER_OPERATION_REQUEST] =
             serde_json::json!(load_request_id);
-        intent["provider_dispatched"] = serde_json::json!(true);
-        self.records
-            .save_operation_intent(&intent_id, intent.clone())
-            .await?;
-        let restored = execution::restore_instance(
+        let mut target = execution::StartupTarget::new(
+            platform_contracts_sandbox::BackendId(provider_id.clone()),
+            options,
+            AdmissionPurpose::Restore,
+            deadline,
+        );
+        target.source = Some(platform_contracts_sandbox::ProviderSnapshotId(
+            snapshot.snapshot_id.0.clone(),
+        ));
+        target.snapshot = parent
+            .capabilities
+            .sandbox
+            .contains(&crate::SandboxCapability::Snapshot);
+        set_requested_capabilities(&mut target, &request.requested_capabilities.runtime);
+        let restored = execution::start_instance(
             runtime.as_ref(),
             &manager,
-            platform_contracts_sandbox::BackendId(provider_id.clone()),
             ctx.owner_ref(),
-            snapshot.snapshot_id.clone(),
-            options,
             RuntimeStartRequest {
                 runtime_id: runtime_id.clone(),
                 conversation_id: conversation_id.clone(),
@@ -3133,22 +3197,36 @@ impl SessionApplication {
                 binding,
                 ext: Default::default(),
             },
+            target,
+            async || self.mark_provider_dispatched(&intent_id, &mut intent).await,
         )
         .await;
-        let _ = manager
+        let snapshot_cleanup = manager
             .delete_snapshot(
                 platform_contracts_sandbox::BackendId(provider_id),
                 snapshot.snapshot_id,
             )
             .await;
-        let acquired = match restored {
-            Ok(acquired) => acquired,
+        let (acquired, effective) = match restored? {
+            Ok(result) => result,
             Err(execution::RestoreInstanceError::Provider(error)) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
                 return Err(map_provider_error(error));
             }
-            Err(execution::RestoreInstanceError::Preflight(error))
-            | Err(execution::RestoreInstanceError::Runtime { error, .. }) => {
+            Err(execution::RestoreInstanceError::Preflight(error)) => {
+                let attachment_cleanup = runtime.delete_checkpoint_state(&exported).await;
+                if snapshot_cleanup.is_ok() && attachment_cleanup.is_ok() {
+                    self.records
+                        .finish_operation_intent(&intent_id, &intent)
+                        .await?;
+                } else {
+                    self.records
+                        .save_operation_intent(&intent_id, intent)
+                        .await?;
+                }
+                return Err(map_runtime_error(error));
+            }
+            Err(execution::RestoreInstanceError::Runtime { error, .. }) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
                 return Err(map_runtime_error(error));
             }
@@ -3204,7 +3282,7 @@ impl SessionApplication {
             updated_at_ms: now,
             workspace: parent.workspace,
             isolation: parent.isolation,
-            capabilities: parent.capabilities,
+            capabilities: effective_session_capabilities(parent.capabilities, effective),
             runtime: durable_state,
             llm: runtime_llm.or(parent.llm),
             lease: None,
@@ -3355,6 +3433,7 @@ impl SessionApplication {
         &self,
         ctx: &SecurityContext,
         record: &SessionRecord,
+        deadline: Instant,
     ) -> Result<(), SessionDomainError> {
         Self::validate_runtime_id(&record.runtime_id)?;
         let (binding, model) = self.restore_model(&record.isolation.metadata, &record.runtime)?;
@@ -3409,22 +3488,24 @@ impl SessionApplication {
             });
         }
 
-        if let Err(error) = runtime
-            .start(
-                RuntimeStartRequest {
-                    runtime_id: record.runtime_id.clone(),
-                    conversation_id: record.conversation_id.clone(),
-                    sender_id: record.sender_id.clone(),
-                    workspace: record.workspace.clone(),
-                    state: Some(record.runtime.clone()),
-                    model,
-                    binding,
-                    ext: Default::default(),
-                },
-                context.clone(),
-            )
-            .await
-            .map_err(map_runtime_error)
+        if let Err(error) = execution::start_runtime(
+            runtime.as_ref(),
+            RuntimeStartRequest {
+                runtime_id: record.runtime_id.clone(),
+                conversation_id: record.conversation_id.clone(),
+                sender_id: record.sender_id.clone(),
+                workspace: record.workspace.clone(),
+                state: Some(record.runtime.clone()),
+                model,
+                binding,
+                ext: Default::default(),
+            },
+            context.operation_backend.clone(),
+            record.isolation.metadata["provider_options"].clone(),
+            deadline,
+        )
+        .await
+        .map_err(map_runtime_error)
         {
             self.mark_restoration_failed(record, &error).await;
             return Err(error);
@@ -4233,6 +4314,48 @@ pub trait SessionEnvironmentNormalizer: Send + Sync {
         ctx: &SecurityContext,
         request: &SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError>;
+}
+
+fn set_requested_capabilities(
+    target: &mut execution::StartupTarget,
+    requested: &std::collections::BTreeSet<session_contract::SessionRuntimeCapability>,
+) {
+    use platform_contracts_agent::RuntimeCapability as AgentCapability;
+    use session_contract::SessionRuntimeCapability::{Checkpoint, Fork};
+    let require_checkpoint = requested.contains(&Checkpoint) || requested.contains(&Fork);
+    target.required = [
+        AgentCapability::Interaction,
+        AgentCapability::Steering,
+        AgentCapability::ModelOverride,
+        AgentCapability::ReasoningControl,
+        AgentCapability::StateExport,
+    ]
+    .into_iter()
+    .filter(|capability| {
+        runtime_capability(*capability).is_some_and(|wire| requested.contains(&wire))
+            || *capability == AgentCapability::StateExport && require_checkpoint
+    })
+    .collect();
+}
+
+fn effective_session_capabilities(
+    mut capabilities: EffectiveCapabilities,
+    agent: Option<platform_contracts_agent::RuntimeCapabilities>,
+) -> EffectiveCapabilities {
+    if let Some(agent) = agent {
+        capabilities.runtime = agent
+            .features
+            .into_iter()
+            .filter_map(runtime_capability)
+            .filter_map(domain_runtime_capability)
+            .collect();
+        if agent.checkpoint != platform_contracts_agent::CheckpointCapability::Unsupported {
+            capabilities
+                .runtime
+                .extend([RuntimeCapability::Checkpoint, RuntimeCapability::Fork]);
+        }
+    }
+    capabilities
 }
 
 fn domain_runtime_capability(

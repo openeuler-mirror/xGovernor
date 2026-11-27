@@ -4,13 +4,17 @@ use std::{
     process::Command,
 };
 
-use orchestration_contract::run::{BackendKind, CleanupStatus, RunStatus};
+use orchestration_contract::run::{
+    BackendKind, CleanupStatus, PatchView, ResultRequest, RunStatus, StatusRequest,
+};
 use orchestration_run_manager::{config::BackendRegistration, RunManager, Usage};
 use serde_json::{json, Value};
 
 #[test]
-fn exports_repaired_run_projections_without_clobbering_files(
-) -> orchestration_run_manager::Result<()> {
+fn exports_committed_records_without_mutating_projections() -> orchestration_run_manager::Result<()>
+{
+    let patch = "\u{feff}\u{feff}+change\n";
+    let patch_bytes = patch.len() as u64;
     let root = tempfile::tempdir()?;
     let runs = root.path().join("runs");
     let manager = RunManager::open(
@@ -55,7 +59,7 @@ fn exports_repaired_run_projections_without_clobbering_files(
 
     let config = root.path().join("config.json");
     let mut settings = json!({
-        "runs_dir": "runs", "algorithms_dir": "unused", "models": {}, "export_max_bytes": 8,
+        "runs_dir": "runs", "algorithms_dir": "unused", "models": {}, "export_max_bytes": patch_bytes,
     });
     fs::write(&config, serde_json::to_vec(&settings)?)?;
     let export = |name: &str| -> std::io::Result<_> {
@@ -84,15 +88,6 @@ fn exports_repaired_run_projections_without_clobbering_files(
     assert_eq!(active.get("failure"), Some(&Value::Null));
 
     manager.fail(&run_id, "selected-result delivery failed".into())?;
-    manager.finish(
-        &run_id,
-        RunStatus::Failed,
-        CleanupStatus::Complete,
-        Some(serde_json::from_value(json!({
-            "summary": "selected result", "answer": "repair", "stop_reason": "completed",
-            "selected_candidate_id": "root/c0", "artifacts": [], "limitations": [],
-        }))?),
-    )?;
     for (name, bytes) in [
         (
             "selection.json",
@@ -102,14 +97,45 @@ fn exports_repaired_run_projections_without_clobbering_files(
             "cleanup.json",
             b"{\"status\":\"complete\",\"remaining\":[]}",
         ),
-        ("selected.patch", b"+change\n"),
+        ("selected.patch", patch.as_bytes()),
         ("workspace.tar", b"archive"),
         ("execution.json", b"private journal"),
         ("execution-recording.raw.jsonl", b"private recording"),
     ] {
         fs::write(directory.join(name), bytes)?;
     }
-    let state = projection("state.json")?;
+    manager.finish(
+        &run_id,
+        RunStatus::Failed,
+        CleanupStatus::Complete,
+        Some(serde_json::from_value(json!({
+            "summary": "selected result", "answer": "repair", "stop_reason": "completed",
+            "selected_candidate_id": "root/c0",
+            "artifacts": [{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}],
+            "limitations": [],
+        }))?),
+    )?;
+    let mut state = projection("state.json")?;
+    state.as_object_mut().unwrap().remove("record");
+    let patch_view = state.as_object_mut().unwrap().remove("patch_view").unwrap();
+    let status = manager.status_run(StatusRequest {
+        run_id: run_id.clone(),
+        after_sequence: 0,
+        limit: 1,
+    })?;
+    let (run_result, result_patch) = manager.result_with_patch(
+        ResultRequest {
+            run_id: run_id.clone(),
+        },
+        patch_bytes,
+    )?;
+    assert_eq!(
+        status.patch_view,
+        PatchView::Delivered { bytes: patch_bytes }
+    );
+    assert_eq!(run_result.patch_view, status.patch_view);
+    assert_eq!(patch_view, json!(status.patch_view));
+    assert_eq!(result_patch.as_deref(), Some("\u{feff}+change\n"));
     let result = Command::new(env!("CARGO_BIN_EXE_xg-go"))
         .arg("--config")
         .arg(&config)
@@ -120,6 +146,7 @@ fn exports_repaired_run_projections_without_clobbering_files(
     let failure = projection("failure.json")?;
     assert!(failure.is_object());
     assert_eq!(failure, result["failure"]);
+    assert_eq!(result["patch_view"], patch_view);
     let events: Vec<Value> = fs::read_to_string(directory.join("events.jsonl"))?
         .lines()
         .map(serde_json::from_str)
@@ -141,20 +168,15 @@ fn exports_repaired_run_projections_without_clobbering_files(
         |row| row.get(0),
     )?;
     assert_eq!(timestamp, parsed);
-    assert_eq!(projection("state.json")?, state);
-    assert_eq!(
-        fs::read_to_string(directory.join("events.jsonl"))?
-            .lines()
-            .count(),
-        events.len()
-    );
+    assert_eq!(fs::read(directory.join("state.json"))?, b"stale");
+    assert!(!directory.join("events.jsonl").exists());
     assert_eq!(
         exported,
         json!({
             "format": "urn:xgovernor:run-record:1",
             "run": state, "request": projection("config.json")?, "usage": projection("usage.json")?,
             "result": projection("result.json")?, "failure": failure, "events": events,
-            "selection": projection("selection.json")?, "patch": "+change\n",
+            "selection": projection("selection.json")?, "patch": result_patch, "patch_view": patch_view,
             "cleanup": projection("cleanup.json")?,
             "omitted": [{"artifact_id":"workspace.tar","bytes":7,"reason":"binary"}],
         })
@@ -168,14 +190,14 @@ fn exports_repaired_run_projections_without_clobbering_files(
     assert!(!export("export.json")?.status.success());
     assert_eq!(fs::read(output_path)?, saved);
 
-    settings["export_max_bytes"] = json!(7);
+    settings["export_max_bytes"] = json!(patch_bytes - 1);
     fs::write(&config, serde_json::to_vec(&settings)?)?;
     let limited = read_export("limited.json")?;
     assert_eq!(limited["patch"], Value::Null);
     assert_eq!(
         limited["omitted"],
         json!([
-            {"artifact_id":"selected.patch","bytes":8,"reason":"size_limit"},
+            {"artifact_id":"selected.patch","bytes":patch_bytes,"reason":"size_limit"},
             {"artifact_id":"workspace.tar","bytes":7,"reason":"binary"},
         ])
     );
@@ -190,12 +212,16 @@ fn exports_repaired_run_projections_without_clobbering_files(
         fs::rename(&link, &target)?;
         symlink(target, link)?;
     }
-    settings["export_max_bytes"] = json!(8);
+    settings["export_max_bytes"] = json!(patch_bytes);
     fs::write(&config, serde_json::to_vec(&settings)?)?;
     let linked = read_export("linked.json")?;
     for field in ["selection", "cleanup", "patch"] {
         assert_eq!(linked[field], Value::Null);
     }
-    assert_eq!(linked["omitted"], json!([]));
+    assert_eq!(linked["patch_view"]["status"], "damaged");
+    assert_eq!(
+        linked["omitted"],
+        json!([{"artifact_id":"selected.patch","bytes":0,"reason":"damaged"}])
+    );
     Ok(())
 }

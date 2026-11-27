@@ -257,7 +257,7 @@
 
 ## 6. 错误模型
 
-会话请求解码失败与 `/xg-go` 请求错误使用带 `code` 的 `SessionWireError`。重复键、非法类型、未知字段和部署专属字段均返回 400。已知字段可出现在错误中，名称使用固定模式名。
+会话请求解码失败使用带 `code` 的 `SessionWireError`。会话请求中的重复键、类型错误和显式禁止的字段返回 400。托管运行错误的位置见[运行入口错误对照](#运行入口错误对照)。
 
 
 | code                     | HTTP | 含义                                                                           |
@@ -296,7 +296,7 @@
 
 ## 会话部署
 
-会话模型清单与 `xg-go` 的 `config.json` 分开维护。前者供 xg-server 的会话 API 使用，后者的 `models` 供命令行及普通 HTTP MCP 运行使用。
+会话模型清单供 Pi 和 xiaoO 对话使用。`xg-go` 的 `config.json` 供 CLI、stdio MCP、普通和绑定 HTTP MCP 及 `/xg-go` 发起的运行使用。会话 turn 的 `llm.profile` 按会话清单校验，解题模型由运行配置选定。[模型支持与配置生效时点](../../docs/configuration.md)
 
 部署账户在 `server.env` 设置如下配置，服务启动时读取清单。凭据文件由部署账户持有，权限为 `0600`。按部署实际位置填写程序、扩展及连接。
 
@@ -308,11 +308,13 @@ XGOVERNOR_PI_EXTENSION_DIR=/opt/xg/pi-extension
 XGOVERNOR_E2B_TEMPLATES=greeting,solver-workspace
 E2B_API_URL=https://api.e2b.example.invalid
 E2B_DOMAIN=e2b.example.invalid
+E2B_ENVD_SCHEME=https
+XGOVERNOR_E2B_TIMEOUT_SECS=3600
 ```
 
-由部署方在服务环境配置 `XGOVERNOR_BEARER_TOKEN` 和 `E2B_API_KEY`。E2B 要求显式 HTTPS 控制面地址和模板列表。列表按逗号分隔，首项为默认模板。名称匹配 `[a-z0-9][a-z0-9_-]{0,63}`。Docker 会话通过模板配置镜像、网络和工作目录。部署方可通过 `XGOVERNOR_DOCKER_SOCKET` 及其他 `XGOVERNOR_DOCKER_*` 配置控制容器服务。xiaoO 使用部署方配置的 `XGOVERNOR_XIAOO_ACP`。
+由部署方在服务环境配置 `XGOVERNOR_BEARER_TOKEN` 和 `E2B_API_KEY`。E2B 要求显式 HTTPS 控制面地址和模板列表。列表按逗号分隔，首项为默认模板。名称匹配 `[a-z0-9][a-z0-9_-]{0,63}`。Docker 会话通过模板配置镜像、网络和工作目录。部署方可通过 `XGOVERNOR_DOCKER_SOCKET` 及其他 `XGOVERNOR_DOCKER_*` 配置控制容器服务。xiaoO 使用部署方配置的 `XGOVERNOR_XIAOO_ACP`。[运行和会话的 E2B 配置对应关系](../../docs/configuration.md#e2b-运行与会话)
 
-以下是权限为 `0600`、由服务账户持有的模型清单。清单路径须为绝对路径。省略 `revision` 时使用 1。修改连接描述时提升修订号。
+以下是权限为 `0600`、由服务账户持有的 Pi 模型清单示例。清单路径须为绝对路径。省略 `revision` 时使用 1。修改连接描述时提升修订号。xiaoO 接受示例的文本输入和上下文配置，使用 xiaoO 时须去掉 `capabilities.max_tokens`。
 
 ```json
 {
@@ -420,11 +422,38 @@ ORDER BY stored.source, stored.row_id, field_name;
 
 ## Hosted xg-go
 
-[会话服务](../server/README.md#hosted-xg-go-entry)默认发现 CLI 安装。缺少运行配置或 worker 时，xg-go 请求返回 HTTP 503。
+[会话服务](../server/README.md#hosted-xg-go-entry)默认发现 CLI 安装。自动发现缺少配置文件或 worker 文件时，会话服务仍启动，有效的 MCP 请求和 `/xg-go` 请求返回 HTTP 503。MCP 端点返回文本，`/xg-go` 返回 JSON `code: "unavailable"`。显式设置任一 `XG_GO_CONFIG` 或 `XG_GO_EXECUTABLE` 后，指向的配置或程序文件缺失、配置无法加载等初始化错误会使服务在监听前退出。修正部署路径或配置后重启服务。
 
-- `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。本机上传仍需确认 manifest。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
+- `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。用户确认本机上传预览后，将包含服务签发的 `manifest_ref` 的整个 `workspace_approval` 原样传回 `approval.workspace`，并复用启动键。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
 - `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。启动时使用 `"code_source": {"kind":"snapshot","state_id":"session_workspace"}`，由服务准备快照。无需传入 provider ID 或上传审批。
-- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `run_start`、`run_status`、`run_cancel`、`run_result` 和 `run_list`。用 `next_sequence` 增量读取事件。
-- `run_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度，受理后返回运行 ID。不同请求不能复用同一启动键。准备确定失败时返回 `rejected` 和原因。
-- `POST /api/v1/sessions/turns` 的 `/xg-go <目标>` 使用 `client_request_id` 作为启动键。`ext.xg_go.config` 和 `ext.xg_go.approval` 与 `run_start` 的同名字段一致。缺少审批返回 HTTP 200 和 `budget_confirmation_required`，批准后返回 HTTP 202 及准备或受理回执。同键异参返回 409，确定拒绝返回 422。普通回合仍使用原回合回执和 SSE。
-- 运行终态由运行管理器记录。绑定端点的 `run_result` 带 `writeback` 字段。回写把短摘要及可用的选中补丁存到源工作区的 `.xg-go/runs/<run_id>/`，补丁上限为 256 KiB。工作区归档留在运行存储。摘要回合通过稳定请求 ID 提交，结果不明时报告待核对。若会话关闭、代际变化或失去写者租约，运行结果仍可从普通入口获取。
+- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `xg_go_command`（接收与 `/xg-go` 相同的命令原文）、`run_start`、`run_status`、`run_cancel`、`run_result` 和 `run_list`。用 `next_sequence` 增量读取事件。
+- `run_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度。已有受理的重查回执包含 `run_id` 和账本当前的 `status`，可能是 `accepted`、`running`、`cancelling` 或终态。凭该 ID 通过绑定端点读取状态、结果和回写。不同请求不能复用同一启动键。准备确定失败时返回 `rejected`、`code` 和原因，重查返回已记录的拒绝码。
+- `POST /api/v1/sessions/turns` 的 `/xg-go <目标> [选项]` 返回 HTTP 200 和 `confirmation_required`，用户批准后在原命令追加 `--confirm TOKEN`（取自 `confirm_token`）。也可提交 `ext.xg_go.config`，此时文字只写目标，预算核对后提交等额的 `ext.xg_go.approval.budget`。结构化批准必须带 `client_request_id`，它作为启动键，缺失时返回 `invalid_request`。批准后返回 HTTP 202 及准备或运行回执。用相同键和参数重查时，运行回执同样给出已有运行的 `run_id` 和账本当前状态。同键异参返回 409，确定拒绝返回 422，预算不符使用 `budget_approval_mismatch`。普通回合仍使用原回合回执和 SSE。
+- `/xg-go` 和绑定 MCP 启动固定使用会话工作区，写者租约控制启动、取消和回写，当前代际限定查询范围。`/xg-go status`、`/xg-go result`、`/xg-go cancel` 与 `/xg-go list` 在会话内查询或取消，省略运行 ID 时指本会话当前代际最近一次已受理的运行；也可用绑定 MCP 查询或取消。会话关闭、代际变化或失去租约后，普通入口仍可查询运行记录。
+- MCP 的 `run_status` 和 `run_list` 显式要求 `limit`，让调用者控制交给模型的读取量。`run_cancel` 显式要求 `reason`，以记录取消意图。CLI 可以使用默认分页和取消原因。
+- `export`、`view`、`reap`、`reconcile-usage` 仅由宿主 CLI 提供。这些操作分别写宿主文件、启动本地回放服务、清理部署资源以及在运行锁下核对中断用量，权限留在部署账户。
+- MCP 的运行查询读取最后一次已提交的状态。进程消失时反复轮询可能仍看到活跃状态。宿主可通过 `xg-go reap` 或 `xg-go reconcile-usage RUN_ID` 触发中断核对，随后查询已落账的 `interrupted` 状态。[运行管理](../../orchestration/run-manager/README.md)
+
+### 运行入口错误对照
+
+CLI 业务错误输出到 stderr 并退出 1。三个 MCP 入口共用 JSON-RPC 外层，HTTP 传输成功时，工具错误仍在 HTTP 200 的响应体中。JSON-RPC 的 `-32602` 表示参数错误，公共运行校验的业务码在 `error.data.code`。工具执行失败使用 `result.isError: true`，详情位于 `result.content[0].text`。
+
+| 条件 | CLI | stdio MCP | 普通 HTTP MCP | 绑定会话 MCP | 会话 `/xg-go` |
+| --- | --- | --- | --- | --- | --- |
+| 请求和审批的预算不同 | stderr JSON `code: budget_approval_mismatch` | `error.code: -32602`，`error.data.code: budget_approval_mismatch` | 同 stdio | 同 stdio | HTTP 422，正文 `code: budget_approval_mismatch`、`message` |
+| 已有运行库且查询不到运行 ID | stderr JSON `code: invalid_request`，`message: run was not found` | 工具错误，文本内 JSON `invalid_request` | 同 stdio | 同普通 HTTP。运行不属于当前会话代际时也用此码 | 通过绑定 MCP 查询 |
+| 已用的启动键对应不同参数 | stderr JSON `code: start_key_conflict` | 工具错误，文本内 JSON `start_key_conflict` | 同 stdio | 工具错误，文本内 JSON `start_key_conflict` | HTTP 409，正文 `code: start_key_conflict`、`message` |
+| 启动时来源会话不存在、缺少或冲突的写者租约 | 不适用 | 不适用 | 不适用 | 工具错误，`content[0].text` 可为纯文本。缺少必填客户端标头在 HTTP 层返回 400 | 正文 `not_found`（404）、`lease_required`（401）或 `lease_conflict`（409） |
+| 会话准备已记录确定拒绝，按原键重查 | 不适用 | 不适用 | 不适用 | `result.isError: false`，`result.structuredContent.result` 中有 `status: rejected`、`code`、`reason` | HTTP 422，正文 `status: rejected`、`code`、`reason` |
+
+普通入口同步拒绝使用各自的错误通道。会话准备可以先返回 `preparing`，客户端须读取下一次回执的业务状态。`/xg-go` 同步业务拒绝使用 `message`，已记录的准备拒绝使用 `reason`。
+
+### 补丁与工作区
+
+| 入口 | `patch_view` | 取得制品 |
+| --- | --- | --- |
+| CLI `status`、`result` | 按 8 MiB 评估选中补丁 | 在运行主机的 `<runs_dir>/<run_id>/` 读取已交付的 `selected.patch` 或 `workspace.tar`。可用 `xg-go view` 审阅补丁，或用 `xg-go export RUN_ID --output run.json` 导出。导出按 `export_max_bytes` 附带补丁文本，二进制工作区归档列在 `omitted`。 |
+| stdio MCP、普通 HTTP MCP | 与普通 CLI 查询相同 | `run_result` 提供制品引用。补丁和工作区文件在运行主机取用，工具响应不包含文件正文。 |
+| 绑定会话 MCP、会话 `/xg-go` | 绑定 `run_status` 和 `run_result` 按会话的 256 KiB 阈值评估补丁 | 通过绑定 `run_result` 看回写结果，在源工作区的 `.xg-go/runs/<run_id>/` 读取已回写的 `summary.txt` 和 `selected.patch`。超限补丁和 `workspace.tar` 可向运行主机取得。 |
+
+`patch_view.status` 中的 `delivered` 表示已登记的补丁文件在该入口的大小限额内可读取，`omitted` 表示超过该入口的限额。例如 300 KiB 的补丁在普通入口可显示 `delivered`，在绑定入口显示 `omitted`。实际回写由绑定结果中的 `writeback.delivery` 和 `writeback.patch_delivery` 报告。256 KiB 限额控制会话内传输的补丁大小，补丁超限时仍可递送摘要。摘要回合使用稳定请求 ID，结果不明时报告待核对。

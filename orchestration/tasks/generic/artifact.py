@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+import warnings
 from typing import Any
 
 from xgovernor_tasks.common.benchmark_util import completed_output, operation_key, wait_completed
@@ -23,7 +24,15 @@ from xgovernor_tasks.common.paths import paths_for
 _MAX_FILE_CHARS = 64_000
 _MAX_TOTAL_CHARS = 512_000
 _MAX_FILE_BYTES = 512_000
-_OMMIT_PREVIEW = 20
+_OMIT_PREVIEW = 20
+
+
+class FileArtifact(dict[str, str]):
+    """File contents with paths omitted after read failures."""
+
+    def __init__(self):
+        super().__init__()
+        self.omitted: list[str] = []
 
 
 def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
@@ -60,11 +69,13 @@ def generic_repo(
 
     parts: list[str] = []
     omitted: list[str] = []
+    unreadable: list[str] = []
     total = 0
     for path in paths:
         try:
             data = host.file_read(branch_id, path, timeout_ms=120_000)
         except Exception:
+            unreadable.append(path)
             continue
         if b"\x00" in data:
             continue
@@ -93,8 +104,13 @@ def generic_repo(
         total += len(text) + 8
 
     status = f"{len(parts)} file(s)"
+    if unreadable:
+        preview = ", ".join(unreadable[:_OMIT_PREVIEW])
+        notice = f"{len(unreadable)} file(s) omitted after read failure: {preview}"
+        status += f"; {notice}"
+        parts.append(notice)
     if omitted:
-        preview = ", ".join(omitted[:_OMMIT_PREVIEW])
+        preview = ", ".join(omitted[:_OMIT_PREVIEW])
         status += f"; omitted/truncated: {preview}"
     return status, "\n\n".join(parts)
 
@@ -108,7 +124,7 @@ def generic_files(
     branch_id: str,
     wait_job: Any = None,
     **kwargs: Any,
-) -> dict[str, str]:
+) -> FileArtifact:
     """Export the repository as ``{repo-relative path: full content}``.
 
     Unlike ``generic_repo`` (which produces a bounded prompt/answer string),
@@ -123,7 +139,7 @@ def generic_files(
     listing = _list_files(task, host, branch_id, candidate_id, "artifact-files:list", wait_job)
 
     workspace = paths_for(task).workspace
-    files: dict[str, str] = {}
+    files = FileArtifact()
     for line in listing.splitlines():
         path = line.strip()
         if not path:
@@ -134,6 +150,8 @@ def generic_files(
         try:
             data = host.file_read(branch_id, path, timeout_ms=120_000)
         except Exception:
+            files.omitted.append(rel)
+            warnings.warn(f"Omitted {rel}: file read failed", RuntimeWarning, stacklevel=2)
             continue
         if b"\x00" in data or len(data) > _MAX_FILE_BYTES:
             continue

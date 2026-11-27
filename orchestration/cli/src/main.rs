@@ -1,8 +1,13 @@
 mod start;
 
 use clap::{Parser, Subcommand};
-use orchestration_contract::run::*;
-use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
+use orchestration_contract::run::RunError;
+use orchestration_run_manager::{
+    config::{installed_algorithms, Configuration},
+    entry::command::Command,
+    service::Service,
+    Result, RunManager,
+};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
@@ -22,32 +27,26 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Accept a typed StartRequest JSON file and return immediately.
+    /// Start a background run from flags or a JSON request.
     Run {
-        #[arg(long)]
-        request: PathBuf,
+        #[arg(long, conflicts_with = "direct")]
+        request: Option<PathBuf>,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "GOAL AND OPTIONS"
+        )]
+        direct: Vec<String>,
         /// Installed algorithm name. Defaults to mcts when the request omits it.
         #[arg(short, long)]
         algorithm: Option<String>,
         /// Non-interactive approval of the displayed local workspace manifest SHA-256.
-        #[arg(long)]
+        #[arg(long, requires = "request")]
         confirm_workspace: Option<String>,
     },
-    Status {
-        run_id: String,
-        #[arg(long, default_value_t = 0)]
-        after_sequence: u64,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
-    Cancel {
-        run_id: String,
-        #[arg(long, default_value = "user requested cancellation")]
-        reason: String,
-    },
-    Result {
-        run_id: String,
-    },
+    Status(Query),
+    Cancel(Query),
+    Result(Query),
     /// Write a portable JSON run record to a new file.
     Export {
         run_id: String,
@@ -59,15 +58,10 @@ enum Action {
         #[arg(long)]
         port: Option<u16>,
     },
-    List {
-        #[arg(long)]
-        source_session_id: Option<String>,
-        #[arg(long)]
-        cursor: Option<String>,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
+    List(Query),
     Mcp,
+    /// List the installed algorithms.
+    Algorithms,
     /// Settle expired own E2B resources from durable run journals.
     Reap,
     /// Reconcile the recorded model usage of an interrupted run.
@@ -86,6 +80,12 @@ enum Action {
     Worker {
         run_id: String,
     },
+}
+
+#[derive(clap::Args)]
+struct Query {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    words: Vec<String>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -113,6 +113,13 @@ async fn run() -> Result<()> {
     };
     let config_path = std::fs::canonicalize(path)?;
     let config = Configuration::load(&config_path)?;
+    if matches!(args.action, Action::Algorithms) {
+        println!(
+            "{}",
+            serde_json::to_string(&installed_algorithms(&config)?)?
+        );
+        return Ok(());
+    }
     if let Action::Install {
         target,
         config_dir,
@@ -127,12 +134,19 @@ async fn run() -> Result<()> {
             .as_ref()
             .ok_or("package_directory is required for install")?;
         let mut command = std::process::Command::new(&config.python_executable);
-        command.arg(root.join("plugins").join(&target).join("install.py"));
+        command
+            .arg(root.join("plugins").join(&target).join("install.py"))
+            .arg("--config")
+            .arg(&config_path);
         if let Some(directory) = config_dir {
             command.arg("--config-dir").arg(directory);
         }
         if uninstall {
             command.arg("--uninstall");
+        } else {
+            for algorithm in installed_algorithms(&config)? {
+                command.arg("--algorithm").arg(algorithm);
+            }
         }
         if !command.status()?.success() {
             return Err(format!("{target} installation failed").into());
@@ -167,9 +181,14 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if matches!(args.action, Action::Mcp)
+        && std::env::var_os("XG_GO_MCP_URL").is_some_and(|value| !value.is_empty())
+    {
+        return Err("stdio MCP plugins do not support remote MCP mode".into());
+    }
     let manager = if matches!(
         args.action,
-        Action::Status { .. } | Action::Result { .. } | Action::List { .. }
+        Action::Status(_) | Action::Result(_) | Action::List(_)
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -180,47 +199,51 @@ async fn run() -> Result<()> {
         configuration: config_path,
         executable: std::env::current_exe()?,
     };
+    let query_verb = match &args.action {
+        Action::Status(_) => "status",
+        Action::Cancel(_) => "cancel",
+        Action::Result(_) => "result",
+        _ => "list",
+    };
     let value = match args.action {
         Action::Run {
             request,
+            direct,
             algorithm,
             confirm_workspace,
         } => {
-            let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
-            if let Some(config) = value["config"].as_object_mut() {
-                config
-                    .entry("backend")
-                    .or_insert_with(|| serde_json::json!({"selection":"auto"}));
+            if let Some(path) = request {
+                let wire =
+                    serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?
+                        .0;
+                let request = orchestration_run_manager::entry::normalize_start_request(
+                    wire,
+                    algorithm.as_deref(),
+                    None,
+                    Some(&config),
+                )?;
+                start::run(&service, &config, request, confirm_workspace).await?
+            } else {
+                start::command(
+                    &start::McpEntry { service, config },
+                    Command::words(direct, true)?,
+                    algorithm.as_deref(),
+                    true,
+                )
+                .await?
             }
-            let request = orchestration_mcp::decode_start_request(value, algorithm.as_deref())?;
-            start::run(&service, &config, request, confirm_workspace).await?
         }
-        Action::Status {
-            run_id,
-            after_sequence,
-            limit,
-        } => serde_json::to_value(service.manager.status_run(StatusRequest {
-            run_id,
-            after_sequence,
-            limit,
-        })?)?,
-        Action::Cancel { run_id, reason } => serde_json::to_value(
-            service
-                .manager
-                .cancel_run(CancelRequest { run_id, reason })?,
-        )?,
-        Action::Result { run_id } => {
-            serde_json::to_value(service.manager.result_run(ResultRequest { run_id })?)?
+        Action::Status(query)
+        | Action::Cancel(query)
+        | Action::Result(query)
+        | Action::List(query) => {
+            let words = std::iter::once(query_verb.to_owned())
+                .chain(query.words)
+                .collect();
+            Command::words(words, false)?
+                .query(&start::McpEntry { service, config }, None)
+                .await?
         }
-        Action::List {
-            source_session_id,
-            cursor,
-            limit,
-        } => serde_json::to_value(service.manager.list_runs(ListRequest {
-            source_session_id,
-            cursor,
-            limit,
-        })?)?,
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
@@ -239,10 +262,102 @@ async fn run() -> Result<()> {
             orchestration_run_manager::entry::reconcile_usage(&service.manager, &config, &run_id)
                 .await?,
         )?,
-        Action::Install { .. } | Action::Reap | Action::Export { .. } | Action::View { .. } => {
+        Action::Algorithms
+        | Action::Install { .. }
+        | Action::Reap
+        | Action::Export { .. }
+        | Action::View { .. } => {
             unreachable!()
         }
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchestration_run_manager::entry::{command::CommandSource, normalize_start_request};
+    use serde_json::json;
+
+    #[test]
+    fn direct_flags_build_the_same_request_as_json() {
+        let flags = concat!(
+            "--goal repair --repo repo --max-tokens 1 --max-time-ms 1000 ",
+            "-a mcts --param branching=1 --param label=fast",
+        );
+        let text = flags.strip_prefix("--goal ").unwrap();
+        let repeated = format!("{text} --param branching=2");
+        let error = Command::parse(&repeated, true).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<RunError>().unwrap().code,
+            orchestration_contract::run::RunErrorCode::InvalidRequest
+        );
+        let args =
+            Arguments::try_parse_from(["xg-go", "run"].into_iter().chain(flags.split_whitespace()))
+                .unwrap();
+        let Action::Run {
+            direct, algorithm, ..
+        } = args.action
+        else {
+            unreachable!()
+        };
+        let config = serde_json::from_value(json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
+            "defaults":{"budget":{"max_tokens":5,"max_time_ms":3000}},
+        }))
+        .unwrap();
+        let direct = Command::words(direct, true)
+            .unwrap()
+            .request(&config, CommandSource::Local, algorithm.as_deref())
+            .unwrap()
+            .0;
+        let parsed = Command::parse(text, true)
+            .unwrap()
+            .request(&config, CommandSource::Local, None)
+            .unwrap()
+            .0;
+        assert_eq!(direct, parsed);
+        let budget = json!({"max_tokens":1,"max_time_ms":1000});
+        let wire = json!({
+            "start_key":direct.start_key, "goal":"repair", "content":"",
+            "code_source":{"kind":"local_repository","path":std::path::absolute("repo").unwrap()},
+            "config":{"budget":budget},"approval":{"budget":budget},
+            "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
+        });
+        assert_eq!(direct.config.algorithm.parameters["branching"], 1);
+        assert_eq!(direct.config.algorithm.parameters["label"], "fast");
+        assert_eq!(
+            direct,
+            normalize_start_request(wire, None, None, None).unwrap()
+        );
+        assert!(Arguments::try_parse_from(
+            ["xg-go", "run", "--request", "request.json"]
+                .into_iter()
+                .chain(flags.split_whitespace())
+        )
+        .is_err());
+        let args = Arguments::try_parse_from([
+            "xg-go",
+            "run",
+            "repair",
+            "--repo",
+            "repo",
+            "--max-minutes",
+            "2",
+        ])
+        .unwrap();
+        let Action::Run { direct, .. } = args.action else {
+            unreachable!()
+        };
+        let request = Command::words(direct, true)
+            .unwrap()
+            .request(&config, CommandSource::Local, None)
+            .unwrap()
+            .0;
+        let raw = serde_json::to_value(request).unwrap();
+        assert_eq!(raw["config"]["budget"], raw["approval"]["budget"]);
+        assert_eq!(raw["config"]["budget"]["max_tokens"], 5);
+        assert_eq!(raw["config"]["budget"]["max_time_ms"], 120_000);
+    }
 }

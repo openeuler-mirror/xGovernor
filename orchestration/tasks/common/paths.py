@@ -21,6 +21,6 @@ def paths_for(task) -> TaskPaths:
     paths = getattr(task, "paths", None)
     if paths is not None:
         return paths
-    if getattr(getattr(task, "spec", None), "id", None) == "opencode-generic":
+    if getattr(task, "prompt_repo", None) == ".":
         return WORKTREE_PATHS
     return SANDBOX_PATHS

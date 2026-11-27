@@ -65,10 +65,6 @@ def evaluate(task, host: HostCapabilities, branch_id: str, oracle, *, wait_job, 
 
 def artifact_reader(task, *, files=False):
     spec = getattr(task, "spec", None)
-    if getattr(spec, "id", None) == "opencode-generic":
-        from xgovernor_tasks.generic.artifact import generic_files, generic_repo
-
-        return generic_files if files else generic_repo
     accessor = "artifact_files_fn" if files else "artifact_reader_fn"
     resolve = getattr(spec, accessor, None)
     return resolve() if resolve is not None else None
@@ -77,7 +73,7 @@ def artifact_reader(task, *, files=False):
 def export(task, candidate_id: str, *, host: HostCapabilities, branch_id: str, wait_job, files=False):
     reader = artifact_reader(task, files=files)
     if reader is None:
-        return {} if files else ("", "")
+        raise RuntimeError("task has no registered artifact reader")
     return reader(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job)
 
 

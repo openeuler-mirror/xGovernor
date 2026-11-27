@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use orchestration_contract::run::{ResultRequest, RunStatus};
+use orchestration_contract::run::{PatchView, ResultRequest, RunStatus};
 use orchestration_run_manager::Result;
-use session_contract::{SessionExecRequest, SessionLeaseClaim, SessionTurnRequest};
+use session_contract::{
+    SessionEvent, SessionExecRequest, SessionLeaseClaim, SessionTurnOutcome, SessionTurnRequest,
+};
 use session_core::{SecurityContext, SessionDomainError, SessionSubmission};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
@@ -10,6 +15,7 @@ use super::{
     preparation_store::{Feedback, Preparation},
 };
 
+pub(super) const PATCH_LIMIT: u64 = 256 * 1024;
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 
 // The sandbox's own workspace may contain symlinks. Perform writes relative
@@ -52,9 +58,46 @@ if len(sys.argv) > 3:
 store('summary.txt', base64.b64decode(sys.argv[2], validate=True))
 "#;
 
+fn workspace_feedback_command(
+    run_id: &str,
+    mut summary: String,
+    patch_view: PatchView,
+    patch: Option<String>,
+) -> Vec<String> {
+    match patch_view {
+        PatchView::Omitted { bytes } => summary.push_str(&format!(
+            "Selected patch omitted from feedback ({bytes} bytes exceeds the size limit).\n"
+        )),
+        PatchView::Damaged => summary.push_str("The registered selected patch is unavailable.\n"),
+        _ => {}
+    }
+    let mut command = vec![
+        "/usr/bin/python3".into(),
+        "-I".into(),
+        "-c".into(),
+        WRITE_FEEDBACK.into(),
+        run_id.into(),
+        STANDARD.encode(summary),
+    ];
+    if let Some(patch) = patch {
+        // Stay below the per-argument Unix limit and provider transport limits.
+        let encoded = STANDARD.encode(patch);
+        if encoded.is_empty() {
+            command.push(String::new());
+        } else {
+            command.extend(encoded.as_bytes().chunks(24 * 1024).map(|chunk| {
+                std::str::from_utf8(chunk)
+                    .expect("base64 is ASCII")
+                    .to_owned()
+            }));
+        }
+    }
+    command
+}
+
 impl SessionRunApplication {
     pub(super) async fn deliver(
-        &self,
+        self: &Arc<Self>,
         job: &mut Preparation,
         ctx: &SecurityContext,
         lease: &SessionLeaseClaim,
@@ -63,9 +106,12 @@ impl SessionRunApplication {
             return Ok(());
         };
         let run_id = receipt.run_id.clone();
-        let result = self.entry.service.manager.result_run(ResultRequest {
-            run_id: run_id.clone(),
-        })?;
+        let (result, patch) = self.entry.service.manager.result_with_patch(
+            ResultRequest {
+                run_id: run_id.clone(),
+            },
+            PATCH_LIMIT,
+        )?;
         let status = match result.run.status {
             RunStatus::Completed => "completed",
             RunStatus::Cancelled => "cancelled",
@@ -97,38 +143,7 @@ impl SessionRunApplication {
                 ));
             }
         }
-        let mut command = vec![
-            "/usr/bin/python3".into(),
-            "-I".into(),
-            "-c".into(),
-            WRITE_FEEDBACK.into(),
-            run_id.clone(),
-            STANDARD.encode(summary),
-        ];
-        let patch = match self.entry.service.manager.hosted_selected_patch(&result) {
-            Ok(patch) => patch,
-            Err(error) => {
-                tracing::warn!(preparation = %job.id, %error, "hosted patch could not be verified");
-                job.feedback = Feedback::Undelivered {
-                    reason: "registered patch was unavailable or outside the feedback limits"
-                        .into(),
-                };
-                return Ok(());
-            }
-        };
-        if let Some(patch) = patch {
-            // Stay below the per-argument Unix limit and provider transport limits.
-            let encoded = STANDARD.encode(patch);
-            if encoded.is_empty() {
-                command.push(String::new());
-            } else {
-                command.extend(encoded.as_bytes().chunks(24 * 1024).map(|chunk| {
-                    std::str::from_utf8(chunk)
-                        .expect("base64 is ASCII")
-                        .to_owned()
-                }));
-            }
-        }
+        let command = workspace_feedback_command(&run_id, summary, result.patch_view, patch);
         let write = self
             .sessions
             .exec_hosted_run_feedback(
@@ -173,7 +188,18 @@ impl SessionRunApplication {
                 job.generation,
             )
             .await;
-        record_summary_submission(job, outcome);
+        if let Ok(submission) = outcome {
+            let app = Arc::clone(self);
+            let mut job = job.clone();
+            tokio::spawn(async move {
+                record_summary_submission(&mut job, Ok(submission)).await;
+                if let Err(error) = app.store.save(&job) {
+                    tracing::error!(preparation = %job.id, %error, "could not store summary turn outcome");
+                }
+            });
+        } else {
+            record_summary_submission(job, outcome).await;
+        }
         Ok(())
     }
 
@@ -206,15 +232,13 @@ impl SessionRunApplication {
     }
 }
 
-fn record_summary_submission(
+async fn record_summary_submission(
     job: &mut Preparation,
     outcome: std::result::Result<SessionSubmission, SessionDomainError>,
 ) {
     match outcome {
         Ok(submission) => {
-            job.feedback = Feedback::Delivered {
-                turn_id: submission.receipt.turn_id,
-            };
+            job.feedback = summary_turn_feedback(submission.events).await;
             job.waiting = None;
         }
         Err(error) => {
@@ -238,16 +262,104 @@ fn record_summary_submission(
     }
 }
 
+async fn summary_turn_feedback(events: Option<mpsc::Receiver<SessionEvent>>) -> Feedback {
+    let mut reason = "summary turn has no observed terminal event".to_owned();
+    if let Some(mut events) = events {
+        while let Some(event) = events.recv().await {
+            reason = match event {
+                SessionEvent::TurnCompleted {
+                    outcome: SessionTurnOutcome::Complete,
+                    turn_id,
+                    ..
+                } => return Feedback::Delivered { turn_id },
+                SessionEvent::TurnCompleted { outcome, .. } => {
+                    format!("summary turn ended with {outcome:?}")
+                }
+                SessionEvent::TurnFailed { error, .. } => {
+                    format!("{}: {}", error.code, error.message)
+                }
+                _ => continue,
+            };
+            break;
+        }
+    }
+    Feedback::Undelivered { reason }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_patch_keeps_the_summary_in_the_workspace_write() {
+        let workspace = tempfile::tempdir().unwrap();
+        let command = workspace_feedback_command(
+            "run",
+            "interrupted".into(),
+            PatchView::Omitted {
+                bytes: PATCH_LIMIT + 1,
+            },
+            None,
+        );
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(workspace.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let feedback = workspace.path().join(".xg-go/runs/run");
+        let summary = std::fs::read_to_string(feedback.join("summary.txt")).unwrap();
+        assert!(summary.starts_with("interrupted"));
+        assert!(summary.contains("Selected patch omitted"));
+        assert!(!feedback.join("selected.patch").exists());
+    }
+
+    #[tokio::test]
+    async fn summary_delivery_requires_a_successful_terminal() {
+        let workspace = tempfile::tempdir().unwrap();
+        let command = workspace_feedback_command(
+            "run",
+            "interrupted".into(),
+            PatchView::Omitted {
+                bytes: PATCH_LIMIT + 1,
+            },
+            None,
+        );
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(workspace.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let feedback = workspace.path().join(".xg-go/runs/run");
+        let summary = std::fs::read_to_string(feedback.join("summary.txt")).unwrap();
+        assert!(summary.starts_with("interrupted"));
+        assert!(summary.contains("Selected patch omitted"));
+        assert!(!feedback.join("selected.patch").exists());
+        let completed = json!({"kind":"turn_completed","outcome":"complete",
+            "runtime_id":"session","turn_id":"summary-turn"});
+        let failed = json!({"kind":"turn_failed","error":{"code":"test","message":"failed"},
+            "runtime_id":"session","turn_id":"summary-turn"});
+        for (event, success) in [(completed, true), (failed, false)] {
+            let (tx, rx) = mpsc::channel(1);
+            let delivery = summary_turn_feedback(Some(rx));
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            tx.try_send(serde_json::from_value(event).unwrap()).unwrap();
+            match delivery.await {
+                Feedback::Delivered { turn_id } if success => assert_eq!(turn_id, "summary-turn"),
+                Feedback::Undelivered { reason } if !success => assert_eq!(reason, "test: failed"),
+                _ => panic!("unexpected summary delivery outcome"),
+            }
+        }
+    }
+
     use super::*;
     use crate::run_entry::preparation_store::PreparationStore;
     use orchestration_contract::run::StartResponse;
     use serde_json::json;
     use session_contract::{SessionAcceptedInputKind, SessionSubmitReceipt};
 
-    #[test]
-    fn unavailable_summary_submission_remains_scheduled_for_retry() {
+    #[tokio::test]
+    async fn unavailable_summary_submission_remains_scheduled_for_retry() {
         let directory = tempfile::tempdir().unwrap();
         let store = PreparationStore::open(&directory.path().join("sessions.sqlite")).unwrap();
         let budget = json!({"max_tokens": 1000, "max_time_ms": 30000});
@@ -282,6 +394,7 @@ mod tests {
                     waiting: None,
                 },
                 "writer",
+                |_| Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -312,7 +425,7 @@ mod tests {
             job.feedback = Feedback::Submitting;
             store.save(&job).unwrap();
             let diagnostic = error.to_string();
-            record_summary_submission(&mut job, Err(error));
+            record_summary_submission(&mut job, Err(error)).await;
             store.save(&job).unwrap();
             let mut pending = store.pending().unwrap();
             assert_eq!(
@@ -337,12 +450,11 @@ mod tests {
                 },
                 events: None,
             }),
-        );
+        )
+        .await;
         store.save(&job).unwrap();
         assert!(store.pending().unwrap().is_empty());
         let recorded = store.by_run("run").unwrap().unwrap();
-        assert!(
-            matches!(recorded.feedback, Feedback::Delivered { turn_id } if turn_id == "summary-turn")
-        );
+        assert!(matches!(recorded.feedback, Feedback::Undelivered { .. }));
     }
 }

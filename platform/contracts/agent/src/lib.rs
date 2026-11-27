@@ -5,7 +5,6 @@ mod error;
 mod event;
 mod interaction;
 mod model;
-pub mod prompt_utils;
 mod request;
 mod runtime;
 mod state;

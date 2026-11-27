@@ -12,6 +12,7 @@ use tokio::io::BufReader;
 struct LocalClient {
     calls: Mutex<Vec<(RunAction, Value)>>,
     response: Result<Reply, String>,
+    request_fixture: Option<(Value, [Value; 2])>,
 }
 
 #[derive(Clone, Serialize)]
@@ -26,13 +27,34 @@ enum Reply {
 
 #[async_trait]
 impl RunClient for &LocalClient {
-    async fn start(&self, request: StartRequest) -> Result<StartResponse, String> {
+    fn normalize_start(
+        &self,
+        request: Value,
+        algorithm: Option<&str>,
+        parameters: Option<serde_json::Map<String, Value>>,
+    ) -> Result<StartRequest, RunError> {
+        assert!(algorithm.is_none() && parameters.is_none());
+        let (normalized, accepted) = self.request_fixture.as_ref().unwrap();
+        if !accepted.contains(&request) {
+            let mut rejected = normalized.clone();
+            rejected["algorithm"] = json!("other");
+            assert_eq!(request, rejected);
+            return Err(RunError::new(
+                RunErrorCode::InvalidRequest,
+                "algorithm conflicts with config.algorithm.namespace",
+            ));
+        }
+        serde_json::from_value(normalized.clone())
+            .map_err(|_| RunError::new(RunErrorCode::InvalidRequest, "bad fixture"))
+    }
+
+    async fn start_entry(&self, request: StartRequest) -> Result<Value, String> {
         self.calls
             .lock()
             .unwrap()
             .push((RunAction::Start, json!(request)));
         match self.response.clone()? {
-            Reply::Start(response) => Ok(response),
+            Reply::Start(response) => Ok(json!(response)),
             _ => panic!("unexpected action"),
         }
     }
@@ -86,10 +108,15 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         wire["algorithm"] = json!("mcts");
         wire["algorithm_parameters"] = json!({"branching": 1});
     }
+    let mut default_wire = wire.clone();
+    let fields = default_wire.as_object_mut().unwrap();
+    fields.remove("algorithm");
+    fields.remove("algorithm_parameters");
     let expected_reply = json!(reply);
     let client = LocalClient {
         calls: Mutex::new(Vec::new()),
         response: Ok(reply),
+        request_fixture: Some((arguments.clone(), [wire.clone(), default_wire.clone()])),
     };
     let server = McpServer::new(&client);
     let mut messages = vec![json!({"jsonrpc":"2.0", "id":7, "method":"tools/call",
@@ -98,7 +125,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         messages.insert(
             0,
             json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
-            "params":{"protocolVersion":"2025-11-25", "capabilities":{},
+            "params":{"protocolVersion":"2024-11-05", "capabilities":{},
             "clientInfo":{"name":"entry", "version":"1"}}}),
         );
         messages.insert(
@@ -123,7 +150,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         .collect();
     if action == RunAction::Start {
         assert_eq!(responses.len(), 3);
-        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "xg-go");
         let names: Vec<_> = responses[1]["result"]["tools"]
             .as_array()
@@ -135,6 +162,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
             names,
             [
                 "run_start",
+                "xg_go_command",
                 "run_status",
                 "run_cancel",
                 "run_result",
@@ -163,12 +191,9 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
     assert_eq!(*client.calls.lock().unwrap(), vec![(action, arguments)]);
 
     if action == RunAction::Start {
-        let fields = wire.as_object_mut().unwrap();
-        fields.remove("algorithm");
-        fields.remove("algorithm_parameters");
         let response = server
             .handle(json!({"jsonrpc":"2.0", "id":8, "method":"tools/call",
-                "params":{"name":name, "arguments":wire}}))
+                "params":{"name":name, "arguments":default_wire}}))
             .await
             .unwrap();
         assert_eq!(
@@ -264,6 +289,7 @@ async fn status_forwards_cursor_and_application_failure() {
             limit: 10,
         },
         Reply::Status(StatusResponse {
+            patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Running),
             events: vec![],
             next_sequence: 4,
@@ -273,6 +299,7 @@ async fn status_forwards_cursor_and_application_failure() {
     .await;
     let client = LocalClient {
         calls: Mutex::new(Vec::new()),
+        request_fixture: None,
         response: Err("Run not found".into()),
     };
     let server = McpServer::new(&client);
@@ -315,6 +342,7 @@ async fn result_preserves_summary_and_artifact_references() {
             run_id: "run-1".into(),
         },
         Reply::Result(ResultResponse {
+            patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Completed),
             failure: None,
             result: Some(RunResult {

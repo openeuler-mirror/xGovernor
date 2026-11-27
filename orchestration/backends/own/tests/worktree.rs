@@ -4,12 +4,14 @@
 use std::{
     collections::BTreeSet,
     fs,
+    future::Future,
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -41,6 +43,7 @@ struct StopGate {
     attempts: AtomicUsize,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
+    release_delay: Duration,
 }
 
 #[derive(Default)]
@@ -92,9 +95,9 @@ impl AgentRuntime for TestAgent {
                 gate.attempts.fetch_add(1, Ordering::SeqCst);
                 gate.entered.notify_one();
                 gate.resume.notified().await;
-                // Every release attempt on this branch takes longer than the
-                // former two-second wait window, even once unblocked.
-                tokio::time::sleep(Duration::from_millis(2300)).await;
+                if !gate.release_delay.is_zero() {
+                    tokio::time::sleep(gate.release_delay).await;
+                }
             }
         }
         Ok(())
@@ -237,7 +240,11 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             run_id: case.into(),
             timeout_ms: 20_000,
         };
-        let agent = Arc::new(TestAgent::default());
+        let stop_gate = (case == "renew_run_lease").then(|| Arc::new(StopGate::default()));
+        let agent = Arc::new(TestAgent {
+            stop_gate: stop_gate.clone(),
+            ..Default::default()
+        });
         let (backend, provider) = assemble(
             &state_dir,
             source.clone(),
@@ -253,20 +260,10 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             call: context.clone(),
             idempotency_key: key.into(),
         };
-        // The lease test starts with a single short lease; the other cases
-        // have enough time to finish even on a shared test server.
-        let ttl = if case == "renew_run_lease" {
-            4_000
-        } else {
-            60_000
-        };
+        let ttl = 60_000;
         backend
             .renew_run_lease(RenewRunLeaseRequest {
-                context: mutation(if case == "renew_run_lease" {
-                    "lease"
-                } else {
-                    "initial"
-                }),
+                context: mutation("initial"),
                 ttl_ms: ttl,
             })
             .await
@@ -301,11 +298,20 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             cwd: "/testbed".into(),
             turn_input: "ready".into(),
             lease_ttl_ms: ttl,
-            reclaim_wait_ms: 4_500,
+            reclaim_wait_ms: 0,
         };
         match case {
             "prepare_root" => compat::prepare_root(&fixture).await,
-            "renew_run_lease" => compat::renew_run_lease(&fixture).await,
+            "renew_run_lease" => {
+                cleanup_joins_expired_lease_reclamation(
+                    &fixture,
+                    &backend,
+                    &provider,
+                    &state_dir,
+                    stop_gate.as_deref().unwrap(),
+                )
+                .await;
+            }
             "reclaim_run" => compat::reclaim_run(&fixture).await,
             "export_workspace" => {
                 compat::export_workspace(&fixture, state_dir.to_str().unwrap()).await;
@@ -415,6 +421,67 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
         backend.cleanup().await.unwrap();
         assert!(provider.list_instances().await.unwrap().is_empty());
     }
+}
+
+async fn cleanup_joins_expired_lease_reclamation(
+    fixture: &compat::Fixture<'_>,
+    backend: &OwnBackend,
+    provider: &WorktreeProvider,
+    state_dir: &Path,
+    stop: &StopGate,
+) {
+    let request = RenewRunLeaseRequest {
+        context: fixture.mutation("lease"),
+        ttl_ms: fixture.lease_ttl_ms,
+    };
+    let lease = backend.renew_run_lease(request.clone()).await.unwrap();
+    assert_eq!(backend.renew_run_lease(request).await.unwrap(), lease);
+
+    let branch = backend
+        .fork(fixture.fork_request("setup", &fixture.root_state_id))
+        .await
+        .unwrap()
+        .branch_id;
+    let inspect = InspectRequest {
+        context: fixture.context.clone(),
+        branch_id: branch.clone(),
+        view: InspectView::Summary,
+    };
+    assert!(backend.inspect(inspect.clone()).await.is_ok());
+    *stop.branch.lock().unwrap() = Some(branch);
+    stop.active.store(true, Ordering::SeqCst);
+    let db = rusqlite::Connection::open(state_dir.join("backend.sqlite")).unwrap();
+    assert_eq!(db.execute(
+        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
+        [],
+    ).unwrap(), 1);
+
+    tokio::time::timeout(Duration::from_secs(10), stop.entered.notified())
+        .await
+        .expect("lease reaper did not reach branch stop");
+    assert!(matches!(
+        backend.inspect(inspect).await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::BranchNotFound,
+            ..
+        })
+    ));
+    assert_eq!(provider.list_instances().await.unwrap().len(), 1);
+
+    let mut cleanup = Box::pin(backend.cleanup());
+    let waiting =
+        std::future::poll_fn(|cx| Poll::Ready(cleanup.as_mut().poll(cx).is_pending())).await;
+    stop.resume.notify_one();
+    assert!(
+        waiting,
+        "explicit cleanup returned while the reaper still held the branch"
+    );
+    tokio::time::timeout(Duration::from_secs(15), cleanup)
+        .await
+        .expect("explicit cleanup did not join lease reclamation")
+        .unwrap();
+    assert!(provider.list_instances().await.unwrap().is_empty());
+    assert_eq!(stop.attempts.load(Ordering::SeqCst), 1);
 }
 
 fn grants() -> BTreeSet<Capability> {
@@ -738,7 +805,11 @@ async fn workspace_patch_reproduces_chmod_and_new_executable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
     let root = TestDirectory::new();
-    let gate = Arc::new(StopGate::default());
+    let gate = Arc::new(StopGate {
+        // Preserve the slow release scenario after the explicit unblock.
+        release_delay: Duration::from_millis(2300),
+        ..Default::default()
+    });
     let agent = Arc::new(TestAgent {
         stop_gate: Some(gate.clone()),
         ..Default::default()

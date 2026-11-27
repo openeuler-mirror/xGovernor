@@ -8,7 +8,11 @@ use async_trait::async_trait;
 use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
 use orchestration_run_manager::{
-    entry::{start, HostedStartError, WorkspaceConsent},
+    config::installed_algorithms,
+    entry::command::{
+        command_error, confirmation, start_command, Command, CommandSource, Confirmation,
+    },
+    entry::{normalize_start_request, public_error, start, HostedStartError, WorkspaceConsent},
     Result,
 };
 use serde::Deserialize;
@@ -26,14 +30,38 @@ use super::{
 
 const SESSION_WORKSPACE: &str = "session_workspace";
 const HOSTED_KEY_PREFIX: &str = "hosted-";
-const MAX_GOAL_BYTES: usize = 16 * 1024;
-const MAX_CONTENT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SlashOptions {
-    config: RunConfig,
-    approval: Option<StartApproval>,
+    #[serde(default, deserialize_with = "present_value")]
+    config: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    approval: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    algorithm: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    algorithm_parameters: Option<Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn algorithm_trigger(
+    text: &str,
+    installed: impl FnOnce(&str) -> bool,
+) -> Option<(String, Option<String>)> {
+    let text = text.trim_start().strip_prefix('/')?;
+    let name = text.split(char::is_whitespace).next()?;
+    (!name.is_empty() && installed(name)).then(|| {
+        (
+            text[name.len()..].trim_start().to_owned(),
+            Some(name.to_owned()),
+        )
+    })
 }
 
 impl SlashOptions {
@@ -55,14 +83,21 @@ pub struct SessionRunApplication {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EntryError {
-    #[error("{0}")]
-    BadRequest(String),
-    #[error("start key is already bound to a different request")]
-    Conflict,
+    #[error(transparent)]
+    Run(#[from] RunError),
     #[error(transparent)]
     Session(#[from] SessionDomainError),
     #[error("run entry temporarily unavailable")]
     Unavailable,
+}
+
+impl EntryError {
+    fn public(self) -> String {
+        match self {
+            Self::Run(error) => error.json(),
+            error => error.to_string(),
+        }
+    }
 }
 
 impl SessionRunApplication {
@@ -115,6 +150,9 @@ impl SessionRunApplication {
                                 tracing::warn!(preparation = %job.id, %error, "hosted run progress deferred");
                                 job.waiting =
                                     Some("waiting for run or session reconciliation".into());
+                            } else if matches!(job.feedback, Feedback::Submitting) {
+                                // The summary task owns the final write.
+                                continue;
                             }
                             if let Err(error) = app.store.save(&job) {
                                 tracing::error!(preparation = %job.id, %error, "could not store hosted run progress");
@@ -140,46 +178,102 @@ impl SessionRunApplication {
         }
     }
 
+    pub(crate) fn has_workspace_roots(&self) -> bool {
+        !self.workspace_roots.is_empty()
+    }
+
+    pub(crate) fn algorithm_trigger(&self, text: &str) -> Option<(String, Option<String>)> {
+        algorithm_trigger(text, |name| {
+            installed_algorithms(&self.entry.config)
+                .is_ok_and(|names| names.iter().any(|n| n == name))
+        })
+    }
+
     pub(crate) async fn slash(
-        &self,
+        self: &Arc<Self>,
         ctx: &SecurityContext,
         turn: SessionTurnRequest,
         goal: &str,
+        algorithm_hint: Option<&str>,
         options: Option<SlashOptions>,
     ) -> std::result::Result<Value, EntryError> {
+        if options.as_ref().is_some_and(|options| {
+            options.config.is_none()
+                && (options.algorithm.is_some()
+                    || options.algorithm_parameters.is_some()
+                    || options.approval.is_some())
+        }) {
+            return Err(RunError::new(
+                RunErrorCode::InvalidRequest,
+                "ext.xg_go.config is required with algorithm or approval",
+            )
+            .into());
+        }
         let Some(SlashOptions {
-            config,
-            approval: Some(approval),
+            config: Some(config),
+            approval,
+            algorithm,
+            algorithm_parameters,
         }) = options
         else {
-            let generation = self
-                .sessions
-                .hosted_run_generation(ctx, &turn.runtime_id)
-                .await?;
-            self.sessions
-                .authorize_hosted_run(ctx, &turn.runtime_id, generation, &turn.lease)
-                .await?;
-            return Ok(json!({
-                "status": "budget_confirmation_required",
-                "start_key": turn.client_request_id,
-                "goal": goal,
-                "budget": options.as_ref().map(|options| &options.config.budget),
-                "message": "Confirm the budget in ext.xg_go.approval and submit with client_request_id."
-            }));
+            return self
+                .client(ctx.clone(), Some((turn.runtime_id, turn.lease)))
+                .dispatch(
+                    Command::parse(goal, algorithm_hint.is_some()).map_err(command_error)?,
+                    algorithm_hint,
+                    turn.client_request_id.as_deref(),
+                )
+                .await;
         };
-        let request = StartRequest {
-            start_key: turn.client_request_id.unwrap_or_default(),
-            goal: goal.into(),
-            content: String::new(),
-            code_source: CodeSource::Snapshot {
-                state_id: SESSION_WORKSPACE.into(),
-            },
+        if approval.is_some() && turn.client_request_id.is_none() {
+            return Err(RunError::new(
+                RunErrorCode::InvalidRequest,
+                "client_request_id is required for structured xg_go approval",
+            )
+            .into());
+        }
+        let preview = approval.is_none().then_some(Confirmation {
+            token: None,
+            start_key: turn.client_request_id.as_deref(),
+        });
+        let approval = approval.unwrap_or_else(|| json!({"budget":config["budget"]}));
+        let raw = Self::slash_request(
+            turn.client_request_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            goal,
             config,
             approval,
-            source_session: None,
-        };
-        self.prepare(ctx, &turn.runtime_id, &turn.lease, request)
+            algorithm,
+            algorithm_parameters,
+        );
+        let request = normalize_start_request(raw, algorithm_hint, None, Some(&self.entry.config))?;
+        self.prepare(ctx, &turn.runtime_id, &turn.lease, request, preview)
             .await
+    }
+
+    fn slash_request(
+        start_key: String,
+        goal: &str,
+        config: Value,
+        approval: Value,
+        algorithm: Option<Value>,
+        algorithm_parameters: Option<Value>,
+    ) -> Value {
+        let mut raw = json!({
+            "start_key": start_key,
+            "goal": goal, "content": "", "code_source": {
+                "kind": "snapshot", "state_id": SESSION_WORKSPACE,
+            },
+            "config": config, "approval": approval,
+        });
+        if let Some(algorithm) = algorithm {
+            raw["algorithm"] = algorithm;
+        }
+        if let Some(parameters) = algorithm_parameters {
+            raw["algorithm_parameters"] = parameters;
+        }
+        raw
     }
 
     async fn prepare(
@@ -188,6 +282,7 @@ impl SessionRunApplication {
         runtime_id: &str,
         lease: &SessionLeaseClaim,
         mut request: StartRequest,
+        command: Option<Confirmation<'_>>,
     ) -> std::result::Result<Value, EntryError> {
         let generation = self.sessions.hosted_run_generation(ctx, runtime_id).await?;
         self.sessions
@@ -204,31 +299,20 @@ impl SessionRunApplication {
             || !matches!(&request.code_source, CodeSource::Snapshot { state_id } if state_id == SESSION_WORKSPACE)
             || request.approval.workspace.is_some()
         {
-            return Err(EntryError::BadRequest(
-                "use the bound session workspace without a separate source or upload approval"
-                    .into(),
-            ));
+            return Err(RunError::new(
+                RunErrorCode::InvalidRequest,
+                "use the bound session workspace without a separate source or upload approval",
+            )
+            .into());
         }
-        if request.start_key.trim().is_empty()
-            || request.start_key.len() > 256
-            || request.goal.trim().is_empty()
-            || request.goal.len() > MAX_GOAL_BYTES
-            || request.content.len() > MAX_CONTENT_BYTES
-        {
-            return Err(EntryError::BadRequest(
-                "a bounded start key, goal and context are required".into(),
-            ));
-        }
-        if request.config.budget != request.approval.budget {
-            return Err(EntryError::BadRequest(
-                "approved budget must match the requested budget".into(),
-            ));
-        }
-        orchestration_run_manager::config::check_request_cost(&self.entry.config, &request)
-            .map_err(|error| SessionDomainError::InvalidRequest {
-                message: error.to_string(),
-            })?;
         request.source_session = Some(source);
+        if let Some(command) = command {
+            let preview = command.token.is_none();
+            command.bind(&mut request).map_err(command_error)?;
+            if preview {
+                return Ok(confirmation(&request, None));
+            }
+        }
         let key = request.start_key.clone();
         let id = format!(
             "{HOSTED_KEY_PREFIX}{:x}",
@@ -252,19 +336,49 @@ impl SessionRunApplication {
         let client_id = lease.client_id.as_deref().ok_or(EntryError::Unavailable)?;
         let job = self
             .store
-            .admit(job, client_id)
-            .map_err(|_| EntryError::Unavailable)?
-            .ok_or(EntryError::Conflict)?;
+            .admit(job, client_id, |request| {
+                orchestration_run_manager::config::check_request_cost(&self.entry.config, request)
+            })
+            .map_err(|error| {
+                error
+                    .downcast_ref::<RunError>()
+                    .cloned()
+                    .map_or(EntryError::Unavailable, EntryError::Run)
+            })?
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::StartKeyConflict,
+                    "start key conflicts with an existing request",
+                )
+            })?;
         if let Some(receipt) = job.receipt {
-            return Ok(json!(receipt));
+            let (current, _) = self
+                .entry
+                .service
+                .manager
+                .result_with_patch(
+                    ResultRequest {
+                        run_id: receipt.run_id,
+                    },
+                    0,
+                )
+                .map_err(|_| EntryError::Unavailable)?;
+            return Ok(json!(StartResponse {
+                run_id: current.run.run_id,
+                status: current.run.status,
+            }));
         }
         if let Some(rejection) = job.rejection {
-            return Ok(json!({"status": "rejected", "start_key": key, "reason": rejection}));
+            return Err(rejection.into());
         }
         Ok(json!({"status": "preparing", "start_key": key, "waiting": job.waiting}))
     }
 
-    async fn progress(&self, job: &mut Preparation, lease: &SessionLeaseClaim) -> Result<()> {
+    async fn progress(
+        self: &Arc<Self>,
+        job: &mut Preparation,
+        lease: &SessionLeaseClaim,
+    ) -> Result<()> {
         let ctx = SecurityContext::new("service");
         if job.receipt.is_none() && job.rejection.is_none() {
             self.advance_preparation(job, &ctx, lease).await?;
@@ -332,7 +446,14 @@ impl SessionRunApplication {
         if let Err(error) =
             orchestration_run_manager::config::check_request_cost(&self.entry.config, &job.request)
         {
-            job.rejection = Some(error.to_string());
+            job.rejection = Some(
+                error
+                    .downcast_ref::<RunError>()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        RunError::new(RunErrorCode::Internal, "run admission could not check cost")
+                    }),
+            );
             return Ok(());
         }
         match self
@@ -342,7 +463,10 @@ impl SessionRunApplication {
         {
             Ok(()) => {}
             Err(SessionDomainError::NotFound { .. }) => {
-                job.rejection = Some("source session closed or changed generation".into());
+                job.rejection = Some(RunError::new(
+                    RunErrorCode::InvalidRequest,
+                    "source session closed or changed generation",
+                ));
                 return Ok(());
             }
             Err(
@@ -385,8 +509,10 @@ impl SessionRunApplication {
                 SessionDomainError::UnsupportedCapability { .. }
                 | SessionDomainError::InvalidRequest { .. },
             ) => {
-                job.rejection =
-                    Some("source workspace cannot provide a hosted filesystem checkpoint".into());
+                job.rejection = Some(RunError::new(
+                    RunErrorCode::CapabilityMismatch,
+                    "source workspace cannot provide a hosted filesystem checkpoint",
+                ));
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -423,24 +549,23 @@ impl SessionRunApplication {
                     .downcast_ref::<HostedStartError>()
                     .and_then(std::error::Error::source)
                     .and_then(|cause| cause.downcast_ref::<RunError>());
-                job.rejection = Some(public_error.map_or_else(
-                    || "run admission rejected the checkpoint or requested configuration".into(),
-                    |error| error.message.clone(),
-                ));
+                job.rejection = Some(public_error.cloned().unwrap_or_else(|| {
+                    RunError::new(
+                        RunErrorCode::InvalidRequest,
+                        "run admission rejected the checkpoint or requested configuration",
+                    )
+                }));
             }
             Err(error) => return Err(error),
         }
         Ok(())
     }
 
-    async fn start_standalone(&self, request: StartRequest) -> Result<Value> {
-        if request.start_key.starts_with(HOSTED_KEY_PREFIX) {
-            return Err(RunError::new(
-                RunErrorCode::InvalidRequest,
-                "start key uses a reserved namespace",
-            )
-            .into());
-        }
+    async fn start_standalone(
+        &self,
+        request: StartRequest,
+        confirm: Option<Option<&str>>,
+    ) -> Result<Value> {
         if request.source_session.as_ref().is_some_and(|source| {
             !source
                 .session_id
@@ -484,13 +609,20 @@ impl SessionRunApplication {
                 .into())
             }
         }
-        start(
-            &self.entry.service,
-            &self.entry.config,
-            request,
-            WorkspaceConsent::Preview,
-        )
-        .await
+        match confirm {
+            Some(token) => {
+                start_command(&self.entry.service, &self.entry.config, request, token).await
+            }
+            None => {
+                start(
+                    &self.entry.service,
+                    &self.entry.config,
+                    request,
+                    WorkspaceConsent::Preview,
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -498,13 +630,6 @@ pub(crate) struct SessionRunClient {
     app: Arc<SessionRunApplication>,
     ctx: SecurityContext,
     binding: Option<(String, SessionLeaseClaim)>,
-}
-
-fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
-    error.downcast_ref::<RunError>().map_or_else(
-        || "run entry temporarily unavailable".into(),
-        RunError::json,
-    )
 }
 
 impl SessionRunClient {
@@ -527,7 +652,64 @@ impl SessionRunClient {
             .by_run(run_id)
             .map_err(public_error)?
             .filter(|job| job.runtime_id == runtime && job.generation == generation)
-            .ok_or_else(|| "run was not found for the bound session".into())
+            .ok_or_else(|| RunError::new(RunErrorCode::InvalidRequest, "run was not found").json())
+    }
+
+    async fn query_command(&self, command: Command) -> Result<Value> {
+        let latest = match &self.binding {
+            Some((runtime, _)) if command.needs_run_id() => {
+                let generation = self
+                    .app
+                    .sessions
+                    .hosted_run_generation(&self.ctx, runtime)
+                    .await?;
+                let runs = self.app.store.accepted_run_ids(runtime, generation)?;
+                self.app.entry.service.manager.latest_accepted_run(&runs)?
+            }
+            _ => None,
+        };
+        command.query(self, latest).await
+    }
+
+    async fn dispatch(
+        &self,
+        command: Command,
+        hint: Option<&str>,
+        start_key: Option<&str>,
+    ) -> std::result::Result<Value, EntryError> {
+        if !command.verb.is_empty() {
+            return self
+                .query_command(command)
+                .await
+                .map_err(|error| command_error(error).into());
+        }
+        let source = if self.binding.is_some() {
+            CommandSource::Session
+        } else {
+            CommandSource::Server
+        };
+        let (request, token) = command
+            .request(&self.app.entry.config, source, hint)
+            .map_err(command_error)?;
+        let token = token.as_deref();
+        match &self.binding {
+            Some((runtime, lease)) => {
+                self.app
+                    .prepare(
+                        &self.ctx,
+                        runtime,
+                        lease,
+                        request,
+                        Some(Confirmation { token, start_key }),
+                    )
+                    .await
+            }
+            None => self
+                .app
+                .start_standalone(request, Some(token))
+                .await
+                .map_err(|error| command_error(error).into()),
+        }
     }
 
     async fn checked_result(
@@ -540,49 +722,71 @@ impl SessionRunClient {
             }
             None => None,
         };
-        let result = self
-            .app
-            .entry
-            .service
-            .manager
-            .result_run(request)
-            .map_err(public_error)?;
+        let manager = &self.app.entry.service.manager;
+        let result = if job.is_some() {
+            manager
+                .result_with_patch(request, super::feedback::PATCH_LIMIT)
+                .map(|(result, _)| result)
+        } else {
+            manager.result_run(request)
+        }
+        .map_err(public_error)?;
         Ok((result, job))
     }
 }
 
 #[async_trait]
 impl RunClient for SessionRunClient {
-    async fn start(&self, request: StartRequest) -> std::result::Result<StartResponse, String> {
-        serde_json::from_value(self.start_entry(request).await?)
-            .map_err(|_| "run has not been accepted".into())
+    fn normalize_start(
+        &self,
+        request: serde_json::Value,
+        algorithm: Option<&str>,
+        parameters: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> std::result::Result<StartRequest, RunError> {
+        orchestration_run_manager::entry::normalize_start_request(
+            request,
+            algorithm,
+            parameters,
+            Some(&self.app.entry.config),
+        )
     }
 
     async fn start_entry(&self, request: StartRequest) -> std::result::Result<Value, String> {
         match &self.binding {
             Some((runtime, lease)) => self
                 .app
-                .prepare(&self.ctx, runtime, lease, request)
+                .prepare(&self.ctx, runtime, lease, request, None)
                 .await
-                .map_err(|error| error.to_string()),
+                .map_err(EntryError::public),
             None => self
                 .app
-                .start_standalone(request)
+                .start_standalone(request, None)
                 .await
                 .map_err(public_error),
         }
+    }
+
+    async fn command(&self, text: &str) -> std::result::Result<Value, String> {
+        self.dispatch(
+            Command::parse(text, false).map_err(public_error)?,
+            None,
+            None,
+        )
+        .await
+        .map_err(EntryError::public)
     }
 
     async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
         if let Some((runtime, _)) = &self.binding {
             self.owned(&request.run_id, runtime, self.generation(runtime).await?)?;
         }
-        self.app
-            .entry
-            .service
-            .manager
-            .status_run(request)
-            .map_err(public_error)
+        let manager = &self.app.entry.service.manager;
+        if self.binding.is_some() {
+            manager.status_with_patch_limit(request, super::feedback::PATCH_LIMIT)
+        } else {
+            manager.status_run(request)
+        }
+        .map_err(public_error)
     }
 
     async fn cancel(&self, request: CancelRequest) -> std::result::Result<CancelResponse, String> {
@@ -609,9 +813,19 @@ impl RunClient for SessionRunClient {
 
     async fn result_entry(&self, request: ResultRequest) -> std::result::Result<Value, String> {
         let (result, job) = self.checked_result(request).await?;
+        let patch = result.patch_view.clone();
         let mut result = json!(result);
         if let Some(job) = job {
+            let delivered = matches!(job.feedback, Feedback::Delivered { .. });
             result["writeback"] = json!({"delivery": job.feedback, "waiting": job.waiting});
+            let patch_delivery = match patch {
+                PatchView::Unregistered => None,
+                PatchView::Delivered { .. } if !delivered => None,
+                state => Some(state),
+            };
+            if let Some(state) = patch_delivery {
+                result["writeback"]["patch_delivery"] = json!(state);
+            }
         }
         Ok(result)
     }
@@ -624,35 +838,97 @@ impl RunClient for SessionRunClient {
                     .as_ref()
                     .is_some_and(|source| source != runtime)
                 {
-                    return Err("source filter differs from the bound session".into());
+                    return Err(RunError::new(
+                        RunErrorCode::InvalidRequest,
+                        "source filter differs from the bound session",
+                    )
+                    .json());
                 }
                 request.source_session_id = Some(runtime.clone());
                 Some(self.generation(runtime).await?)
             }
             None => None,
         };
-        let mut page = self
-            .app
-            .entry
-            .service
-            .manager
-            .list_runs(request)
-            .map_err(public_error)?;
+        let manager = &self.app.entry.service.manager;
         if let (Some((runtime, _)), Some(generation)) = (&self.binding, generation) {
-            let mut owned = Vec::with_capacity(page.runs.len());
-            for run in page.runs {
-                if self
+            manager.list_runs_scoped(request, |run| {
+                Ok(self
                     .app
                     .store
-                    .by_run(&run.run_id)
-                    .map_err(public_error)?
-                    .is_some_and(|job| &job.runtime_id == runtime && job.generation == generation)
-                {
-                    owned.push(run);
-                }
-            }
-            page.runs = owned;
+                    .by_run(&run.run_id)?
+                    .is_some_and(|job| &job.runtime_id == runtime && job.generation == generation))
+            })
+        } else {
+            manager.list_runs(request)
         }
-        Ok(page)
+        .map_err(public_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_forwards_algorithm_shorthand_and_conflicts() {
+        let budget = json!({"max_tokens":1,"max_time_ms":1000});
+        let mut raw = json!({
+            "start_key":"parity","goal":"repair","content":"",
+            "code_source":{"kind":"snapshot","state_id":SESSION_WORKSPACE},
+            "config":{"budget":budget},"approval":{"budget":budget},
+            "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
+        });
+        let slash = |text: &str, raw: &Value| {
+            let (goal, algorithm) =
+                algorithm_trigger(text, |name| name == "mcts").unwrap_or(("repair".into(), None));
+            let turn = serde_json::from_value(json!({
+                "runtime_id":"source","text":text,"client_request_id":"parity",
+                "ext":{"xg_go":{
+                    "config":raw["config"],"approval":raw["approval"],
+                    "algorithm":raw["algorithm"],"algorithm_parameters":raw["algorithm_parameters"],
+                }},
+            }))
+            .unwrap();
+            let mut options = SlashOptions::from_turn(&turn).unwrap().unwrap();
+            if raw.get("algorithm").is_none() {
+                options.algorithm = None;
+            }
+            normalize_start_request(
+                SessionRunApplication::slash_request(
+                    turn.client_request_id.unwrap(),
+                    &goal,
+                    options.config.unwrap(),
+                    options.approval.unwrap(),
+                    options.algorithm,
+                    options.algorithm_parameters,
+                ),
+                algorithm.as_deref(),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            slash("/Xg-Go repair", &raw).unwrap(),
+            normalize_start_request(raw.clone(), None, None, None).unwrap()
+        );
+        let mut shorthand = raw.clone();
+        shorthand.as_object_mut().unwrap().remove("algorithm");
+        assert_eq!(
+            slash("/mcts repair", &shorthand).unwrap(),
+            slash("/xg-go repair", &raw).unwrap()
+        );
+        raw["algorithm"] = json!("alternate");
+        assert_eq!(
+            slash("/mcts repair", &raw).unwrap_err().code,
+            RunErrorCode::InvalidRequest
+        );
+        raw["algorithm"] = json!("mcts");
+        raw["config"]["algorithm"] = json!({
+            "namespace":"mcts", "version":"1", "schema":"v1", "parameters":{"branching":2}
+        });
+        assert_eq!(
+            slash("/xg-go repair", &raw).unwrap_err().code,
+            RunErrorCode::InvalidRequest
+        );
     }
 }

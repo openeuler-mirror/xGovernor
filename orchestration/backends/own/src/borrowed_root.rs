@@ -1,4 +1,5 @@
 use crate::*;
+use platform_storage::{configure_connection, ConnectionMode};
 
 /// Trusted worker input. The provider snapshot remains owned by the source host.
 pub struct BorrowedRoot {
@@ -57,16 +58,11 @@ fn verify_root_network(
     let allowed = match environment {
         Environment::E2b => {
             let options = &metadata["provider_options"];
-            let network = &options["network"];
-            // E2B applies allowOut before the provider's deny-all policy.
-            let without_allowlist = network.is_null()
-                || network.as_object().is_some_and(|settings| {
-                    settings
-                        .get("allowOut")
-                        .is_none_or(|entries| entries.as_array().is_some_and(Vec::is_empty))
-                });
-            options["allow_internet_access"].as_bool() == Some(online)
-                && (online || without_allowlist)
+            if online {
+                options["allow_internet_access"].as_bool() == Some(true)
+            } else {
+                platform_sandbox::e2b::network_isolated(options)
+            }
         }
         Environment::Docker => metadata["network_mode"] == if online { "bridge" } else { "none" },
         Environment::Worktree(_) => metadata["network_isolated"].as_bool() == Some(!online),
@@ -89,6 +85,12 @@ pub fn borrowed_root_ready(path: &Path, digest: &str) -> BackendResult<bool> {
     }
     let connection =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(internal)?;
+    configure_connection(
+        &connection,
+        ConnectionMode::ReadOnly,
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(internal)?;
     connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM own_objects WHERE kind='root_handoff' AND id=?1)",

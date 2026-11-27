@@ -1,6 +1,8 @@
 //! Shared host-side admission and worker assembly.
 mod assembly;
+pub mod command;
 pub(crate) mod hosted;
+mod request;
 mod solver;
 mod workspace;
 
@@ -9,6 +11,8 @@ pub use hosted::{
     resume_hosted, start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot,
     HostedStartError,
 };
+pub use request::normalize_start_request;
+pub(crate) use request::validate_start_request;
 
 use crate::{
     config::{configured_backend, validate_cost_budget, BackendRegistration, Configuration},
@@ -21,6 +25,15 @@ use orchestration_contract::{
 };
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
+
+/// Render a stable rejection without exposing internal storage diagnostics.
+pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
+    error
+        .downcast_ref::<RunError>()
+        .cloned()
+        .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run operation unavailable"))
+        .json()
+}
 
 /// Probe actual configured capabilities before accepting a run or offering upload consent.
 pub async fn admitted_service(
@@ -102,48 +115,65 @@ pub async fn start(
     mut request: StartRequest,
     consent: WorkspaceConsent<'_>,
 ) -> Result<Value> {
-    let service = admitted_service(service, config, &request).await?;
-    let CodeSource::LocalRepository { path } = &request.code_source else {
-        if matches!(consent, WorkspaceConsent::Binding(_)) {
-            return Err("--confirm-workspace requires a local repository".into());
-        }
-        return Ok(serde_json::to_value(service.start_run(request)?)?);
-    };
-    if request.config.budget != request.approval.budget {
+    validate_start_request(&request)?;
+    if request.start_key.starts_with("hosted-") {
         return Err(RunError::new(
-            RunErrorCode::BudgetApprovalMismatch,
-            "budget approval does not match requested limits",
+            RunErrorCode::InvalidRequest,
+            "start key uses a reserved namespace",
         )
         .into());
     }
-    let path = std::path::absolute(path)?;
-    request.code_source = CodeSource::LocalRepository { path: path.clone() };
-    let backend = service.manager.workspace_backend(&request)?;
-    request.config.backend = BackendSelection::Explicit(backend);
-
-    // An exact retry of an already accepted request does not authorize another
-    // upload. The claimed worker still verifies the live target before starting.
+    let local = match &request.code_source {
+        CodeSource::LocalRepository { path } => Some(std::path::absolute(path)?),
+        _ if matches!(consent, WorkspaceConsent::Binding(_)) => {
+            return Err("--confirm-workspace requires a local repository".into())
+        }
+        _ => None,
+    };
+    if let Some(path) = &local {
+        request.code_source = CodeSource::LocalRepository { path: path.clone() };
+    }
     if let Some(existing) = service.manager.find_start(&request.start_key)? {
         let previous = service.manager.request(&existing.run_id)?;
-        let approved = match consent {
-            WorkspaceConsent::Binding(token) => {
-                let approval = previous
-                    .approval
-                    .workspace
-                    .as_ref()
-                    .filter(|approval| approval.manifest_ref == token);
-                if request.approval.workspace.is_none() {
-                    request.approval.workspace = approval.cloned();
-                }
-                approval.is_some()
+        let mut retry = request.clone();
+        if local.is_some() {
+            if retry.config.backend == BackendSelection::Auto {
+                retry.config.backend = previous.config.backend.clone();
             }
-            _ => request.approval.workspace.is_some(),
-        };
-        if approved && previous == request {
-            return Ok(serde_json::to_value(service.spawn_accepted(existing)?)?);
+            let approval = previous.approval.workspace.as_ref();
+            let confirmed = match consent {
+                WorkspaceConsent::Binding(token) => {
+                    approval.is_some_and(|value| value.manifest_ref == token)
+                }
+                _ => true,
+            };
+            if !confirmed {
+                return Err(RunError::new(
+                    RunErrorCode::WorkspaceApprovalMismatch,
+                    "workspace confirmation does not match the accepted request",
+                )
+                .into());
+            }
+            if retry.approval.workspace.is_none() {
+                retry.approval.workspace = approval.cloned();
+            }
         }
+        if previous != retry {
+            return Err(RunError::new(
+                RunErrorCode::StartKeyConflict,
+                "start key conflicts with an existing request",
+            )
+            .into());
+        }
+        let _ = service.spawn_accepted(existing.clone());
+        return Ok(serde_json::to_value(existing)?);
     }
-
+    let service = admitted_service(service, config, &request).await?;
+    let Some(path) = local else {
+        return Ok(serde_json::to_value(service.start_run(request)?)?);
+    };
+    let backend = service.manager.workspace_backend(&request)?;
+    request.config.backend = BackendSelection::Explicit(backend);
     let approval = match workspace::admit(config, &request, &path, backend, consent)? {
         workspace::Admission::Preview(preview) => return Ok(preview),
         workspace::Admission::Confirmed(approval) => approval,
@@ -166,12 +196,9 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
     } else {
         None
     };
-    let Some(request) = manager.try_claim(run_id)? else {
+    let Some(request) = crate::worker::claim(manager, run_id).await? else {
         return Ok(());
     };
-    if crate::worker::settle_zero_cost_budget(manager, run_id, &request)? {
-        return Ok(());
-    }
     let initialized = async {
         let upload = workspace::worker_upload(config, &request)?;
         let provider = open_run_backend(
@@ -204,11 +231,15 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
             let message = crate::worker::redact_diagnostic(error.to_string(), config);
             let message: String = message.chars().take(2048).collect();
             // Approval and assembly run before this worker opens any environment.
-            manager.fail_initialization(
-                run_id,
-                code,
-                format!("backend initialization failed: {message}"),
-            )?;
+            let (manager, run_id) = (manager.clone(), run_id.to_owned());
+            tokio::task::spawn_blocking(move || {
+                manager.fail_initialization(
+                    &run_id,
+                    code,
+                    format!("backend initialization failed: {message}"),
+                )
+            })
+            .await??;
             return Ok(());
         }
     };
@@ -221,6 +252,7 @@ pub async fn reconcile_usage(
     config: &Configuration,
     run_id: &str,
 ) -> Result<Usage> {
+    manager.reconcile_interruption(run_id)?;
     let summary = manager
         .result_run(ResultRequest {
             run_id: run_id.into(),
@@ -338,7 +370,7 @@ assert not sys.stdin.readline()
         let mut config: Configuration = serde_json::from_value(json!({
             "runs_dir": runs, "algorithms_dir": path.join("algorithms"),
             "models": {"solver": {"provider":"openai-compatible","model":"test",
-                "api_base":"https://example.invalid","credential_ref":"file:/not-needed"}},
+                "api_base":"https://example.invalid","credential_ref":format!("file:{}", path.join("model.key").display())}},
             "backends": [{"kind":"e2b","driver":"own","e2b":{
                 "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
                 "credential_ref":"env:NOT_NEEDED","timeout_secs":60,
@@ -378,6 +410,17 @@ assert not sys.stdin.readline()
             .unwrap();
         assert!(rejected.to_string().contains("hard token budget"));
         request.config.requirements.capabilities.clear();
+        let rejected = admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            rejected.downcast_ref::<RunError>().unwrap().code,
+            RunErrorCode::BackendUnavailable
+        );
+        assert!(service.manager.find_start(&request.start_key)?.is_none());
+        fs::write(path.join("model.key"), "synthetic")?;
+        fs::set_permissions(path.join("model.key"), fs::Permissions::from_mode(0o600))?;
         let admitted = admitted_service(&service, &config, &request).await?;
         let run_id = admitted.manager.start_run(request.clone())?.run_id;
         let identity = admitted.manager.solver_identity(&run_id)?.unwrap();
@@ -387,6 +430,15 @@ assert not sys.stdin.readline()
 
         config.backends[0].e2b.as_mut().unwrap().solver_agent = None;
         fs::write(&executable, ACP_PROBE.replace("COMMIT", "old"))?;
+        let retry = start(
+            &service,
+            &config,
+            request.clone(),
+            WorkspaceConsent::Preview,
+        )
+        .await?;
+        assert_eq!(retry["run_id"], run_id);
+        assert_eq!(retry["status"], "accepted");
         // Recovery can inspect and reap without starting the recorded executable.
         let backend = open_run_backend(
             &admitted.manager,

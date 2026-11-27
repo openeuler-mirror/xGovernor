@@ -203,6 +203,8 @@ pub struct RunSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub run: RunSummary,
+    #[serde(default)]
+    pub patch_view: PatchView,
     pub events: Vec<crate::event::RunEvent>,
     /// Last sequence returned, or the requested cursor if no events were returned.
     pub next_sequence: u64,
@@ -259,9 +261,25 @@ pub struct RunResult {
     pub limitations: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PatchView {
+    Delivered {
+        bytes: u64,
+    },
+    Omitted {
+        bytes: u64,
+    },
+    #[default]
+    Unregistered,
+    Damaged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
     pub run: RunSummary,
+    #[serde(default)]
+    pub patch_view: PatchView,
     pub result: Option<RunResult>,
     pub failure: Option<Failure>,
 }

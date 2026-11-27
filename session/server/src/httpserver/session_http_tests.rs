@@ -609,6 +609,54 @@ fn recording_manager() -> (
 }
 
 #[tokio::test]
+async fn invalid_git_workspace_is_rejected_before_e2b_allocation_for_either_agent() {
+    let providers = ["e2b".to_owned()];
+    let environments: [Arc<dyn SessionEnvironmentNormalizer>; 2] = [
+        Arc::new(session_core::SessionEnvironment::new(
+            platform_agent_pi::PiEnvironment::new("/unused", providers.clone()),
+        )),
+        Arc::new(session_core::SessionEnvironment::new(
+            platform_agent_xiaoo::XiaooEnvironment::new("/unused", providers),
+        )),
+    ];
+    for environment in environments {
+        let (manager, provider) = recording_manager();
+        let app = SessionApplication::new(
+            Arc::new(CompletingRuntime::default()),
+            std::collections::HashMap::from([("e2b".into(), manager)]),
+            Arc::new(NoRecordRepository),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            environment,
+            Arc::new(FixedTurnId),
+        );
+        let context = SecurityContext::new("tester");
+        for (url, subdirectory, diagnostic) in [
+            (
+                "https://git:credential-canary@example.invalid/repo",
+                None,
+                "credentials",
+            ),
+            ("https://example.invalid/repo", Some("src"), "subdirectory"),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "conversation_id": "conversation", "sender_id": "tester",
+                "workspace": {"kind": "git", "url": url, "subdirectory": subdirectory},
+                "ext": {"runtime_pi": {"backend_id": "e2b"}, "xiaoo": {"backend_id": "e2b"}}
+            }))
+            .unwrap();
+            let error = app.open(&context, request).await.unwrap_err();
+            assert!(matches!(
+                error,
+                SessionDomainError::InvalidRequest { message }
+                    if message.contains(diagnostic) && !message.contains("credential-canary")
+            ));
+        }
+        assert!(provider.creates.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn public_open_requires_a_known_docker_template_before_provider_create() {
     let (local, local_calls) = recording_manager();
     let (docker, docker_calls) = recording_manager();
@@ -1340,20 +1388,19 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
                          "joint_snapshots": true, "independent_branches": true},
         "algorithm": {"namespace":"mcts", "version":"1", "schema":"1","parameters": {}}
     });
+    let goal = r#"Don't change  "the API" or C:\api --x"#;
     let mut slash = json!({
-        "runtime_id":"runtime-1", "text":"/xg-go fix it", "client_request_id":"one-start",
+        "runtime_id":"runtime-1", "text":format!("/xg-go {goal}"), "client_request_id":"one-start",
         "lease":{"client_id":"owner"}, "ext":{"xg_go":{"config":repo_config}}
     });
     let first = router();
     let turns = "/api/v1/sessions/turns";
     let (status, preview) = send(first.clone(), turns, slash.clone()).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
-    assert_eq!(preview["status"], "budget_confirmation_required");
+    assert_eq!(preview["status"], "confirmation_required");
     assert_eq!(preview["budget"], repo_config["budget"]);
-    assert!(preview["message"]
-        .as_str()
-        .unwrap()
-        .contains("ext.xg_go.approval"));
+    assert_eq!(preview["goal"], goal);
+    assert!(preview["confirm_token"].is_string());
     let count = || {
         rusqlite::Connection::open(&database)
             .unwrap()
@@ -1364,6 +1411,19 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     };
     assert_eq!(count(), 0);
     slash["ext"]["xg_go"]["approval"] = json!({"budget":repo_config["budget"]});
+    let mut missing_key = slash.clone();
+    missing_key
+        .as_object_mut()
+        .unwrap()
+        .remove("client_request_id");
+    let (status, rejected) = send(first.clone(), turns, missing_key).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["code"], "invalid_request");
+    assert_eq!(count(), 0);
+    let mut missing_config = slash.clone();
+    missing_config["ext"]["xg_go"] = json!({"algorithm":"mcts"});
+    let (_, rejected) = send(first.clone(), turns, missing_config).await;
+    assert_eq!(rejected["code"], "invalid_request");
     let mut costly = slash.clone();
     costly["ext"]["xg_go"]["approval"]["budget"]["max_cost_microunits"] = json!(1);
     costly["ext"]["xg_go"]["config"]["budget"]["max_cost_microunits"] = json!(1);
@@ -1382,10 +1442,26 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
 
     let mut retired = slash.clone();
     retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});
-    let (status, retired_preview) = send(first.clone(), turns, retired).await;
+    let command = format!("--max-tokens 1000 --max-minutes 1 -- {goal}");
+    retired["text"] = json!(format!("/xg-go {command}"));
+    let (status, retired_preview) = send(first.clone(), turns, retired.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(retired_preview["status"], "budget_confirmation_required");
-    assert!(retired_preview["budget"].is_null());
+    assert_eq!(retired_preview["status"], "confirmation_required");
+    assert_eq!(retired_preview["goal"], goal);
+    let mut rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"xg_go_command","arguments":{"command":command}}});
+    let result = "/result/structuredContent/result";
+    let (_, bound) = send(first.clone(), "/api/v1/sessions/runtime-1/mcp", rpc.clone()).await;
+    assert_eq!(retired_preview["start_key"], "one-start");
+    assert_ne!(bound.pointer(result).unwrap()["start_key"], "one-start");
+    let task = format!("--task generic --ref fixture {command}");
+    rpc["params"]["arguments"]["command"] = json!(task);
+    let (_, mut http) = send(first.clone(), "/api/v1/mcp", rpc).await;
+    let http = http.pointer_mut(result).unwrap();
+    for field in ["start_key", "confirm_token"] {
+        http[field] = retired_preview[field].clone();
+    }
+    assert_eq!(http, &retired_preview);
     assert_eq!(count(), 0);
 
     let (status, receipt) = send(first.clone(), turns, slash.clone()).await;
@@ -1397,7 +1473,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let restarted = router();
     let mut call = json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
         "name":"run_start", "arguments":{
-            "start_key":"one-start", "goal":"fix it", "content":"",
+            "start_key":"one-start", "goal":goal, "content":"",
             "code_source":{"kind":"snapshot","state_id":"session_workspace"},
             "config":repo_config, "approval":slash["ext"]["xg_go"]["approval"]
         }
@@ -1421,6 +1497,74 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let (_, conflict) = send(restarted.clone(), bound, call).await;
     assert_eq!(conflict["result"]["isError"], true);
     assert_eq!(count(), 1);
+
+    for flags in [
+        "--x",
+        "--param branching=1 --param branching=2",
+        r#"--param task={"mode":"sweverified","arguments":{"instance_id":"fixture"}}"#,
+    ] {
+        retired["text"] = json!(format!("/xg-go {flags} {command}"));
+        let (_, rejected) = send(restarted.clone(), turns, retired.clone()).await;
+        assert_eq!(rejected["code"], "invalid_request");
+    }
+    retired.as_object_mut().unwrap().remove("client_request_id");
+    for existing in 1..=2 {
+        retired["text"] = json!(format!("/xg-go {command}"));
+        let (_, preview) = send(restarted.clone(), turns, retired.clone()).await;
+        let token = preview["confirm_token"].as_str().unwrap();
+        retired["text"] = json!(format!("/xg-go {command} --confirm {token}"));
+        let (status, accepted) = send(restarted.clone(), turns, retired.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert_eq!(accepted["start_key"], preview["start_key"]);
+        assert_eq!(
+            send(restarted.clone(), turns, retired.clone()).await.1,
+            accepted
+        );
+        assert_eq!(count(), existing + 1);
+    }
+
+    // Admit the first two preparations in reverse order and leave the third pending.
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let preparations = db.prepare("SELECT id,json_extract(record,'$.request') FROM hosted_run_preparations ORDER BY rowid LIMIT 2")
+        .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    use orchestration_contract::{execution::*, run::BackendKind};
+    use orchestration_run_manager::{config::BackendRegistration, RunManager};
+    use Capability::*;
+    let backend = BackendRegistration {
+        kind: BackendKind::E2b,
+        capabilities: BackendCapabilities {
+            network_policies: [NetworkPolicy::Offline].into(),
+            isolation: Isolation::Sandbox,
+            joint_snapshots: true,
+            independent_branches: true,
+            capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
+            can_reset_history: true,
+        },
+    };
+    let manager = RunManager::open(directory.path().join("runs"), vec![backend]).unwrap();
+    let mut accepted = Vec::new();
+    for (id, raw) in preparations.into_iter().rev() {
+        let receipt = manager
+            .start_run(serde_json::from_str(&raw).unwrap())
+            .unwrap();
+        db.execute("UPDATE hosted_run_preparations SET run_id=?2,record=json_set(record,'$.receipt',json(?3)) WHERE id=?1",
+            (&id, &receipt.run_id, serde_json::to_string(&receipt).unwrap())).unwrap();
+        accepted.push(receipt.run_id);
+    }
+    let turn = |verb: String| {
+        json!({
+            "runtime_id":"runtime-1","text":format!("/xg-go {verb}"),"lease":{"client_id":"owner"}
+        })
+    };
+    let query = |verb| send(restarted.clone(), turns, turn(verb));
+    assert_eq!(query("status".into()).await.1["run"]["run_id"], accepted[1]);
+    assert_eq!(query("result".into()).await.1["run"]["run_id"], accepted[1]);
+    let (_, cancelled) = query("cancel".into()).await;
+    assert_eq!(cancelled["run_id"], accepted[1]);
+    assert_eq!(cancelled["status"], "cancelling");
+    let (_, other) = query(format!("status {}", accepted[0])).await;
+    assert_eq!(other["run"]["status"], "accepted");
 
     let response = restarted
         .oneshot(Request::post(bound).body(Body::empty()).unwrap())

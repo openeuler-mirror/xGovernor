@@ -133,6 +133,7 @@ impl OwnBackend {
         &self,
         mut r: PrepareRootRequest,
     ) -> BackendResult<Snapshot> {
+        let deadline = startup_deadline(&r.context.call);
         self.check(&r.context.call, Some(Capability::PrepareRoot))?;
         if r.root.network_policy != self.0.policy {
             return Err(error(
@@ -164,7 +165,7 @@ impl OwnBackend {
             ));
         }
         if matches!(&r.root.workspace, WorkspaceSource::Package { .. }) {
-            return self.prepare_package(r).await;
+            return self.prepare_package(r, deadline).await;
         }
         let b = self.clone();
         let request = r.clone();
@@ -175,14 +176,20 @@ impl OwnBackend {
                 WorkspaceSource::Package { .. } => unreachable!(),
                 WorkspaceSource::Snapshot { state_id } => {
                     if let Some(seed) = borrowed {
-                        b.restore_manifest(seed.manifest.clone(), &branch, false).await?;
+                        b.restore_manifest(
+                            seed.manifest.clone(),
+                            &branch,
+                            false,
+                            platform_contracts_agent::AdmissionPurpose::BorrowedRootStart,
+                            deadline,
+                        ).await?;
                         b.verify_root_instance(&branch).await?;
                     } else {
                         let state = b.state(state_id)?;
                         if state.manifest.workspace.root != request.root.working_directory {
                             return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
                         }
-                        b.load(state_id, &branch, true).await?;
+                        b.load(state_id, &branch, true, deadline).await?;
                     }
                 }
                 WorkspaceSource::Git { repository, commit } => {
@@ -191,8 +198,9 @@ impl OwnBackend {
                             return Err(error(ErrorCode::CapabilityDenied, "requested repository differs from the configured worktree source").into());
                         }
                     }
-                    if !repository.starts_with("https://") || repository.contains('@') || repository.contains('?')
-                        || !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    execution::validate_git_workspace(repository, None)
+                        .map_err(|_| error(ErrorCode::InvalidParams, "HTTPS repository required"))?;
+                    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
                     let mut options = json!({});
@@ -215,7 +223,7 @@ impl OwnBackend {
                         }
                     }
                     b.provision_root_inner(
-                        &branch, &request.root.working_directory, options, b.0.llm.clone(),
+                        &branch, &request.root.working_directory, options, b.0.llm.clone(), deadline,
                     ).await?;
                     if b.0.worktree.is_none() {
                     // An offline template contains the repository and dependencies.
@@ -437,9 +445,9 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                     ))
                 }
             };
-            if let Err(e) = settle_reclaimed_provisions(
+            if let Err(e) = settle_reclaimed_operations(
                 &self.0.store,
-                self.0.environment == Environment::E2b,
+                (self.0.environment == Environment::E2b).then_some(self.0.manager.as_ref()),
                 proof,
             )
             .await
@@ -483,6 +491,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         &self,
         r: ExportWorkspaceRequest,
     ) -> BackendResult<WorkspaceExported> {
+        let deadline = startup_deadline(&r.context.call);
         self.check(&r.context.call, Some(Capability::ExportWorkspace))?;
         if r.max_bytes == 0 {
             return Err(error(
@@ -501,7 +510,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                     }
                     WorkspaceRef::Snapshot(state) => {
                         let branch = id();
-                        b.load(state, &branch, true).await?;
+                        b.load(state, &branch, true, deadline).await?;
                         (branch, true)
                     }
                 };
@@ -792,21 +801,44 @@ async fn lock_reclamation<'a>(
 
 // Resource reclamation does not establish whether the original mutation succeeded.
 // Keep its idempotent result and resolution intact; persist only cleanup proof.
-async fn settle_reclaimed_provisions(
+async fn settle_reclaimed_operations(
     store: &store::Store,
-    include_root: bool,
+    e2b_manager: Option<&InstanceManager>,
     proof: impl Future<Output = BackendResult<()>>,
 ) -> BackendResult<()> {
-    let provisions: Vec<_> = store
+    let operations: Vec<_> = store
         .unresolved()?
         .into_iter()
-        .filter(|id| {
-            id.starts_with("host.fork:") || (include_root && id.starts_with("host.prepare_root:"))
+        .filter(|identity| {
+            identity.split_once(':').is_some_and(|(method, _)| {
+                store::accepts_reclamation_receipt(method, e2b_manager.is_some())
+            })
         })
         .collect();
-    if !provisions.is_empty() {
+    if !operations.is_empty() {
         proof.await?;
-        for identity in provisions {
+        for identity in operations {
+            if let (Some(manager), Some(key)) =
+                (e2b_manager, identity.strip_prefix("host.release:"))
+            {
+                let Some(branch) = store.release_branch(key)? else {
+                    continue;
+                };
+                if !store
+                    .get::<BranchRecord>("branch", &branch)?
+                    .is_some_and(|b| b.released)
+                {
+                    continue;
+                }
+                let target = manager.cleanup_target(&branch).await.map_err(internal)?;
+                if target.reservation_generation().is_some()
+                    || target.instance().is_some_and(|i| {
+                        i.state != platform_contracts_sandbox::ProviderLifecycleState::Deleted
+                    })
+                {
+                    continue;
+                }
+            }
             store.put("reclaimed_operation", &identity, &true)?;
         }
     }
@@ -858,7 +890,6 @@ mod tests {
     }
     #[tokio::test]
     async fn prepare_root_settles_confirmed_provider_rejection() {
-        use platform_agent_opencode::OpenCodeRuntime;
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
             e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
@@ -932,7 +963,7 @@ mod tests {
         };
         let backend = OwnBackend::open(
             Path::new(":memory:"),
-            Arc::new(OpenCodeRuntime::new("unused")),
+            crate::runtime::tests::provider_fixture_runtime(true),
             manager,
             json!({"api_base": api_base, "api_key":"local-test", "timeout_secs":3601}),
             "owner".into(),
@@ -1012,7 +1043,7 @@ mod tests {
                 .unwrap();
         }
         let store = store::Store::open(&path).unwrap();
-        assert!(settle_reclaimed_provisions(&store, false, async {
+        assert!(settle_reclaimed_operations(&store, None, async {
             Err(internal("platform query failed"))
         })
         .await
@@ -1021,7 +1052,7 @@ mod tests {
             .unresolved()
             .unwrap()
             .contains(&"host.fork:author".into()));
-        settle_reclaimed_provisions(&store, false, async { Ok(()) })
+        settle_reclaimed_operations(&store, None, async { Ok(()) })
             .await
             .unwrap();
         assert_eq!(

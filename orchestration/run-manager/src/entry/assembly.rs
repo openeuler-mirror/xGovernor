@@ -8,7 +8,9 @@ use orchestration_contract::{
     execution::*,
     run::{BackendKind, RunError, RunErrorCode},
 };
-use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
+use platform_deployment::credential::{
+    parse_credential_ref, resolve_credential_ref, CredentialPurpose, CredentialRef,
+};
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{
     docker::{DockerConfig, DockerProvider},
@@ -41,26 +43,13 @@ pub(super) async fn assemble(
         (BackendKind::Docker, None, Some(docker)) => &docker.model,
         _ => return Err("own backend requires matching E2B or Docker configuration".into()),
     };
-    let model = config
-        .models
-        .get(model_name)
-        .ok_or("configured backend model is missing")?;
-    let llm = if resolve_files {
-        Some(ResolvedModel {
-            profile: model_name.clone(),
-            revision: 1,
-            provider: model.provider.clone(),
-            model: model.model.clone(),
-            api_base: model.api_base.clone(),
-            api: LlmApi::OpenaiCompletions,
-            capabilities: None,
-            credential: ModelCredential::new(
-                resolve_credential(&model.credential_ref, CredentialPurpose::Model)?.into_bytes(),
-            ),
-        })
-    } else {
-        None
-    };
+    let llm = config.resolve_model(model_name).map_err(|error| {
+        RunError::new(
+            RunErrorCode::BackendUnavailable,
+            format!("selected backend model is unavailable: {error}"),
+        )
+    })?;
+    let llm = resolve_files.then_some(llm);
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
         &deployment_db(),
@@ -215,7 +204,7 @@ fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
     })
 }
 
-/// A timer can invoke this without opening the run manager or an Agent worker.
+/// Reconcile interrupted runs and expired backend resources without launching an Agent.
 pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
     let e2b = config
         .backends
@@ -272,6 +261,12 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     continue;
                 }
             };
+            if recorded.is_some() {
+                if let Err(error) = manager.as_ref().unwrap().reconcile_interruption(id) {
+                    results.push(json!({"run_id": id, "error": error.to_string()}));
+                    continue;
+                }
+            }
             if let Some((Some(BackendKind::E2b), identity)) = &recorded {
                 if identity
                     .as_ref()
@@ -350,89 +345,21 @@ fn grants(workspace_package: bool) -> std::collections::BTreeSet<Capability> {
     .collect()
 }
 
-pub(super) fn read_credential_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    if !path.is_absolute() {
-        return Err("credential file path must be absolute".into());
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| "credential file is unavailable")?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "credential file is unavailable")?;
-    if !metadata.is_file() {
-        return Err("credential path must refer to a regular file".into());
-    }
-    if metadata.permissions().mode() & 0o044 != 0 {
-        return Err(
-            "credential file is readable by group or others; run chmod 600 on the file".into(),
-        );
-    }
-    let mut value = String::new();
-    file.read_to_string(&mut value)
-        .map_err(|_| "credential file is unavailable")?;
-    let value = value.trim();
-    if value.is_empty() {
-        return Err("credential file is empty".into());
-    }
-    Ok(value.to_owned())
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum CredentialPurpose {
-    Model,
-    E2b,
-}
-
-pub(super) fn resolve_credential(reference: &str, purpose: CredentialPurpose) -> Result<String> {
-    let name = match purpose {
-        CredentialPurpose::Model => "model",
-        CredentialPurpose::E2b => "E2B",
-    };
-    if let Some(file) = reference.strip_prefix("file:") {
-        return read_credential_file(Path::new(file))
-            .map_err(|error| format!("configured {name} credential: {error}").into());
-    }
-    let variable = credential_environment(reference, "", false)
-        .map_err(|error| format!("configured {name} credential: {error}"))?;
-    std::env::var(variable)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| format!("configured {name} credential is unavailable").into())
-}
-
 fn credential_environment(
     reference: &str,
     private_name: &str,
     resolve_files: bool,
 ) -> Result<String> {
-    if let Some(file) = reference.strip_prefix("file:") {
-        if !Path::new(file).is_absolute() {
-            return Err("credential file path must be absolute".into());
+    match parse_credential_ref(reference)? {
+        CredentialRef::Env(name) => Ok(name.into()),
+        CredentialRef::File(_) => {
+            if resolve_files {
+                let value = resolve_credential_ref(reference, CredentialPurpose::E2b)?;
+                std::env::set_var(private_name, value.as_str()?);
+            }
+            Ok(private_name.into())
         }
-        if resolve_files {
-            let value = read_credential_file(Path::new(file))?;
-            std::env::set_var(private_name, value);
-        }
-        return Ok(private_name.into());
     }
-    let name = reference
-        .strip_prefix("env:")
-        .ok_or("credential source must be env:NAME or file:/absolute/path")?;
-    if name.is_empty()
-        || !name
-            .bytes()
-            .enumerate()
-            .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
-    {
-        return Err("invalid credential environment reference".into());
-    }
-    Ok(name.into())
 }
 
 #[cfg(test)]
@@ -443,13 +370,13 @@ mod credential_tests {
     fn missing_credentials_identify_their_deployment_purpose() {
         let reference = "env:XGOVERNOR_TEST_UNSET_CREDENTIAL_PURPOSE";
         assert_eq!(
-            resolve_credential(reference, CredentialPurpose::Model)
+            resolve_credential_ref(reference, CredentialPurpose::Model)
                 .unwrap_err()
                 .to_string(),
             "configured model credential is unavailable",
         );
         assert_eq!(
-            resolve_credential(reference, CredentialPurpose::E2b)
+            resolve_credential_ref(reference, CredentialPurpose::E2b)
                 .unwrap_err()
                 .to_string(),
             "configured E2B credential is unavailable",
@@ -465,22 +392,6 @@ mod tests {
     };
     use platform_sandbox::worktree::{WorktreeConfig, WorktreeProvider};
     use std::{fs, process::Command};
-
-    #[test]
-    fn credential_file_must_not_be_readable_by_group_or_others() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("credential");
-        fs::write(&path, "example-key\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(read_credential_file(&path)
-            .unwrap_err()
-            .to_string()
-            .contains("chmod 600"));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(read_credential_file(&path).unwrap(), "example-key");
-    }
 
     #[tokio::test]
     async fn reap_removes_expired_worktree_left_with_its_git_link() {

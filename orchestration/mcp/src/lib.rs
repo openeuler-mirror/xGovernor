@@ -1,11 +1,15 @@
 //! MCP stdio adapter for the run application's five entry actions.
+mod json;
+
+pub use self::json::UniqueJson;
 use async_trait::async_trait;
 use orchestration_contract::run::*;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const PROTOCOL: &str = "2025-11-25";
+pub const PROTOCOL: &str = "2025-11-25";
 /// Use the same version set at transport validation and initialization.
 pub fn supports_protocol(version: &str) -> bool {
     matches!(
@@ -14,11 +18,38 @@ pub fn supports_protocol(version: &str) -> bool {
     )
 }
 
+pub const MAX_PAGE_SIZE: u32 = 1000;
+
+pub fn validate_page_size(limit: u32) -> Result<(), RunError> {
+    if (1..=MAX_PAGE_SIZE).contains(&limit) {
+        Ok(())
+    } else {
+        Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            format!("limit must be between 1 and {MAX_PAGE_SIZE}"),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StartScope {
+    Stdio,
+    Http { local_repositories: bool },
+    BoundSession,
+}
+
+impl StartScope {
+    pub fn supports_protocol(self, version: &str) -> bool {
+        supports_protocol(version) && (matches!(self, Self::Stdio) || version != "2024-11-05")
+    }
+}
+
 const MAX_MESSAGE: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAction {
     Start,
+    Command,
     Status,
     Cancel,
     Result,
@@ -29,6 +60,7 @@ impl RunAction {
     fn name(self) -> &'static str {
         match self {
             Self::Start => "run_start",
+            Self::Command => "xg_go_command",
             Self::Status => "run_status",
             Self::Cancel => "run_cancel",
             Self::Result => "run_result",
@@ -42,10 +74,16 @@ impl RunAction {
 /// Errors must be safe for display to the invoking agent.
 #[async_trait]
 pub trait RunClient: Send + Sync {
-    async fn start(&self, request: StartRequest) -> Result<StartResponse, String>;
+    fn normalize_start(
+        &self,
+        request: Value,
+        algorithm: Option<&str>,
+        parameters: Option<Map<String, Value>>,
+    ) -> Result<StartRequest, RunError>;
     /// Entry applications may return a workspace confirmation preview before acceptance.
-    async fn start_entry(&self, request: StartRequest) -> Result<Value, String> {
-        self.start(request).await.map(encode)
+    async fn start_entry(&self, request: StartRequest) -> Result<Value, String>;
+    async fn command(&self, _text: &str) -> Result<Value, String> {
+        Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
     }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
@@ -58,11 +96,16 @@ pub trait RunClient: Send + Sync {
 
 pub struct McpServer<C> {
     client: C,
+    scope: StartScope,
 }
 
 impl<C: RunClient> McpServer<C> {
     pub fn new(client: C) -> Self {
-        Self { client }
+        Self::with_scope(client, StartScope::Stdio)
+    }
+
+    pub fn with_scope(client: C, scope: StartScope) -> Self {
+        Self { client, scope }
     }
 
     /// Handle one classic MCP JSON-RPC message. Notifications have no response.
@@ -81,21 +124,16 @@ impl<C: RunClient> McpServer<C> {
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
             "initialize" => {
-                let requested = params["protocolVersion"].as_str().unwrap_or(PROTOCOL);
-                let version = if supports_protocol(requested) {
-                    requested
-                } else {
-                    PROTOCOL
-                };
                 json!({
-                    "protocolVersion": version,
+                    "protocolVersion": params["protocolVersion"].as_str()
+                        .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "Confirm budget and expected duration before starting. If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => json!({"tools": tools(self.scope)}),
             "tools/call" => {
                 let Some(action) = actions()
                     .into_iter()
@@ -113,17 +151,46 @@ impl<C: RunClient> McpServer<C> {
                     }};
                 }
                 let response = match action {
+                    RunAction::Command => {
+                        match arguments
+                            .as_object()
+                            .filter(|object| object.len() == 1)
+                            .and_then(|object| object.get("command"))
+                            .and_then(Value::as_str)
+                        {
+                            Some(text) => self.client.command(text).await,
+                            None => Err(RunError::new(
+                                RunErrorCode::InvalidRequest,
+                                "command must be a string",
+                            )
+                            .json()),
+                        }
+                    }
                     RunAction::Start => {
-                        let request = match decode_tool_start(arguments) {
+                        let request = match self.client.normalize_start(arguments, None, None) {
                             Ok(request) => request,
-                            Err(error) => return Some(rpc_error(id, -32602, &error.message)),
+                            Err(error) => {
+                                return Some(json!({"jsonrpc":"2.0","id":id,"error":{
+                                    "code":-32602,"message":error.message,"data":error
+                                }}))
+                            }
                         };
                         self.client.start_entry(request).await.map(encode)
                     }
-                    RunAction::Status => forward!(status, StatusRequest),
+                    RunAction::Status | RunAction::List => {
+                        let limit = arguments["limit"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok());
+                        if let Some(error) = limit.and_then(|n| validate_page_size(n).err()) {
+                            Err(error.json())
+                        } else if action == RunAction::Status {
+                            forward!(status, StatusRequest)
+                        } else {
+                            forward!(list, ListRequest)
+                        }
+                    }
                     RunAction::Cancel => forward!(cancel, CancelRequest),
                     RunAction::Result => forward!(result_entry, ResultRequest),
-                    RunAction::List => forward!(list, ListRequest),
                 };
                 match response {
                     Ok(value) => json!({
@@ -164,7 +231,7 @@ impl<C: RunClient> McpServer<C> {
                 ));
             }
             let response = match serde_json::from_slice(&bytes) {
-                Ok(request) => self.handle(request).await,
+                Ok(UniqueJson(request)) => self.handle(request).await,
                 Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
             };
             if let Some(response) = response {
@@ -174,100 +241,6 @@ impl<C: RunClient> McpServer<C> {
             }
         }
     }
-}
-
-fn invalid_start(message: impl Into<String>) -> RunError {
-    RunError::new(RunErrorCode::InvalidRequest, message)
-}
-
-fn decode_tool_start(mut value: Value) -> Result<StartRequest, RunError> {
-    let fields = value
-        .as_object_mut()
-        .ok_or_else(|| invalid_start("run_start arguments must be an object"))?;
-    let name = fields
-        .remove("algorithm")
-        .map(|name| decode::<String>(name).map_err(|_| invalid_start("algorithm must be a string")))
-        .transpose()?;
-    let parameters = fields
-        .remove("algorithm_parameters")
-        .map(|parameters| {
-            decode::<Map<String, Value>>(parameters)
-                .map_err(|_| invalid_start("algorithm_parameters must be an object"))
-        })
-        .transpose()?;
-    resolve_start_request(value, name.as_deref(), parameters)
-}
-
-/// Resolve the CLI selector and defaults without changing the typed run contract.
-pub fn decode_start_request(
-    value: Value,
-    algorithm: Option<&str>,
-) -> Result<StartRequest, RunError> {
-    resolve_start_request(value, algorithm, None)
-}
-
-fn resolve_start_request(
-    mut value: Value,
-    name: Option<&str>,
-    parameters: Option<Map<String, Value>>,
-) -> Result<StartRequest, RunError> {
-    if let Some(algorithm) = value["config"].get("algorithm") {
-        if name.is_some_and(|name| algorithm["namespace"].as_str() != Some(name)) {
-            return Err(invalid_start(
-                "algorithm conflicts with config.algorithm.namespace",
-            ));
-        }
-        if parameters
-            .is_some_and(|parameters| algorithm["parameters"].as_object() != Some(&parameters))
-        {
-            return Err(invalid_start(
-                "algorithm_parameters conflicts with config.algorithm.parameters",
-            ));
-        }
-    } else {
-        let name = name.unwrap_or("mcts");
-        let mut defaults = if name == "mcts" {
-            mcts_parameters(&value["code_source"])
-        } else {
-            Map::new()
-        };
-        defaults.extend(parameters.into_iter().flatten());
-        let config = value
-            .get_mut("config")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| invalid_start("config must be an object"))?;
-        config.insert(
-            "algorithm".into(),
-            json!({
-                "namespace": name,
-                "version": "1",
-                "schema": format!("urn:xgovernor:{name}:run-config:1"),
-                "parameters": defaults,
-            }),
-        );
-    }
-    decode(value).map_err(|_| invalid_start("invalid start request"))
-}
-
-fn mcts_parameters(source: &Value) -> Map<String, Value> {
-    let task = match (source["kind"].as_str(), source["task"].as_str()) {
-        (Some("task"), Some("swe_bench" | "swe-bench" | "sweverified")) => {
-            json!({"mode": "sweverified", "arguments": {"instance_id": source["reference"]}})
-        }
-        (Some("task"), Some("deepswe" | "deep_swe")) => {
-            json!({"mode": "deepswe", "arguments": {"task_id": source["reference"]}})
-        }
-        (Some("task"), Some("zsoft")) => {
-            json!({"mode": "zsoft", "arguments": {"task_id": source["reference"]}})
-        }
-        _ => json!({"mode": "generic"}),
-    };
-    Map::from_iter([
-        ("max_iters".into(), json!(1)),
-        ("branching".into(), json!(2)),
-        ("max_concurrent".into(), json!(1)),
-        ("task".into(), task),
-    ])
 }
 
 fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T, serde_json::Error> {
@@ -282,9 +255,10 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn actions() -> [RunAction; 5] {
+fn actions() -> [RunAction; 6] {
     [
         RunAction::Start,
+        RunAction::Command,
         RunAction::Status,
         RunAction::Cancel,
         RunAction::Result,
@@ -292,19 +266,24 @@ fn actions() -> [RunAction; 5] {
     ]
 }
 
-fn tools() -> Vec<Value> {
+fn tools(scope: StartScope) -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Start => (
                 "Start a background run. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. Confirm budget and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
-                start_schema(),
+                scoped_start_schema(scope),
+            ),
+            RunAction::Command => (
+                "Run an xg-go command or query using the user's command text.",
+                json!({"type":"object","properties":{"command":{"type":"string"}},
+                    "required":["command"],"additionalProperties":false}),
             ),
             RunAction::List => (
                 "List runs using the run application's session filter and pagination.",
                 json!({"type": "object", "properties": {
                     "source_session_id": {"type": ["string", "null"]},
                     "cursor": {"type": ["string", "null"]},
-                    "limit": {"type": "integer", "minimum": 0, "maximum": u32::MAX}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE}
                 }, "required": ["limit"]}),
             ),
             action => {
@@ -314,7 +293,7 @@ fn tools() -> Vec<Value> {
                 let description = match action {
                     RunAction::Status => {
                         schema["properties"]["after_sequence"] = json!({"type": "integer", "minimum": 0});
-                        schema["properties"]["limit"] = json!({"type": "integer", "minimum": 0, "maximum": u32::MAX});
+                        schema["properties"]["limit"] = json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE});
                         schema["required"] = json!(["run_id", "after_sequence", "limit"]);
                         "Read run status and events. Pass next_sequence as after_sequence on subsequent queries."
                     }
@@ -332,7 +311,12 @@ fn tools() -> Vec<Value> {
     }).collect()
 }
 
-fn start_schema() -> Value {
+fn start_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(build_start_schema)
+}
+
+fn build_start_schema() -> Value {
     // Inline references because MCP clients differ in support for local $defs.
     // Serde's tagged enums/defaults/options remain defined by the run contract.
     let mut settings = schemars::gen::SchemaSettings::draft07();
@@ -347,10 +331,168 @@ fn start_schema() -> Value {
     config["required"]
         .as_array_mut()
         .expect("run config schema lists required fields")
-        .retain(|field| field != "algorithm");
+        .retain(|field| {
+            !matches!(
+                field.as_str(),
+                Some("algorithm" | "backend" | "network_policy" | "requirements")
+            )
+        });
     config["properties"]["algorithm"]["description"] =
         json!("Full algorithm configuration. If supplied with top-level algorithm or algorithm_parameters, the corresponding values must agree.");
     schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
     schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
+    fn close_objects(schema: &mut Value) {
+        if let Some(object) = schema.as_object_mut() {
+            if object.get("properties").is_some_and(Value::is_object) {
+                object.insert("additionalProperties".into(), json!(false));
+            }
+            object.values_mut().for_each(close_objects);
+        } else if let Some(items) = schema.as_array_mut() {
+            items.iter_mut().for_each(close_objects);
+        }
+    }
+    close_objects(&mut schema);
     schema
+}
+
+fn scoped_start_schema(scope: StartScope) -> Value {
+    let mut schema = start_schema().clone();
+    let sources = &mut schema["properties"]["code_source"];
+    sources["oneOf"]
+        .as_array_mut()
+        .expect("code source variants")
+        .retain_mut(
+            |variant| match (scope, variant["properties"]["kind"]["enum"][0].as_str()) {
+                (StartScope::BoundSession, Some("snapshot")) => {
+                    variant["properties"]["state_id"] = json!({"const":"session_workspace"});
+                    true
+                }
+                (StartScope::Stdio | StartScope::Http { .. }, Some("task")) => true,
+                (
+                    StartScope::Stdio
+                    | StartScope::Http {
+                        local_repositories: true,
+                    },
+                    Some("local_repository"),
+                ) => true,
+                _ => false,
+            },
+        );
+    if matches!(scope, StartScope::BoundSession) {
+        schema["properties"]["approval"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace");
+        schema["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_session");
+    }
+    schema
+}
+
+pub fn validate_start_fields(request: &Value) -> Result<(), RunError> {
+    fn check(value: &Value, schema: &Value, path: &str) -> Result<(), RunError> {
+        if let Some(variants) = schema["oneOf"].as_array() {
+            if let Some(variant) = variants.iter().find(|variant| {
+                ["kind", "selection"].iter().any(|&tag| {
+                    variant["properties"][tag]["enum"]
+                        .as_array()
+                        .is_some_and(|options| options.contains(&value[tag]))
+                })
+            }) {
+                return check(value, variant, path);
+            }
+        }
+        if let (Some(object), Some(properties)) =
+            (value.as_object(), schema["properties"].as_object())
+        {
+            for (key, child) in object {
+                let field = format!("{path}.{key}");
+                let schema = properties.get(key).ok_or_else(|| {
+                    RunError::new(
+                        RunErrorCode::InvalidRequest,
+                        format!("unknown field {field}"),
+                    )
+                })?;
+                check(child, schema, &field)?;
+            }
+        }
+        Ok(())
+    }
+    check(request, start_schema(), "$")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_schema_and_field_check_share_public_objects() {
+        for (scope, expected) in [
+            (StartScope::Stdio, vec!["task", "local_repository"]),
+            (
+                StartScope::Http {
+                    local_repositories: false,
+                },
+                vec!["task"],
+            ),
+            (
+                StartScope::Http {
+                    local_repositories: true,
+                },
+                vec!["task", "local_repository"],
+            ),
+            (StartScope::BoundSession, vec!["snapshot"]),
+        ] {
+            let schema = scoped_start_schema(scope);
+            let kinds: Vec<_> = schema["properties"]["code_source"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|variant| variant["properties"]["kind"]["enum"][0].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, expected);
+            if matches!(scope, StartScope::BoundSession) {
+                assert_eq!(
+                    schema.pointer("/properties/code_source/oneOf/0/properties/state_id/const"),
+                    Some(&json!("session_workspace"))
+                );
+                assert!(schema
+                    .pointer("/properties/approval/properties/workspace")
+                    .is_none());
+            }
+        }
+        for (raw, path) in [
+            (
+                json!({"config":{"budget":{"max_token":1}}}),
+                "$.config.budget.max_token",
+            ),
+            (
+                json!({"config":{"backend":{"selection":"auto","extra":1}}}),
+                "$.config.backend.extra",
+            ),
+            (
+                json!({"code_source":{"kind":"task","extra":1}}),
+                "$.code_source.extra",
+            ),
+            (
+                json!({"config":{"algorithm":{"extra":1}}}),
+                "$.config.algorithm.extra",
+            ),
+            (
+                json!({"approval":{"workspace":{"extra":1}}}),
+                "$.approval.workspace.extra",
+            ),
+        ] {
+            assert_eq!(
+                validate_start_fields(&raw).unwrap_err().message,
+                format!("unknown field {path}")
+            );
+        }
+        assert!(validate_start_fields(
+            &json!({"config":{"algorithm":{"parameters":{"custom":1}}}})
+        )
+        .is_ok());
+    }
 }

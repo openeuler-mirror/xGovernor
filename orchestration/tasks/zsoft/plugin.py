@@ -27,7 +27,6 @@ MODES.register(
         official_eval="zsoft_official",
         oracle_rel_path="verify.py",
         oracle_host_name="verify.py",
-        env={"E2B_TEMPLATE_NAME": "zsoft-docker"},
         configure_cli=configure_cli,
     )
 )

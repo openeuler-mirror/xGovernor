@@ -36,7 +36,6 @@ class ModeRegistryTest(unittest.TestCase):
         self.assertEqual(spec.artifact_reader, "git_diff")
         self.assertEqual(spec.oracle_rel_path, "testcases.py")
         self.assertEqual(spec.oracle_host_name, "testcases.py")
-        self.assertIn("E2B_TEMPLATE_NAME", spec.env)
 
     def test_zsoft_spec(self) -> None:
         spec = mode.MODES.get("zsoft")

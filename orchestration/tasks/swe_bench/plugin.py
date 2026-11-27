@@ -28,7 +28,7 @@ MODES.register(
         oracle_rel_path="testcases.py",
         oracle_host_name="testcases.py",
         exclude_oracle_from_patch=True,
-        env={"E2B_TEMPLATE_NAME": "swepro-docker"},
+        require_git_binary_patch=True,
         configure_cli=configure_cli,
     )
 )

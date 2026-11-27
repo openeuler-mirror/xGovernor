@@ -45,17 +45,6 @@ pub(super) fn take_model(request: &mut Value) -> Result<Option<String>, SessionW
     Ok(Some(choice.profile))
 }
 
-/// Validate a selected profile for slash-command admission.
-pub(super) fn check_model(
-    deployment: &SessionDeployment,
-    profile: Option<&str>,
-) -> Result<(), SessionWireError> {
-    if let Some(name) = profile {
-        deployment.resolve_model(name)?;
-    }
-    Ok(())
-}
-
 pub(super) fn check_extensions(request: &Value, open: bool) -> Result<(), SessionWireError> {
     let Some(extensions) = request.get("ext") else {
         return Ok(());

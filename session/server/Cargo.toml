@@ -11,6 +11,8 @@ name = "xg-server"
 path = "src/main.rs"
 
 [dependencies]
+platform-deployment = { path = "../../platform/deployment" }
+platform-storage = { path = "../../platform/storage" }
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

@@ -1,6 +1,8 @@
 use super::json::UniqueJson;
-use platform_contracts_agent::{
-    DeploymentBinding, LlmApi, LlmCapabilities, ModelCredential, ResolvedModel,
+use platform_contracts_agent::{DeploymentBinding, ModelCredential, ResolvedModel};
+use platform_deployment::credential::read_private_file;
+use platform_deployment::model::{
+    deployment_binding, resolve_model, validate_model_entry, ModelEntry,
 };
 use platform_sandbox::docker::DockerProviderOptions;
 use platform_sandbox::quota::ProviderDeployment;
@@ -10,39 +12,83 @@ use serde_path_to_error::Segment;
 use session_contract::SessionWireError;
 use session_core::{SessionDeploymentPolicy, SessionDomainError};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
-use std::net::IpAddr;
+use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
 
 const MODELS_VAR: &str = "XGOVERNOR_SESSION_MODELS";
 const TEMPLATES_VAR: &str = "XGOVERNOR_E2B_TEMPLATES";
 const DOCKER_TEMPLATES_VAR: &str = "XGOVERNOR_DOCKER_TEMPLATES";
+const TURN_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_TURN_TIMEOUT_SECS";
+const INTERACTION_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS";
+const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_INTERACTION_TIMEOUT: Duration = Duration::from_secs(1800);
 const CATALOG_LIMIT: u64 = 1024 * 1024;
-const CREDENTIAL_LIMIT: u64 = 64 * 1024;
 
 pub struct SessionDeployment {
     models: Result<ModelCatalog, String>,
+    turn_timeouts: (Duration, Duration),
     templates: Result<Vec<String>, &'static str>,
     docker_templates: Result<Option<DockerTemplateCatalog>, &'static str>,
 }
 
+fn timeout_from_env(
+    name: &str,
+    value: Option<OsString>,
+    default: Duration,
+) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    value
+        .to_str()
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{name} must be a positive integer"))
+}
+
 impl SessionDeployment {
-    pub fn from_env() -> Self {
-        let model_path = std::env::var_os(MODELS_VAR);
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_environment(|name| std::env::var_os(name))
+    }
+
+    fn from_environment(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let turn_timeouts = (
+            timeout_from_env(
+                TURN_TIMEOUT_VAR,
+                get(TURN_TIMEOUT_VAR),
+                DEFAULT_TURN_TIMEOUT,
+            )?,
+            timeout_from_env(
+                INTERACTION_TIMEOUT_VAR,
+                get(INTERACTION_TIMEOUT_VAR),
+                DEFAULT_INTERACTION_TIMEOUT,
+            )?,
+        );
+        let model_path = get(MODELS_VAR);
         let models = Self::load_models(model_path.as_deref().map(Path::new));
-        let templates = match std::env::var(TEMPLATES_VAR) {
-            Ok(value) => parse_templates(&value),
-            Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
-            Err(std::env::VarError::NotUnicode(_)) => Err(TEMPLATE_ERROR),
+        let templates = match get(TEMPLATES_VAR) {
+            Some(value) => value
+                .to_str()
+                .ok_or(TEMPLATE_ERROR)
+                .and_then(parse_templates),
+            None => Ok(Vec::new()),
         };
-        let docker_templates = std::env::var_os(DOCKER_TEMPLATES_VAR)
+        let docker_templates = get(DOCKER_TEMPLATES_VAR)
             .map(|path| DockerTemplateCatalog::load(Path::new(&path)))
             .transpose();
-        Self {
+        Ok(Self {
             models,
+            turn_timeouts,
             templates,
             docker_templates,
-        }
+        })
+    }
+
+    pub fn turn_timeouts(&self) -> (Duration, Duration) {
+        self.turn_timeouts
     }
 
     fn load_models(path: Option<&Path>) -> Result<ModelCatalog, String> {
@@ -185,12 +231,7 @@ impl SessionDeployment {
             .filter_map(|name| {
                 let (name, description, options) = self.backend(backend, Some(name)).ok()?;
                 Some(ProviderDeployment {
-                    binding: DeploymentBinding::from_description(
-                        None,
-                        backend,
-                        Some(&name),
-                        &description,
-                    ),
+                    binding: deployment_binding(None, backend, Some(&name), &description),
                     options,
                 })
             })
@@ -224,6 +265,7 @@ impl SessionDeployment {
     #[cfg(test)]
     pub(super) fn for_test() -> Self {
         Self {
+            turn_timeouts: (DEFAULT_TURN_TIMEOUT, DEFAULT_INTERACTION_TIMEOUT),
             models: Ok(ModelCatalog {
                 models: BTreeMap::new(),
             }),
@@ -287,7 +329,7 @@ impl SessionDeploymentPolicy for SessionDeployment {
                     })
             })
             .transpose()?;
-        Ok(DeploymentBinding::from_description(
+        Ok(deployment_binding(
             model.as_ref(),
             backend,
             Some(&name),
@@ -333,7 +375,7 @@ fn parse_templates(value: &str) -> Result<Vec<String>, &'static str> {
 }
 
 const DOCKER_TEMPLATE_FILE_ERROR: &str =
-    "Set XGOVERNOR_DOCKER_TEMPLATES to an absolute path to a readable 0600 file owned by the service account.";
+    "Set XGOVERNOR_DOCKER_TEMPLATES to an absolute path to a readable 0600 or 0400 file owned by the service account.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -399,29 +441,6 @@ struct ModelCatalog {
     models: BTreeMap<String, ModelEntry>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelEntry {
-    #[serde(default = "initial_revision")]
-    revision: u32,
-    provider: String,
-    model: String,
-    api: LlmApi,
-    api_base: String,
-    capabilities: Option<LlmCapabilities>,
-    credential_ref: String,
-}
-
-fn initial_revision() -> u32 {
-    1
-}
-
-fn is_env_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 pub fn is_https_endpoint(value: &str) -> bool {
     let Some(authority) = value
         .strip_prefix("https://")
@@ -442,148 +461,6 @@ pub fn is_https_endpoint(value: &str) -> bool {
         })
 }
 
-fn model_endpoint(value: &str) -> Result<reqwest::Url, &'static str> {
-    let (_, rest) = value
-        .split_once("://")
-        .filter(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        })
-        .ok_or("api_base must be an absolute HTTP or HTTPS URL")?;
-    if value.contains('\\') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("api_base must not contain backslashes, whitespace or control characters");
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() {
-        return Err("api_base must include a host");
-    }
-    if authority.contains('@') {
-        return Err("api_base must not contain userinfo");
-    }
-    let endpoint = reqwest::Url::parse(value)
-        .map_err(|_| "api_base must be a valid HTTP or HTTPS URL with a host")?;
-    if endpoint.host_str().is_none() {
-        return Err("api_base must include a host");
-    }
-    if !endpoint.username().is_empty() || endpoint.password().is_some() {
-        return Err("api_base must not contain userinfo");
-    }
-    if endpoint.query().is_some() {
-        return Err("api_base must not contain a query");
-    }
-    if endpoint.fragment().is_some() {
-        return Err("api_base must not contain a fragment");
-    }
-    Ok(endpoint)
-}
-
-fn uses_non_loopback_http(endpoint: &reqwest::Url) -> bool {
-    endpoint.scheme() == "http"
-        && endpoint.host_str().is_some_and(|host| {
-            host.trim_end_matches('.') != "localhost"
-                && !host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|address| address.to_canonical().is_loopback())
-        })
-}
-
-impl ModelEntry {
-    fn validate(&self) -> Result<reqwest::Url, String> {
-        if self.revision == 0 {
-            return Err("revision must be positive".into());
-        }
-        if self.provider.trim().is_empty() {
-            return Err("provider must be nonempty".into());
-        }
-        if self.model.trim().is_empty() {
-            return Err("model must be nonempty".into());
-        }
-        let endpoint = model_endpoint(&self.api_base)?;
-        if let Some(capabilities) = &self.capabilities {
-            capabilities.validate()?;
-        }
-        match self.credential_ref.split_once(':') {
-            Some(("env", name)) if is_env_name(name) => {}
-            Some(("file", path)) if Path::new(path).is_absolute() => {}
-            _ => return Err("credential_ref must name an environment variable or an absolute file path using env:NAME or file:/absolute/path".into()),
-        }
-        Ok(endpoint)
-    }
-
-    fn describe(&self, name: &str, credential: ModelCredential) -> ResolvedModel {
-        ResolvedModel {
-            profile: name.into(),
-            revision: self.revision,
-            provider: self.provider.clone(),
-            model: self.model.clone(),
-            api: self.api,
-            api_base: self.api_base.clone(),
-            capabilities: self.capabilities.clone(),
-            credential,
-        }
-    }
-
-    fn credential(&self) -> Option<ModelCredential> {
-        let secret = match self.credential_ref.split_once(':')? {
-            ("env", name) => std::env::var(name).ok()?,
-            ("file", path) => {
-                String::from_utf8(read_private_file(Path::new(path), CREDENTIAL_LIMIT).ok()?)
-                    .ok()?
-            }
-            _ => return None,
-        };
-        let mut bytes = secret.into_bytes();
-        let end = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace())? + 1;
-        let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
-        if start != 0 || end != bytes.len() {
-            let len = end - start;
-            bytes.copy_within(start..end, 0);
-            erase(&mut bytes[len..]);
-            bytes.truncate(len);
-        }
-        Some(ModelCredential::new(bytes))
-    }
-}
-
-// Platforms that cannot check Unix ownership and permission bits fail closed.
-#[cfg(not(unix))]
-fn read_private_file(_path: &Path, _limit: u64) -> std::io::Result<Vec<u8>> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
-#[cfg(unix)]
-fn read_private_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::MetadataExt;
-
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-
-    // SAFETY: geteuid has no arguments or memory requirements.
-    let uid = unsafe { geteuid() };
-    let accepted = |meta: &std::fs::Metadata| {
-        meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.uid() == uid
-    };
-    if !path.is_absolute() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    let expected = std::fs::symlink_metadata(path)?;
-    if !accepted(&expected) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let file = std::fs::File::open(path)?;
-    let opened = file.metadata()?;
-    if !accepted(&opened) || (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
-}
-
 fn model_entry_error(name: &str, rule: &str) -> String {
     format!("Session model '{name}' in {MODELS_VAR} is invalid. {rule}.")
 }
@@ -592,7 +469,7 @@ fn model_entry_shape_rule(value: &Value, path: &serde_path_to_error::Path) -> St
     let Some(fields) = value.as_object() else {
         return "The entry must be a JSON object".into();
     };
-    let required = ["provider", "model", "api", "api_base", "credential_ref"];
+    let required = ["provider", "model", "api_base", "credential_ref"];
     if let Some(field) = required.iter().find(|field| !fields.contains_key(**field)) {
         return format!("Missing required field {field}");
     }
@@ -655,7 +532,7 @@ fn duplicate_model_profile(bytes: &[u8]) -> Option<String> {
 impl ModelCatalog {
     fn load(path: &Path) -> Result<Self, String> {
         let bytes = read_private_file(path, CATALOG_LIMIT).map_err(|_| {
-            format!("Make {MODELS_VAR} an absolute path to a readable 0600 file owned by the service account.")
+            format!("Make {MODELS_VAR} an absolute path to a readable 0600 or 0400 file owned by the service account.")
         })?;
         let mut parser = serde_json::Deserializer::from_slice(&bytes);
         let json_rule = "Use valid JSON without duplicate keys";
@@ -695,10 +572,9 @@ impl ModelCatalog {
             let entry: ModelEntry = serde_path_to_error::deserialize(&value).map_err(|error| {
                 model_entry_error(&name, &model_entry_shape_rule(&value, error.path()))
             })?;
-            let endpoint = entry
-                .validate()
-                .map_err(|rule| model_entry_error(&name, &rule))?;
-            if uses_non_loopback_http(&endpoint) {
+            let warn_http = validate_model_entry(&entry)
+                .map_err(|rule| model_entry_error(&name, &rule.to_string()))?;
+            if warn_http {
                 tracing::warn!(profile = %name, "Session model api_base uses HTTP on a non-loopback host.");
             }
             models.insert(name, entry);
@@ -708,27 +584,82 @@ impl ModelCatalog {
 
     fn resolve(&self, name: &str) -> Result<ResolvedModel, SessionWireError> {
         let entry = self.models.get(name).ok_or_else(profile_unavailable)?;
-        let credential = entry.credential().ok_or_else(|| {
-            unavailable(&model_entry_error(
-                name,
-                "credential_ref must resolve to a nonempty credential",
-            ))
-        })?;
-        Ok(entry.describe(name, credential))
-    }
-}
-
-fn erase(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: each byte is exclusively borrowed and valid for writes.
-        unsafe { std::ptr::write_volatile(byte, 0) };
+        resolve_model(name, entry)
+            .map_err(|error| unavailable(&model_entry_error(name, &error.to_string())))
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use platform_contracts_agent::LlmApi;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn session_timeout_defaults_and_invalid_deployment_values() {
+        let deployment = SessionDeployment::from_environment(|_| None).unwrap();
+        assert_eq!(
+            deployment.turn_timeouts(),
+            (Duration::from_secs(600), Duration::from_secs(1800)),
+        );
+
+        for (variable, invalid) in [(TURN_TIMEOUT_VAR, "0"), (INTERACTION_TIMEOUT_VAR, "abc")] {
+            let result = SessionDeployment::from_environment(|name| {
+                (name == variable).then(|| invalid.into())
+            });
+            assert_eq!(
+                result.err().unwrap(),
+                format!("{variable} must be a positive integer"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn e2b_network_capabilities_follow_the_template_for_both_agents() {
+        use session_core::{
+            NetworkIsolation, SandboxCapability, SecurityContext, SessionEnvironment,
+            SessionEnvironmentNormalizer,
+        };
+
+        let providers = ["e2b".to_owned()];
+        let pi = SessionEnvironment::new(platform_agent_pi::PiEnvironment::new(
+            "/unused",
+            providers.clone(),
+        ));
+        let xiaoo = SessionEnvironment::new(platform_agent_xiaoo::XiaooEnvironment::new(
+            "/unused", providers,
+        ));
+        let mut request: session_contract::SessionOpenRequest = serde_json::from_value(json!({
+            "conversation_id": "conversation", "sender_id": "user",
+            "deployment": {"options": {"provider_options": {
+                "template_id": "online", "allow_internet_access": true
+            }}},
+            "ext": {
+                "runtime_pi": {"backend_id": "e2b"},
+                "xiaoo": {"backend_id": "e2b"}
+            }
+        }))
+        .unwrap();
+        let context = SecurityContext::new("user");
+        for (online, isolation) in [
+            (true, NetworkIsolation::None),
+            (false, NetworkIsolation::Isolated),
+        ] {
+            request.deployment.options["provider_options"]["allow_internet_access"] = json!(online);
+            let pi = pi.normalize(&context, &request).await.unwrap();
+            let xiaoo = xiaoo.normalize(&context, &request).await.unwrap();
+            assert_eq!(pi.isolation.network, isolation);
+            assert_eq!(xiaoo.isolation.network, isolation);
+            for environment in [pi, xiaoo] {
+                assert_eq!(
+                    environment
+                        .sandbox_capabilities
+                        .contains(&SandboxCapability::Network),
+                    online
+                );
+            }
+        }
+    }
 
     fn write_private(path: &Path, body: impl AsRef<[u8]>) {
         std::fs::write(path, body).unwrap();
@@ -762,6 +693,128 @@ mod tests {
         let result = tracing::subscriber::with_default(subscriber, operation);
         let warnings = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         (result, warnings)
+    }
+
+    fn configured_model(
+        dir: &Path,
+        entry: &Value,
+    ) -> (
+        orchestration_run_manager::config::Configuration,
+        SessionDeployment,
+    ) {
+        let run_config = dir.join("config.json");
+        let catalog = dir.join("models.json");
+        write_private(
+            &run_config,
+            json!({"runs_dir": "runs", "algorithms_dir": "algorithms", "models": {"solver": entry}})
+                .to_string(),
+        );
+        write_private(
+            &catalog,
+            json!({"schema": 1, "models": {"solver": entry}}).to_string(),
+        );
+        let run = orchestration_run_manager::config::Configuration::load(&run_config).unwrap();
+        let session = SessionDeployment::for_test_with_model_catalog(&catalog);
+        assert!(session.model_configuration_error().is_none());
+        (run, session)
+    }
+
+    fn model_with_credential(reference: String) -> Value {
+        json!({
+            "provider": "openai-compatible", "model": "example",
+            "api_base": "https://models.invalid/v1", "credential_ref": reference,
+        })
+    }
+
+    #[test]
+    fn run_and_session_share_model_defaults_binding_and_file_rules() {
+        use std::os::unix::fs::{chown, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("solver.key");
+        write_private(&key, " file-key\t\n");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o400);
+        let mut entry = model_with_credential(format!("file:{}", key.display()));
+        let resolve = |entry: &Value| {
+            let (run, session) = configured_model(dir.path(), entry);
+            let model = run.resolve_model("solver").unwrap();
+            assert_eq!(model, session.resolve_model("solver").unwrap());
+            model
+        };
+        let default = resolve(&entry);
+        assert_eq!(default.api, LlmApi::OpenaiCompletions);
+        assert_eq!(default.revision, 1);
+        assert_eq!(default.credential.as_bytes(), b"file-key");
+
+        entry["api"] = json!("anthropic-messages");
+        entry["revision"] = json!(2);
+        let explicit = resolve(&entry);
+        assert_eq!(explicit.api, LlmApi::AnthropicMessages);
+        assert_eq!(explicit.revision, 2);
+
+        entry["capabilities"] = json!({"input": ["text"], "max_tokens": 32});
+        let declared = resolve(&entry);
+        let binding = |model| deployment_binding(Some(model), "e2b", Some("test"), &json!({}));
+        assert_ne!(
+            binding(&explicit).deployment_digest,
+            binding(&declared).deployment_digest,
+        );
+
+        let rejected = |entry: &Value| {
+            let (run, session) = configured_model(dir.path(), entry);
+            assert!(run.resolve_model("solver").is_err());
+            session.resolve_model("solver").unwrap_err()
+        };
+        for mode in [0o700, 0o640] {
+            set_mode(mode);
+            assert!(rejected(&entry).to_string().contains("mode 0600 or 0400"));
+        }
+        set_mode(0o400);
+        let link = dir.path().join("linked.key");
+        symlink(&key, &link).unwrap();
+        rejected(&model_with_credential(format!("file:{}", link.display())));
+
+        if std::fs::metadata(&key).unwrap().uid() == 0 {
+            let other = dir.path().join("other.key");
+            write_private(&other, "other-owner");
+            chown(&other, Some(65534), None).unwrap();
+            rejected(&model_with_credential(format!("file:{}", other.display())));
+        }
+
+        set_mode(0o600);
+        std::fs::write(&key, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        rejected(&entry);
+    }
+
+    #[test]
+    fn run_and_session_deliver_the_same_trimmed_environment_bytes() {
+        const KEY: &str = "XGOVERNOR_TEST_RUN_SESSION_SHARED_CREDENTIAL";
+        if std::env::var_os(KEY).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test =
+                format!("{module}::run_and_session_deliver_the_same_trimmed_environment_bytes");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(KEY, " \t shared-key \r\n")
+                .args(["--exact", &test])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = model_with_credential(format!("env:{KEY}"));
+        let (run, session) = configured_model(dir.path(), &entry);
+        let run = run.resolve_model("solver").unwrap();
+        let session = session.resolve_model("solver").unwrap();
+        assert_eq!(run.credential, session.credential);
+        assert_eq!(session.credential.as_bytes(), b"shared-key");
     }
 
     #[test]
@@ -888,8 +941,7 @@ mod tests {
         let credential_path = dir.path().join("solver.key");
         let missing = SessionDeployment {
             models: ModelCatalog::load(&catalog_path),
-            templates: Ok(Vec::new()),
-            docker_templates: Ok(None),
+            ..SessionDeployment::for_test()
         };
         assert!(matches!(
             missing.require_models(),

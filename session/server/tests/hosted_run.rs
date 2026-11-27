@@ -14,7 +14,6 @@ use platform_contracts_operation::capability::exec::ExecRequest;
 use platform_contracts_sandbox::ProviderKind;
 use platform_sandbox::{
     e2b::E2bProvider,
-    execution::OperationExecutionExt,
     quota::{InstanceManager, InstanceManagerConfig},
     OperationAttach, ProviderInstanceLedger, SqliteProviderInstanceLedger,
 };

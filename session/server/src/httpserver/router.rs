@@ -100,7 +100,10 @@ async fn operation_timeout(
         | "/api/v1/sessions/fork" => Duration::from_secs(900),
         _ => REQUEST_TIMEOUT,
     };
-    match tokio::time::timeout(budget, next.run(request)).await {
+    let deadline = tokio::time::Instant::now() + budget;
+    let response =
+        session_core::application::with_request_deadline(deadline.into_std(), next.run(request));
+    match tokio::time::timeout_at(deadline, response).await {
         Ok(response) => response,
         Err(_) => (
             StatusCode::REQUEST_TIMEOUT,

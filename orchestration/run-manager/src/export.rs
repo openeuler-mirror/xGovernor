@@ -3,6 +3,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use orchestration_contract::run::{PatchView, RunResult};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -15,36 +16,74 @@ pub(crate) struct Omitted {
     reason: &'static str,
 }
 
-pub(crate) fn patch_and_omissions(
+pub(crate) const DEFAULT_PATCH_LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn selected_patch(
     directory: &Path,
-    max_patch_bytes: u64,
-) -> Result<(Option<String>, Vec<Omitted>)> {
-    let mut omitted = Vec::new();
-    let patch = match open_regular(&directory.join("selected.patch"))? {
-        Some((file, metadata)) => {
-            let mut size = metadata.len();
-            let mut bytes = Vec::new();
-            if size <= max_patch_bytes {
-                (&file)
-                    .take(max_patch_bytes.saturating_add(1))
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > max_patch_bytes {
-                    size = file.metadata()?.len().max(bytes.len() as u64);
-                }
-            }
-            if size > max_patch_bytes {
-                omitted.push(Omitted {
-                    artifact_id: "selected.patch",
-                    bytes: size,
-                    reason: "size_limit",
-                });
-                None
-            } else {
-                Some(String::from_utf8(bytes)?)
-            }
-        }
-        None => None,
+    result: Option<&RunResult>,
+    limit: u64,
+) -> (PatchView, Option<String>) {
+    let registered = result.is_some_and(|record| {
+        record.artifacts.iter().any(|artifact| {
+            artifact.artifact_id == "selected.patch"
+                && artifact.kind == "patch"
+                && artifact.media_type == "text/x-diff"
+        })
+    });
+    if !registered {
+        return (PatchView::Unregistered, None);
+    }
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return (PatchView::Damaged, None);
+    }
+    let Ok(Some((file, metadata))) = open_regular(&directory.join("selected.patch")) else {
+        return (PatchView::Damaged, None);
     };
+    if metadata.len() > limit {
+        return (
+            PatchView::Omitted {
+                bytes: metadata.len(),
+            },
+            None,
+        );
+    }
+    let mut buffer = Vec::new();
+    if file
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buffer)
+        .is_err()
+    {
+        return (PatchView::Damaged, None);
+    }
+    let bytes = buffer.len() as u64;
+    if bytes > limit {
+        return (PatchView::Omitted { bytes }, None);
+    }
+    match String::from_utf8(buffer) {
+        Ok(mut text) => {
+            if text.starts_with('\u{feff}') {
+                text.replace_range(..'\u{feff}'.len_utf8(), "");
+            }
+            (PatchView::Delivered { bytes }, Some(text))
+        }
+        Err(_) => (PatchView::Damaged, None),
+    }
+}
+
+pub(crate) fn omissions(directory: &Path, patch: &PatchView) -> Result<Vec<Omitted>> {
+    let mut omitted = Vec::new();
+    let patch_omission = match patch {
+        PatchView::Omitted { bytes } => Some((*bytes, "size_limit")),
+        PatchView::Damaged => Some((0, "damaged")),
+        _ => None,
+    };
+    if let Some((bytes, reason)) = patch_omission {
+        omitted.push(Omitted {
+            artifact_id: "selected.patch",
+            bytes,
+            reason,
+        });
+    }
     if let Some(archive) = regular_metadata(&directory.join("workspace.tar"))? {
         omitted.push(Omitted {
             artifact_id: "workspace.tar",
@@ -52,7 +91,7 @@ pub(crate) fn patch_and_omissions(
             reason: "binary",
         });
     }
-    Ok((patch, omitted))
+    Ok(omitted)
 }
 
 pub(crate) fn read_optional_json(path: &Path) -> Result<Option<Value>> {
