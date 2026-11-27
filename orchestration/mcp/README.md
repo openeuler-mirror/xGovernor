@@ -24,5 +24,8 @@ client records calls and returns receipts without executing a task.
 User-facing tools, algorithm selection and approval workflows are described
 in the [MCP guide](../../docs/usage.md#mcp-工具).
 
-Incoming messages are newline delimited and capped at 1 MiB. Initialization
-supports protocol revisions 2024-11-05 through 2025-11-25.
+Stdio messages are newline delimited and capped at 1 MiB. Initialization
+echoes a supported requested revision or offers 2025-11-25. Stdio supports
+2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. Streamable HTTP supports the
+last three revisions for both initialization and the MCP protocol header.
+Status and list require an explicit limit from 1 to 1000.

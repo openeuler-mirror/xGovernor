@@ -3,7 +3,7 @@
 `session-server` 构建 `xg-server`，将 HTTP/SSE 请求交给会话核心。会话层拥有
 租约、会话投影和 checkpoint。执行由共享平台提供。
 
-部署、鉴权及环境变量见[安装指南](../../docs/install.md#部署-xg-server)和
+部署、鉴权及环境变量见[安装指南](../../docs/deploy.md#部署-xg-server)和
 [配置参考](../../docs/configuration.md#xg-server-环境变量)。
 外部协议见 [HTTP/SSE 接口](../docs/http_api.md)。
 
