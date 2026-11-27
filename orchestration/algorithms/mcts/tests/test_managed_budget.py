@@ -1,4 +1,6 @@
 """Finishing remains available after the managed exploration allowance is spent."""
+import json
+import jsonschema
 import tempfile
 from pathlib import Path
 import threading
@@ -113,6 +115,15 @@ class ManagedBudgetTests(unittest.TestCase):
                      patch.object(run, "_run_official", side_effect=lambda node: finished.append("official") or (True, "report")), \
                      patch.object(run, "_write_search_trace"):
                     run.run()
+                schema = json.loads((Path(__file__).resolve().parents[1] /
+                                     "resources/events-v1.schema.json").read_text())
+                structured = [json.loads(data["summary"].removeprefix("mcts.event.v1 "))
+                              for _, data in events
+                              if data.get("summary", "").startswith("mcts.event.v1 ")]
+                self.assertTrue(any(event.get("payload", {}).get("name") == "turn_failed"
+                                    for event in structured))
+                for event in structured:
+                    jsonschema.Draft202012Validator(schema).validate(event)
                 self.assertEqual(events[-1][0], "plugin.completed")
                 result = events[-1][1]["result"]
                 self.assertEqual(len(result["candidates"]), expected_count)

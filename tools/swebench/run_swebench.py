@@ -51,8 +51,7 @@ def save(path: Path, value) -> None:
 
 
 def log(message: str) -> None:
-    # print(redact(message), flush=True)
-    pass
+    print(redact(message), flush=True)
 
 
 def command(argv, *, log_path=None, timeout=1800, check=True, env=None):
