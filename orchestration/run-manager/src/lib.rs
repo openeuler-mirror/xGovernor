@@ -1,6 +1,7 @@
 //! Durable run admission and state. Execution is owned by a separately attached
 //! worker; constructing this client does not start or simulate an executor.
 pub mod config;
+mod recording;
 pub mod service;
 mod store;
 pub mod worker;

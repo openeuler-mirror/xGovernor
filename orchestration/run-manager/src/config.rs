@@ -25,6 +25,9 @@ pub struct Configuration {
     #[serde(default)]
     pub swebench_python: Option<PathBuf>,
     pub models: BTreeMap<String, ModelDescriptor>,
+    /// Save a private execution recording in the run directory.
+    #[serde(default)]
+    pub record_execution: bool,
     #[serde(default)]
     pub backends: Vec<BackendDescriptor>,
     #[serde(default = "default_tasks")]

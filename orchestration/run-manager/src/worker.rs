@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::Configuration;
+use crate::recording::RecordingBackend;
 use crate::store::{atomic_json, atomic_write};
 use crate::{Result, RunManager, Usage};
 
@@ -199,13 +200,31 @@ pub async fn execute(
         Ok(request) => request,
         Err(_) => return Ok(()),
     };
+    let directory = manager.run_directory(run_id)?;
+    let mut backend = backend;
+    let recording = if config.record_execution {
+        match RecordingBackend::open(backend.clone(), run_id, &directory) {
+            Ok(recording) => {
+                let recording = Arc::new(recording);
+                backend = recording.clone();
+                Some(recording)
+            }
+            Err(error) => {
+                manager.fail(run_id, format!("cannot open execution recording: {error}"))?;
+                manager.finish(run_id, RunStatus::Failed, CleanupStatus::Complete, None)?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let mut worker = Worker {
         manager,
         config,
         request,
         backend,
         run_id: run_id.into(),
-        directory: manager.run_directory(run_id)?,
+        directory,
         resources: Resources::default(),
         usage: Usage::default(),
         sequence: 0,
@@ -258,6 +277,16 @@ pub async fn execute(
         };
     }
     manager.finish(run_id, status, cleanup, result)?;
+    if let Some(recording) = recording {
+        recording.finish(
+            manager
+                .result_run(ResultRequest {
+                    run_id: run_id.into(),
+                })?
+                .run
+                .status,
+        )?;
+    }
     diagnostic
 }
 
