@@ -41,8 +41,9 @@ from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.protocol import AgentTurnBudgetExhausted, AgentTurnUsageIncomplete
 
 
-# Host RPC still requires a finite operation timeout for runs without a deadline.
 DEFAULT_HOST_OPERATION_TIMEOUT_MS = 1_800_000
+# The manager clamps managed requests. Keep the wire timeout safe for Python waits.
+MANAGED_UNLIMITED_TIMEOUT_MS = int(threading.TIMEOUT_MAX) * 1000
 
 
 class HostJobFailed(ExpansionFailed):
@@ -715,6 +716,8 @@ class RunExecutor:
 
     def remaining_ms(self) -> int:
         if self.deadline == math.inf:
+            if self.managed_parameters is not None:
+                return MANAGED_UNLIMITED_TIMEOUT_MS
             return DEFAULT_HOST_OPERATION_TIMEOUT_MS
         return max(1, int((self.deadline - time.monotonic()) * 1000))
 
@@ -771,13 +774,12 @@ class RunExecutor:
     def token_limit(self) -> int | None:
         """Effective token stop threshold for this run.
 
-        The host per-run budget takes priority when positive; otherwise the
-        plugin falls back to ``XIAOO_MCTS_TOKEN_FUSE_LIMIT`` (default 30M,
-        ``0`` disables the token stop entirely).
+        Managed runs use the optional public limit, including zero.
+        Legacy hosts retain the internal soft fuse when they supply no positive limit.
         """
         budget = self.params.get("budget") or {}
         if self.managed_parameters is not None:
-            return int(budget["max_tokens"])
+            return budget.get("max_tokens")
         host_limit = int(budget.get("max_tokens", 0) or 0)
         if host_limit > 0:
             return host_limit
@@ -788,16 +790,19 @@ class RunExecutor:
         if self.token_cutoff.is_set():
             return True
         limit = self.token_limit
+        if limit is None:
+            return False
         if self.managed_parameters is not None:
             reserve = math.ceil(limit * self.managed_parameters.get("finish_reserve_ratio", 0.1))
-            return self.remaining_tokens <= reserve
-        return limit is not None and self.tokens >= limit
+            with self._usage_lock:
+                return self.tokens >= limit - reserve
+        return self.tokens >= limit
 
     def _time_exhausted(self) -> bool:
-        if self.managed_parameters is None:
+        limit = self.params["budget"].get("max_time_ms")
+        if self.managed_parameters is None or limit is None:
             return False
-        reserve_ms = math.ceil(self.params["budget"]["max_time_ms"] *
-                               self.managed_parameters.get("finish_reserve_ratio", 0.1))
+        reserve_ms = math.ceil(limit * self.managed_parameters.get("finish_reserve_ratio", 0.1))
         return (self.deadline - time.monotonic()) * 1000 <= reserve_ms
 
     def _exploration_exhausted(self) -> bool:
@@ -811,9 +816,10 @@ class RunExecutor:
         return "time_budget" if self._time_exhausted() else "node_budget"
 
     @property
-    def remaining_tokens(self) -> int:
+    def remaining_tokens(self) -> int | None:
+        limit = self.params["budget"].get("max_tokens")
         with self._usage_lock:
-            return max(0, self.token_limit - self.tokens)
+            return None if limit is None else max(0, limit - self.tokens)
 
     def event(self, kind, **payload):
         if self.managed_parameters is not None:
@@ -1068,9 +1074,10 @@ class RunExecutor:
             )
 
     def run(self):
-        max_time_ms = self.params["budget"]["max_time_ms"]
-        self.deadline = (time.monotonic() + max_time_ms / 1000
-                         if max_time_ms or self.managed_parameters is not None else math.inf)
+        max_time_ms = self.params["budget"].get("max_time_ms")
+        self.deadline = math.inf
+        if max_time_ms is not None and (max_time_ms or self.managed_parameters is not None):
+            self.deadline = time.monotonic() + max_time_ms / 1000
         try:
             self.check()
             if self.strategy is None:

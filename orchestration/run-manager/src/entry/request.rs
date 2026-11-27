@@ -172,6 +172,11 @@ mod tests {
         fn normalize(raw: Value, deployment: &Configuration) -> Result<StartRequest, RunError> {
             normalize_start_request(raw, None, None, Some(deployment))
         }
+        let mut unlimited = raw.clone();
+        unlimited["config"] = json!({"budget":{"max_tokens":null}});
+        unlimited["approval"] = json!({});
+        let unlimited = normalize(unlimited, &deployment).unwrap();
+        assert_eq!(unlimited.config.budget, Default::default());
         let request = normalize(raw.clone(), &deployment).unwrap();
         assert_eq!(request.config.backend, BackendSelection::Auto);
         assert_eq!(request.config.algorithm.namespace, "mcts");

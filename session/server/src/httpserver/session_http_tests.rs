@@ -1401,6 +1401,18 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     assert_eq!(preview["budget"], repo_config["budget"]);
     assert_eq!(preview["goal"], goal);
     assert!(preview["confirm_token"].is_string());
+    let mut without_budget = slash.clone();
+    without_budget["ext"]["xg_go"]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("budget");
+    let (status, unlimited) = send(first.clone(), turns, without_budget).await;
+    assert_eq!(status, StatusCode::OK, "{unlimited}");
+    assert_eq!(unlimited["status"], "confirmation_required");
+    assert_eq!(
+        unlimited["budget"],
+        json!({"max_tokens":null,"max_time_ms":null,"max_cost_microunits":null})
+    );
     let count = || {
         rusqlite::Connection::open(&database)
             .unwrap()
@@ -1442,12 +1454,13 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
 
     let mut retired = slash.clone();
     retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});
-    let command = format!("--max-tokens 1000 --max-minutes 1 -- {goal}");
+    let command = format!("-- {goal}");
     retired["text"] = json!(format!("/xg-go {command}"));
     let (status, retired_preview) = send(first.clone(), turns, retired.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retired_preview["status"], "confirmation_required");
     assert_eq!(retired_preview["goal"], goal);
+    assert_eq!(retired_preview["budget"], unlimited["budget"]);
     let mut rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
         "params":{"name":"xg_go_command","arguments":{"command":command}}});
     let result = "/result/structuredContent/result";
@@ -1457,6 +1470,10 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let task = format!("--task generic --ref fixture {command}");
     rpc["params"]["arguments"]["command"] = json!(task);
     let (_, mut http) = send(first.clone(), "/api/v1/mcp", rpc).await;
+    assert!(http["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("不限"));
     let http = http.pointer_mut(result).unwrap();
     for field in ["start_key", "confirm_token"] {
         http[field] = retired_preview[field].clone();

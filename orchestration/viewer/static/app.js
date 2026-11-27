@@ -654,8 +654,8 @@
       parts.push(el("h2", { text: "请求" }), fields([
         ["目标", value(request.goal)],
         ["代码来源", value(R.codeSourceText(request.code_source))],
-        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none()],
-        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none()],
+        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none("不限")],
+        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none("不限")],
         ["费用上限", budget.max_cost_microunits == null ? none("不限") : String(budget.max_cost_microunits)],
         ["网络策略", value(config.network_policy)],
         ["后端选择", value(backend.selection === "explicit" ? backend.backend : backend.selection)],

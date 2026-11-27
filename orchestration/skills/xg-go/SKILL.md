@@ -10,13 +10,13 @@ Use `GOAL [--algorithm NAME] [--param KEY=VALUE]... [--max-tokens N] [--max-minu
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH` or `--task NAME --ref REF`. Bound sessions supply the workspace.
-Show `confirmation_required` verbatim and append `--confirm TOKEN` after user approval. Retry while `preparing`.
+Show the confirmation details, rendering unset token and time limits as “不限”. Append `--confirm TOKEN` after user approval. Retry while `preparing`.
 Query with `status [RUN_ID] [--after N] [--limit N]`, `result [RUN_ID]`,
 `cancel [RUN_ID] [--reason TEXT]`, or `list [--limit N] [--cursor C]`. Only bound sessions can omit the run ID.
 
 For structured API calls, use the following tools.
 
-Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Put the agreed limits in both `config.budget` and `approval.budget`; they must match exactly. Reuse that key if acceptance is uncertain. Save the returned run ID. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
+Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Put agreed limits in both `config.budget` and `approval.budget`. An omitted or null limit is unlimited. Reuse that key if acceptance is uncertain. Save the returned run ID. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
 
 For a bound xGovernor session, use the already prepared workspace with
 `code_source: {"kind":"snapshot","state_id":"session_workspace"}`. The service

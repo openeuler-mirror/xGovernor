@@ -221,8 +221,8 @@ fn summary(status: RunStatus) -> RunSummary {
 #[tokio::test]
 async fn start_forwards_acceptance_without_running_the_task() {
     let budget = BudgetLimits {
-        max_tokens: 20000,
-        max_time_ms: 60000,
+        max_tokens: Some(20000),
+        max_time_ms: Some(60000),
         max_cost_microunits: None,
     };
     forward(
@@ -265,12 +265,13 @@ async fn start_forwards_acceptance_without_running_the_task() {
                 },
             },
             approval: StartApproval {
-                budget,
+                budget: budget.clone(),
                 workspace: None,
             },
             source_session: None,
         },
         Reply::Start(StartResponse {
+            budget,
             run_id: "run-1".into(),
             status: RunStatus::Accepted,
         }),

@@ -385,6 +385,7 @@ mod tests {
                     request,
                     goal: None,
                     receipt: Some(StartResponse {
+                        budget: serde_json::from_value(budget.clone()).unwrap(),
                         run_id: "run".into(),
                         status: RunStatus::Accepted,
                     }),

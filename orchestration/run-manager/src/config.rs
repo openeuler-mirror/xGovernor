@@ -46,7 +46,7 @@ pub struct Configuration {
     pub tasks: BTreeMap<String, TaskDescriptor>,
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
-    /// Maximum job and selected-result delivery call duration, clamped to the run deadline.
+    /// Maximum job and selected-result delivery call duration, clamped to the run deadline when set.
     #[serde(default = "default_job_timeout")]
     pub job_timeout_ms: u64,
     #[serde(default = "default_export_limit")]
@@ -62,30 +62,16 @@ pub struct RunDefaults {
 }
 
 impl Configuration {
-    pub fn run_budget(
-        &self,
-        max_tokens: Option<u64>,
-        max_time_ms: Option<u64>,
-    ) -> std::result::Result<BudgetLimits, RunError> {
+    pub fn run_budget(&self, max_tokens: Option<u64>, max_time_ms: Option<u64>) -> BudgetLimits {
         let defaults = self
             .defaults
             .as_ref()
             .and_then(|value| value.budget.as_ref());
-        let missing = |flag, field| {
-            RunError::new(
-                RunErrorCode::InvalidRequest,
-                format!("provide {flag} or configure defaults.budget.{field}"),
-            )
-        };
-        Ok(BudgetLimits {
-            max_tokens: max_tokens
-                .or_else(|| defaults.map(|budget| budget.max_tokens))
-                .ok_or_else(|| missing("--max-tokens", "max_tokens"))?,
-            max_time_ms: max_time_ms
-                .or_else(|| defaults.map(|budget| budget.max_time_ms))
-                .ok_or_else(|| missing("--max-minutes", "max_time_ms"))?,
+        BudgetLimits {
+            max_tokens: max_tokens.or_else(|| defaults.and_then(|budget| budget.max_tokens)),
+            max_time_ms: max_time_ms.or_else(|| defaults.and_then(|budget| budget.max_time_ms)),
             max_cost_microunits: defaults.and_then(|budget| budget.max_cost_microunits),
-        })
+        }
     }
 
     pub fn resolve_model(&self, name: &str) -> Result<ResolvedModel> {
@@ -130,13 +116,15 @@ impl Configuration {
         Ok(config)
     }
 
-    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: u64) -> u64 {
+    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: Option<u64>) -> u64 {
         let limit = match method {
             "host.agent_turn" | "host.exec" => self.job_timeout_ms,
             "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
             _ => 30_000,
         };
-        remaining_ms.min(limit).max(1)
+        remaining_ms
+            .map_or(limit, |remaining| remaining.min(limit))
+            .max(1)
     }
 
     pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
@@ -703,16 +691,17 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", 3_600_000),
+            config.operation_timeout_ms("host.agent_turn", None),
             1_800_000
         );
         config.job_timeout_ms = 2_400_000;
+        assert_eq!(config.operation_timeout_ms("host.exec", None), 2_400_000);
         assert_eq!(
-            config.operation_timeout_ms("host.exec", 3_600_000),
+            config.operation_timeout_ms("host.exec", Some(3_600_000)),
             2_400_000
         );
         assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", 900_000),
+            config.operation_timeout_ms("host.agent_turn", Some(900_000)),
             900_000
         );
     }

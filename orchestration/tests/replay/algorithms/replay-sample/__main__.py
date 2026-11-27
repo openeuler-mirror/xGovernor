@@ -43,6 +43,9 @@ def agent_terminal(job):
 
 
 def run_case(case):
+    assert case in {"normal", "no_candidate", "cancelled", "turn_failure", "budget"}
+    if case == "normal":
+        assert "max_tokens" not in run["budget"] and "max_time_ms" not in run["budget"]
     if case == "no_candidate":
         notify("plugin.completed", result={"summary": "No candidate", "stop_reason": case})
         return

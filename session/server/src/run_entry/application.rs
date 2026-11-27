@@ -236,7 +236,10 @@ impl SessionRunApplication {
             token: None,
             start_key: turn.client_request_id.as_deref(),
         });
-        let approval = approval.unwrap_or_else(|| json!({"budget":config["budget"]}));
+        let approval = approval.unwrap_or_else(|| match config.get("budget") {
+            Some(budget) => json!({"budget":budget}),
+            None => json!({}),
+        });
         let raw = Self::slash_request(
             turn.client_request_id
                 .clone()
@@ -366,12 +369,16 @@ impl SessionRunApplication {
             return Ok(json!(StartResponse {
                 run_id: current.run.run_id,
                 status: current.run.status,
+                budget: job.request.config.budget,
             }));
         }
         if let Some(rejection) = job.rejection {
             return Err(rejection.into());
         }
-        Ok(json!({"status": "preparing", "start_key": key, "waiting": job.waiting}))
+        Ok(json!({
+            "status": "preparing", "start_key": key, "waiting": job.waiting,
+            "budget": job.request.config.budget,
+        }))
     }
 
     async fn progress(

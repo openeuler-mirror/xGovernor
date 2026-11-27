@@ -212,9 +212,6 @@ def configure_go(source, prefix, config, journal):
     configuration = json.loads((source / "examples/config.json").read_bytes())
     configuration.update(runs_dir=str(runs), algorithms_dir=str(prefix / "algorithms"),
                          python_executable=str(prefix / "python/bin/python3"), package_directory=str(prefix))
-    configuration.setdefault("defaults", {}).setdefault("budget", {
-        "max_tokens": 300_000, "max_time_ms": 1_200_000,
-    })
     opencode = shutil.which("opencode")
     if opencode:
         for backend in configuration["backends"]:

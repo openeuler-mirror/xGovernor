@@ -15,7 +15,7 @@
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 默认包含 SWE-bench 与 DeepSWE，`instances` 均为空。见下文。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
-| `job_timeout_ms` | 默认 1,800,000，须为正数。作业及交付调用上限，仍受剩余运行时间约束。 |
+| `job_timeout_ms` | 默认 1,800,000，须为正数。作业及交付调用上限，仍有运行时间上限时还受剩余运行时间约束。 |
 | `export_max_bytes` | 默认 268,435,456。随包示例设置为 16,777,216 字节。 |
 | `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
 
@@ -94,11 +94,13 @@ xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用�
 
 | 范围 | 字段与单位 | 生效范围 |
 | --- | --- | --- |
-| 运行总预算 | 请求的 `config.budget.max_tokens`（累计 token）、`max_time_ms`（毫秒）、可选 `max_cost_microunits`（金额微单位） | `approval.budget` 必须与其相等。token 在各分支及作业间累计。零表示零额度。当前自有解题后端拒绝正金额上限，省略金额上限可按 token 和时间控制运行。 |
-| 运行中的单个作业 | 部署的 `job_timeout_ms`（毫秒，默认 1,800,000） | 限制单个 Agent turn 或 exec 作业，受剩余运行时间约束。 |
+| 运行总预算 | 可选的 `config.budget.max_tokens`（累计 token）、`max_time_ms`（毫秒）、`max_cost_microunits`（金额微单位） | 上限可分别省略或设为 `null`，表示不限。零表示零额度。`approval.budget` 须批准相同额度。当前自有解题后端拒绝正金额上限。 |
+| 运行中的单个作业 | 部署的 `job_timeout_ms`（毫秒，默认 1,800,000） | 限制单个 Agent turn 或 exec 作业，有运行时间上限时还受剩余运行时间约束。 |
 | OpenCode 单轮 | `steps`（模型请求次数，默认 30）、`turn_timeout_s`（秒，默认 1,800） | OpenCode 运行时每轮计数，计时包含模型退避。直接启动适配器时可在 `ext.opencode` 设置。 |
 | xiaoO 单轮 | `max_turns`（Agent 循环次数） | xiaoO 解题使用 30 次循环的配置和作业时限。会话可在 `ext.xiaoo` 配置循环次数，回合时间受下文的会话回合上限约束。 |
 | 单次模型输出 | Pi 模型的 `capabilities.max_tokens`、OpenCode 运行时的 `output_tokens`（默认 2,048），单位均为输出 token | 限制单个模型请求的输出，OpenCode 也计入提供方的推理额度。xiaoO 不接受这一输出上限的显式覆盖。 |
+
+命令未给出上限时会逐项读取 `defaults.budget`。新安装省略此项，已有配置可继续使用。
 
 会话中，每回合工作时间上限为 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`（秒，默认 600，等待用户回答时暂停计时），每段交互等待上限为 `XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS`（秒，默认 1800）。到期时回合停止并报告 `deadline_exceeded`。
 

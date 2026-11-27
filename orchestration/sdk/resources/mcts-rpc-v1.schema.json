@@ -256,9 +256,7 @@
       },
       "required": [
         "max_iters",
-        "branching",
-        "max_time_ms",
-        "max_tokens"
+        "branching"
       ],
       "additionalProperties": false
     },

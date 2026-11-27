@@ -914,11 +914,12 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
     async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
         let zsoft_directory = self.config.zsoft_directory_for(&self.request)?;
         let swebench_instance = self.swebench_instance().await?;
-        if !self
-            .backend
-            .capabilities()
-            .capabilities
-            .contains(&Capability::AgentTurnTokenBudget)
+        if self.request.config.budget.max_tokens.is_some()
+            && !self
+                .backend
+                .capabilities()
+                .capabilities
+                .contains(&Capability::AgentTurnTokenBudget)
         {
             self.event(EventPayload::Extension {
                 namespace: "run-manager".into(),
@@ -1108,12 +1109,11 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         outcome
     }
 
-    fn remaining_time_ms(&self) -> u64 {
-        self.request
-            .config
-            .budget
-            .max_time_ms
-            .saturating_sub(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    fn remaining_time_ms(&self) -> Option<u64> {
+        self.request.config.budget.max_time_ms.map(|limit| {
+            limit
+                .saturating_sub(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+        })
     }
 
     fn call_timeout(&self, method: &str) -> u64 {
@@ -1122,7 +1122,8 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
     }
 
     fn non_token_budget_available(&self) -> bool {
-        self.started.elapsed().as_millis() < u128::from(self.request.config.budget.max_time_ms)
+        self.remaining_time_ms()
+            .is_none_or(|remaining| remaining > 0)
             && self
                 .request
                 .config
@@ -1472,7 +1473,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
                 .any(|reservation| !reservation.settled)
     }
 
-    async fn agent_turn(&mut self, mut request: AgentTurnRequest) -> Result<Value> {
+    async fn agent_turn(&mut self, mut request: AgentTurnRequest, limit: u64) -> Result<Value> {
         let key = request.context.idempotency_key.clone();
         let identity = orchestration_workspace_pack::digest(&serde_json::to_vec(&(
             &request.branch_id,
@@ -1501,12 +1502,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
                 .into()),
             };
         }
-        let remaining = self
-            .request
-            .config
-            .budget
-            .max_tokens
-            .saturating_sub(self.usage.tokens);
+        let remaining = limit.saturating_sub(self.usage.tokens);
         if self.usage.token_usage_incomplete {
             return Err(BackendError::Rejected {
                 code: ErrorCode::TokenUsageIncomplete,
@@ -1636,7 +1632,12 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             || !self.non_token_budget_available()
             || (capability == Capability::AgentTurn
                 && !capabilities.contains(&Capability::AgentTurnTokenBudget)
-                && self.usage.tokens >= self.request.config.budget.max_tokens))
+                && self
+                    .request
+                    .config
+                    .budget
+                    .max_tokens
+                    .is_some_and(|limit| self.usage.tokens >= limit)))
         {
             return Err(BackendError::Rejected {
                 code: ErrorCode::BudgetExhausted,
@@ -1683,8 +1684,14 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
                     .into());
                 }
                 let request: AgentTurnRequest = serde_json::from_value(params.clone())?;
-                if capabilities.contains(&Capability::AgentTurnTokenBudget) {
-                    self.agent_turn(request).await
+                if let Some(limit) = self
+                    .request
+                    .config
+                    .budget
+                    .max_tokens
+                    .filter(|_| capabilities.contains(&Capability::AgentTurnTokenBudget))
+                {
+                    self.agent_turn(request, limit).await
                 } else {
                     self.mutation_call(
                         method,
@@ -1727,7 +1734,9 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
 
     fn delivery_timeout(&self) -> u64 {
         self.remaining_time_ms()
-            .min(self.config.job_timeout_ms)
+            .map_or(self.config.job_timeout_ms, |remaining| {
+                remaining.min(self.config.job_timeout_ms)
+            })
             .max(1)
     }
 
@@ -2207,6 +2216,37 @@ mod tests {
         })).unwrap()
     }
 
+    #[test]
+    fn zero_limits_stop_admission_and_unset_limits_allow_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = RunManager::open(
+            root.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: TestBackend::default().capabilities(),
+            }],
+        )?;
+        for (key, max_tokens, max_time_ms, available) in [
+            ("unlimited", None, None, true),
+            ("zero-tokens", Some(0), None, false),
+            ("zero-time", None, Some(0), false),
+        ] {
+            let mut request = test_request("test");
+            request.start_key = key.into();
+            request.config.budget.max_tokens = max_tokens;
+            request.config.budget.max_time_ms = max_time_ms;
+            request.approval.budget = request.config.budget.clone();
+            let run_id = manager.start_run(request)?.run_id;
+            manager.claim(&run_id)?;
+            assert_eq!(
+                manager.account_usage(&run_id, Usage::default())?,
+                available,
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn soft_token_usage_keeps_the_observed_lower_bound_and_marks_missing_data() -> Result<()>
     {
@@ -2622,9 +2662,9 @@ mod tests {
                     Some(BackendError::OutcomeUnknown { .. })
                 ));
             };
-            expected_unknown(worker.agent_turn(request.clone()).await.unwrap_err());
+            expected_unknown(worker.agent_turn(request.clone(), 1).await.unwrap_err());
             request.context.call.timeout_ms /= 2;
-            expected_unknown(worker.agent_turn(request).await.unwrap_err());
+            expected_unknown(worker.agent_turn(request, 1).await.unwrap_err());
             let usage = || -> Usage {
                 serde_json::from_slice(&std::fs::read(worker.directory.join("usage.json")).unwrap())
                     .unwrap()

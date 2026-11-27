@@ -10,14 +10,15 @@ class GreetingSessionTest(unittest.TestCase):
         server = Mock()
         server.post.side_effect = [
             {"runtime_id": "runtime-greeting"},
-            {"status": "confirmation_required", "confirm_token": "preview-token"},
+            {"status": "confirmation_required", "confirm_token": "preview-token",
+             "budget": {"max_tokens": None, "max_time_ms": None}},
             {"status": "accepted", "run_id": "run-greeting"},
             {"status": "closed"},
         ]
         request = {
             "start_key": "greeting-request",
             "goal": "Update the greeting.",
-            "config": {"budget": {"max_time_ms": 1000}},
+            "config": {},
         }
         heartbeat = Mock()
         with (

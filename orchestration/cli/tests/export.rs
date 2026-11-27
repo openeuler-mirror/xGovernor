@@ -81,6 +81,12 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
     };
     let active = read_export("active.json")?;
     assert_eq!(active["run"]["status"], "running");
+    assert_eq!(active["request"]["config"]["budget"]["max_tokens"], 40);
+    assert_eq!(active["request"]["config"]["budget"]["max_time_ms"], 60000);
+    assert_eq!(
+        active["request"]["approval"]["budget"],
+        active["request"]["config"]["budget"]
+    );
     for field in ["result", "selection", "patch", "cleanup"] {
         assert_eq!(active[field], Value::Null);
     }

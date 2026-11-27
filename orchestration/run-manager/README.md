@@ -54,7 +54,8 @@ start request already contains the required effective policy and a supplied
 value is an explicit override. Persist it before creating any branch. Execution
 callers must load that record and use the contract's RPC fork mapping.
 
-Budget approval must match the exact requested limits. Zero is zero allowance.
+Budget approval must match the exact requested limits. Omission and `null`
+both mean unlimited. Zero is zero allowance.
 `account_usage` accepts cumulative monotonic token and cost usage, records tail
 usage and returns whether new work may be admitted. Replayed job usage must be
 deduplicated by the worker before computing cumulative totals. Budget exhaustion
@@ -90,7 +91,7 @@ operations stay journaled through cleanup. The algorithm process group is
 stopped before recording a terminal. Linux parent-death signaling also stops
 the algorithm leader when its worker is killed.
 
-Budget time starts at worker claim. Time/cost limits stop new execution admission
+An approved time budget starts at worker claim. Time/cost limits stop new execution admission
 and request algorithm cancellation; the worker allows a bounded two-second stop
 window and records budget exhaustion without inventing scores. The token limit
 rejects new model turns while allowing selection and export operations. Completed job
@@ -124,9 +125,9 @@ After recording all reported usage, the worker rejects new `agent_turn` calls
 at the hard token limit; commands, files, forks, snapshots and export remain
 available for selection and evaluation. Time/cost exhaustion and user
 cancellation retain the bounded cancellation window. MCTS reserves a configured
-fraction of its start budget before stopping expansion, using the same terminal
+fraction of each configured limit before stopping expansion, using the same terminal
 job usage notifications as the manager. The time limit includes root preparation and startup. The worker passes only
-the remaining time in `plugin.start`. MCTS stops expansion when remaining time
+the remaining time in `plugin.start` when there is a limit. MCTS stops expansion when remaining time
 reaches its finishing reserve (the same configurable ratio as the token reserve,
 default 10% of the starting remaining time). The manager's hard time deadline
 still cancels the algorithm, with the existing two-second stop window; finishing

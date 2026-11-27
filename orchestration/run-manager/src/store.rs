@@ -329,6 +329,7 @@ impl RunManager {
                 return Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
+                    budget: record.request.config.budget,
                 });
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -383,6 +384,7 @@ impl RunManager {
         Ok(StartResponse {
             run_id: record.summary.run_id,
             status: RunStatus::Accepted,
+            budget: record.request.config.budget,
         })
     }
 
@@ -669,9 +671,12 @@ impl RunManager {
             let budget = &record.request.config.budget;
             Ok(record.summary.status == RunStatus::Running
                 && !record.usage.token_usage_incomplete
-                && record.usage.tokens < budget.max_tokens
-                && now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms))
-                    < budget.max_time_ms
+                && budget
+                    .max_tokens
+                    .is_none_or(|limit| record.usage.tokens < limit)
+                && budget.max_time_ms.is_none_or(|limit| {
+                    now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms)) < limit
+                })
                 && budget
                     .max_cost_microunits
                     .is_none_or(|limit| record.usage.cost_microunits < limit))
@@ -771,6 +776,7 @@ impl RunManager {
                 Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
+                    budget: record.request.config.budget,
                 })
             })
             .transpose()

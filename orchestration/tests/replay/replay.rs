@@ -294,6 +294,12 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
         .unwrap()
         .success());
     let mut tape: Tape = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    if scenario == "normal" {
+        // A capable backend still receives the recorded turn without a reservation.
+        tape.capabilities
+            .capabilities
+            .insert(Capability::AgentTurnTokenBudget);
+    }
     let scratch = tempfile::tempdir().unwrap();
     let repo = scratch.path().join("repo");
     let runs = scratch.path().join("runs");
@@ -349,12 +355,11 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
             "domain":"invalid.invalid","envd_scheme":"https","credential_ref":"env:unused","timeout_secs":600}}]
     })).unwrap();
     let mut request: StartRequest = serde_json::from_str(include_str!("scenario.json")).unwrap();
+    request.content = scenario.into();
     if scenario != "normal" {
-        request.content = scenario.into();
-    }
-    if scenario == "budget" {
-        request.config.budget.max_tokens = 1;
-        request.approval.budget.max_tokens = 1;
+        request.config.budget.max_tokens = Some(if scenario == "budget" { 1 } else { 20_000 });
+        request.config.budget.max_time_ms = Some(360_000);
+        request.approval.budget = request.config.budget.clone();
     }
     let package = configuration
         .prepare_local_workspace(&repo, BackendKind::E2b, request.config.network_policy)
@@ -384,7 +389,11 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
         }],
     )
     .unwrap();
-    let id = manager.start_run(request).unwrap().run_id;
+    let receipt = manager.start_run(request).unwrap();
+    if scenario == "normal" {
+        assert_eq!(receipt.budget, Default::default());
+    }
+    let id = receipt.run_id;
     let replay = Arc::new(Replay {
         tape,
         run_id: id.clone(),

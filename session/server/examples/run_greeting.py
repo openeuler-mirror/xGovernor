@@ -146,7 +146,7 @@ def run_mcp(server, request, wait_seconds):
     confirm("Approve this workspace upload and budget?", {
         "manifest": preview["manifest"],
         "workspace_approval": preview["workspace_approval"],
-        "budget": request["config"]["budget"],
+        "budget": preview["budget"],
     })
     request["approval"]["workspace"] = preview["workspace_approval"]
     receipt = call("run_start", **request)
@@ -211,7 +211,7 @@ def run_session(server, request, model_profile, template, wait_seconds):
                 raise RuntimeError(f"Expected a budget preview, received {preview['status']}.")
             confirm("Approve this run budget?", preview)
             heartbeat()
-            turn["ext"]["xg_go"]["approval"] = {"budget": request["config"]["budget"]}
+            turn["ext"]["xg_go"]["approval"] = {"budget": preview["budget"]}
             deadline = monotonic() + wait_seconds
             receipt = server.post("/sessions/turns", turn)
             if receipt["status"] == "preparing" and not receipt.get("run_id"):
@@ -250,7 +250,8 @@ def main():
         parser.error("Use HTTP on loopback or HTTPS for XG_SERVER_URL.")
     request = json.loads(args.request.read_text())
     request["start_key"] = "greeting-" + uuid4().hex
-    wait_seconds = request["config"]["budget"]["max_time_ms"] / 1000 + 300
+    max_time_ms = request["config"].get("budget", {}).get("max_time_ms")
+    wait_seconds = max_time_ms / 1000 + 300 if max_time_ms is not None else float("inf")
     server = Server(url, token)
     if args.entry == "mcp":
         run_mcp(server, request, wait_seconds)

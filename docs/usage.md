@@ -27,11 +27,11 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]... [--
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的任务（如 SWE-bench 实例）。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
-- **预算**：省略时取配置中的 `defaults.budget`，新安装默认 300,000 token、20 分钟。
+- **预算**默认不限。MCTS 的花费主要取决于搜索轮次 `max_iters` 和分支数 `branching`。需要限制时可单独或同时指定 `--max-tokens N` 和 `--max-minutes M`。省略的选项仍会使用配置中已有的 `defaults.budget`。
 
 命令先显示确认信息：目标、算法、参数、预算和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。运行受理后在后台进行，关闭终端不影响运行。重复执行同一条命令会发起新的运行。
 
-需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。JSON 请求中的 `approval` 即为预算批准：代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
+需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。JSON 请求用 `config.budget` 指定上限，用 `approval.budget` 批准相同的额度，缺省或 `null` 的上限表示不限。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
 
 ## 本机工作区上传
 

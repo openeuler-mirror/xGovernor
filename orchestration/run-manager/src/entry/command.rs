@@ -221,7 +221,7 @@ impl Command {
             ),
             (time, None) => time,
         };
-        let budget = config.run_budget(options["max_tokens"].as_u64(), time)?;
+        let budget = config.run_budget(options["max_tokens"].as_u64(), time);
         let wire = json!({"start_key":"command", "goal":options["goal"].as_str().unwrap_or(&self.text),
             "content":options["content"].as_str().unwrap_or(""), "code_source":code_source,
             "config":{"budget":budget}, "approval":{"budget":budget}});

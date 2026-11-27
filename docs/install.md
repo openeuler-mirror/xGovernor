@@ -120,7 +120,7 @@ xg-go algorithms
        --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-   终端列出目标、预算和要上传的文件，输入 `yes` 确认。最后一行返回运行 ID，例如 `{"run_id":"488a4d05-6b18-4849-8c54-e09f07bb596b","status":"accepted"}`。
+   终端列出目标、预算和要上传的文件。新安装的 token 和时间上限默认显示“不限”。输入 `yes` 后，运行回执包含 `run_id`。
 
 4. 查询状态，直到输出中 `run.status` 为 `completed`：
 
