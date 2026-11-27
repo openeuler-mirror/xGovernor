@@ -29,8 +29,23 @@ pub(super) enum ProvisionKind {
 pub(super) struct ProvisionIntent {
     kind: ProvisionKind,
     started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_finished_ms: Option<i64>,
     absent_since_ms: Option<i64>,
     resolved_instance: Option<ProviderInstanceId>,
+}
+
+impl ProvisionIntent {
+    fn absence_start_ms(&self, environment: Environment) -> i64 {
+        if environment == Environment::E2b {
+            // Older workers did not record completion. Allow their full
+            // 120-second HTTP deadline before starting the observation window.
+            self.request_finished_ms
+                .unwrap_or_else(|| self.started_ms.saturating_add(120_000))
+        } else {
+            self.started_ms
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,7 +60,18 @@ pub(super) struct CaptureIntent {
 fn absence_confirmed(started_ms: i64, observed: &mut Option<i64>) -> bool {
     let now = chrono::Utc::now().timestamp_millis();
     let first = *observed.get_or_insert(now);
-    now.saturating_sub(started_ms) >= 120_000 && now.saturating_sub(first) >= 5_000
+    absence_window_elapsed(started_ms, first, now)
+}
+
+fn absence_window_elapsed(started_ms: i64, first_absence_ms: i64, now: i64) -> bool {
+    now.saturating_sub(started_ms) >= 120_000 && now.saturating_sub(first_absence_ms) >= 5_000
+}
+
+fn awaiting_provision_absence() -> BackendError {
+    error(
+        ErrorCode::BranchBusy,
+        "provider creation absence is not yet confirmed; retry reclamation after the observation window",
+    )
 }
 
 pub(super) fn classify_restore_error(
@@ -207,10 +233,22 @@ impl OwnBackend {
             &ProvisionIntent {
                 kind,
                 started_ms: chrono::Utc::now().timestamp_millis(),
+                request_finished_ms: None,
                 absent_since_ms: None,
                 resolved_instance: None,
             },
         )
+    }
+
+    fn record_provision_finished(&self, branch: &str) -> BackendResult<()> {
+        if self.0.environment == Environment::E2b {
+            self.0
+                .store
+                .update("provision", branch, |intent: &mut ProvisionIntent| {
+                    intent.request_finished_ms = Some(chrono::Utc::now().timestamp_millis());
+                })?;
+        }
+        Ok(())
     }
 
     /// Open a root for a trusted host before registering its initial snapshot.
@@ -314,6 +352,7 @@ impl OwnBackend {
                     self.mark_released(branch)?;
                     return Err(MutationFailure::Definite(failure));
                 }
+                self.record_provision_finished(branch)?;
                 return Err(failure.into());
             }
             Err(StartInstanceError::Runtime(e)) => {
@@ -560,6 +599,8 @@ impl OwnBackend {
             Err(e) => {
                 if definite_rejection(&e) {
                     self.mark_released(branch)?;
+                } else {
+                    self.record_provision_finished(branch)?;
                 }
                 Err(error(provider_code(&e), e.to_string()))
             }
@@ -612,6 +653,8 @@ impl OwnBackend {
                 let definite = definite_rejection(&e);
                 if definite {
                     self.mark_released(branch)?;
+                } else {
+                    self.record_provision_finished(branch)?;
                 }
                 Err(classify_restore_error(
                     provider_code(&e),
@@ -672,6 +715,7 @@ impl OwnBackend {
                 &ProvisionIntent {
                     kind: ProvisionKind::Unknown,
                     started_ms: created_at_ms,
+                    request_finished_ms: None,
                     absent_since_ms: None,
                     resolved_instance: None,
                 },
@@ -722,6 +766,20 @@ impl OwnBackend {
                     .await
                     .map_err(internal)?;
             } else {
+                let absence_start = intent.absence_start_ms(self.0.environment);
+                // A successful empty E2B listing cannot confirm absence until
+                // the observation window ends. Avoid polling the API meanwhile.
+                if self.0.environment == Environment::E2b
+                    && intent.absent_since_ms.is_some_and(|first| {
+                        !absence_window_elapsed(
+                            absence_start,
+                            first,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                    })
+                {
+                    return Err(awaiting_provision_absence());
+                }
                 let instance = self.pending_provision(branch, intent.kind).await?;
                 if let Some(instance) = instance {
                     let owner = match self.0.environment {
@@ -747,12 +805,13 @@ impl OwnBackend {
                         .reclaim_provisioned_instance(self.backend_id(), instance.instance_id)
                         .await
                         .map_err(internal)?;
-                } else if !absence_confirmed(intent.started_ms, &mut intent.absent_since_ms) {
+                } else if !matches!(self.0.environment, Environment::Worktree(_))
+                    && !absence_confirmed(absence_start, &mut intent.absent_since_ms)
+                {
+                    // Worktree inventory and provisioning hold the same
+                    // provider lock. Engine/API operations can outlive a call.
                     self.0.store.put("provision", branch, &intent)?;
-                    return Err(error(
-                        ErrorCode::BranchBusy,
-                        "provider creation absence is not yet confirmed",
-                    ));
+                    return Err(awaiting_provision_absence());
                 }
             }
             self.0
@@ -801,7 +860,11 @@ impl OwnBackend {
                     }
                 },
             )
-            .map_err(internal)?
+            .map_err(|error| {
+                internal(format!(
+                    "cannot query pending provider provisioning; check provider access and rerun cleanup: {error}"
+                ))
+            })?
         };
         if let (Some(created), Some(loaded)) = (&created, &loaded) {
             if created.instance_id != loaded.instance_id {

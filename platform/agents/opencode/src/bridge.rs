@@ -52,6 +52,16 @@ pub(crate) struct Bridge {
     pub client: reqwest::Client,
 }
 
+fn model_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        // Retire idle sockets well before a common load balancer's 60s timeout.
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        // Model requests can incur charges before a transport failure is visible.
+        .retry(reqwest::retry::never())
+        .build()
+        .expect("build model HTTP client")
+}
+
 impl Bridge {
     pub fn new(
         backend: Arc<dyn OperationBackend>,
@@ -81,7 +91,7 @@ impl Bridge {
             limit_reached: AtomicBool::new(false),
             limit_notify: tokio::sync::Notify::new(),
             model_base: base,
-            client: reqwest::Client::new(),
+            client: model_http_client(),
         })
     }
     pub async fn listen(

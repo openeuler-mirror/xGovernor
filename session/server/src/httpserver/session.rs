@@ -261,7 +261,7 @@ fn unattachable_receipt_body(
     body
 }
 
-fn leading_mcts_goal(text: &str) -> Option<String> {
+fn leading_xg_go_goal(text: &str) -> Option<String> {
     const COMMAND: &str = "/xg-go";
     let trimmed = text.trim_start();
     let head = trimmed.get(..COMMAND.len())?;
@@ -281,7 +281,7 @@ fn leading_mcts_goal(text: &str) -> Option<String> {
     Some(rest.trim_start().to_string())
 }
 
-async fn handle_mcts_turn(
+async fn handle_xg_go_turn(
     state: &Arc<SessionHttpState>,
     ctx: &SecurityContext,
     request: SessionTurnRequest,
@@ -326,7 +326,7 @@ async fn submit_turn(
     Extension(ctx): Extension<SecurityContext>,
     Json(request): Json<SessionTurnRequest>,
 ) -> Response {
-    if let Some(goal) = leading_mcts_goal(&request.text) {
+    if let Some(goal) = leading_xg_go_goal(&request.text) {
         if goal.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
@@ -334,7 +334,7 @@ async fn submit_turn(
             )
                 .into_response();
         }
-        return handle_mcts_turn(&state, &ctx, request, &goal).await;
+        return handle_xg_go_turn(&state, &ctx, request, &goal).await;
     }
     match state.application.submit_turn(&ctx, request).await {
         Ok(submission) => {
@@ -609,11 +609,11 @@ mod tests {
     #[test]
     fn slash_command_requires_a_leading_whole_word_and_ignores_case() {
         assert_eq!(
-            leading_mcts_goal("/Xg-Go fix it").as_deref(),
+            leading_xg_go_goal("/Xg-Go fix it").as_deref(),
             Some("fix it")
         );
-        assert_eq!(leading_mcts_goal("/xg-gox fix it"), None);
-        assert_eq!(leading_mcts_goal("please /xg-go fix it"), None);
+        assert_eq!(leading_xg_go_goal("/xg-gox fix it"), None);
+        assert_eq!(leading_xg_go_goal("please /xg-go fix it"), None);
     }
 
     #[test]

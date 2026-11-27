@@ -185,7 +185,7 @@ async fn endpoint(
         execution: Default::default(),
         timeout_secs: 3600,
         activity_refresh_throttle: Duration::from_secs(60),
-        last_refresh: Mutex::new(Instant::now()),
+        last_refresh: Arc::new(tokio::sync::Mutex::new(Some(Instant::now()))),
         self_weak: weak.clone(),
     });
     (state, started, worker)

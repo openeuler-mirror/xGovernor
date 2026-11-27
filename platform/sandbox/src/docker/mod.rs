@@ -395,9 +395,7 @@ impl DockerProvider {
                 "Docker requires Linux, cgroup v2, CPU, memory, swap and PID limits",
             ));
         }
-        self.config
-            .checked(args(&["image", "inspect", &self.config.image]))
-            .await?;
+        self.image_info(&self.config.image).await?;
         Ok(())
     }
 

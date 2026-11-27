@@ -76,12 +76,53 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ProviderCon
         Err(_) => Err(invalid(format!("invalid XGOVERNOR_DOCKER_{name}"))),
     }
 }
+fn is_provider_setting(name: &std::ffi::OsStr) -> bool {
+    let Some(suffix) = name
+        .to_str()
+        .and_then(|name| name.strip_prefix("XGOVERNOR_DOCKER_"))
+    else {
+        return false;
+    };
+    matches!(
+        suffix,
+        "CLI"
+            | "SOCKET"
+            | "IMAGE"
+            | "DEPLOYMENT"
+            | "STATE_DIR"
+            | "CPUS"
+            | "MEMORY_MB"
+            | "PIDS"
+            | "MAX_CONTAINERS"
+            | "TIMEOUT_MS"
+            | "MAX_TIMEOUT_MS"
+            | "TOOL_FILE_BYTES"
+            | "OUTPUT_BYTES"
+            | "SEARCH_ENTRIES"
+            | "DISK_BYTES"
+            | "RESERVE_BYTES"
+            | "MONITOR_MS"
+            | "RESOURCE_TTL_SECS"
+            | "SNAPSHOT_TTL_SECS"
+            | "CGROUP_PARENT"
+            | "SNAPSHOT_ENABLED"
+            | "SNAPSHOT_MAX_COUNT"
+            | "SNAPSHOT_MAX_BYTES"
+            | "SNAPSHOT_TIMEOUT_MS"
+    )
+}
+
 impl DockerConfig {
+    /// Whether the host has supplied any Docker provider setting.
+    pub fn is_configured() -> bool {
+        std::env::vars_os().any(|(name, _)| is_provider_setting(&name))
+    }
+
     pub fn from_env() -> Result<Self, ProviderControlError> {
         let mut limits = DockerLimits::default();
         macro_rules! load { ($($field:ident => $name:literal),*) => {$ (limits.$field = number($name, limits.$field)?;)*}; }
         load!(cpus=>"CPUS", memory_mb=>"MEMORY_MB", pids=>"PIDS", max_containers=>"MAX_CONTAINERS",
-            timeout_ms=>"TIMEOUT_MS", max_timeout_ms=>"MAX_TIMEOUT_MS", file_bytes=>"FILE_BYTES",
+            timeout_ms=>"TIMEOUT_MS", max_timeout_ms=>"MAX_TIMEOUT_MS", file_bytes=>"TOOL_FILE_BYTES",
             output_bytes=>"OUTPUT_BYTES", search_entries=>"SEARCH_ENTRIES", disk_bytes=>"DISK_BYTES",
             reserve_bytes=>"RESERVE_BYTES", monitor_ms=>"MONITOR_MS",
             resource_ttl_secs=>"RESOURCE_TTL_SECS", snapshot_ttl_secs=>"SNAPSHOT_TTL_SECS");
@@ -276,6 +317,15 @@ mod tests {
         assert!(bounded(&b"12345"[..], 4).await.is_err());
         assert_eq!(bounded(&b"1234"[..], 4).await.unwrap(), b"1234");
     }
+    #[test]
+    fn only_provider_settings_enable_docker() {
+        let enables = |name: &str| is_provider_setting(std::ffi::OsStr::new(name));
+        assert!(!enables("XGOVERNOR_DOCKER_FILE_BYTES"));
+        assert!(!enables("XGOVERNOR_DOCKER_UNKNOWN"));
+        assert!(enables("XGOVERNOR_DOCKER_IMAGE"));
+        assert!(enables("XGOVERNOR_DOCKER_TOOL_FILE_BYTES"));
+    }
+
     #[test]
     fn validates_limits() {
         let mut c = DockerConfig {

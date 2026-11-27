@@ -1330,6 +1330,7 @@ dependencies = [
  "base64",
  "futures",
  "glob",
+ "hyper",
  "libc",
  "platform-contracts-operation",
  "platform-contracts-sandbox",

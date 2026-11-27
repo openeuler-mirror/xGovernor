@@ -199,7 +199,7 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM own_objects WHERE kind='reclaimed_operation' AND id=?1)",
                     [&identity], |r| r.get(0),
                 ).map_err(internal)?;
-                if method != "host.fork" || !reclaimed {
+                if !matches!(method.as_str(), "host.fork" | "host.prepare_root") || !reclaimed {
                     unresolved.push(identity);
                 }
             }

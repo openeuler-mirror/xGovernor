@@ -1,6 +1,7 @@
 use platform_agent_pi::{PiEnvironment, PiRuntime};
 use platform_agent_xiaoo::{XiaooEnvironment, XiaooRuntime};
-use platform_contracts_sandbox::ProviderKind;
+use platform_contracts_sandbox::{ProviderControlError, ProviderKind};
+use platform_sandbox::docker::{DockerConfig, DockerProvider};
 use platform_sandbox::e2b::E2bProvider;
 use platform_sandbox::local::LocalProvider;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
@@ -72,6 +73,26 @@ fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderIns
         );
         std::process::exit(1);
     }))
+}
+
+fn warn_docker_recovery(image: &str, error: &ProviderControlError) {
+    if matches!(error, ProviderControlError::NotFound { resource_ref } if resource_ref == image) {
+        tracing::warn!(%image, "Docker unavailable: tool image is missing locally; provision the image or set XGOVERNOR_DOCKER_IMAGE to an installed image");
+    } else {
+        tracing::warn!(%error, "Docker unavailable or recovery pending");
+    }
+}
+
+fn new_docker_recovery_error(
+    last_error: &mut Option<ProviderControlError>,
+    result: Result<(), ProviderControlError>,
+) -> Option<&ProviderControlError> {
+    let error = result.err();
+    if *last_error == error {
+        return None;
+    }
+    *last_error = error;
+    last_error.as_ref()
 }
 
 fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManager> {
@@ -349,16 +370,16 @@ fn configured_hosted_runs(
     else {
         return Ok(state);
     };
-    let workspace_roots = std::env::var_os("XGOVERNOR_MCTS_WORKSPACE_ROOTS")
+    let workspace_roots = std::env::var_os("XG_GO_WORKSPACE_ROOTS")
         .map(|roots| std::env::split_paths(&roots).collect())
         .unwrap_or_default();
-    let origin = std::env::var("XGOVERNOR_MCTS_ALLOWED_ORIGIN").ok();
+    let origin = std::env::var("XG_GO_ALLOWED_ORIGIN").ok();
     if let Some(origin) = &origin {
         let url = reqwest::Url::parse(origin)?;
         if !matches!(url.scheme(), "http" | "https")
             || url.origin().ascii_serialization() != *origin
         {
-            return Err("XGOVERNOR_MCTS_ALLOWED_ORIGIN must be an HTTP(S) origin".into());
+            return Err("XG_GO_ALLOWED_ORIGIN must be an HTTP(S) origin".into());
         }
     }
     let app = Arc::new(SessionRunApplication::open(
@@ -380,6 +401,10 @@ async fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if let Err(error) = session_server::httpserver::mcts_context::validate_model_config() {
+        eprintln!("refusing to start: {error}");
+        std::process::exit(1);
     }
     let _log_guard = install_logging(&xgovernor_data_dir());
 
@@ -428,22 +453,17 @@ async fn main() {
         None
     };
 
-    let docker_snapshots;
-    let _docker_retry_loop = {
-        let mut config = platform_sandbox::docker::DockerConfig::from_env()
-            .expect("invalid Docker configuration");
+    let (docker_snapshots, _docker_retry_loop) = if DockerConfig::is_configured() {
+        let mut config = DockerConfig::from_env().expect("invalid Docker configuration");
         if std::env::var_os("XGOVERNOR_DOCKER_STATE_DIR").is_none() {
             config.state_dir = xgovernor_data_dir().join("docker-state");
         }
-        docker_snapshots = config.limits.snapshot_enabled;
+        let snapshots = config.limits.snapshot_enabled;
         let max = config.limits.max_containers;
         let monitor_ms = config.limits.monitor_ms;
-        let provider = Arc::new(
-            platform_sandbox::docker::DockerProvider::new(config).expect("invalid Docker provider"),
-        );
-        if let Err(error) = provider.preflight().await {
-            tracing::warn!(%error,"Docker unavailable; retaining ledger and retrying in background");
-        }
+        let image = config.image.clone();
+        let provider = Arc::new(DockerProvider::new(config).expect("invalid Docker provider"));
+        let preflight = provider.preflight().await;
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
@@ -451,8 +471,12 @@ async fn main() {
             ProviderKind("docker".into()),
             InstanceManagerConfig::new(max),
         ));
-        if let Err(error) = manager.reconcile().await {
-            tracing::warn!(%error,"Docker recovery pending");
+        let reconciliation = manager.reconcile().await;
+        let mut last_error = None;
+        if let Some(error) =
+            new_docker_recovery_error(&mut last_error, preflight.and(reconciliation.map(|_| ())))
+        {
+            warn_docker_recovery(&image, error);
         }
         let recovering = manager.clone();
         let retry = tokio::spawn(async move {
@@ -466,21 +490,24 @@ async fn main() {
                     provider
                         .cleanup_unbound(&recovering.ledger_instance_ids().await?)
                         .await?;
-                    Ok::<(), platform_contracts_sandbox::ProviderControlError>(())
+                    Ok::<(), ProviderControlError>(())
                 }
                 .await;
                 recovering.retry_pending_releases_once().await;
-                match result {
-                    Ok(()) => delay = monitor_ms,
-                    Err(error) => {
-                        tracing::warn!(%error,"Docker unavailable or recovery pending");
-                        delay = (delay * 2).min(30_000);
-                    }
+                delay = if result.is_ok() {
+                    monitor_ms
+                } else {
+                    (delay * 2).min(30_000)
+                };
+                if let Some(error) = new_docker_recovery_error(&mut last_error, result) {
+                    warn_docker_recovery(&image, error);
                 }
             }
         });
         runtime_managers.insert("docker".into(), manager);
-        Some(retry)
+        (snapshots, Some(retry))
+    } else {
+        (false, None)
     };
 
     // Snapshot the configured `backend_id`s before `PiRuntime::new` moves
@@ -647,6 +674,24 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_warns_once_per_failure_until_recovery() {
+        let missing = ProviderControlError::NotFound {
+            resource_ref: "tool-image".into(),
+        };
+        let mut last_error = None;
+        assert_eq!(
+            new_docker_recovery_error(&mut last_error, Err(missing.clone())),
+            Some(&missing)
+        );
+        assert!(new_docker_recovery_error(&mut last_error, Err(missing.clone())).is_none());
+        assert!(new_docker_recovery_error(&mut last_error, Ok(())).is_none());
+        assert_eq!(
+            new_docker_recovery_error(&mut last_error, Err(missing.clone())),
+            Some(&missing)
+        );
+    }
 
     #[test]
     fn hosted_runs_discover_the_default_cli_installation() {

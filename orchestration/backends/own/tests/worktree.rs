@@ -18,7 +18,10 @@ use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::*;
-use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
+use platform_contracts_sandbox::{
+    BackendId, ProviderDeleteRequest, ProviderKind, ProviderLifecycle, ProviderLifecycleReason,
+    ProviderSnapshotId,
+};
 use platform_sandbox::{
     quota::{InstanceManager, InstanceManagerConfig},
     worktree::{WorktreeConfig, WorktreeDeployment, WorktreeProvider},
@@ -27,8 +30,7 @@ use platform_sandbox::{
 
 #[derive(Default)]
 struct TestAgent {
-    delay_start: AtomicBool,
-    start_gate: Option<Arc<StartGate>>,
+    start_gate: Mutex<Option<Arc<StartGate>>>,
     stop_gate: Option<Arc<StopGate>>,
 }
 
@@ -62,10 +64,8 @@ impl AgentRuntime for TestAgent {
         request: RuntimeStartRequest,
         _: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        if self.delay_start.swap(false, Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-        }
-        if let Some(gate) = &self.start_gate {
+        let gate = self.start_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
             gate.started.notify_one();
             gate.resume.notified().await;
         }
@@ -223,6 +223,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
         "diff",
         "release",
         "outcome_unknown",
+        "missing_fork_source",
         "empty_patch",
     ] {
         if selected.is_some_and(|selected| selected != case) {
@@ -320,7 +321,8 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             "diff" => compat::diff(&fixture).await,
             "release" => compat::release(&fixture).await,
             "outcome_unknown" => {
-                agent.delay_start.store(true, Ordering::SeqCst);
+                let gate = Arc::new(StartGate::default());
+                *agent.start_gate.lock().unwrap() = Some(gate.clone());
                 let fixture = compat::Fixture {
                     context: CallContext {
                         timeout_ms: 1000,
@@ -328,7 +330,43 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                     },
                     ..fixture
                 };
-                compat::outcome_unknown(&fixture).await;
+                compat::outcome_unknown_resuming(&fixture, async {
+                    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+                        .await
+                        .expect("fork never reached the Agent start");
+                    gate.resume.notify_one();
+                })
+                .await;
+            }
+            "missing_fork_source" => {
+                let deleted = provider
+                    .delete(ProviderDeleteRequest {
+                        backend_id: BackendId("worktree".into()),
+                        instance_id: None,
+                        snapshot_id: Some(ProviderSnapshotId(format!(
+                            "request:{}",
+                            state.state_id
+                        ))),
+                        reason: ProviderLifecycleReason::UserRequested,
+                        correlation: serde_json::Value::Null,
+                    })
+                    .await
+                    .unwrap();
+                assert!(!deleted.deleted_snapshots.is_empty());
+                assert!(matches!(
+                    backend
+                        .fork(fixture.fork_request("missing-source", &state.state_id))
+                        .await,
+                    Err(BackendError::OutcomeUnknown { .. })
+                ));
+                let mut context = mutation("reclaim-missing-fork");
+                context.call.timeout_ms = 1_000;
+                let reclaimed = backend
+                    .reclaim_run(ReclaimRunRequest { context })
+                    .await
+                    .unwrap();
+                assert_eq!(reclaimed.status, ReclaimStatus::Complete, "{reclaimed:?}");
+                assert!(reclaimed.remaining.is_empty());
             }
             "empty_patch" => {
                 let first = backend
@@ -808,7 +846,7 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
     let directory = manager.run_directory(&run_id).unwrap();
     let gate = Arc::new(StartGate::default());
     let agent = Arc::new(TestAgent {
-        start_gate: Some(gate.clone()),
+        start_gate: Mutex::new(Some(gate.clone())),
         ..Default::default()
     });
     let (backend, provider) = assemble(

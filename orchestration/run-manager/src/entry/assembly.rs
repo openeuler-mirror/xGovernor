@@ -46,6 +46,17 @@ pub async fn assemble(
     if !executable.is_absolute() {
         return Err("OpenCode executable must be absolute".into());
     }
+    if !executable.is_file() {
+        let backend = if descriptor.e2b.is_some() {
+            "e2b"
+        } else {
+            "docker"
+        };
+        return Err(format!(
+            "OpenCode executable {} was not found as a file. Install OpenCode and set backends[].{backend}.opencode_executable to the absolute path from command -v opencode",
+            executable.display(),
+        ).into());
+    }
     // The runtime resolves the host-only credential reference when it opens an instance.
     let llm = LlmOverrideRequest {
         provider: Some(model.provider.clone()),
@@ -297,6 +308,39 @@ fn grants(workspace_package: bool) -> std::collections::BTreeSet<Capability> {
     .collect()
 }
 
+pub(super) fn read_credential_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if !path.is_absolute() {
+        return Err("credential file path must be absolute".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "credential file is unavailable")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "credential file is unavailable")?;
+    if !metadata.is_file() {
+        return Err("credential path must refer to a regular file".into());
+    }
+    if metadata.permissions().mode() & 0o044 != 0 {
+        return Err(
+            "credential file is readable by group or others; run chmod 600 on the file".into(),
+        );
+    }
+    let mut value = String::new();
+    file.read_to_string(&mut value)
+        .map_err(|_| "credential file is unavailable")?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("credential file is empty".into());
+    }
+    Ok(value.to_owned())
+}
+
 fn credential_environment(
     reference: &str,
     private_name: &str,
@@ -307,12 +351,7 @@ fn credential_environment(
             return Err("credential file path must be absolute".into());
         }
         if resolve_files {
-            let value =
-                std::fs::read_to_string(file).map_err(|_| "credential file is unavailable")?;
-            let value = value.trim();
-            if value.is_empty() {
-                return Err("credential file is empty".into());
-            }
+            let value = read_credential_file(Path::new(file))?;
             std::env::set_var(private_name, value);
         }
         return Ok(private_name.into());
@@ -339,6 +378,22 @@ mod tests {
     };
     use platform_sandbox::worktree::{WorktreeConfig, WorktreeProvider};
     use std::{fs, process::Command};
+
+    #[test]
+    fn credential_file_must_not_be_readable_by_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("credential");
+        fs::write(&path, "example-key\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_credential_file(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("chmod 600"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_credential_file(&path).unwrap(), "example-key");
+    }
 
     #[tokio::test]
     async fn reap_removes_expired_worktree_left_with_its_git_link() {

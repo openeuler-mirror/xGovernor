@@ -34,7 +34,7 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         "models":{"solver":{"provider":"test","model":"test","api_base":"https://example.invalid","credential_ref":"env:MODEL"}},
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-            "credential_ref":"env:E2B_API_KEY","timeout_secs":30
+            "credential_ref":"env:E2B_API_KEY","timeout_secs":30,"opencode_executable":"/bin/true"
         }}]
     });
     let request = json!({
@@ -62,6 +62,12 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
             .output()
             .unwrap()
     };
+
+    let mut missing = config.clone();
+    missing["backends"][0]["e2b"]["opencode_executable"] = json!(root.join("missing-opencode"));
+    let rejected = run(&missing, &[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("command -v opencode"));
 
     let preview = run(&config, &[]);
     assert!(

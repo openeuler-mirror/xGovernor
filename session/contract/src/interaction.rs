@@ -35,6 +35,8 @@ pub struct SessionTurnRequest {
     /// submission starts a new turn).
     #[serde(default)]
     pub client_request_id: Option<String>,
+    /// A leading `/xg-go` command reads its run configuration and budget
+    /// approval from the `xg_go` extension.
     #[serde(default)]
     pub ext: SessionExtensions,
     #[serde(default)]

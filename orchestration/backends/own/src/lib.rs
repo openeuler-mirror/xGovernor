@@ -514,6 +514,9 @@ impl OwnBackend {
             &c.idempotency_key,
             serde_json::to_value(request).map_err(internal)?,
         )? {
+            if matches!(&result, Err(BackendError::OutcomeUnknown { .. })) {
+                return result;
+            }
             return match self.0.store.resolution(&op)? {
                 OperationResolution::Unknown => Err(unknown(&op)),
                 _ => result,

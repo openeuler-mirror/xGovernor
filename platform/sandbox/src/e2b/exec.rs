@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::backend::{parse_error_message, E2bBackendState, DEFAULT_SHELL};
+use super::backend::{E2bBackendState, DEFAULT_SHELL};
 use super::control::Flight;
 use super::error::E2bFailure;
 use crate::execution::OPERATION_CONTEXT;
@@ -358,7 +358,7 @@ async fn start_process_raw(
 
     let started_at = Instant::now();
     let response = builder.send().await.map_err(|error| {
-        let failure = E2bFailure::from_reqwest("failed to start e2b process", &error);
+        let failure = E2bFailure::from_reqwest("failed to start e2b process", error);
         failure.log(
             "start_process",
             Some(state.sandbox_id.as_str()),
@@ -370,9 +370,8 @@ async fn start_process_raw(
 
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = parse_error_message(text.as_str()).unwrap_or(text);
-        let failure = E2bFailure::from_status("start e2b process", status, message.clone());
+        let failure = E2bFailure::from_response("start e2b process", response).await;
+        let message = failure.message.clone();
         failure.log(
             "start_process",
             Some(state.sandbox_id.as_str()),
@@ -384,9 +383,7 @@ async fn start_process_raw(
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 OperationError::PermissionDenied { path: message }
             }
-            _ => OperationError::Transport {
-                message: failure.message.clone(),
-            },
+            _ => OperationError::Transport { message },
         };
         return Err(E2bExecFailure::operation(failure, operation_error));
     }
@@ -418,7 +415,7 @@ async fn start_process_raw(
                 }
             }
             Err(error) => {
-                let failure = E2bFailure::from_reqwest("failed to read e2b process stream", &error);
+                let failure = E2bFailure::from_reqwest("failed to read e2b process stream", error);
                 failure.log(
                     "read_process_stream",
                     Some(state.sandbox_id.as_str()),
@@ -799,7 +796,7 @@ mod tests {
             execution: Default::default(),
             timeout_secs: 3600,
             activity_refresh_throttle: crate::e2b::backend::ACTIVITY_REFRESH_THROTTLE,
-            last_refresh: Mutex::new(Instant::now()),
+            last_refresh: Arc::new(tokio::sync::Mutex::new(Some(Instant::now()))),
             self_weak: self_weak.clone(),
         }))
     }

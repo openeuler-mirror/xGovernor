@@ -338,6 +338,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             });
         };
         let mut message = String::new();
+        let mut cleanup_confirmed = false;
         loop {
             let cleanup = if expired_only && budget.is_zero() {
                 Ok(self.cleanup().await)
@@ -345,8 +346,27 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 tokio::time::timeout_at(deadline, self.cleanup()).await
             };
             match cleanup {
-                Ok(Ok(())) => break,
-                Ok(Err(e)) => message = format!("{e:?}"),
+                Ok(Ok(())) => {
+                    cleanup_confirmed = true;
+                    message.clear();
+                    break;
+                }
+                Ok(Err(e)) => {
+                    message = e.to_string();
+                    if self.0.environment == Environment::E2b
+                        && matches!(
+                            e,
+                            BackendError::Rejected {
+                                code: ErrorCode::Internal,
+                                ..
+                            }
+                        )
+                    {
+                        // Retain the inventory or deletion failure for the next
+                        // recovery pass instead of repeatedly calling a failing API.
+                        break;
+                    }
+                }
                 Err(_) => {
                     message = "reclamation deadline expired".into();
                     break;
@@ -361,7 +381,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             .await;
         }
         let remaining = self.remaining_resources().await?;
-        if remaining.iter().all(|r| r.kind == "operation") {
+        if cleanup_confirmed && remaining.iter().all(|r| r.kind == "operation") {
             let proof = async {
                 if self
                     .0
@@ -374,12 +394,18 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 } else {
                     Err(error(
                         ErrorCode::BranchBusy,
-                        "fork target absence is unconfirmed",
+                        "provisioned branch absence is unconfirmed",
                     ))
                 }
             };
-            if let Err(e) = settle_reclaimed_forks(&self.0.store, proof).await {
-                message = format!("{e:?}");
+            if let Err(e) = settle_reclaimed_provisions(
+                &self.0.store,
+                self.0.environment == Environment::E2b,
+                proof,
+            )
+            .await
+            {
+                message = e.to_string();
             }
         }
         let remaining = self.remaining_resources().await?;
@@ -722,20 +748,23 @@ async fn lock_reclamation<'a>(
     Ok(Some(guard))
 }
 
-// Resource reclamation does not establish whether the original fork succeeded.
+// Resource reclamation does not establish whether the original mutation succeeded.
 // Keep its idempotent result and resolution intact; persist only cleanup proof.
-async fn settle_reclaimed_forks(
+async fn settle_reclaimed_provisions(
     store: &store::Store,
+    include_root: bool,
     proof: impl Future<Output = BackendResult<()>>,
 ) -> BackendResult<()> {
-    let forks: Vec<_> = store
+    let provisions: Vec<_> = store
         .unresolved()?
         .into_iter()
-        .filter(|id| id.starts_with("host.fork:"))
+        .filter(|id| {
+            id.starts_with("host.fork:") || (include_root && id.starts_with("host.prepare_root:"))
+        })
         .collect();
-    if !forks.is_empty() {
+    if !provisions.is_empty() {
         proof.await?;
-        for identity in forks {
+        for identity in provisions {
             store.put("reclaimed_operation", &identity, &true)?;
         }
     }
@@ -792,43 +821,58 @@ mod tests {
         use platform_sandbox::{
             e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
         };
-        use std::{
-            io::{BufRead, BufReader, Read, Write},
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
             net::TcpListener,
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_base = format!("http://{}", listener.local_addr().unwrap());
-        let response = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request = BufReader::new(&mut stream);
-            let mut line = String::new();
-            request.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /sandboxes "));
-            let mut content_length = 0;
-            loop {
-                line.clear();
-                assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap();
+        let response = tokio::spawn(async move {
+            for (path, timeout, status, body) in [
+                (
+                    "POST /sandboxes ",
+                    Some(900),
+                    "201 Created",
+                    r#"{"sandboxID":"fixture","templateID":"template"}"#,
+                ),
+                (
+                    "POST /sandboxes/fixture/timeout ",
+                    Some(3601),
+                    "400 Bad Request",
+                    r#"{"message":"Timeout cannot be greater than 1 hours"}"#,
+                ),
+                ("DELETE /sandboxes/fixture ", None, "204 No Content", ""),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(stream);
+                let mut line = String::new();
+                request.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(path), "{line}");
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(request.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
                     }
                 }
+                let mut request_body = vec![0; content_length];
+                request.read_exact(&mut request_body).await.unwrap();
+                if let Some(timeout) = timeout {
+                    let request_body: serde_json::Value =
+                        serde_json::from_slice(&request_body).unwrap();
+                    assert_eq!(request_body["timeout"], timeout);
+                }
+                request.get_mut().write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).as_bytes()).await.unwrap();
             }
-            let mut body = vec![0; content_length];
-            request.read_exact(&mut body).unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["timeout"], 3601);
-            let refusal = r#"{"message":"Timeout cannot be greater than 1 hours"}"#;
-            write!(stream,
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
-                refusal.len()).unwrap();
         });
         let provider = Arc::new(E2bProvider::new());
         let ledger = Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap());
@@ -888,9 +932,13 @@ mod tests {
         let rejected = backend.prepare_root(request.clone()).await;
         assert!(
             matches!(&rejected, Err(BackendError::Rejected { message, .. })
-            if message.contains("Timeout cannot be greater"))
+            if message.contains("3601 seconds") && message.contains("Timeout cannot be greater")),
+            "{rejected:?}"
         );
-        response.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(backend.prepare_root(request).await, rejected);
         let reclaimed = backend
             .reclaim_run(ReclaimRunRequest {
@@ -922,16 +970,16 @@ mod tests {
                 .unwrap();
         }
         let store = store::Store::open(&path).unwrap();
-        assert!(
-            settle_reclaimed_forks(&store, async { Err(internal("platform query failed")) })
-                .await
-                .is_err()
-        );
+        assert!(settle_reclaimed_provisions(&store, false, async {
+            Err(internal("platform query failed"))
+        })
+        .await
+        .is_err());
         assert!(store
             .unresolved()
             .unwrap()
             .contains(&"host.fork:author".into()));
-        settle_reclaimed_forks(&store, async { Ok(()) })
+        settle_reclaimed_provisions(&store, false, async { Ok(()) })
             .await
             .unwrap();
         assert_eq!(

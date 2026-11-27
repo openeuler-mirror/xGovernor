@@ -7,6 +7,207 @@ use platform_sandbox::{e2b::E2bProvider, OperationAttach};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, format!("#!/bin/sh\nset -eu\n{script}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[tokio::test]
+async fn version_probe_and_serve_use_the_same_private_directories() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let executable = fixture.path().join("opencode");
+    let account_home = fixture.path().join("account-home");
+    std::fs::create_dir(&account_home)?;
+    fake_opencode(
+        &executable,
+        &format!(
+            r#"
+HOME=${{HOME:-${{0%/*}}/account-home}}
+touch "$HOME/touched"
+printf '%s\n' "$PWD" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" \
+    "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" > "$HOME/env-${{1}}"
+if [ "$1" = --version ]; then
+    printf 'opencode v{OPENCODE_VERSION}\n'
+fi
+"#,
+        ),
+    )?;
+    let root = checked(private_runtime_directory().await)?;
+    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    assert_eq!(std::fs::read_dir(&account_home)?.count(), 0);
+    assert!(private_opencode_command(&executable, root.path())
+        .arg("serve")
+        .status()
+        .await?
+        .success());
+    let home = root.path().join("home");
+    let probe_environment = std::fs::read_to_string(home.join("env---version"))?;
+    assert_eq!(
+        probe_environment,
+        std::fs::read_to_string(home.join("env-serve"))?
+    );
+    let expected = [
+        "workspace",
+        "home",
+        "xdg-config",
+        "data",
+        "cache",
+        "state",
+        "tmp",
+    ]
+    .map(|name| root.path().join(name));
+    assert_eq!(
+        probe_environment
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    // A regular file makes the passwd-home stand-in unusable even as root.
+    std::fs::remove_dir(&account_home)?;
+    std::fs::write(&account_home, b"unusable as a directory")?;
+    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_probe_distinguishes_process_failure_from_incompatible_version() -> TestResult {
+    let root = checked(private_runtime_directory().await)?;
+    let executable = root.path().join("opencode");
+    fake_opencode(
+        &executable,
+        r#"
+printf '%03000d\n' 0 >&2
+printf 'HOME=/private\n\033EROFS: cannot create logs\a\nkey: fixture-secret\n' >&2
+exit 23
+"#,
+    )?;
+    let RuntimeError::WorkerUnavailable { message, .. } =
+        verify_opencode_version(&executable, root.path(), "fixture-secret")
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected a version probe process failure");
+    };
+    assert!(message.contains("exit status: 23") && message.contains("EROFS: cannot create logs"));
+    assert!(message.contains("[redacted]"));
+    assert!(!message.contains("fixture-secret") && !message.contains("HOME="));
+    assert!(!message.chars().any(char::is_control));
+    assert!(!message.contains("00000000"));
+
+    fake_opencode(&executable, "printf 'opencode v1.9.0\\n'\n")?;
+    let RuntimeError::InvalidRequest { message, .. } =
+        verify_opencode_version(&executable, root.path(), "")
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected a version mismatch");
+    };
+    assert!(message.contains("version mismatch") && message.contains("reported opencode v1.9.0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_requests_use_fresh_connections_at_the_idle_close_boundary() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let connections = accepted.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    let headers = async {
+                        loop {
+                            line.clear();
+                            if socket.read_line(&mut line).await? == 0 {
+                                return Ok::<_, std::io::Error>(false);
+                            }
+                            if line == "\r\n" {
+                                return Ok(true);
+                            }
+                        }
+                    };
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(1), headers).await,
+                        Ok(Ok(true))
+                    ) {
+                        break;
+                    }
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await?;
+                }
+                socket.get_mut().shutdown().await
+            });
+        }
+    });
+
+    let api = Api {
+        client: opencode_control_client()?,
+        url: format!("http://{address}"),
+        password: "control-password".into(),
+    };
+    let delays_ms = [0, 950, 995, 1_000, 1_005, 1_050];
+    for delay in delays_ms {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        checked(api.get("/api/info").await)?;
+    }
+    server.abort();
+    assert_eq!(accepted.load(Ordering::Relaxed), delays_ms.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_stream_failure_keeps_transport_cause_without_request_url() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await?);
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\n").await?;
+        socket.shutdown().await
+    });
+    let error = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?
+        .get(format!("http://{address}/api/event?token=private-value"))
+        .basic_auth("opencode", Some("private-password"))
+        .send()
+        .await
+        .unwrap_err();
+    server.await??;
+
+    let RuntimeError::WorkerUnavailable { message, .. } =
+        event_stream_failure("open failed", error)
+    else {
+        panic!("expected a transport error");
+    };
+    assert!(
+        message.contains("connection closed before message completed"),
+        "{message}"
+    );
+    assert!(!message.contains("http://"));
+    assert!(!message.contains("private-"));
+    Ok(())
+}
+
 #[test]
 fn cleanup_failure_message_keeps_category_and_redacts_before_truncating() {
     let cleanup = OperationError::Transport {
@@ -527,6 +728,75 @@ async fn model_token_allowance_blocks_the_next_provider_request() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     proxy.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn model_post_is_not_replayed_when_an_idle_connection_closes() -> TestResult {
+    use axum::{body::Bytes, extract::State, http::HeaderMap};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_post(socket: &mut BufReader<tokio::net::TcpStream>) -> std::io::Result<()> {
+        let mut line = String::new();
+        socket.read_line(&mut line).await?;
+        assert_eq!(line, "POST /chat/completions HTTP/1.1\r\n");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await?, 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        socket.read_exact(&mut vec![0; length.unwrap()]).await?;
+        Ok(())
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut socket = BufReader::new(listener.accept().await?.0);
+        read_post(&mut socket).await?;
+        let usage = br#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        socket
+            .get_mut()
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usage.len()).as_bytes(),
+            )
+            .await?;
+        socket.get_mut().write_all(usage).await?;
+        // Read the next POST near the idle-close boundary, then close before headers.
+        tokio::time::timeout(Duration::from_secs(2), read_post(&mut socket))
+            .await
+            .unwrap()?;
+        drop(socket);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, std::io::Error>(())
+    });
+
+    let directory = tempfile::tempdir()?;
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {}", bridge.token).parse()?);
+    let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"ready"}]}"#);
+    let response = crate::bridge::model(State(bridge.clone()), headers.clone(), body.clone()).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), 1024).await?;
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    let failed = crate::bridge::model(State(bridge.clone()), headers, body).await;
+    assert_eq!(failed.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(!bridge.usage_complete.load(Ordering::Acquire));
+    server.await??;
+    Ok(())
 }
 
 #[tokio::test]

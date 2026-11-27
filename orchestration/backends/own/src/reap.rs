@@ -285,6 +285,11 @@ impl OwnBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orchestration_contract::run::{BackendKind, CleanupStatus, ResultRequest, RunStatus};
+    use orchestration_run_manager::{
+        config::{BackendRegistration, Configuration},
+        worker, RunManager,
+    };
     use platform_contracts_agent::{
         RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
     };
@@ -294,20 +299,322 @@ mod tests {
     use platform_sandbox::ProviderInstanceLedger;
     use serde_json::json;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_root_creation_reclaims_only_after_provider_confirmation() {
+        let root = Scratch(std::env::temp_dir().join(id()));
+        fs::create_dir(&root.0).unwrap();
+        for scenario in ["created", "absent", "query_failed"] {
+            let run_root = root.0.join(scenario);
+            let config: Configuration = serde_json::from_value(json!({
+                "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
+                "tasks": {"fixture": {
+                    "image": "fixture-image", "working_directory": "/testbed",
+                    "default_network_policy": "offline",
+                    "instances": {"example": {
+                        "repository": "https://example.invalid/repo", "commit": "a".repeat(40),
+                    }},
+                }},
+            }))
+            .unwrap();
+            let runs = RunManager::open(
+                run_root,
+                vec![BackendRegistration {
+                    kind: BackendKind::E2b,
+                    capabilities: BackendCapabilities {
+                        capabilities: BTreeSet::new(),
+                        network_policies: [NetworkPolicy::Offline].into(),
+                        isolation: Isolation::None,
+                        joint_snapshots: false,
+                        independent_branches: false,
+                        can_reset_history: false,
+                    },
+                }],
+            )
+            .unwrap();
+            let run = runs
+                .start_run(serde_json::from_value(json!({
+                    "start_key": scenario, "goal": "repair", "content": "",
+                    "code_source": {"kind": "task", "task": "fixture", "reference": "example"},
+                    "config": {
+                        "budget": {"max_tokens": 1, "max_time_ms": 180000},
+                        "network_policy": "offline", "backend": {"selection": "auto"},
+                        "requirements": {"capabilities": [], "isolation": "none",
+                            "joint_snapshots": false, "independent_branches": false},
+                        "algorithm": {"namespace": "test", "version": "1", "schema": "v1", "parameters": {}},
+                    },
+                    "approval": {"budget": {"max_tokens": 1, "max_time_ms": 180000}},
+                })).unwrap())
+                .unwrap()
+                .run_id;
+            let dir = runs.run_directory(&run).unwrap();
+            let store_path = dir.join("backend.sqlite");
+            let deployment = root.0.join("deployment.sqlite");
+            let ledger = Arc::new(
+                SqliteProviderInstanceLedger::open_with_deployment_quota(
+                    &dir.join("platform.sqlite"),
+                    &deployment,
+                    &run,
+                )
+                .unwrap(),
+            );
+            let kind = ProviderKind("e2b".into());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("http://{}", listener.local_addr().unwrap());
+            let options =
+                json!({"api_base": api_base, "api_key": "fixture-api-key", "timeout_secs": 3600});
+            let descriptor = json!({"api_base": api_base});
+            let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
+            let runtime = Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused"));
+            let backend = OwnBackend::open_for_environment(
+                &store_path,
+                runtime.clone(),
+                Arc::new(InstanceManager::new(
+                    provider.clone(),
+                    provider.clone(),
+                    ledger.clone(),
+                    kind.clone(),
+                    InstanceManagerConfig::new(1),
+                )),
+                options,
+                "fixture-owner".into(),
+                CallContext {
+                    run_id: run.clone(),
+                    plugin_id: "test".into(),
+                    timeout_ms: 30_000,
+                },
+                [
+                    Capability::PrepareRoot,
+                    Capability::RenewRunLease,
+                    Capability::ReclaimRun,
+                ]
+                .into(),
+                NetworkPolicy::Offline,
+                None,
+                Default::default(),
+                Environment::E2b,
+                chrono::Duration::hours(24),
+                None,
+            )
+            .unwrap();
+            backend.record_recovery_connection(&descriptor).unwrap();
+            backend
+                .register_image_template("fixture-image", "base")
+                .unwrap();
+            let backend = Arc::new(backend);
+
+            let counts = Arc::new(Mutex::new([0; 3]));
+            let observed = counts.clone();
+            let server = tokio::spawn(async move {
+                let mut inventory = json!([]);
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    socket.read_line(&mut request).await.unwrap();
+                    let mut content_length = 0;
+                    loop {
+                        let mut header = String::new();
+                        assert!(socket.read_line(&mut header).await.unwrap() > 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    let mut body = vec![0; content_length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let (status, body) = if request.starts_with("POST /sandboxes ") {
+                        observed.lock().unwrap()[0] += 1;
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["timeout"], 900);
+                        let metadata = &body["metadata"];
+                        assert_eq!(metadata["xgovernor_owner_ref"], "fixture-owner");
+                        assert_eq!(metadata["xgovernor_backend_id"], "e2b");
+                        let branch = metadata["xgovernor_create_request"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("create:")
+                            .unwrap();
+                        assert!(Uuid::parse_str(branch).is_ok());
+                        if scenario == "created" {
+                            inventory = json!([{
+                                "sandboxID":"fixture-sandbox", "templateID":"base",
+                                "state":"running", "metadata":metadata,
+                            }]);
+                        }
+                        continue; // Close only after the complete POST has arrived.
+                    } else if request.starts_with("GET /v2/sandboxes?") {
+                        let mut counts = observed.lock().unwrap();
+                        counts[1] += 1;
+                        if scenario == "query_failed" || (scenario == "absent" && counts[1] == 1) {
+                            ("503 Service Unavailable", "{}".to_owned())
+                        } else {
+                            ("200 OK", inventory.to_string())
+                        }
+                    } else {
+                        assert!(request.starts_with("DELETE /sandboxes/fixture-sandbox "));
+                        observed.lock().unwrap()[2] += 1;
+                        inventory = json!([]);
+                        ("404 Not Found", String::new())
+                    };
+                    socket.write_all(format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    ).as_bytes()).await.unwrap();
+                }
+            });
+
+            let lock = lock_run(&dir).unwrap().unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                worker::execute(&runs, &config, backend.clone(), &run),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(lock);
+            let result = runs
+                .result_run(ResultRequest {
+                    run_id: run.clone(),
+                })
+                .unwrap();
+            assert_eq!(result.run.status, RunStatus::Failed);
+            let failure = result.failure.unwrap().message;
+            let connection_failure = "connection closed before message completed";
+            assert!(failure.contains(connection_failure), "{failure}");
+            let original: String = rusqlite::Connection::open(&store_path)
+                .unwrap()
+                .query_row(
+                    "SELECT result FROM own_mutations WHERE method = 'host.prepare_root'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(original.contains(connection_failure), "{original}");
+            assert!(!failure.contains(&api_base) && !original.contains(&api_base));
+            assert!(!failure.contains("fixture-api-key") && !original.contains("fixture-api-key"));
+
+            let reap = || async {
+                OwnBackend::reap_expired_e2b(
+                    &dir,
+                    &deployment,
+                    &run,
+                    "fixture-owner",
+                    &descriptor,
+                    provider.clone(),
+                    runtime.clone(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            let mut cleanup = reap().await;
+            if scenario == "absent" {
+                assert_eq!(cleanup.status, ReclaimStatus::Unknown);
+                assert!(cleanup.message.contains("absence is not yet confirmed"));
+                let store = store::Store::open_existing(&store_path).unwrap();
+                let intents = store.list::<Value>("provision").unwrap();
+                assert_eq!(intents.len(), 1);
+                let (branch, intent) = &intents[0];
+                assert!(
+                    intent["request_finished_ms"].as_i64().unwrap()
+                        >= intent["started_ms"].as_i64().unwrap()
+                );
+                // The old start-based rule would settle on the first pass.
+                for (finished_ago, first_absence_ago, expected) in [
+                    (115_000, 6_000, ReclaimStatus::Unknown),
+                    (121_000, 1_000, ReclaimStatus::Unknown),
+                    (121_000, 6_000, ReclaimStatus::Complete),
+                ] {
+                    store
+                        .update("provision", branch, |intent: &mut Value| {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            intent["started_ms"] = json!(now - 230_000);
+                            intent["request_finished_ms"] = json!(now - finished_ago);
+                            intent["absent_since_ms"] = json!(now - first_absence_ago);
+                        })
+                        .unwrap();
+                    cleanup = reap().await;
+                    assert_eq!(cleanup.status, expected, "{cleanup:?}");
+                }
+                let original =
+                    serde_json::from_str::<Result<MutationResult, BackendError>>(&original)
+                        .unwrap()
+                        .unwrap_err();
+                let BackendError::OutcomeUnknown { operation, .. } = &original else {
+                    panic!("expected an unknown root result");
+                };
+                let request = PrepareRootRequest {
+                    context: MutationContext {
+                        call: CallContext {
+                            run_id: run.clone(),
+                            plugin_id: "test".into(),
+                            timeout_ms: 1000,
+                        },
+                        idempotency_key: operation.idempotency_key.clone(),
+                    },
+                    root: config
+                        .root_description(&runs.request(&run).unwrap())
+                        .unwrap(),
+                };
+                assert_eq!(backend.prepare_root(request).await, Err(original));
+            }
+            let reservations = ledger.run_capacity_reservations(kind).await.unwrap();
+            let counts = *counts.lock().unwrap();
+            if scenario == "query_failed" {
+                assert_eq!(result.run.cleanup, CleanupStatus::Unknown);
+                assert_eq!(cleanup.status, ReclaimStatus::Unknown);
+                assert!(cleanup.message.contains("503"), "{cleanup:?}");
+                assert!(cleanup
+                    .remaining
+                    .iter()
+                    .any(|item| item.kind == "operation"));
+                assert_eq!(reservations.len(), 1);
+                assert_eq!(counts, [1, 2, 0]);
+            } else {
+                assert_eq!(
+                    result.run.cleanup,
+                    if scenario == "created" {
+                        CleanupStatus::Complete
+                    } else {
+                        CleanupStatus::Unknown
+                    }
+                );
+                assert_eq!(cleanup.status, ReclaimStatus::Complete);
+                assert!(cleanup.remaining.is_empty() && cleanup.message.is_empty());
+                assert!(reservations.is_empty());
+                assert_eq!(
+                    counts,
+                    if scenario == "created" {
+                        [1, 1, 1]
+                    } else {
+                        [1, 3, 0]
+                    }
+                );
+            }
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn independent_reaper_settles_expired_capacity_and_preserves_unproven_ownership() {
         let root = std::env::temp_dir().join(id());
         std::fs::create_dir(&root).unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _scratch = Scratch(root.clone());
         let deployment = root.join("xgovernor.db");
         let kind = ProviderKind("e2b".into());
@@ -488,11 +795,28 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Simulate the next timer pass after the required absence interval.
+        // A legacy record must allow the HTTP deadline before observing absence.
         store
             .update("provision", &absent, |intent: &mut Value| {
                 assert!(intent["absent_since_ms"].is_number());
+                assert!(intent.get("request_finished_ms").is_none());
+                intent["started_ms"] = json!(now.timestamp_millis() - 180_000);
                 intent["absent_since_ms"] = json!(expiry.timestamp_millis());
+            })
+            .unwrap();
+        assert_eq!(
+            reap(dir.clone(), run.clone()).await.unwrap().status,
+            ReclaimStatus::Unknown
+        );
+        assert!(ledger
+            .run_capacity_reservations(kind.clone())
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.runtime_id == absent));
+        store
+            .update("provision", &absent, |intent: &mut Value| {
+                intent["started_ms"] = json!(expiry.timestamp_millis());
             })
             .unwrap();
         let result = reap(dir, run).await.unwrap();

@@ -1114,7 +1114,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     }
 
     let repo_config = json!({
-        "budget": {"max_tokens": 1000, "max_time_ms": 30000},
+        "budget": {"max_tokens": 1000, "max_time_ms": 30000, "max_cost_microunits": null},
         "network_policy": "offline",
         "backend": {"selection":"explicit", "backend":"e2b"},
         "requirements": {"capabilities": [], "isolation": "sandbox",
@@ -1123,13 +1123,18 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     });
     let mut slash = json!({
         "runtime_id":"runtime-1", "text":"/xg-go fix it", "client_request_id":"one-start",
-        "lease":{"client_id":"owner"}, "ext":{"mcts":{"config":repo_config}}
+        "lease":{"client_id":"owner"}, "ext":{"xg_go":{"config":repo_config}}
     });
     let first = router();
     let turns = "/api/v1/sessions/turns";
     let (status, preview) = send(first.clone(), turns, slash.clone()).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["status"], "budget_confirmation_required");
+    assert_eq!(preview["budget"], repo_config["budget"]);
+    assert!(preview["message"]
+        .as_str()
+        .unwrap()
+        .contains("ext.xg_go.approval"));
     let count = || {
         rusqlite::Connection::open(&database)
             .unwrap()
@@ -1139,7 +1144,15 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
             .unwrap()
     };
     assert_eq!(count(), 0);
-    slash["ext"]["mcts"]["approval"] = json!({"budget":repo_config["budget"]});
+    slash["ext"]["xg_go"]["approval"] = json!({"budget":repo_config["budget"]});
+    let mut retired = slash.clone();
+    retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});
+    let (status, retired_preview) = send(first.clone(), turns, retired).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retired_preview["status"], "budget_confirmation_required");
+    assert!(retired_preview["budget"].is_null());
+    assert_eq!(count(), 0);
+
     let (status, receipt) = send(first.clone(), turns, slash.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     assert_eq!(receipt["status"], "preparing");
@@ -1151,7 +1164,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
         "name":"run_start", "arguments":{
             "start_key":"one-start", "goal":"fix it", "content":"",
             "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-            "config":repo_config, "approval":slash["ext"]["mcts"]["approval"]
+            "config":repo_config, "approval":slash["ext"]["xg_go"]["approval"]
         }
     }});
     let bound = "/api/v1/sessions/runtime-1/mcp";

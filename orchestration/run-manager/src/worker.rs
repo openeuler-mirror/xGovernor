@@ -354,7 +354,18 @@ impl<'a> Worker<'a> {
         self.next_key += 1;
         let mut call = self.context();
         if name == "reclaim" {
-            call.timeout_ms = 120_000;
+            // An unresolved root may need the provider's full absence
+            // observation window plus a final inventory request.
+            call.timeout_ms = if self
+                .resources
+                .operations
+                .values()
+                .any(|op| op.method == "host.prepare_root")
+            {
+                160_000
+            } else {
+                120_000
+            };
         } else if matches!(name, "selected" | "export") {
             call.timeout_ms = self.delivery_timeout();
         }
@@ -404,17 +415,21 @@ impl<'a> Worker<'a> {
                 Err(BackendError::Rejected { code, message })
             }
             unknown => {
-                let operation = match unknown {
-                    Ok(Err(BackendError::OutcomeUnknown { operation, .. }))
+                let message = match unknown {
+                    Ok(Err(BackendError::OutcomeUnknown { operation, message }))
                         if operation == identity =>
                     {
-                        operation
+                        message
                     }
-                    _ => identity.clone(),
+                    Err(_) => format!(
+                        "host call timed out after {} ms; mutation remains unresolved",
+                        context.call.timeout_ms
+                    ),
+                    _ => "mutation remains unresolved".into(),
                 };
                 let resolution = tokio::time::timeout(
                     Duration::from_millis(CALL_MS),
-                    self.backend.reconcile(self.context(), operation.clone()),
+                    self.backend.reconcile(self.context(), identity.clone()),
                 )
                 .await;
                 match resolution {
@@ -426,8 +441,8 @@ impl<'a> Worker<'a> {
                         Err(BackendError::Rejected { code, message })
                     }
                     _ => Err(BackendError::OutcomeUnknown {
-                        operation,
-                        message: "mutation remains unresolved".into(),
+                        operation: identity,
+                        message,
                     }),
                 }
             }

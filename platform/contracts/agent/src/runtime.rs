@@ -100,7 +100,7 @@ pub trait AgentRuntime: Send + Sync {
 
     /// Read-only view of the most recent conversational turns kept by this
     /// runtime (user/assistant text only, oldest first). Used by the host to
-    /// consolidate prior context before materializing a `/mcts` task. The
+    /// consolidate prior context before materializing a `/xg-go` task. The
     /// default is empty for runtimes that do not keep a transcript.
     async fn recent_turn_texts(
         &self,

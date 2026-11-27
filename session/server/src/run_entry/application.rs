@@ -139,11 +139,11 @@ impl SessionRunApplication {
     ) -> std::result::Result<Value, EntryError> {
         let options = turn
             .ext
-            .get("mcts")
+            .get("xg_go")
             .cloned()
             .map(serde_json::from_value::<SlashOptions>)
             .transpose()
-            .map_err(|error| EntryError::BadRequest(error.to_string()))?;
+            .map_err(|error| EntryError::BadRequest(format!("invalid ext.xg_go: {error}")))?;
         let Some(SlashOptions {
             config,
             approval: Some(approval),
@@ -161,7 +161,7 @@ impl SessionRunApplication {
                 "start_key": turn.client_request_id,
                 "goal": goal,
                 "budget": options.as_ref().map(|options| &options.config.budget),
-                "message": "Confirm the budget in ext.mcts.approval and submit with client_request_id."
+                "message": "Confirm the budget in ext.xg_go.approval and submit with client_request_id."
             }));
         };
         let request = StartRequest {
