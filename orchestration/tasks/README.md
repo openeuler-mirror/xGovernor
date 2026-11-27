@@ -11,7 +11,7 @@ python3 -m unittest discover -s orchestration/tasks/tests -v
 | --- | --- | --- |
 | `generic/` | `generic` | Author-generated verify.sh and repository artifacts |
 | `swe_bench/` | `sweverified` | Verified, Lite and Pro. See the [image and evaluation requirements](swe_bench/README.md). |
-| `zsoft/` | `zsoft` | External task bundles, trial and official evaluation; configure ZSOFT_TASKS_DIR |
+| `zsoft/` | `zsoft` | External task bundles, trial and official evaluation. Set `zsoft_tasks_dir` at the top level of the xg-go configuration to the bundle's `tasks/` directory. Relative paths are resolved from the configuration file's directory. |
 | `deepswe/` | `deepswe` | OpenCode task-image workflow and submodule fixtures |
 | `common/` | — | Registration and execution/scoring helpers |
 

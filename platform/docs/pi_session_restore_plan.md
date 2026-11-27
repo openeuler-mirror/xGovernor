@@ -10,7 +10,7 @@ provider 生命周期由 `SessionApplication` 和 `InstanceManager` 管理；Pi 
 
 ## 持久化状态
 
-Pi 通过 `RuntimeStateSnapshot` 保存版本化 opaque state，其中包含重新拉起 worker/Pi 所需的 runtime 私有信息，例如 session 目录、可执行文件配置和会话文件位置。core 不解析这些字段，只校验和路由 `runtime_kind`。
+Pi 通过 `RuntimeStateSnapshot` 保存版本化的私有会话状态，例如会话文件位置。执行程序和扩展从当前部署配置解析。
 
 每次 open 成功后，Application 调用 `export_state` 并保存到 `SessionRecord.runtime`。Pi session JSONL 存在 per-runtime 目录中；恢复前校验最新文件，最后一条 `message` 记录必须是非 pending 的 assistant 终态。回合结束后 pi 追加的簿记记录（`compaction` / `model_change` / `thinking_level_change` 等）不参与该判定，向后扫描跳过。
 
@@ -18,23 +18,25 @@ SIGKILL 可能把正在写入的 JSONL 截成半行 JSON，或留在该 turn 的
 
 ## 惰性恢复
 
-daemon 重启后，provider manager 先通过 ledger reconcile 恢复 provider 实例与 operation backend。第一次 attach/turn/interaction/cancel 到达时，Application 执行：
+daemon 重启时，实例管理器校验 provider 账本绑定后恢复实例与 operation backend。会话、checkpoint 和运行时状态的绑定校验失败时返回 409。[旧部署清查](../../docs/install.md#清查旧会话和-checkpoint)
+
+会话在第一次 attach/turn/interaction/cancel 到达时，Application 执行：
 
 1. 按 session 中的 `runtime_kind` 选择 Pi runtime；
 2. 从对应 `InstanceManager` 取得原 runtime id 的 operation backend；
 3. 调用 `AgentRuntime::attach`；
 4. worker 不存在时，以 `RuntimeStartRequest.state = Some(saved_state)` 调用 `start`；
-5. Pi 先按 session 目录中的 `worker.pgid` 标记回收遗留 worker 进程组（校验组内命令确属该 session 后才 kill），再校验/截断 session JSONL，启动 `pi-worker` 并让 worker 恢复原 Pi session。若运行环境禁止进程表检查（`ps`/procfs 被 sandbox 拒绝），reaper 会记录 warning 并继续恢复——无法安全判定归属时不会盲杀进程组；此时可能需要环境层面放开检查或人工清理。
+5. Pi 按 session 目录中的 `worker.pgid` 标记校验并回收有明确归属的进程组，再校验或截断 session JSONL。worker 和 Pi 在私有目录中以部署认可的程序和桥接扩展启动，会话服务用绑定中的模型名称读取当前部署条目。部署模型的凭据通过私有通道交给 worker，冷恢复按当前清单重新解析。
 6. attach 成功后继续原请求；遗留的 `Running` 状态恢复为 `Idle`。
 
-provider instance 或 runtime state 不存在时不得创建空白替代 session。恢复失败由 Application 写入 `last_error`，session 状态置为 `Failed`。
+provider instance 或 runtime state 缺失时停止恢复，保留状态以供排查。
 
 ## Close
 
 close 顺序为：
 
 1. `AgentRuntime::stop`，worker 不存在按幂等成功处理；
-2. `InstanceManager::destroy_by_runtime_id` 清理 provider instance；
+2. 持锁复核 `InstanceManager::cleanup_target` 捕获的身份后清理 provider instance；
 3. session 持久化为 `Closed` 并释放 lease、turn gate 和租户配额。
 
 Pi session JSONL 是 runtime 私有持久化数据，不属于 provider lifecycle；当前 close 不要求 provider manager 删除该目录。

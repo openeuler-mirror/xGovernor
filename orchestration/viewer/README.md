@@ -1,32 +1,26 @@
 # Replay viewer
 
 A read-only page that replays a run from its run record: the branch graph,
-scores, selection and result, event by event. It needs no platform access and
-holds no credentials. The page uses browser APIs only: no build step, CDN or
-third-party script.
+scores, selection and result, event by event. It needs no platform access.
+The page uses built-in browser APIs and bundled assets.
 
-## Opening a record
+See the [usage guide](../../docs/usage.md#结果导出与回放) for opening a record.
+The address fragment `#run=<id>&tab=<events|node|result|run>&node=<id>`
+selects a run, side panel and node.
 
-- **Local service.** `xg-go view [--port N]` starts the viewer on the
-  configured run directory. Equivalent:
+## Open the local viewer
 
-  ```sh
-  python -m xgovernor_viewer serve --runs-dir ~/.local/share/xg-go/runs --port 8765
-  ```
+Run `xg-go view` from a terminal you own, then open the printed URL once.
+The viewer listens on `127.0.0.1` and requires its exact address and port.
+The URL signs your browser in and redirects to a page you can refresh while
+the viewer and browser session are active. Keep the launch URL private.
+If you close the browser session, restart the viewer for a fresh link.
 
-  Open `http://127.0.0.1:8765/`. The service listens on 127.0.0.1 only, answers
-  only requests addressed to a loopback host name, and serves nothing but the
-  page and run records. For a run on another machine, forward the port with
-  `ssh -L 8765:127.0.0.1:8765 host`, or export the record and open it locally.
-- **Exported record.** Open `static/index.html` in a browser, or the page of a
-  running service, and choose or drop a file produced by
-  `xg-go export <run_id> --output run.json`. A bare `events.jsonl` also opens.
-- **Run directory.** Choose a run directory, or a directory holding several
-  runs, with “打开运行目录”.
-
-Files opened in the page are read in the browser and are not uploaded.
-`#run=<id>&tab=<events|node|result|run>&node=<id>` in the address selects a run,
-a side panel and a node.
+The direct `python -m xgovernor_viewer serve --runs-dir DIR` command uses
+the same sign-in flow. Both commands require terminal output and exit before
+listening if standard output is redirected. For SSH forwarding, allocate a
+remote terminal and forward the same port locally, then open the printed
+`127.0.0.1` URL in your local browser.
 
 ## Run record
 
@@ -40,10 +34,10 @@ selected patch of up to 8 MiB and lists a larger one as omitted; only regular
 files are read, so symbolic links count as missing. Unknown top-level fields
 are kept and shown under “其他字段”.
 
-The service builds the record from the run directory; `GET /api/runs` lists runs
-and `GET /api/runs/<run_id>?after=N` returns the record with only events after
-sequence `N`. The page polls this every two seconds while a run is unfinished
-and, with 跟随 on, moves to each new event.
+The service builds the record from the run directory. Relative to the signed-in
+page, `GET api/runs` lists runs and `GET api/runs/<run_id>?after=N` returns the
+record with only events after sequence `N`. The page polls this every two
+seconds while a run is unfinished and, with 跟随 on, moves to each new event.
 
 ## What is shown
 

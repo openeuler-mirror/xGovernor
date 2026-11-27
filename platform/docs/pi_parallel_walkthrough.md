@@ -1,66 +1,39 @@
-# 双 Pi Agent 并行测试（multi_agent_demo）
+# 并行使用两个 Pi 会话
 
-> 回答一个问题：**xGovernor 能不能同时跑多个互不影响的 Pi agent？**
-> 测试方法：一个 server、两个会话、背靠背提交两个 turn、并发订阅两条 SSE 流，
-> 一个 agent 分析本仓库，另一个联网查 A 股大盘，各自独立执行到终态。
-> 前置知识：单会话端到端流程见 [`easydemo.md`](pi_walkthrough.md)（本测试不重复它的 §0 前置条件与坑）。
+同一服务可以打开多个 Pi 1.2.0 会话。每个会话有自己的运行时、桥接令牌、工作区和事件流。并发仍受模型服务配额与沙箱容量限制。
 
-## 测试的两个 agent
+先按[单会话指南](pi_walkthrough.md)启动服务、配置名为 `solver` 的模型，并在 Bash 中定义 `pi_api`、`open_pi` 和 `submit_pi`。以下示例使用两个 E2B 沙箱，需有足够的模型和沙箱配额。
 
-| | Agent A (repo) | Agent B (stock) |
-|---|---|---|
-| 任务 | 分析本 git 仓库的主要作用（只读） | 联网查询今日 A 股大盘涨跌 |
-| `ext.runtime_pi.backend_id` | `local` | `e2b`（未配 `E2B_API_KEY` 时退化为 `local`） |
-| workspace | `{kind:"local_path", path:<本仓库>}` | `{kind:"daemon_default"}` |
-| 工具执行位置 | 宿主机仓库目录（桥接层转发） | E2B 远程沙箱 `/home/user/workspace`（空工作区，有公网） |
-| isolation | `boundary=host, provider_is_sandbox=false` | `boundary=remote, provider_is_sandbox=true` |
+## 打开会话并提交任务
 
-为什么 Agent A 用 `local` 而不是 `e2b`：e2b 的 git 工作区在沙箱内做 `git clone`，
-而 `clone_git_workspace` 只支持**公开 https URL**（无凭据传递，`validate_git_url_hygiene`
-也拒绝内嵌凭据）。本仓库在 gitcode 上是私有的，公开 https 克隆不通；`local_path`
-把宿主机上的仓库目录直接当作工作区，读分析照常进行。若仓库公开，把 A 的
-`workspace` 换成 `{"kind":"git","url":"https://..."}` + `backend_id:"e2b"` 即可，
-其余不变。
-
-Agent B 的「网络搜索」：pi 0.84.2 内置工具只有 bash/ls/find/grep/read/write/edit
-七个（全部被桥接扩展转发到沙箱），**没有内置 web 搜索工具**，所以 prompt 明确指示它
-用 `bash + curl` 拉腾讯/东方财富行情接口——这在 E2B 沙箱内（默认有公网）执行。
-拿不到数据时 agent 应如实说明，禁止编造。
-
-## 独立性来自哪里
-
-每个会话自打开起就是一条独立链路，互不共享状态：
-
-```
-客户端 (HTTP+SSE)
-   ├─ 会话 A ── pi 子进程 A ── 桥 A(独立token) ── local 工作区（仓库目录）
-   └─ 会话 B ── pi 子进程 B ── 桥 B(独立token) ── E2B 沙箱 B（远程）
+```bash
+open_pi pi-example-a solver
+open_pi pi-example-b solver
 ```
 
-- 每个会话一个独立的 `pi --mode rpc` 子进程（`PiRuntime.instances` 按 runtime_id 注册）；
-- 每个会话一个独立的桥接层实例与 bearer token（`platform/agents/pi/src/bridge.rs`）；
-- 每个会话一个独立的沙箱实例（`InstanceManager` 按 owner 配额管理）；
-- turn 级取消、终态、事件流都按 runtime_id/turn_id 隔离。
+记下两个不同的 `runtime_id`，替换示例中的值。
 
-**「完全不互相影响」的准确边界**：执行与状态完全隔离；共享的只有外部资源——
-LLM API 配额/限速（两个 agent 共用同一个 DeepSeek key）与 E2B 账号并发沙箱上限。
-想证明并行，脚本记录两条流的时间线并计算「两 turn 同时在飞」的时长。
+```bash
+RUNTIME_A=YOUR_FIRST_RUNTIME_ID
+RUNTIME_B=YOUR_SECOND_RUNTIME_ID
+submit_pi "$RUNTIME_A" "Write A to a file called marker.txt in the workspace."
+submit_pi "$RUNTIME_B" "Write B to a file called marker.txt in the workspace."
+```
 
-## 预期结果与判读
+分别使用两份回执的 `turn_id`，替换下面的占位符后并发订阅流。每个会话的文件与工具输出只出现在该会话的流中。
 
-- 两个 `open` 的 isolation 事实不同（A：host/本地目录；B：remote/E2B），证明同一
-  server 上异构沙箱并存；
-- 时间线上 `submit A < terminal B` 且 `submit B < terminal A` → 并行窗口 > 0；
-- Agent A 的最终输出是一份仓库总结（README + crates/apps 结构）；
-- Agent B 的最终输出包含以 curl 实拉数据为准的指数涨跌；若接口不可达，
-  它应如实说明而不是编数字；
-- close 后 E2B 平台上 running 沙箱数归零。
+```bash
+pi_api "/api/v1/sessions/$RUNTIME_A/turns/YOUR_FIRST_TURN_ID/events" --no-buffer > pi-a.events &
+stream_a=$!
+pi_api "/api/v1/sessions/$RUNTIME_B/turns/YOUR_SECOND_TURN_ID/events" --no-buffer > pi-b.events &
+stream_b=$!
+wait "$stream_a"
+wait "$stream_b"
+```
 
-## 已知边界（沿用 easydemo.md §11）
+两条流都到达终态后，可向每个会话再提交一轮读取 `marker.txt`，核对各自工作区中的内容。最后执行：
 
-- pi 子进程的宿主 cwd 锚定问题：脚本在仓库根目录起 server，使 Agent A 的
-  local 工作区与 pi cwd 对齐；Agent B 的 e2b 路径不存在于宿主机，pi 会按已验证
-  的行为自动降级用 bash（首条 `ls` 可能报 failed，属预期）。
-- daemon 重启后旧会话的 pi 进程注册表清空，其远程沙箱需手工清理或等 E2B 过期。
-- 两个 agent 都写 `~/.pi/agent/sessions`（各自的会话目录），HOME 必须是可写目录
-  （脚本已隔离 HOME）。
+```bash
+pi_api /api/v1/sessions/close --json "{\"runtime_id\":\"$RUNTIME_A\"}"
+pi_api /api/v1/sessions/close --json "{\"runtime_id\":\"$RUNTIME_B\"}"
+```
