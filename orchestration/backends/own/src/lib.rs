@@ -1,5 +1,6 @@
 //! Run-owned execution over the shared execution platform.
 mod borrowed_root;
+mod diff;
 mod host;
 mod package;
 mod reap;
@@ -652,6 +653,7 @@ impl OwnBackend {
     /// Retry run-owned cleanup and expire published snapshots.
     pub async fn heartbeat(&self) -> BackendResult<()> {
         let _run = self.0.run_gate.read().await;
+        self.reconcile_diff_baselines()?;
         self.reconcile_provisions().await?;
         self.reconcile_capture_intents().await?;
         self.expire_snapshots().await
@@ -668,7 +670,12 @@ impl OwnBackend {
         let mut failure = None;
         for (branch, record) in self.0.store.list::<BranchRecord>("branch")? {
             if !record.released {
-                if let Err(error) = self.reclaim_branch(&branch).await {
+                let result = if self.0.store.get::<bool>(diff::BASELINE, &branch)?.is_some() {
+                    self.reclaim_diff_baseline(&branch).await
+                } else {
+                    self.reclaim_branch(&branch).await
+                };
+                if let Err(error) = result {
                     failure.get_or_insert(error);
                 }
             }
@@ -1189,148 +1196,10 @@ impl ExecutionBackend for OwnBackend {
         }
     }
     async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
-        self.check(&r.context, Some(Capability::Diff))?;
-        self.branch(&r.branch_id)?;
-        let _guard = self.lock(&r.branch_id)?;
-        let backend = self.clone();
-        let request = r.clone();
-        let task = tokio::spawn(async move {
-            let _guard = _guard;
-            let r = request;
-            let this = backend;
-            let _run = this.0.run_gate.read().await;
-            this.require_live()?;
-            let baseline = id();
-            this.load(&r.base_state_id, &baseline, false)
-                .await
-                .map_err(|e| {
-                    e.project(&OperationIdentity {
-                        run_id: r.context.run_id.clone(),
-                        method: "host.diff".into(),
-                        idempotency_key: baseline.clone(),
-                    })
-                })?;
-            let result = async {
-                let base = this.workspace_files(&baseline).await?;
-                let current = this.workspace_files(&r.branch_id).await?;
-                Ok(Content {
-                    content: workspace_diff(&base, &current),
-                })
-            }
-            .await;
-            this.stop_branch(&baseline).await?;
-            result
-        });
-        match tokio::time::timeout(Duration::from_millis(r.context.timeout_ms), task).await {
-            Ok(result) => result.map_err(internal)?,
-            Err(_) => Err(error(
-                ErrorCode::DeadlineExceeded,
-                "diff deadline expired; temporary branch remains tracked until cleanup",
-            )),
-        }
+        self.diff_impl(r).await
     }
 }
 
-fn workspace_diff(base: &BTreeMap<String, Vec<u8>>, current: &BTreeMap<String, Vec<u8>>) -> String {
-    let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
-    let mut patch = String::new();
-    for path in paths {
-        let old = base.get(path);
-        let new = current.get(path);
-        if old == new {
-            continue;
-        }
-        let a = patch_path('a', path);
-        let b = patch_path('b', path);
-        let from = if old.is_some() { &a } else { "/dev/null" };
-        let to = if new.is_some() { &b } else { "/dev/null" };
-        let (old_bytes, new_bytes) = (
-            old.map(Vec::as_slice).unwrap_or_default(),
-            new.map(Vec::as_slice).unwrap_or_default(),
-        );
-        match (
-            std::str::from_utf8(old_bytes),
-            std::str::from_utf8(new_bytes),
-        ) {
-            (Ok(old_text), Ok(new_text)) => {
-                patch.push_str(&format!("diff --git {a} {b}\n"));
-                if old.is_none() {
-                    patch.push_str("new file mode 100644\n");
-                } else if new.is_none() {
-                    patch.push_str("deleted file mode 100644\n");
-                }
-                // The mode header alone represents an empty addition or deletion.
-                patch.push_str(
-                    &similar::TextDiff::from_lines(old_text, new_text)
-                        .unified_diff()
-                        .header(from, to)
-                        .to_string(),
-                );
-            }
-            _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
-        }
-    }
-    patch
-}
-
-fn patch_path(prefix: char, path: &str) -> String {
-    if path
-        .bytes()
-        .all(|byte| matches!(byte, b'!'..=b'~') && byte != b'"' && byte != b'\\')
-    {
-        return format!("{prefix}/{path}");
-    }
-    // Git's quoted paths encode bytes, including UTF-8 and nonprinting characters.
-    let mut quoted = format!("\"{prefix}/");
-    for byte in path.bytes() {
-        match byte {
-            b'"' | b'\\' => {
-                quoted.push('\\');
-                quoted.push(char::from(byte));
-            }
-            b' '..=b'~' => quoted.push(char::from(byte)),
-            _ => quoted.push_str(&format!("\\{byte:03o}")),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
-impl OwnBackend {
-    async fn workspace_files(&self, branch: &str) -> BackendResult<BTreeMap<String, Vec<u8>>> {
-        // Enumerate actual filesystem contents, including untracked files. The
-        // immutable base is restored separately; git HEAD is never a substitute.
-        let backend = self.0.manager.backend_for(branch).map_err(internal)?;
-        let result=backend.exec().exec(platform_contracts_operation::capability::exec::ExecRequest{command:"python3".into(),args:vec!["-c".into(),r#"import os,json,base64,stat
-root='.'; result={}; total=0
-for parent,dirs,files in os.walk(root,followlinks=False):
- dirs[:]=[d for d in dirs if d!='.git']
- for name in files:
-  p=os.path.join(parent,name); rel=os.path.relpath(p,root)
-  if not stat.S_ISREG(os.lstat(p).st_mode): raise RuntimeError('diff requires regular files: '+rel)
-  total+=os.path.getsize(p)
-  if total>16777216 or len(result)>=10000: raise RuntimeError('diff workspace exceeds bounded export')
-  with open(p,'rb') as f: result[rel]=base64.b64encode(f.read()).decode()
-print(json.dumps(result))"#.into()],cwd:Some(backend.paths().workspace_root().clone()),timeout_ms:Some(30_000),..Default::default()}).await.map_err(internal)?;
-        if result.exit_code != Some(0) || result.timed_out {
-            return Err(error(ErrorCode::Internal, "workspace export failed"));
-        }
-        use base64::Engine;
-        let values: BTreeMap<String, String> =
-            serde_json::from_slice(&result.stdout).map_err(internal)?;
-        values
-            .into_iter()
-            .map(|(p, v)| {
-                Ok((
-                    p,
-                    base64::engine::general_purpose::STANDARD
-                        .decode(v)
-                        .map_err(internal)?,
-                ))
-            })
-            .collect()
-    }
-}
 fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
     JobState::Failed(JobFailed {
         failure: Failure {
@@ -1380,6 +1249,7 @@ fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diff::workspace_diff;
     use runtime::classify_restore_error;
 
     #[test]

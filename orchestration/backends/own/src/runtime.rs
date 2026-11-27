@@ -330,6 +330,17 @@ impl OwnBackend {
         self.0.store.remove("provision", branch)
     }
 
+    /// Prepared roots have no algorithm branch guard. Keep the heartbeat
+    /// from treating the checkpoint intent as abandoned while it is published.
+    pub(super) async fn capture_prepared_root(
+        &self,
+        branch: &str,
+        capture: impl Future<Output = BackendResult<Snapshot>>,
+    ) -> BackendResult<Snapshot> {
+        let _guard = self.branch_lock(branch).lock_owned().await;
+        capture.await
+    }
+
     pub(super) async fn save_snapshot(&self, branch: &str) -> BackendResult<Snapshot> {
         let workspace = self.execution_workspace(branch)?;
         let state_id = format!("checkpoint-{}", id());
@@ -514,6 +525,45 @@ impl OwnBackend {
         let _snapshot = self.0.snapshots.restoring(state_id).await;
         let state = self.state(state_id)?;
         self.restore_manifest(state.manifest, branch, inherit).await
+    }
+
+    pub(super) async fn load_diff_baseline(
+        &self,
+        branch: &str,
+        manifest: &SnapshotManifest,
+    ) -> BackendResult<Arc<dyn OperationBackend>> {
+        if manifest.backend_id != self.backend_id() {
+            return Err(error(
+                ErrorCode::CapabilityDenied,
+                "snapshot uses a different environment",
+            ));
+        }
+        let options = self.provider_options(&manifest.workspace.root, &json!({}))?;
+        self.record_provision(branch, ProvisionKind::Load, true)?;
+        self.0.store.insert(diff::BASELINE, branch, &true)?;
+        match self
+            .0
+            .manager
+            .load_instance_from_snapshot(
+                branch.into(),
+                self.backend_id(),
+                self.0.owner.clone(),
+                manifest.snapshot_id.clone(),
+                options,
+            )
+            .await
+        {
+            Ok(backend) => {
+                self.0.store.remove("provision", branch)?;
+                Ok(backend)
+            }
+            Err(e) => {
+                if definite_rejection(&e) {
+                    self.mark_released(branch)?;
+                }
+                Err(error(provider_code(&e), e.to_string()))
+            }
+        }
     }
 
     pub(super) async fn restore_manifest(
@@ -776,7 +826,8 @@ impl OwnBackend {
                 output: String::new(),
                 root: false,
             },
-        )
+        )?;
+        self.0.store.remove(diff::BASELINE, branch)
     }
 
     pub(super) async fn reconcile_provisions(&self) -> BackendResult<()> {
@@ -790,6 +841,7 @@ impl OwnBackend {
                 .store
                 .get::<ProvisionIntent>("provision", &branch)?
                 .is_none()
+                || self.0.store.get::<bool>(diff::BASELINE, &branch)?.is_some()
             {
                 continue;
             }
@@ -889,6 +941,7 @@ impl OwnBackend {
                 .delete_checkpoint_state(state.manifest.agent_state())
                 .await
                 .map_err(runtime_failure)?;
+            self.0.store.remove(diff::MANIFEST, state_id)?;
             self.0.store.remove("state", state_id)?;
             self.0.store.remove("retiring_snapshot", state_id)?;
         }
@@ -903,6 +956,141 @@ mod tests {
     use platform_sandbox::{
         e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
     };
+
+    #[tokio::test]
+    async fn heartbeat_cannot_delete_unpublished_snapshot_of_prepared_root() {
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let provider_snapshot_deleted = Arc::new(AtomicBool::new(false));
+        let state_id = "checkpoint-root";
+        let responder = {
+            let finished = finished.clone();
+            let deleted = provider_snapshot_deleted.clone();
+            std::thread::spawn(move || {
+                let alias = format!("xgovernor-checkpoint-{:x}", Sha256::digest(state_id));
+                while !finished.load(Ordering::Acquire) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("{error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut input = BufReader::new(&mut stream);
+                    let mut request = String::new();
+                    input.read_line(&mut request).unwrap();
+                    loop {
+                        let mut header = String::new();
+                        assert_ne!(input.read_line(&mut header).unwrap(), 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let (status, body) = if request.starts_with("GET /snapshots?") {
+                        ("200 OK", json!([{"snapshotID":"snapshot-live","names":[format!("team/{alias}:default")]}]).to_string())
+                    } else {
+                        assert!(request.starts_with("DELETE /templates/snapshot-live "));
+                        deleted.store(true, Ordering::Release);
+                        ("204 No Content", String::new())
+                    };
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            })
+        };
+        let provider = Arc::new(E2bProvider::new().with_cleanup_options(json!({
+            "api_base":format!("http://{address}"), "api_key":"local-fixture"
+        })));
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+            platform_contracts_sandbox::ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(1),
+        ));
+        let backend = OwnBackend::open(
+            Path::new(":memory:"),
+            Arc::new(OpenCodeRuntime::new("unused")),
+            manager,
+            json!({}),
+            "owner".into(),
+            CallContext {
+                plugin_id: "plugin".into(),
+                run_id: "run".into(),
+                timeout_ms: 1000,
+            },
+            BTreeSet::new(),
+            NetworkPolicy::Offline,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let published = backend
+            .capture_prepared_root("root", async {
+                // The provider lookup can see the new snapshot while the capture
+                // response is still outstanding and the journal has its intent.
+                let agent = RuntimeStateSnapshot::try_new("opencode", 1, &json!({})).unwrap();
+                backend.0.store.put(
+                    "capture",
+                    state_id,
+                    &CaptureIntent {
+                        source: "root".into(),
+                        started_ms: chrono::Utc::now().timestamp_millis(),
+                        state: Some(agent.clone()),
+                        snapshot: None,
+                        absent_since_ms: None,
+                    },
+                )?;
+                backend.heartbeat().await?;
+                let expires_at = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+                let manifest = SnapshotManifest::new(
+                    BackendId("e2b".into()),
+                    ProviderSnapshotId("snapshot-live".into()),
+                    RuntimeWorkspace {
+                        workspace_id: "root".into(),
+                        root: "/testbed".into(),
+                        access: RuntimeWorkspaceAccess::ReadWrite,
+                        revision: None,
+                        metadata: Value::Null,
+                    },
+                    agent,
+                )
+                .map_err(runtime_failure)?;
+                backend.0.store.insert(
+                    "state",
+                    state_id,
+                    &StateRecord {
+                        manifest,
+                        expires_at: expires_at.clone(),
+                    },
+                )?;
+                backend.0.store.remove("capture", state_id)?;
+                Ok(Snapshot {
+                    state_id: state_id.into(),
+                    expires_at,
+                })
+            })
+            .await;
+        finished.store(true, Ordering::Release);
+        responder.join().unwrap();
+        assert_eq!(published.unwrap().state_id, state_id);
+        assert!(
+            !provider_snapshot_deleted.load(Ordering::Acquire),
+            "heartbeat deleted the provider snapshot before root publication"
+        );
+    }
 
     #[tokio::test]
     async fn root_options_cannot_override_host_connection_or_network_policy() {

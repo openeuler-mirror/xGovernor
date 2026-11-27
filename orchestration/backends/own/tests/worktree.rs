@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -29,6 +29,16 @@ use platform_sandbox::{
 struct TestAgent {
     delay_start: AtomicBool,
     start_gate: Option<Arc<StartGate>>,
+    stop_gate: Option<Arc<StopGate>>,
+}
+
+#[derive(Default)]
+struct StopGate {
+    active: AtomicBool,
+    branch: Mutex<Option<String>>,
+    attempts: AtomicUsize,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -69,7 +79,24 @@ impl AgentRuntime for TestAgent {
         Ok(())
     }
 
-    async fn stop(&self, _: &str) -> Result<(), RuntimeError> {
+    async fn stop(&self, branch: &str) -> Result<(), RuntimeError> {
+        if let Some(gate) = &self.stop_gate {
+            let stop = gate.active.load(Ordering::SeqCst)
+                && gate
+                    .branch
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| branch.into())
+                    == branch;
+            if stop {
+                gate.attempts.fetch_add(1, Ordering::SeqCst);
+                gate.entered.notify_one();
+                gate.resume.notified().await;
+                // Every release attempt on this branch takes longer than the
+                // former two-second wait window, even once unblocked.
+                tokio::time::sleep(Duration::from_millis(2300)).await;
+            }
+        }
         Ok(())
     }
 
@@ -422,6 +449,236 @@ fn assemble(
     )
     .unwrap();
     (backend, provider)
+}
+
+async fn diff_fixture(
+    root: &Path,
+    agent: Arc<TestAgent>,
+    large_file: bool,
+) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    if large_file {
+        let file = fs::File::create(source.join("unchanged.dat")).unwrap();
+        file.set_len(17 * 1024 * 1024).unwrap();
+        git(&source, &["add", "unchanged.dat"]);
+    }
+    git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
+    let commit = git(&source, &["rev-parse", "HEAD"]);
+    let repository = "https://example.invalid/fixture.git";
+    let state_dir = root.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let call = CallContext {
+        plugin_id: "fixture".into(),
+        run_id: "diff".into(),
+        timeout_ms: 10_000,
+    };
+    let network_policy = NetworkPolicy::AllowInternet;
+    let (backend, provider) = assemble(
+        &state_dir,
+        source,
+        repository,
+        Default::default(),
+        network_policy,
+        call.clone(),
+        agent,
+        None,
+    );
+    backend
+        .renew_run_lease(RenewRunLeaseRequest {
+            context: diff_mutation(&call, "lease"),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+    let root = backend
+        .prepare_root(PrepareRootRequest {
+            context: diff_mutation(&call, "root"),
+            root: RootDescription {
+                environment: EnvironmentRef::Template("fixture".into()),
+                workspace: WorkspaceSource::Git {
+                    repository: repository.into(),
+                    commit,
+                },
+                working_directory: "/testbed".into(),
+                network_policy,
+            },
+        })
+        .await
+        .unwrap();
+    let branch = backend
+        .fork(ForkRequest {
+            context: diff_mutation(&call, "fork"),
+            parent_state_id: root.state_id.clone(),
+            network_policy,
+            inherit_history: false,
+        })
+        .await
+        .unwrap();
+    (
+        backend,
+        provider,
+        DiffRequest {
+            context: call,
+            branch_id: branch.branch_id,
+            base_state_id: root.state_id,
+        },
+    )
+}
+
+fn diff_mutation(call: &CallContext, key: &str) -> MutationContext {
+    MutationContext {
+        call: call.clone(),
+        idempotency_key: key.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
+    let root = TestDirectory::new();
+    let (backend, _, request) = diff_fixture(&root.0, Arc::new(TestAgent::default()), true).await;
+    backend
+        .file_write(FileWriteRequest {
+            context: diff_mutation(&request.context, "write"),
+            branch_id: request.branch_id.clone(),
+            path: "/testbed/added.txt".into(),
+            content_base64: "Y2hhbmdlCg==".into(),
+        })
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let branch_records = || {
+        db.query_row(
+            "SELECT count(*) FROM own_objects WHERE kind='branch'",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
+    let original_count = branch_records();
+    let first = backend.diff(request.clone()).await.unwrap();
+    assert!(first.content.contains("+change\n"));
+    assert!(!first.content.contains("unchanged.dat"));
+    assert_eq!(branch_records(), original_count + 1);
+    assert_eq!(backend.diff(request).await.unwrap().content, first.content);
+    assert_eq!(
+        branch_records(),
+        original_count + 1,
+        "no second baseline restore for an addition"
+    );
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
+    let root = TestDirectory::new();
+    let gate = Arc::new(StopGate::default());
+    let agent = Arc::new(TestAgent {
+        stop_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let (backend, provider, mut request) = diff_fixture(&root.0, agent, false).await;
+    backend
+        .file_write(FileWriteRequest {
+            context: diff_mutation(&request.context, "write"),
+            branch_id: request.branch_id.clone(),
+            path: "/testbed/added.txt".into(),
+            content_base64: "Y2hhbmdlCg==".into(),
+        })
+        .await
+        .unwrap();
+    request.context.timeout_ms = 3_000;
+    gate.active.store(true, Ordering::SeqCst);
+    let call = request.context.clone();
+    let task = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.diff(request).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    let patch = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the calculated patch must return while baseline release is still blocked")
+        .unwrap()
+        .unwrap();
+    assert!(patch.content.contains("+change\n"));
+    assert_eq!(provider.list_instances().await.unwrap().len(), 2);
+    let reclaimed = backend
+        .reclaim_run(ReclaimRunRequest {
+            context: diff_mutation(
+                &CallContext {
+                    timeout_ms: 800,
+                    ..call.clone()
+                },
+                "partial",
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.status, ReclaimStatus::Unknown);
+    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let lease: String = db
+        .query_row(
+            "SELECT body FROM own_objects WHERE kind='lease' AND id='run'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&lease).unwrap()["reclaiming"],
+        true,
+        "reclamation must obtain the run gate while baseline release is pending"
+    );
+    gate.resume.notify_one();
+    let completed = backend
+        .reclaim_run(ReclaimRunRequest {
+            context: diff_mutation(
+                &CallContext {
+                    timeout_ms: 6_000,
+                    ..call
+                },
+                "resume",
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(completed.status, ReclaimStatus::Complete);
+    assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
+    assert!(provider.list_instances().await.unwrap().is_empty());
+}
+
+#[test]
+fn workspace_diff_reader_rejects_invalid_paths_and_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = TestDirectory::new();
+    let workspace = root.0.join("workspace");
+    fs::create_dir_all(workspace.join("nested")).unwrap();
+    fs::write(root.0.join("outside"), "outside").unwrap();
+    fs::write(workspace.join("nested/file"), "inside").unwrap();
+    symlink("nested/file", workspace.join("file-link")).unwrap();
+    symlink("nested", workspace.join("directory-link")).unwrap();
+
+    for (path, lexical_error) in [
+        ("../outside", true),
+        ("nested//file", true),
+        ("file-link", false),
+        ("directory-link/file", false),
+    ] {
+        let output = Command::new("python3")
+            .current_dir(&workspace)
+            .args(["-c", include_str!("../src/workspace_diff.py"), "read", path])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "read accepted {path:?}");
+        assert!(output.stdout.is_empty());
+        if lexical_error {
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("diff requires workspace-relative paths"));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

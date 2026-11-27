@@ -94,7 +94,9 @@ impl OwnBackend {
                     b.stop_branch(&branch).await?;
                     return Err(MutationFailure::Definite(failure));
                 }
-                let snapshot = b.save_snapshot(&branch).await;
+                let snapshot = b
+                    .capture_prepared_root(&branch, b.save_snapshot(&branch))
+                    .await;
                 b.stop_branch(&branch).await?;
                 Ok(MutationResult::PrepareRoot(snapshot?))
             })
