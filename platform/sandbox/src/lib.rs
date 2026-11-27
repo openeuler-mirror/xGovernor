@@ -23,6 +23,8 @@ pub mod ledger;
 pub mod local;
 pub mod process_group;
 pub mod sqlite_ledger;
+#[cfg(unix)]
+pub mod worktree;
 
 pub use ledger::{ActiveLedgerEntry, ProviderInstanceLedger};
 pub use sqlite_ledger::{RunCapacityReservation, SqliteProviderInstanceLedger};

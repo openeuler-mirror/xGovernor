@@ -10,11 +10,12 @@ use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{select_backend, BackendRegistration};
+use crate::entry::HostedStartError;
 use crate::Result;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,9 @@ impl RunManager {
              CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS hosted_roots (
+                run_id TEXT PRIMARY KEY, binding TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS events (
                 run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
                 source TEXT NOT NULL, source_sequence INTEGER NOT NULL, event TEXT NOT NULL,
@@ -139,12 +143,29 @@ impl RunManager {
     }
 
     pub fn start_run(&self, request: StartRequest) -> std::result::Result<StartResponse, RunError> {
-        self.start_checked(request).map_err(|error| {
+        self.accept(request, None).map_err(|error| {
             error
+                .cause()
                 .downcast_ref::<RunError>()
                 .cloned()
                 .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run admission failed"))
         })
+    }
+
+    pub(crate) fn accept(
+        &self,
+        request: StartRequest,
+        hosted_root: Option<crate::entry::hosted::HostedRoot>,
+    ) -> std::result::Result<StartResponse, HostedStartError> {
+        let mut commit_attempted = false;
+        self.start_checked(request, hosted_root, &mut commit_attempted)
+            .map_err(|error| {
+                if commit_attempted {
+                    HostedStartError::Uncertain(error)
+                } else {
+                    HostedStartError::Rejected(error)
+                }
+            })
     }
 
     /// Resolve the upload target before reading the repository or requesting consent.
@@ -166,7 +187,12 @@ impl RunManager {
         Ok(kind)
     }
 
-    fn start_checked(&self, request: StartRequest) -> Result<StartResponse> {
+    fn start_checked(
+        &self,
+        request: StartRequest,
+        hosted_root: Option<crate::entry::hosted::HostedRoot>,
+        commit_attempted: &mut bool,
+    ) -> Result<StartResponse> {
         if request.start_key.trim().is_empty() || request.goal.trim().is_empty() {
             return Err(RunError::new(
                 RunErrorCode::InvalidRequest,
@@ -224,13 +250,18 @@ impl RunManager {
         match existing {
             Ok(json) => {
                 let record: Record = serde_json::from_str(&json)?;
-                if record.request != request {
+                let prior = read_hosted_root(&tx, &record.summary.run_id)?;
+                if record.request != request
+                    || prior.as_ref().map(|root| root.digest())
+                        != hosted_root.as_ref().map(|root| root.digest())
+                {
                     return Err(RunError::new(
                         RunErrorCode::StartKeyConflict,
                         "start key conflicts with an existing request",
                     )
                     .into());
                 }
+                *commit_attempted = true;
                 tx.commit()?;
                 self.project(&record.summary.run_id)?;
                 return Ok(StartResponse {
@@ -271,7 +302,14 @@ impl RunManager {
                 serde_json::to_string(&record)?
             ],
         )?;
+        if let Some(root) = hosted_root {
+            tx.execute(
+                "INSERT INTO hosted_roots(run_id,binding) VALUES(?1,?2)",
+                params![record.summary.run_id, serde_json::to_string(&root)?],
+            )?;
+        }
         append_lifecycle(&tx, &record)?;
+        *commit_attempted = true;
         tx.commit()?;
         self.project(&record.summary.run_id)?;
         Ok(StartResponse {
@@ -474,6 +512,13 @@ impl RunManager {
         })
     }
 
+    pub(crate) fn hosted_root(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::entry::hosted::HostedRoot>> {
+        read_hosted_root(&self.reader_connection()?, run_id)
+    }
+
     pub fn request(&self, run_id: &str) -> Result<StartRequest> {
         self.read(run_id, |_, record| Ok(record.request.clone()))
     }
@@ -546,6 +591,22 @@ impl RunManager {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn read_hosted_root(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<Option<crate::entry::hosted::HostedRoot>> {
+    let binding = connection
+        .query_row(
+            "SELECT binding FROM hosted_roots WHERE run_id=?1",
+            [run_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    binding
+        .map(|binding| serde_json::from_str(&binding).map_err(Into::into))
+        .transpose()
 }
 
 // Query clients report a vanished owner without acquiring a writer lock. The

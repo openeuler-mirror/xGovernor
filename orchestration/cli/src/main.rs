@@ -1,8 +1,7 @@
-mod assembly;
 mod start;
 
 use clap::{Parser, Subcommand};
-use orchestration_contract::{execution::CallContext, run::*};
+use orchestration_contract::run::*;
 use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
 use std::path::PathBuf;
 
@@ -120,7 +119,7 @@ async fn run() -> Result<()> {
     if matches!(args.action, Action::Reap) {
         println!(
             "{}",
-            serde_json::to_string(&assembly::reap_e2b(&config).await?)?
+            serde_json::to_string(&orchestration_run_manager::entry::reap(&config).await?)?
         );
         return Ok(());
     }
@@ -187,49 +186,8 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Action::Worker { run_id } => {
-            let selected = service
-                .manager
-                .result_run(ResultRequest {
-                    run_id: run_id.clone(),
-                })?
-                .run
-                .backend
-                .ok_or("run has no selected backend")?;
-            let descriptor = config
-                .backends
-                .iter()
-                .find(|b| b.kind == selected)
-                .ok_or("recorded backend is no longer configured")?;
-            let request = service.manager.request(&run_id)?;
-            let directory = service.manager.run_directory(&run_id)?;
-            let _execution_lock = if selected == BackendKind::E2b {
-                Some(
-                    orchestration_backend_own::lock_run(&directory)?
-                        .ok_or("run is locked by its worker or recovery process")?,
-                )
-            } else {
-                None
-            };
-            let provider = assembly::assemble(
-                descriptor,
-                &config,
-                &directory,
-                CallContext {
-                    plugin_id: request.config.algorithm.namespace.clone(),
-                    run_id: run_id.clone(),
-                    timeout_ms: 1000,
-                },
-                request.config.network_policy,
-                true,
-            )
-            .await?;
-            orchestration_run_manager::worker::execute(
-                &service.manager,
-                &config,
-                provider,
-                &run_id,
-            )
-            .await?;
+            orchestration_run_manager::entry::run_worker(&service.manager, &config, &run_id)
+                .await?;
             return Ok(());
         }
         Action::Install { .. } | Action::Reap => unreachable!(),

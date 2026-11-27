@@ -1,12 +1,12 @@
 //! Native backend assembly. Admission and worker instances use backend declarations.
 use std::{path::Path, sync::Arc, time::Duration};
 
+use crate::{config::*, Result};
 use orchestration_backend_own::OwnBackend;
 use orchestration_contract::{
     execution::*,
     run::{BackendKind, RunError, RunErrorCode},
 };
-use orchestration_run_manager::{config::*, Result};
 use platform_agent_opencode::OpenCodeRuntime;
 use platform_contracts_agent::LlmOverrideRequest;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
@@ -24,6 +24,7 @@ pub async fn assemble(
     context: CallContext,
     policy: NetworkPolicy,
     resolve_files: bool,
+    borrowed: Option<orchestration_backend_own::BorrowedRoot>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
@@ -165,6 +166,9 @@ pub async fn assemble(
     if resolve_files {
         manager.spawn_retry_loop();
     }
+    if let Some(seed) = borrowed {
+        own.accept_borrowed_root(seed)?;
+    }
     Ok(Arc::new(own))
 }
 
@@ -199,47 +203,66 @@ fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
 }
 
 /// A timer can invoke this without opening the run manager or an Agent worker.
-pub async fn reap_e2b(config: &Configuration) -> Result<serde_json::Value> {
+pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
     let e2b = config
         .backends
         .iter()
         .find(|descriptor| descriptor.kind == BackendKind::E2b && descriptor.driver == "own")
         .and_then(|descriptor| descriptor.e2b.as_ref())
-        .ok_or("no configured own E2B backend")?;
-    let provider =
-        Arc::new(E2bProvider::new().with_cleanup_options(e2b_provider_options(e2b, true)?));
-    let runtime = Arc::new(OpenCodeRuntime::new(&e2b.opencode_executable));
-    let path = deployment_db();
-    let descriptor = e2b_recovery_descriptor(e2b);
+        .map(|settings| {
+            let options = e2b_provider_options(settings, true)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                Arc::new(E2bProvider::new().with_cleanup_options(options)),
+                Arc::new(OpenCodeRuntime::new(&settings.opencode_executable)),
+                deployment_db(),
+                e2b_recovery_descriptor(settings),
+            ))
+        });
     let mut results = Vec::new();
-    if !config.runs_dir.exists() {
-        return Ok(json!({"runs": results}));
+    if config.runs_dir.exists() {
+        for directory in std::fs::read_dir(&config.runs_dir)? {
+            let directory = directory?;
+            if !directory.file_type()?.is_dir() {
+                continue;
+            }
+            let name = directory.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if uuid::Uuid::parse_str(id).is_err() {
+                continue;
+            }
+            let path = directory.path();
+            match OwnBackend::reap_expired_worktree(&path, id).await {
+                Ok(Some(reaped)) if reaped > 0 => {
+                    results.push(json!({"run_id": id, "backend": "worktree", "reaped": reaped}));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    results.push(
+                        json!({"run_id": id, "backend": "worktree", "error": error.to_string()}),
+                    );
+                }
+            }
+            if let Some(Ok((provider, runtime, db, descriptor))) = &e2b {
+                match OwnBackend::reap_expired_e2b(
+                    &path,
+                    db,
+                    id,
+                    OWN_BACKEND_OWNER,
+                    descriptor,
+                    provider.clone(),
+                    runtime.clone(),
+                )
+                .await
+                {
+                    Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                    Ok(None) => {}
+                    Err(error) => results.push(json!({"run_id": id, "error": error})),
+                }
+            }
+        }
     }
-    for directory in std::fs::read_dir(&config.runs_dir)? {
-        let directory = directory?;
-        if !directory.file_type()?.is_dir() {
-            continue;
-        }
-        let name = directory.file_name();
-        let Some(id) = name.to_str() else { continue };
-        if uuid::Uuid::parse_str(id).is_err() {
-            continue;
-        }
-        match OwnBackend::reap_expired_e2b(
-            &directory.path(),
-            &path,
-            id,
-            OWN_BACKEND_OWNER,
-            &descriptor,
-            provider.clone(),
-            runtime.clone(),
-        )
-        .await
-        {
-            Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
-            Ok(None) => {}
-            Err(error) => results.push(json!({"run_id": id, "error": error})),
-        }
+    if let Some(Err(error)) = e2b {
+        return Err(error);
     }
     Ok(json!({"runs": results}))
 }
@@ -306,4 +329,109 @@ fn credential_environment(
         return Err("invalid credential environment reference".into());
     }
     Ok(name.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use platform_contracts_sandbox::{
+        BackendId, ProviderCreateRequest, ProviderLifecycle, ProviderLifecycleReason,
+    };
+    use platform_sandbox::worktree::{WorktreeConfig, WorktreeProvider};
+    use std::{fs, process::Command};
+
+    #[tokio::test]
+    async fn reap_removes_expired_worktree_left_with_its_git_link() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let git = |path: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&source, &["init", "-q"]);
+        git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
+        let baseline = git(&source, &["rev-parse", "HEAD"]);
+        let runs = root.path().join("runs");
+        let id = uuid::Uuid::new_v4();
+        let run = runs.join(id.to_string());
+        fs::create_dir_all(&run).unwrap();
+        let provider = WorktreeProvider::open(WorktreeConfig {
+            state_dir: run.clone(),
+            source_repository: source.clone(),
+            instance_ttl: Duration::from_secs(60),
+            snapshot_ttl: Duration::from_secs(60),
+            deployment: Default::default(),
+            path_isolation: None,
+        })
+        .unwrap();
+        let instance = provider
+            .create(ProviderCreateRequest {
+                backend_id: BackendId("worktree".into()),
+                owner_ref: OWN_BACKEND_OWNER.into(),
+                reason: ProviderLifecycleReason::Acquire,
+                resource_limits: Default::default(),
+                provider_options: json!({"commit": baseline.trim()}),
+                correlation: json!({}),
+            })
+            .await
+            .unwrap();
+        drop(provider);
+
+        let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+        let private_git = run.join("worktree/repository");
+        let gitdir = private_git.join("worktrees").join(&instance.instance_id.0);
+        fs::write(
+            workspace.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let db_path = run.join("worktree/ledger.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let saved: String = db
+            .query_row("SELECT body FROM resources", [], |row| row.get(0))
+            .unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        record["phase"] = json!("Creating");
+        record["expires_at_ms"] = json!(0);
+        db.execute("UPDATE resources SET body = ?1", [record.to_string()])
+            .unwrap();
+        drop(db);
+        fs::rename(&source, root.path().join("source-moved")).unwrap();
+
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": runs, "algorithms_dir": root.path(), "models": {},
+        }))
+        .unwrap();
+        let worker = orchestration_backend_own::lock_run(&run).unwrap().unwrap();
+        assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
+        assert!(workspace.join(".git").is_file());
+        drop(worker);
+
+        assert_eq!(
+            reap(&config).await.unwrap(),
+            json!({"runs": [{
+                "run_id": id, "backend": "worktree", "reaped": 1,
+            }]})
+        );
+        assert!(!workspace.exists());
+        assert!(!gitdir.exists());
+        assert!(git(&private_git, &["for-each-ref", "refs/xgovernor"]).is_empty());
+        assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
+    }
 }

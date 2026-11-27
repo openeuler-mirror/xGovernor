@@ -1,7 +1,9 @@
 //! Run-owned execution over the shared execution platform.
+mod borrowed_root;
 mod host;
 mod package;
 mod reap;
+pub use borrowed_root::{borrowed_root_ready, BorrowedRoot};
 pub use reap::lock_run;
 mod runtime;
 mod store;
@@ -19,13 +21,16 @@ use platform_contracts_operation::capability::filesystem::{
 use platform_execution::{
     self as execution, OperationExecutionExt, SnapshotAccess, SnapshotManifest, TurnGate,
 };
-use platform_sandbox::quota::InstanceManager;
+use platform_sandbox::{
+    quota::InstanceManager,
+    worktree::{WorktreeDeployment, WorktreeProvider},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
@@ -110,6 +115,7 @@ pub struct OwnBackend(Arc<Inner>);
 enum Environment {
     E2b,
     Docker,
+    Worktree(WorktreeDeployment),
 }
 
 impl Environment {
@@ -117,6 +123,7 @@ impl Environment {
         match self {
             Self::E2b => "e2b",
             Self::Docker => "docker",
+            Self::Worktree(_) => "worktree",
         }
     }
 
@@ -129,8 +136,15 @@ impl Environment {
                 serde_json::json!({"network_mode":"none"})
             }
             Self::Docker => serde_json::json!({"network_mode":"bridge","isolate_peers":true}),
+            Self::Worktree(_) => serde_json::json!({"offline": policy == NetworkPolicy::Offline}),
         }
     }
+}
+
+struct WorktreeSource {
+    provider: Arc<WorktreeProvider>,
+    repository: String,
+    _execution_lock: std::fs::File,
 }
 
 struct Inner {
@@ -143,6 +157,8 @@ struct Inner {
     policy: NetworkPolicy,
     environment: Environment,
     snapshot_ttl: chrono::Duration,
+    borrowed_root: OnceLock<BorrowedRoot>,
+    worktree: Option<WorktreeSource>,
     llm: Option<LlmOverrideRequest>,
     bootstrap: RuntimeExtensions,
     store: store::Store,
@@ -180,6 +196,7 @@ impl OwnBackend {
             bootstrap,
             Environment::E2b,
             chrono::Duration::hours(24),
+            None,
         )?;
         backend.start_reaper();
         Ok(backend)
@@ -230,7 +247,68 @@ impl OwnBackend {
             bootstrap,
             Environment::Docker,
             ttl,
+            None,
         )?;
+        backend.start_reaper();
+        Ok(backend)
+    }
+
+    /// Register the run's trusted local Git source and enclosing deployment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_worktree(
+        path: &Path,
+        runtime: Arc<dyn AgentRuntime>,
+        manager: Arc<InstanceManager>,
+        owner: String,
+        context: CallContext,
+        grants: BTreeSet<Capability>,
+        policy: NetworkPolicy,
+        llm: Option<LlmOverrideRequest>,
+        bootstrap: RuntimeExtensions,
+        provider: Arc<WorktreeProvider>,
+        repository: String,
+    ) -> BackendResult<Self> {
+        let deployment = provider.deployment();
+        if deployment.network_isolated != (policy == NetworkPolicy::Offline) {
+            return Err(error(
+                ErrorCode::CapabilityDenied,
+                "worktree deployment does not supply the requested network policy",
+            ));
+        }
+        if repository.is_empty() {
+            return Err(error(
+                ErrorCode::InvalidParams,
+                "worktree repository identity is required",
+            ));
+        }
+        let ttl = chrono::Duration::from_std(provider.snapshot_ttl()).map_err(internal)?;
+        let directory = provider.run_directory().to_path_buf();
+        let execution_lock = lock_run(&directory).map_err(internal)?.ok_or_else(|| {
+            error(
+                ErrorCode::BranchBusy,
+                "run is locked by its worker or recovery process",
+            )
+        })?;
+        let backend = Self::open_for_environment(
+            path,
+            runtime,
+            manager,
+            serde_json::json!({}),
+            owner,
+            context,
+            grants,
+            policy,
+            llm,
+            bootstrap,
+            Environment::Worktree(deployment),
+            ttl,
+            Some(WorktreeSource {
+                provider,
+                repository,
+                _execution_lock: execution_lock,
+            }),
+        )?;
+        reap::bind_worktree_store(&directory, path)?;
         backend.start_reaper();
         Ok(backend)
     }
@@ -249,6 +327,7 @@ impl OwnBackend {
         bootstrap: RuntimeExtensions,
         environment: Environment,
         snapshot_ttl: chrono::Duration,
+        worktree: Option<WorktreeSource>,
     ) -> BackendResult<Self> {
         if environment == Environment::E2b
             && matches!(
@@ -276,8 +355,16 @@ impl OwnBackend {
         let store = store::Store::open(path)?;
         let mut admission = serde_json::json!({"run":context.run_id,"plugin":context.plugin_id,"grants":grants,"network_policy":policy,"owner":owner});
         admission["execution_version"] = serde_json::json!(1);
-        if environment == Environment::Docker {
+        if environment != Environment::E2b {
             admission["environment"] = serde_json::json!(environment.backend_id());
+        }
+        if let Some(source) = &worktree {
+            let deployment = source.provider.deployment();
+            admission["worktree"] = serde_json::json!({
+                "repository": source.repository,
+                "container_isolated": deployment.container_isolated,
+                "network_isolated": deployment.network_isolated,
+            });
         }
         if let Some(old) = store.get::<serde_json::Value>("admission", "run")? {
             if old != admission {
@@ -299,6 +386,8 @@ impl OwnBackend {
             policy,
             environment,
             snapshot_ttl,
+            borrowed_root: OnceLock::new(),
+            worktree,
             llm,
             bootstrap,
             store,
@@ -464,33 +553,8 @@ impl OwnBackend {
         self.require_live()?;
         let workspace = self.execution_workspace(runtime_id)?;
         let backend = self.0.manager.backend_for(runtime_id).map_err(internal)?;
-        if backend.backend_id() != self.0.environment.backend_id() {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "root uses a different environment",
-            ));
-        }
+        self.verify_root_instance(runtime_id).await?;
         if self.0.environment == Environment::Docker {
-            let instance = self
-                .0
-                .manager
-                .recorded_instance(runtime_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| {
-                    error(
-                        ErrorCode::BranchNotFound,
-                        "Docker instance missing from ledger",
-                    )
-                })?;
-            let isolated = self.0.policy == NetworkPolicy::Offline;
-            let expected = if isolated { "none" } else { "bridge" };
-            if instance.metadata["network_mode"] != expected {
-                return Err(error(
-                    ErrorCode::CapabilityDenied,
-                    "root Docker network differs from run admission",
-                ));
-            }
             let git = platform_contracts_operation::BackendPath(format!(
                 "{}/.git",
                 workspace.root.trim_end_matches('/')
@@ -667,11 +731,15 @@ impl ExecutionBackend for OwnBackend {
             .into(),
             network_policies: match self.0.environment {
                 Environment::E2b => [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
-                Environment::Docker => [self.0.policy].into(),
+                Environment::Docker | Environment::Worktree(_) => [self.0.policy].into(),
             },
             isolation: match self.0.environment {
                 Environment::E2b => Isolation::Sandbox,
                 Environment::Docker => Isolation::Container,
+                Environment::Worktree(deployment) if deployment.container_isolated => {
+                    Isolation::Container
+                }
+                Environment::Worktree(_) => Isolation::Workspace,
             },
             joint_snapshots: true,
             independent_branches: true,

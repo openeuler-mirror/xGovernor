@@ -1,15 +1,24 @@
-//! Recovery of run-owned E2B resources by an independent host process.
+//! Recovery of run-owned resources by an independent host process.
 use super::*;
 use host::LeaseRecord;
 use platform_contracts_sandbox::ProviderKind;
 use platform_sandbox::{
-    e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
+    e2b::E2bProvider, quota::InstanceManagerConfig, worktree::WorktreeProvider,
+    SqliteProviderInstanceLedger,
 };
 use serde_json::Value;
 use std::{
-    fs::{File, OpenOptions},
-    io,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+        },
+    },
+    path::PathBuf,
 };
 
 /// The worker and external reaper serialize on the same run-local file.
@@ -34,6 +43,64 @@ pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
     Err(error)
 }
 
+const WORKTREE_STORE: &str = "worktree/backend-store";
+
+/// Bind the provider journal to the trusted store that carries its run lease.
+pub(super) fn bind_worktree_store(directory: &Path, path: &Path) -> BackendResult<()> {
+    let path = fs::canonicalize(path).map_err(internal)?;
+    let binding = directory.join(WORKTREE_STORE);
+    let bytes = path.as_os_str().as_bytes();
+    match fs::read(&binding) {
+        Ok(saved) if saved == bytes => return Ok(()),
+        Ok(_) => {
+            return Err(error(
+                ErrorCode::CapabilityDenied,
+                "worktree run store differs",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(internal(error)),
+    }
+    // The run lock serializes publication. An interrupted write leaves no
+    // partial binding for the reaper to mistake for a persisted store path.
+    let temporary = binding.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(internal)?;
+    file.write_all(bytes).map_err(internal)?;
+    file.sync_all().map_err(internal)?;
+    fs::rename(temporary, binding).map_err(internal)?;
+    File::open(directory.join("worktree"))
+        .and_then(|directory| directory.sync_all())
+        .map_err(internal)
+}
+
+fn worktree_lease_is_live(path: &Path, run_id: &str) -> BackendResult<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(internal("run ledger must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(internal(error)),
+    }
+    let store = store::Store::open_existing(path)?;
+    let Some(admission) = store.get::<Admission>("admission", "run")? else {
+        return Ok(false);
+    };
+    if admission.run != run_id || admission.environment.as_deref() != Some("worktree") {
+        return Ok(false);
+    }
+    let Some(lease) = store.get::<LeaseRecord>("lease", "run")? else {
+        return Ok(false);
+    };
+    let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
+    Ok(!lease.reclaiming && expiry > chrono::Utc::now())
+}
+
 #[derive(Deserialize)]
 struct Admission {
     run: String,
@@ -46,6 +113,45 @@ struct Admission {
 }
 
 impl OwnBackend {
+    /// Sweep a worktree journal only when no worker holds the run and its
+    /// recorded lease no longer protects it.
+    pub async fn reap_expired_worktree(
+        directory: &Path,
+        run_id: &str,
+    ) -> BackendResult<Option<usize>> {
+        if !directory.join("worktree").try_exists().map_err(internal)? {
+            return Ok(None);
+        }
+        let Some(_lock) = lock_run(directory).map_err(internal)? else {
+            return Ok(None);
+        };
+        let stores = match fs::read(directory.join(WORKTREE_STORE)) {
+            Ok(binding) => {
+                let path = PathBuf::from(OsString::from_vec(binding));
+                if !path.is_absolute() {
+                    return Err(internal("worktree run store binding is invalid"));
+                }
+                vec![path]
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Earlier worktree workers used these run-local store names.
+                vec![
+                    directory.join("backend.sqlite"),
+                    directory.join("backend.db"),
+                ]
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        for path in stores {
+            if worktree_lease_is_live(&path, run_id)? {
+                return Ok(None);
+            }
+        }
+        WorktreeProvider::reap_expired_in(directory)
+            .await
+            .map_err(internal)
+    }
+
     /// Keep trusted connection settings and the credential reference available
     /// for recovery. Call under the worker lock before leasing the run.
     pub fn record_recovery_connection(&self, descriptor: &Value) -> BackendResult<()> {
@@ -162,6 +268,7 @@ impl OwnBackend {
             Default::default(),
             Environment::E2b,
             chrono::Duration::hours(24),
+            None,
         )?;
         for row in reservations {
             backend.recover_reservation(&row.runtime_id, row.created_at_ms)?;

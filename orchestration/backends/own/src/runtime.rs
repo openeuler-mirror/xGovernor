@@ -9,7 +9,8 @@ use platform_contracts_operation::{
     BackendPath, OperationBackend, OperationError,
 };
 use platform_contracts_sandbox::{
-    BackendId, ProviderControlError, ProviderInstanceId, ProviderSnapshotId,
+    BackendId, ProviderControlError, ProviderInstance, ProviderInstanceId, ProviderLifecycle,
+    ProviderSnapshot, ProviderSnapshotId,
 };
 use platform_execution::{
     CaptureCheckpointError, QuiescentCheckpointError, RestoreInstanceError, StartInstanceError,
@@ -111,7 +112,7 @@ pub(super) async fn resolve_path(
 }
 
 impl OwnBackend {
-    fn backend_id(&self) -> BackendId {
+    pub(super) fn backend_id(&self) -> BackendId {
         BackendId(self.0.environment.backend_id().into())
     }
 
@@ -155,7 +156,8 @@ impl OwnBackend {
         for (key, value) in selection {
             match (self.0.environment, key.as_str()) {
                 (Environment::E2b, "template_id")
-                | (Environment::Docker, "image" | "bootstrap") => {
+                | (Environment::Docker, "image" | "bootstrap")
+                | (Environment::Worktree(_), "commit") => {
                     options[key] = value.clone();
                 }
                 _ => {
@@ -235,6 +237,9 @@ impl OwnBackend {
         let _run = self.0.run_gate.read().await;
         self.provision_root_inner(branch, root, selection, llm)
             .await
+            .map_err(|failure| match failure {
+                MutationFailure::Definite(error) | MutationFailure::Uncertain(error) => error,
+            })
     }
 
     pub(super) async fn provision_root_inner(
@@ -243,13 +248,14 @@ impl OwnBackend {
         root: &str,
         selection: Value,
         llm: Option<LlmOverrideRequest>,
-    ) -> BackendResult<()> {
+    ) -> Result<(), MutationFailure> {
         self.require_live()?;
         if llm.as_ref().is_some_and(|config| config.api_key.is_some()) {
             return Err(error(
                 ErrorCode::InvalidParams,
                 "use host environment model credentials",
-            ));
+            )
+            .into());
         }
         self.0
             .runtime
@@ -266,7 +272,8 @@ impl OwnBackend {
             return Err(error(
                 ErrorCode::IdempotencyConflict,
                 "execution identity is already recorded",
-            ));
+            )
+            .into());
         }
         let mut options = self.provider_options(root, &selection)?;
         if self.0.environment == Environment::E2b {
@@ -302,17 +309,20 @@ impl OwnBackend {
         {
             Ok(()) => {}
             Err(StartInstanceError::Provider(e)) => {
+                let failure = error(provider_code(&e), e.to_string());
                 if definite_rejection(&e) {
                     self.mark_released(branch)?;
+                    return Err(MutationFailure::Definite(failure));
                 }
-                return Err(error(provider_code(&e), e.to_string()));
+                return Err(failure.into());
             }
             Err(StartInstanceError::Runtime(e)) => {
                 let _ = self.stop_branch(branch).await;
-                return Err(runtime_failure(e));
+                return Err(runtime_failure(e).into());
             }
         }
         self.publish_execution(branch, &workspace)
+            .map_err(Into::into)
     }
 
     fn publish_execution(&self, branch: &str, workspace: &RuntimeWorkspace) -> BackendResult<()> {
@@ -332,23 +342,29 @@ impl OwnBackend {
             absent_since_ms: None,
         };
         self.0.store.insert("capture", &state_id, &intent)?;
-        let captured = execution::capture_quiescent_checkpoint(
-            self.0.runtime.as_ref(),
-            &self.0.manager,
-            &self.backend_id(),
-            branch,
-            &state_id,
-            false,
-            async |state: RuntimeStateSnapshot| {
-                intent.state = Some(state.clone());
-                if let Err(error) = self.0.store.put("capture", &state_id, &intent) {
-                    let _ = self.0.runtime.delete_checkpoint_state(&state).await;
-                    return Err(error);
-                }
-                Ok(state)
-            },
-        )
-        .await;
+        let record_export = async |state: RuntimeStateSnapshot| {
+            intent.state = Some(state.clone());
+            if let Err(error) = self.0.store.put("capture", &state_id, &intent) {
+                let _ = self.0.runtime.delete_checkpoint_state(&state).await;
+                return Err(error);
+            }
+            Ok(state)
+        };
+        let captured = if self.0.worktree.is_some() {
+            self.capture_worktree(branch, &state_id, record_export)
+                .await
+        } else {
+            execution::capture_quiescent_checkpoint(
+                self.0.runtime.as_ref(),
+                &self.0.manager,
+                &self.backend_id(),
+                branch,
+                &state_id,
+                false,
+                record_export,
+            )
+            .await
+        };
         let (state, snapshot) = match captured {
             Ok(value) => value,
             Err(QuiescentCheckpointError::Control(e)) => {
@@ -394,6 +410,9 @@ impl OwnBackend {
         };
         intent.snapshot = Some(snapshot.snapshot_id.clone());
         self.0.store.put("capture", &state_id, &intent)?;
+        let provider_expiry = snapshot.metadata["expires_at_ms"]
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis);
         let manifest =
             SnapshotManifest::new(self.backend_id(), snapshot.snapshot_id, workspace, state)
                 .map_err(runtime_failure)?;
@@ -402,7 +421,12 @@ impl OwnBackend {
         } else {
             chrono::Utc::now()
         };
-        let expires_at = (ttl_start + self.0.snapshot_ttl).to_rfc3339();
+        let expires_at = if self.0.worktree.is_some() {
+            provider_expiry.ok_or_else(|| internal("worktree checkpoint expiry missing"))?
+        } else {
+            ttl_start + self.0.snapshot_ttl
+        }
+        .to_rfc3339();
         self.0.store.insert(
             "state",
             &state_id,
@@ -418,6 +442,69 @@ impl OwnBackend {
         })
     }
 
+    async fn capture_worktree<F>(
+        &self,
+        branch: &str,
+        request_id: &str,
+        record_export: impl FnOnce(RuntimeStateSnapshot) -> F,
+    ) -> Result<(RuntimeStateSnapshot, ProviderSnapshot), QuiescentCheckpointError<BackendError>>
+    where
+        F: Future<Output = BackendResult<RuntimeStateSnapshot>>,
+    {
+        let operation = self.0.manager.backend_for(branch).map_err(|error| {
+            QuiescentCheckpointError::Control(OperationError::Transport {
+                message: error.to_string(),
+            })
+        })?;
+        let fence = format!("checkpoint:{request_id}");
+        operation
+            .begin_turn(&fence)
+            .await
+            .map_err(QuiescentCheckpointError::Control)?;
+        if let Err(error) = operation.block_turn(&fence) {
+            let _ = operation.finish_turn(&fence).await;
+            return Err(QuiescentCheckpointError::Control(error));
+        }
+        let result = async {
+            let state = self
+                .0
+                .runtime
+                .export_checkpoint_state(branch)
+                .await
+                .map_err(CaptureCheckpointError::Export)?;
+            let state = record_export(state)
+                .await
+                .map_err(CaptureCheckpointError::RecordExport)?;
+            match self
+                .0
+                .manager
+                .checkpoint_instance_correlated(
+                    branch,
+                    json!({ "request_id": request_id, "memory": false }),
+                )
+                .await
+            {
+                Ok(snapshot) => Ok((state, snapshot)),
+                Err(error) => Err(CaptureCheckpointError::Snapshot { error, state }),
+            }
+        }
+        .await;
+        let cleanup = operation.finish_turn(&fence).await;
+        if let (Ok((state, snapshot)), Err(error)) = (&result, cleanup) {
+            return Err(QuiescentCheckpointError::Capture(
+                CaptureCheckpointError::Snapshot {
+                    error: ProviderControlError::ProviderFailure {
+                        provider: snapshot.provider.clone(),
+                        message: error.to_string(),
+                        details: json!({"snapshot_id": snapshot.snapshot_id}),
+                    },
+                    state: state.clone(),
+                },
+            ));
+        }
+        result.map_err(QuiescentCheckpointError::Capture)
+    }
+
     pub(super) async fn load(
         &self,
         state_id: &str,
@@ -426,22 +513,30 @@ impl OwnBackend {
     ) -> Result<(), MutationFailure> {
         let _snapshot = self.0.snapshots.restoring(state_id).await;
         let state = self.state(state_id)?;
-        if state.manifest.backend_id != self.backend_id() {
+        self.restore_manifest(state.manifest, branch, inherit).await
+    }
+
+    pub(super) async fn restore_manifest(
+        &self,
+        manifest: SnapshotManifest,
+        branch: &str,
+        inherit: bool,
+    ) -> Result<(), MutationFailure> {
+        if manifest.backend_id != self.backend_id() {
             return Err(error(
                 ErrorCode::CapabilityDenied,
                 "snapshot uses a different environment",
             )
             .into());
         }
-        let history = state
-            .manifest
+        let history = manifest
             .restore_state(self.0.runtime.as_ref(), inherit)
             .map_err(runtime_failure)?;
         self.0
             .runtime
             .validate_llm_config(self.0.llm.as_ref())
             .map_err(runtime_failure)?;
-        let mut workspace = state.manifest.workspace;
+        let mut workspace = manifest.workspace;
         workspace.workspace_id = branch.into();
         workspace.metadata = Value::Null;
         let mut request = self.branch_start(branch, workspace.clone());
@@ -454,7 +549,7 @@ impl OwnBackend {
             &self.0.manager,
             self.backend_id(),
             self.0.owner.clone(),
-            state.manifest.snapshot_id,
+            manifest.snapshot_id,
             options,
             request,
         )
@@ -577,37 +672,15 @@ impl OwnBackend {
                     .await
                     .map_err(internal)?;
             } else {
-                let instance = match intent.kind {
-                    ProvisionKind::Create => self.0.manager.pending_created_instance(branch).await,
-                    ProvisionKind::Load => {
-                        self.0.manager.pending_snapshot_load_instance(branch).await
-                    }
-                    ProvisionKind::Unknown => {
-                        let (create, load) = tokio::try_join!(
-                            self.0.manager.pending_created_instance(branch),
-                            self.0.manager.pending_snapshot_load_instance(branch),
-                        )
-                        .map_err(internal)?;
-                        match (create, load) {
-                            (Some(create), Some(load))
-                                if create.instance_id != load.instance_id =>
-                            {
-                                return Err(error(
-                                    ErrorCode::CapabilityDenied,
-                                    "multiple owned resources match the capacity identity",
-                                ));
-                            }
-                            (create, load) => Ok(create.or(load)),
-                        }
-                    }
-                }
-                .map_err(internal)?;
+                let instance = self.pending_provision(branch, intent.kind).await?;
                 if let Some(instance) = instance {
                     let owner = match self.0.environment {
                         Environment::E2b => {
                             &instance.metadata["platform_metadata"]["xgovernor_owner_ref"]
                         }
-                        Environment::Docker => &instance.metadata["owner_ref"],
+                        Environment::Docker | Environment::Worktree(_) => {
+                            &instance.metadata["owner_ref"]
+                        }
                     };
                     if owner.as_str() != Some(&self.0.owner)
                         || instance.backend_id != self.backend_id()
@@ -639,6 +712,56 @@ impl OwnBackend {
                 .map_err(internal)?;
         }
         self.mark_released(branch)
+    }
+
+    async fn pending_provision(
+        &self,
+        branch: &str,
+        kind: ProvisionKind,
+    ) -> BackendResult<Option<ProviderInstance>> {
+        let create = matches!(kind, ProvisionKind::Create | ProvisionKind::Unknown);
+        let load = matches!(kind, ProvisionKind::Load | ProvisionKind::Unknown);
+        let (created, loaded) = if let Some(source) = &self.0.worktree {
+            let instances = source.provider.list_instances().await.map_err(internal)?;
+            let find = |prefix| {
+                let request = format!("{prefix}:{branch}");
+                instances
+                    .iter()
+                    .find(|instance| instance.metadata["request_id"].as_str() == Some(&request))
+                    .cloned()
+            };
+            (
+                create.then(|| find("create")).flatten(),
+                load.then(|| find("load")).flatten(),
+            )
+        } else {
+            tokio::try_join!(
+                async {
+                    if create {
+                        self.0.manager.pending_created_instance(branch).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if load {
+                        self.0.manager.pending_snapshot_load_instance(branch).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .map_err(internal)?
+        };
+        if let (Some(created), Some(loaded)) = (&created, &loaded) {
+            if created.instance_id != loaded.instance_id {
+                return Err(error(
+                    ErrorCode::CapabilityDenied,
+                    "multiple owned resources match the capacity identity",
+                ));
+            }
+        }
+        Ok(created.or(loaded))
     }
 
     fn mark_released(&self, branch: &str) -> BackendResult<()> {

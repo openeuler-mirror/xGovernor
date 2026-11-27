@@ -15,7 +15,10 @@ pub struct Service {
 
 impl Service {
     pub fn start_run(&self, request: StartRequest) -> Result<StartResponse> {
-        let response = self.manager.start_run(request)?;
+        self.spawn_accepted(self.manager.start_run(request)?)
+    }
+
+    pub(crate) fn spawn_accepted(&self, response: StartResponse) -> Result<StartResponse> {
         if response.status == RunStatus::Accepted {
             // Multiple identical entry requests may spawn workers; the durable
             // claim admits exactly one. Children have no entry-owned stdio.

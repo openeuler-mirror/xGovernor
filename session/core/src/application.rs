@@ -1593,6 +1593,110 @@ impl SessionApplication {
         self.checkpoint_with_memory(ctx, request, false).await
     }
 
+    /// Pin a recorded filesystem checkpoint for a trusted run entry. The
+    /// durable reference serializes with checkpoint deletion across processes.
+    pub async fn pin_run_checkpoint(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+        lease: &SessionLeaseClaim,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<crate::PinnedRunCheckpoint, SessionDomainError> {
+        if start_key.trim().is_empty() {
+            return Err(SessionDomainError::InvalidRequest {
+                message: "run start key is required".into(),
+            });
+        }
+        let _transaction = self.snapshot_transactions.read().await;
+        let session = self.require_session(ctx, runtime_id).await?;
+        self.check_lease_holder(runtime_id, lease).await?;
+        let _operation = self.claim_operation(runtime_id)?;
+        let checkpoint = self
+            .records
+            .get_checkpoint(checkpoint_id)
+            .await?
+            .filter(|checkpoint| {
+                checkpoint.source_runtime_id == runtime_id
+                    && checkpoint.owner_ref == ctx.owner_ref()
+                    && checkpoint.created_at_ms >= session.created_at_ms
+                    && !matches!(
+                        session.status,
+                        SessionStatus::Closed | SessionStatus::Failed
+                    )
+            })
+            .ok_or_else(|| SessionDomainError::NotFound {
+                runtime_id: checkpoint_id.into(),
+            })?;
+        let registration = self.registration_for_record(&session)?;
+        let (provider_id, manager) = provider_for_isolation(registration, &session.isolation)?;
+        let source: crate::E2bCheckpointSource = serde_json::from_value(
+            checkpoint.isolation.metadata[crate::run_checkpoint::SOURCE_METADATA].clone(),
+        )
+        .map_err(|_| SessionDomainError::InvalidRequest {
+            message: "checkpoint has no verified E2B filesystem source".into(),
+        })?;
+        let current = manager
+            .recorded_instance(runtime_id)
+            .await
+            .map_err(map_provider_error)?;
+        if provider_id != "e2b"
+            || current.is_none_or(|instance| {
+                instance.instance_id.0 != source.instance_id
+                    || instance.metadata["owner_ref"].as_str()
+                        != Some(checkpoint.owner_ref.as_str())
+            })
+        {
+            return Err(SessionDomainError::Conflict {
+                message: "checkpoint belongs to a different session generation".into(),
+            });
+        }
+        let mut workspace = checkpoint.workspace;
+        workspace.metadata = serde_json::Value::Null;
+        let manifest = execution::SnapshotManifest::new(
+            platform_contracts_sandbox::BackendId(provider_id),
+            platform_contracts_sandbox::ProviderSnapshotId(checkpoint.provider_snapshot_id),
+            workspace,
+            checkpoint.runtime_state,
+        )
+        .map_err(map_runtime_error)?;
+        let Some(attempt_id) = self
+            .records
+            .pin_checkpoint(runtime_id, checkpoint_id, start_key)
+            .await?
+        else {
+            return Err(SessionDomainError::Conflict {
+                message: "checkpoint is being deleted or start key is already pinned".into(),
+            });
+        };
+        Ok(crate::PinnedRunCheckpoint {
+            attempt_id,
+            source,
+            manifest,
+        })
+    }
+
+    /// Roll back only the attempt that was rejected before admission.
+    pub async fn rollback_run_checkpoint(
+        &self,
+        attempt_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        self.records.rollback_checkpoint_pin(attempt_id).await
+    }
+
+    /// The trusted entry releases this pin once the independent worker owns
+    /// its root or its cleanup has been positively confirmed.
+    pub async fn release_run_checkpoint(
+        &self,
+        runtime_id: &str,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<(), SessionDomainError> {
+        self.records
+            .release_checkpoint_pin(runtime_id, checkpoint_id, start_key)
+            .await
+    }
+
     async fn checkpoint_with_memory(
         &self,
         ctx: &SecurityContext,
@@ -1749,6 +1853,30 @@ impl SessionApplication {
                 message: "source is no longer active".into(),
             });
         }
+        if let Some(metadata) = record.isolation.metadata.as_object_mut() {
+            metadata.remove(crate::run_checkpoint::SOURCE_METADATA);
+        }
+        if !include_memory && provider_id == "e2b" {
+            // The session options are server-owned after normalization, but
+            // the provider ledger establishes the actual instance and policy.
+            if let Some(source) = manager
+                .recorded_instance(&request.runtime_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|instance| {
+                    crate::E2bCheckpointSource::recorded(
+                        &instance,
+                        &provider_snapshot,
+                        &ctx.owner_ref(),
+                        &record.isolation.metadata["provider_options"],
+                    )
+                })
+            {
+                record.isolation.metadata[crate::run_checkpoint::SOURCE_METADATA] =
+                    serde_json::json!(source);
+            }
+        }
         let created_at_ms = self.clock.now_ms();
         if let Err(error) = self
             .records
@@ -1836,13 +1964,16 @@ impl SessionApplication {
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         let _deployment = request.deployment.clone();
         let _requested_capabilities = request.requested_capabilities.clone();
-        let checkpoint = self
+        let mut checkpoint = self
             .records
             .get_checkpoint(&request.checkpoint_id)
             .await?
             .ok_or_else(|| SessionDomainError::NotFound {
                 runtime_id: request.checkpoint_id.clone(),
             })?;
+        if let Some(metadata) = checkpoint.isolation.metadata.as_object_mut() {
+            metadata.remove(crate::run_checkpoint::SOURCE_METADATA);
+        }
         let registration = self.registration(&checkpoint.runtime_state.runtime_kind)?;
         let runtime = Arc::clone(&registration.runtime);
         let runtime_llm = request.llm.as_ref().map(runtime_llm_override);
@@ -2839,6 +2970,31 @@ pub trait SessionRepository: Send + Sync {
         _body: serde_json::Value,
     ) -> Result<(), SessionDomainError> {
         Ok(())
+    }
+    async fn pin_checkpoint(
+        &self,
+        _runtime_id: &str,
+        _checkpoint_id: &str,
+        _start_key: &str,
+    ) -> Result<Option<String>, SessionDomainError> {
+        Err(SessionDomainError::Unavailable {
+            message: "durable checkpoint pins are unavailable".into(),
+        })
+    }
+    async fn rollback_checkpoint_pin(&self, _attempt_id: &str) -> Result<(), SessionDomainError> {
+        Err(SessionDomainError::Unavailable {
+            message: "durable checkpoint pins are unavailable".into(),
+        })
+    }
+    async fn release_checkpoint_pin(
+        &self,
+        _runtime_id: &str,
+        _checkpoint_id: &str,
+        _start_key: &str,
+    ) -> Result<(), SessionDomainError> {
+        Err(SessionDomainError::Unavailable {
+            message: "durable checkpoint pins are unavailable".into(),
+        })
     }
     async fn operation_intents(
         &self,

@@ -25,6 +25,7 @@ platform-contracts-operation = { path = "../../../platform/contracts/operation" 
 platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }
 
 [dev-dependencies]
+orchestration-run-manager = { path = "../../run-manager" }
 platform-agent-opencode = { path = "../../../platform/agents/opencode" }
 orchestration-compat = { path = "../../tests" }
 platform-agent-pi = { path = "../../../platform/agents/pi" }
