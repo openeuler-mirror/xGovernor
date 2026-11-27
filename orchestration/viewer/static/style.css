@@ -157,6 +157,11 @@ select { height: 32px; padding: 0 8px; border: 1px solid var(--border); border-r
 .node .badge.low rect { fill: var(--bad-soft); }
 .node .badge.low text { fill: var(--bad); }
 .node .marker { font-size: 11px; fill: var(--warn); }
+.lane-band { fill: var(--surface-2); stroke: var(--border); stroke-width: 1; }
+.lane-title { fill: var(--muted); font-size: 12.5px; font-weight: 600; }
+.lane-card .marker { fill: var(--muted); }
+.lane-card.pending { cursor: default; }
+.lane-card.pending text { fill: var(--muted); }
 @keyframes pulse { 0% { stroke-width: 6; } 100% { stroke-width: 2; } }
 @media (prefers-reduced-motion: reduce) { .node.fresh rect.card { animation: none; } }
 

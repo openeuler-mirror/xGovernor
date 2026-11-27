@@ -4,6 +4,11 @@ A read-only page that replays a run from its run record: the branch graph,
 scores, selection and result, event by event. It needs no platform access.
 The page uses built-in browser APIs and bundled assets.
 
+For MCTS runs the author has its own lane, with one card per draft or
+revision of the scoring script; the graph shows the root and solver branches.
+The import buttons read exported records or run directories from the computer
+that runs the browser; runs on the viewer host are listed in the run picker.
+
 See the [usage guide](../../docs/usage.md#结果导出与回放) for opening a record.
 The address fragment `#run=<id>&tab=<events|node|result|run>&node=<id>`
 selects a run, side panel and node.

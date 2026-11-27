@@ -196,7 +196,34 @@ class ServerTest(unittest.TestCase):
         self.assertIsNone(value["usage"])
         (self.runs / RUN / "selected.patch").unlink()
         (self.runs / RUN / "selected.patch").write_text("+line\n")
+        projection = self.runs / RUN / "state.json"
+        state = json.loads(projection.read_bytes())
+        state["patch_view"] = {"status": "delivered", "bytes": len(b"+line\n")}
+        projection.write_text(json.dumps(state))
         self.assertEqual(json.loads(self.get(f"/api/runs/{RUN}")[1])["patch"], "+line\n")
+        for damaged in (b"+line\nMORE", b"\xffline\n"):
+            with self.subTest(damaged=damaged):
+                (self.runs / RUN / "selected.patch").write_bytes(damaged)
+                value = json.loads(self.get(f"/api/runs/{RUN}")[1])
+                self.assertIsNone(value["patch"])
+                self.assertEqual(value["patch_view"], {"status": "damaged"})
+                self.assertEqual(value["omitted"][0]["reason"], "damaged")
+
+        with_bom = "\ufeff\ufeff+change\n".encode()
+        (self.runs / RUN / "selected.patch").write_bytes(with_bom)
+        state["patch_view"]["bytes"] = len(with_bom)
+        projection.write_text(json.dumps(state))
+        self.assertEqual(json.loads(self.get(f"/api/runs/{RUN}")[1])["patch"], "\ufeff+change\n")
+
+        state["status"] = "interrupted"
+        state["patch_view"] = {"status": "omitted", "bytes": 8 * 1024 * 1024 + 1}
+        state["record"] = {"result": None, "last_sequence": 2}
+        projection.write_text(json.dumps(state))
+        bounded = json.loads(self.get(f"/api/runs/{RUN}")[1])
+        self.assertEqual(bounded["run"]["status"], "interrupted")
+        self.assertIsNone(bounded["patch"])
+        self.assertEqual(bounded["omitted"][0]["reason"], "size_limit")
+        self.assertEqual([event["sequence"] for event in bounded["events"]], [1, 2])
 
     def test_refuses_paths_and_symlinks(self):
         for path in ("/api/runs/..%2Fsecret", "/api/runs/../secret", "/api/runs/11111111-1111-4111-8111-111111111111",
