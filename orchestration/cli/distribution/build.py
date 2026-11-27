@@ -34,9 +34,13 @@ def main():
         for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/mcts']:
             shutil.copytree(root / 'orchestration' / directory, package / directory, ignore=shutil.ignore_patterns('__pycache__'))
         (package / 'wheelhouse').mkdir()
-        # Registration still imports the legacy DeepSWE task adapter.
         sources = []
-        for name, relative in [('tasks', 'tasks'), ('algorithm', 'algorithms/mcts'), ('legacy', 'legacy/opencode-host')]:
+        for name, relative in [
+            ('sdk', 'sdk'),
+            ('tasks', 'tasks'),
+            ('algorithm', 'algorithms/mcts'),
+            ('legacy', 'legacy/opencode-host'),
+        ]:
             destination = Path(temporary) / name
             shutil.copytree(root / 'orchestration' / relative, destination,
                             ignore=shutil.ignore_patterns('__pycache__', '*.egg-info', 'build'))

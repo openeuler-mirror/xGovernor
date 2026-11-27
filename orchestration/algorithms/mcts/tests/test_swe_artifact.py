@@ -84,7 +84,7 @@ class SweArtifactTests(unittest.TestCase):
         host = host or self.host
         before = snapshot(self.root)
         head = self.git("rev-parse", "HEAD")
-        result = artifact.git_diff(None, self.task, host=host, branch_id="candidate",
+        result = artifact.git_diff("candidate", self.task, host=host, branch_id="candidate",
                                    wait_job=host.wait)
         self.assertIsInstance(result, tuple)
         self.assertEqual(len(result), 2)
@@ -137,7 +137,7 @@ class SweArtifactTests(unittest.TestCase):
 
     def test_new_file_is_present_in_exported_patch(self):
         (self.repo / "extra.py").write_text("value = 42\n")
-        _, patch = artifact.git_diff(None, self.task, host=self.host,
+        _, patch = artifact.git_diff("candidate", self.task, host=self.host,
                                      branch_id="candidate", wait_job=self.host.wait)
         self.assertIn("diff --git a/extra.py b/extra.py\nnew file mode 100644", patch)
         self.assertEqual((self.apply(patch) / "extra.py").read_text(), "value = 42\n")
@@ -217,7 +217,7 @@ class SweArtifactTests(unittest.TestCase):
         (self.repo / "candidate.new").write_text("new\n")
         before = snapshot(self.root)
         with self.assertRaisesRegex(RuntimeError, "export.*diff"):
-            artifact.git_diff(None, self.task, host=self.host, branch_id="candidate",
+            artifact.git_diff("candidate", self.task, host=self.host, branch_id="candidate",
                               wait_job=self.host.wait)
         self.assertEqual(snapshot(self.root), before)
         self.assertEqual(list(self.tmpdir.iterdir()), [])
@@ -235,12 +235,12 @@ class SweArtifactTests(unittest.TestCase):
                         results = [SimpleNamespace(**job) if object_results else job
                                    for job in jobs]
                         with self.assertRaises(RuntimeError):
-                            artifact.git_diff(None, self.task, host=self.host,
+                            artifact.git_diff("candidate", self.task, host=self.host,
                                               branch_id="candidate", wait_job=mock.Mock(side_effect=results))
 
     def test_wait_job_is_required(self):
         with self.assertRaisesRegex(RuntimeError, "requires wait_job"):
-            artifact.git_diff(None, self.task, host=self.host, branch_id="candidate")
+            artifact.git_diff("candidate", self.task, host=self.host, branch_id="candidate")
 
     def test_selector_reads_complete_patch_and_releases_branch(self):
         from xgovernor_mcts.engine.submission_selector import _read_artifact
@@ -266,7 +266,7 @@ class SweArtifactTests(unittest.TestCase):
         host = LocalHost(empty, self.tmpdir)
         before = snapshot(self.root)
         with self.assertRaisesRegex(RuntimeError, "export.*diff"):
-            artifact.git_diff(None, self.task, host=host, branch_id="candidate",
+            artifact.git_diff("candidate", self.task, host=host, branch_id="candidate",
                               wait_job=host.wait)
         self.assertEqual(snapshot(self.root), before)
         self.assertEqual(list(self.tmpdir.iterdir()), [])

@@ -7,13 +7,10 @@ import contextlib
 import io
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from xgovernor_tasks.common import mode
 from xgovernor_tasks.swe_bench import loader as swe_loader
-from xgovernor_tasks.swe_bench import scorer as swe_scorer
-from xgovernor_tasks.zsoft import scorer as zsoft_scorer
 
 
 class ModeRegistryTest(unittest.TestCase):
@@ -30,8 +27,6 @@ class ModeRegistryTest(unittest.TestCase):
         self.assertEqual(spec.oracle_host_name, "verify.sh")
         self.assertIsNone(spec.official_eval)
         self.assertEqual(spec.runtime_backend, "docker")
-        for filename in spec.prompts().values():
-            self.assertTrue((mode.PROMPTS_ROOT / filename).is_file(), filename)
 
     def test_sweverified_spec(self) -> None:
         spec = mode.MODES.get("sweverified")
@@ -42,9 +37,6 @@ class ModeRegistryTest(unittest.TestCase):
         self.assertEqual(spec.oracle_rel_path, "testcases.py")
         self.assertEqual(spec.oracle_host_name, "testcases.py")
         self.assertIn("E2B_TEMPLATE_NAME", spec.env)
-        # 提示词文件齐全
-        for filename in spec.prompts().values():
-            self.assertTrue((mode.PROMPTS_ROOT / filename).is_file(), filename)
 
     def test_zsoft_spec(self) -> None:
         spec = mode.MODES.get("zsoft")
@@ -53,8 +45,6 @@ class ModeRegistryTest(unittest.TestCase):
         self.assertEqual(spec.materialize, "zsoft-bundle")
         self.assertEqual(spec.artifact_reader, "poc_file")
         self.assertEqual(spec.oracle_rel_path, "verify.py")
-        for filename in spec.prompts().values():
-            self.assertTrue((mode.PROMPTS_ROOT / filename).is_file(), filename)
 
     def test_registry_names_resolve(self) -> None:
         spec = mode.MODES.get("sweverified")

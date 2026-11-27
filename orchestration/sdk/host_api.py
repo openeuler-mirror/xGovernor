@@ -1,4 +1,4 @@
-"""Dependency-injection contracts used by the portable MCTS core."""
+"""Execution interface types for orchestration clients."""
 
 from __future__ import annotations
 

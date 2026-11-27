@@ -8,9 +8,9 @@ import time
 from hashlib import sha256
 from typing import Any
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, require_capability, validate_result
-from xgovernor_mcts.bridge.job_registry import JobRegistry
-from xgovernor_mcts.bridge.rpc_transport import MessageTransport, RpcPeer
+from xgovernor_sdk.protocol import ProtocolError, require_capability, validate_result
+from xgovernor_sdk.job_registry import JobRegistry
+from xgovernor_sdk.rpc_transport import MessageTransport, RpcPeer
 
 
 _FILE_WRITE_CHUNK_SIZE = 1_000_000

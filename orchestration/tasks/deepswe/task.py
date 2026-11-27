@@ -28,5 +28,5 @@ class DeepSWETask(GenericTask):
 
 
 @register(ARTIFACT_READERS, "deepswe_patch")
-def read_patch(node, task, *, host, branch_id, wait_job=None):
+def read_patch(candidate_id, task, *, host, branch_id, wait_job=None):
     return "", host.diff(branch_id, task.root_state_id, timeout_ms=60_000)

@@ -21,4 +21,12 @@ if ! "$runner_python" -c 'import importlib.metadata; assert importlib.metadata.v
         "$runner_python" -m pip install -r "$script_dir/swebench-requirements.txt"
     fi
 fi
+if ! "$runner_python" -c 'from xgovernor_tasks.swe_bench.official import evaluate_instance' >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1; then
+        UV_CACHE_DIR="$(dirname -- "$venv_dir")/uv" uv pip install --python "$runner_python" \
+            -e "$repo_dir/orchestration/sdk" -e "$repo_dir/orchestration/tasks"
+    else
+        "$runner_python" -m pip install -e "$repo_dir/orchestration/sdk" -e "$repo_dir/orchestration/tasks"
+    fi
+fi
 exec "$runner_python" "$script_dir/run_swebench.py" "$@"

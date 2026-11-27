@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
-from xgovernor_mcts.engine.host_api import HostCapabilities
+from xgovernor_sdk.host_api import HostCapabilities
 from xgovernor_tasks.common.benchmark_util import operation_key
 
 @dataclass(frozen=True)

@@ -1,9 +1,9 @@
 import unittest
 from types import SimpleNamespace
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, notification
-from xgovernor_mcts.bridge.job_registry import JobRegistry
-from xgovernor_mcts.bridge.rpc_transport import MockTransport
+from xgovernor_sdk.protocol import ProtocolError, notification
+from xgovernor_sdk.job_registry import JobRegistry
+from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_mcts.bridge.server import LifecycleServer
 
 

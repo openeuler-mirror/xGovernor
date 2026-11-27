@@ -1123,35 +1123,9 @@ impl ExecutionBackend for OwnBackend {
             let result = async {
                 let base = this.workspace_files(&baseline).await?;
                 let current = this.workspace_files(&r.branch_id).await?;
-                let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
-                let mut patch = String::new();
-                for path in paths {
-                    let old = base.get(path).map(Vec::as_slice).unwrap_or_default();
-                    let new = current.get(path).map(Vec::as_slice).unwrap_or_default();
-                    if old == new && base.contains_key(path) == current.contains_key(path) {
-                        continue;
-                    }
-                    let from = if base.contains_key(path) {
-                        format!("a/{path}")
-                    } else {
-                        "/dev/null".into()
-                    };
-                    let to = if current.contains_key(path) {
-                        format!("b/{path}")
-                    } else {
-                        "/dev/null".into()
-                    };
-                    match (std::str::from_utf8(old), std::str::from_utf8(new)) {
-                        (Ok(old), Ok(new)) => patch.push_str(
-                            &similar::TextDiff::from_lines(old, new)
-                                .unified_diff()
-                                .header(&from, &to)
-                                .to_string(),
-                        ),
-                        _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
-                    }
-                }
-                Ok(Content { content: patch })
+                Ok(Content {
+                    content: workspace_diff(&base, &current),
+                })
             }
             .await;
             this.stop_branch(&baseline).await?;
@@ -1165,6 +1139,71 @@ impl ExecutionBackend for OwnBackend {
             )),
         }
     }
+}
+
+fn workspace_diff(base: &BTreeMap<String, Vec<u8>>, current: &BTreeMap<String, Vec<u8>>) -> String {
+    let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
+    let mut patch = String::new();
+    for path in paths {
+        let old = base.get(path);
+        let new = current.get(path);
+        if old == new {
+            continue;
+        }
+        let a = patch_path('a', path);
+        let b = patch_path('b', path);
+        let from = if old.is_some() { &a } else { "/dev/null" };
+        let to = if new.is_some() { &b } else { "/dev/null" };
+        let (old_bytes, new_bytes) = (
+            old.map(Vec::as_slice).unwrap_or_default(),
+            new.map(Vec::as_slice).unwrap_or_default(),
+        );
+        match (
+            std::str::from_utf8(old_bytes),
+            std::str::from_utf8(new_bytes),
+        ) {
+            (Ok(old_text), Ok(new_text)) => {
+                patch.push_str(&format!("diff --git {a} {b}\n"));
+                if old.is_none() {
+                    patch.push_str("new file mode 100644\n");
+                } else if new.is_none() {
+                    patch.push_str("deleted file mode 100644\n");
+                }
+                // The mode header alone represents an empty addition or deletion.
+                patch.push_str(
+                    &similar::TextDiff::from_lines(old_text, new_text)
+                        .unified_diff()
+                        .header(from, to)
+                        .to_string(),
+                );
+            }
+            _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
+        }
+    }
+    patch
+}
+
+fn patch_path(prefix: char, path: &str) -> String {
+    if path
+        .bytes()
+        .all(|byte| matches!(byte, b'!'..=b'~') && byte != b'"' && byte != b'\\')
+    {
+        return format!("{prefix}/{path}");
+    }
+    // Git's quoted paths encode bytes, including UTF-8 and nonprinting characters.
+    let mut quoted = format!("\"{prefix}/");
+    for byte in path.bytes() {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(char::from(byte));
+            }
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 impl OwnBackend {
@@ -1224,6 +1263,44 @@ fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
 mod tests {
     use super::*;
     use runtime::classify_restore_error;
+
+    #[test]
+    fn workspace_diff_applies_empty_additions_and_deletions() {
+        use std::{
+            fs,
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let path = std::env::temp_dir().join(id());
+        fs::create_dir(&path).unwrap();
+        let base = BTreeMap::from([
+            ("remove-empty.py".into(), vec![]),
+            ("remove.py".into(), b"old\n".to_vec()),
+        ]);
+        let current = BTreeMap::from([("__init__.py".into(), vec![])]);
+        for (name, content) in &base {
+            fs::write(path.join(name), content).unwrap();
+        }
+        let patch = workspace_diff(&base, &current);
+        let mut git = Command::new("git")
+            .args(["apply", "-"])
+            .current_dir(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        git.stdin
+            .take()
+            .unwrap()
+            .write_all(patch.as_bytes())
+            .unwrap();
+        let applied = git.wait().unwrap().success();
+        let empty = fs::read(path.join("__init__.py"));
+        let removed = !path.join("remove-empty.py").exists() && !path.join("remove.py").exists();
+        fs::remove_dir_all(&path).unwrap();
+        assert!(applied, "{patch}");
+        assert_eq!(empty.unwrap(), b"");
+        assert!(removed);
+    }
 
     #[tokio::test]
     async fn restore_failures_keep_definite_results_and_reconcile_uncertain_calls() {

@@ -84,15 +84,11 @@ Then ask for every case: “Would a minimal complete correct fix pass?” Ask fo
 
 This phase is a hard completion gate, not an optional confidence check.
 
-The orchestrator installs pytest before scoring. Reproduce that same prerequisite once:
-
-`/home/user/workspace/run_in_instance.sh pip install pytest`
-
-Then, from `/home/user/workspace/repo`, run exactly:
+The root environment provides pytest. From `/home/user/workspace/repo`, run exactly:
 
 `/home/user/workspace/run_in_instance.sh pytest testcases.py`
 
-Validate the exact final file at `/home/user/workspace/repo/testcases.py`, in that location, through that command and runner. Do not copy, move, rename, import, or install it into a project test package. Do not substitute Django's `runtests.py`, another pytest target, a custom runner, or a modified command merely because it makes tests work. Do not pipe through `head`, `tail`, `grep`, or another command that can hide the real exit status. Installing pytest as shown above only reproduces the scorer prerequisite; installing other packages or changing the environment to rescue a defective suite is forbidden.
+Validate the exact final file at `/home/user/workspace/repo/testcases.py`, in that location, through that command and runner. Do not copy, move, rename, import, or install it into a project test package. Do not substitute Django's `runtests.py`, another pytest target, a custom runner, or a modified command merely because it makes tests work. Do not pipe through `head`, `tail`, `grep`, or another command that can hide the real exit status. The workspace is offline. Report missing environment dependencies without changing the environment.
 
 If the exact command exposes missing pytest/dependencies, collection/import errors, fixtures, temporary-model registration, missing tables, database setup, settings/configuration, discovery, runner behavior, or any other execution-mechanism failure:
 

@@ -7,7 +7,7 @@ from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
-from .host_api import Clock, HostCapabilities, RunContext, SystemClock
+from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
 from .fork_policy import ForkContext, ForkDecision
 
 class ExpansionFailed(RuntimeError):

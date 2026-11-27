@@ -93,6 +93,12 @@ def push_testcases(host, branch_id: str, path: Path, *, repo_path: str = REPO_TE
         host.file_write(branch_id, repo_path, data, timeout_ms=120_000, idempotency_key=operation_key(branch_id, "oracle", repo_path, hashlib.sha256(data).hexdigest()))
 
 
+def login_script(script: str) -> list[str]:
+    """Run a script with the login environment and its own exit status."""
+    # Replacing the login shell keeps its logout hooks out of the task result.
+    return ["bash", "-lc", 'exec /bin/bash -c "$1"', "bash", script]
+
+
 def ensure_instance(host, branch_id: str, *, wait_job: Callable[[Any], Any]) -> Any:
     receipt = host.exec(branch_id, ["bash", "-lc", ENSURE_INSTANCE], cwd="/home/user/workspace", timeout_ms=120_000, idempotency_key=operation_key(branch_id, "instance:ensure"))
     return wait_completed(receipt, wait_job)

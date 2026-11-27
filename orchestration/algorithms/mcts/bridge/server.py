@@ -2,7 +2,7 @@
 from __future__ import annotations
 import threading
 import sys
-from xgovernor_mcts.engine.mcts_protocol import error, result, ProtocolError
+from xgovernor_sdk.protocol import error, result, ProtocolError
 from .lifecycle import RunRegistry
 from xgovernor_mcts.engine.executor import RunExecutor
 

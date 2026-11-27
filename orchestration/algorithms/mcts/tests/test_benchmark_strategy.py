@@ -6,7 +6,7 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
-from xgovernor_mcts.engine.host_api import RunContext
+from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities

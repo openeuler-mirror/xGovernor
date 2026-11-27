@@ -187,50 +187,128 @@ async fn execution_interface_on_e2b() {
             let image = std::env::var("OWN_SWE_IMAGE").unwrap();
             let template = std::env::var("OWN_SWE_TEMPLATE").unwrap();
             backend.register_image_template(&image, &template).unwrap();
-            let root = RootDescription {
-                environment: EnvironmentRef::Image(image),
-                workspace: WorkspaceSource::Git {
-                    repository: "https://github.com/sympy/sympy.git".into(),
-                    commit: "a36caf5c74fe654cedc488e8a8a05fad388f8406".into(),
-                },
-                working_directory: "/testbed".into(),
-                network_policy: NetworkPolicy::Offline,
+            let base = "0192aac24123735b3eaf9b08df46429bb770c283";
+            let mutation = |key: &str| MutationContext {
+                call: context.clone(),
+                idempotency_key: key.into(),
             };
+            let path = "/testbed";
+            let cwd = platform_contracts_operation::BackendPath(path.into());
+            // Prove the template has a reachable commit after the baseline.
+            backend
+                .provision_root(&source, path, json!({"template_id":template}))
+                .await
+                .unwrap();
+            let operation = manager.backend_for(&source).unwrap();
+            let future = operation
+                .exec()
+                .exec(platform_contracts_operation::capability::exec::ExecRequest {
+                    command: "sh".into(),
+                    args: vec![
+                        "-ec".into(),
+                        r#"oid=$(git rev-list --all --ancestry-path ^"$1" | head -n 1); test -n "$oid"; git merge-base --is-ancestor "$1" "$oid"; test "$1" != "$oid"; git cat-file -e "$oid^{commit}"; printf '%s' "$oid""#.into(),
+                        "prove-descendant".into(),
+                        base.into(),
+                    ],
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(future.exit_code, Some(0), "{future:?}");
+            let future = String::from_utf8(future.stdout).unwrap();
+            backend
+                .release(ReleaseRequest {
+                    context: mutation("release-template-probe"),
+                    branch_id: source.clone(),
+                })
+                .await
+                .unwrap();
+
             let prepared = backend
                 .prepare_root(PrepareRootRequest {
-                    context: MutationContext {
-                        call: context.clone(),
-                        idempotency_key: "swe-root".into(),
+                    context: mutation("swe-root"),
+                    root: RootDescription {
+                        environment: EnvironmentRef::Image(image),
+                        workspace: WorkspaceSource::Git {
+                            repository: "https://github.com/psf/requests.git".into(),
+                            commit: base.into(),
+                        },
+                        working_directory: path.into(),
+                        network_policy: NetworkPolicy::Offline,
                     },
-                    root,
                 })
                 .await
                 .unwrap();
             let branch = backend
                 .fork(ForkRequest {
-                    context: MutationContext {
-                        call: context.clone(),
-                        idempotency_key: "swe-fork".into(),
-                    },
-                    parent_state_id: prepared.state_id,
+                    context: mutation("swe-fork"),
+                    parent_state_id: prepared.state_id.clone(),
                     inherit_history: false,
                     network_policy: NetworkPolicy::Offline,
                 })
                 .await
                 .unwrap();
-            let job=backend.exec(ExecRequest{context:MutationContext{call:context.clone(),idempotency_key:"swe-check".into()},branch_id:branch.branch_id,argv:vec!["sh".into(),"-c".into(),"test \"$(git rev-parse HEAD)\" = a36caf5c74fe654cedc488e8a8a05fad388f8406 && /opt/miniconda3/envs/testbed/bin/python -c 'import sympy; print(sympy.__version__)' && ! curl --connect-timeout 5 --max-time 8 -sSf https://example.com".into()],cwd:"/testbed".into()}).await.unwrap();
-            assert!(matches!(
-                backend
-                    .wait_job(context.clone(), &job.job_id)
-                    .await
-                    .unwrap(),
-                JobState::Completed(JobCompleted {
-                    exit_code: Some(0),
-                    ..
+            let job = backend.exec(ExecRequest {
+                context: mutation("swe-check"),
+                branch_id: branch.branch_id.clone(),
+                argv: vec!["sh".into(), "-ec".into(),
+                    r#"test ! -e .git && test ! -L .git && ! git cat-file -e "$1^{commit}" && test -f requests/__init__.py && /opt/miniconda3/envs/testbed/bin/python -B -c 'import requests'"#.into(),
+                    "history-check".into(), future],
+                cwd: path.into(),
+            }).await.unwrap();
+            let checked = backend
+                .wait_job(context.clone(), &job.job_id)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    checked,
+                    JobState::Completed(JobCompleted {
+                        exit_code: Some(0),
+                        ..
+                    })
+                ),
+                "{checked:?}"
+            );
+            let filename = "mcts_empty_init.py";
+            let job = backend
+                .exec(ExecRequest {
+                    context: mutation("write-empty"),
+                    branch_id: branch.branch_id.clone(),
+                    argv: vec!["touch".into(), filename.into()],
+                    cwd: path.into(),
                 })
-            ));
+                .await
+                .unwrap();
+            let wrote = backend
+                .wait_job(context.clone(), &job.job_id)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    wrote,
+                    JobState::Completed(JobCompleted {
+                        exit_code: Some(0),
+                        ..
+                    })
+                ),
+                "{wrote:?}"
+            );
+            let diff = backend
+                .diff(DiffRequest {
+                    context: context.clone(),
+                    branch_id: branch.branch_id,
+                    base_state_id: prepared.state_id,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                diff.content,
+                format!("diff --git a/{filename} b/{filename}\nnew file mode 100644\n")
+            );
             backend.cleanup().await.unwrap();
-            println!("SWE-bench immutable offline root passed");
+            println!("requests SWE root is historyless after restore and its diff preserves the empty addition");
             return;
         }
         if case == "opencode_restore" {

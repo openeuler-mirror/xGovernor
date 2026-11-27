@@ -12,7 +12,7 @@ import itertools
 import threading
 from typing import Any, Callable, Mapping, Protocol
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, decode, error, validate_message
+from xgovernor_sdk.protocol import ProtocolError, decode, error, validate_message
 
 
 class MessageTransport(Protocol):

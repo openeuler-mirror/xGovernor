@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from xgovernor_tasks.common.mode import MATERIALIZERS, ModeSpec
+from xgovernor_tasks.common.paths import SANDBOX_PATHS, TaskPaths
 
-SANDBOX_WORKSPACE = "/home/user/workspace"
-SANDBOX_REPO = f"{SANDBOX_WORKSPACE}/repo"
+SANDBOX_WORKSPACE = SANDBOX_PATHS.workspace
+SANDBOX_REPO = SANDBOX_PATHS.repository
 VERIFY_SCRIPT = f"{SANDBOX_REPO}/verify.sh"
 TASK_JSON = f"{SANDBOX_WORKSPACE}/.mcts/task.json"
 
@@ -26,8 +27,12 @@ class GenericTask:
         task_id: str,
         goal: str = "",
         task_spec: dict[str, Any] | None = None,
+        paths: TaskPaths | None = None,
     ):
         self.spec = spec
+        self.paths = paths
+        if paths is not None and self.prompt_repo == SANDBOX_REPO:
+            self.prompt_repo = paths.repository
         self.task_id = task_id
         self.goal = goal
         self.task_spec = task_spec or {}

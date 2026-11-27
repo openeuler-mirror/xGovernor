@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
 from xgovernor_tasks.swe_bench.official import evaluate as swe_evaluate
 from xgovernor_tasks.swe_bench.scorer import pytest as score_swe
@@ -95,11 +94,11 @@ class OfficialMockTests(unittest.TestCase):
         host, task = StrictHost(), _Task()
         with tempfile.TemporaryDirectory() as tmp:
             for branch in ("score-left", "score-right"):
-                node = Node("root/" + branch, state_id="state-root")
+                candidate_id = "root/" + branch
 
                 def finish():
                     self.assertEqual(score_swe(host, branch, task, wait_job=host.wait)[0], 1.0)
-                    passed, patch = swe_evaluate(node, task, Path(tmp) / branch,
+                    passed, patch = swe_evaluate(candidate_id, task, Path(tmp) / branch,
                                                 host=host, branch_id=branch, wait_job=host.wait)
                     self.assertTrue(passed)
                     self.assertIn("diff --git", patch.read_text())
@@ -113,10 +112,10 @@ class OfficialMockTests(unittest.TestCase):
 
     def test_swe_official_waits_for_receipts_and_persists_verdict(self):
         host = OfficialHost(verdict=True)
-        node = Node("root/c0", state_id="state-root", branch_id="branch-root")
+        candidate_id = "root/c0"
         task = _Task()
         with tempfile.TemporaryDirectory() as tmp:
-            passed, artifact = swe_evaluate(node, task, Path(tmp), host=host,
+            passed, artifact = swe_evaluate(candidate_id, task, Path(tmp), host=host,
                                             branch_id="branch-root", wait_job=host.wait)
             self.assertTrue(passed)
             self.assertEqual(artifact.read_text(), "diff --git a/app.py b/app.py")
@@ -128,15 +127,15 @@ class OfficialMockTests(unittest.TestCase):
 
     def test_swe_verdict_false_is_not_synthetic_success(self):
         host = OfficialHost(verdict=False)
-        node = Node("root/c0", state_id="state-root", branch_id="branch-root")
+        candidate_id = "root/c0"
         with tempfile.TemporaryDirectory() as tmp:
-            passed, _ = swe_evaluate(node, _Task(), Path(tmp), host=host,
+            passed, _ = swe_evaluate(candidate_id, _Task(), Path(tmp), host=host,
                                      branch_id="branch-root", wait_job=host.wait)
             self.assertFalse(passed)
 
     def test_zsoft_official_reads_poc_and_waits_for_host_judge(self):
         host = OfficialHost(verdict=True, zsoft=True)
-        node = Node("root/c0", state_id="state-root", branch_id="branch-root")
+        candidate_id = "root/c0"
         result = {
             "task_id": "zsoft-mock",
             "attempt_id": "a1",
@@ -151,7 +150,7 @@ class OfficialMockTests(unittest.TestCase):
                 "xgovernor_tasks.zsoft.official._local",
                 return_value=(result, "{}", ""),
             ):
-                passed, artifact = zsoft_evaluate(node, _Task(), Path(tmp), host=host,
+                passed, artifact = zsoft_evaluate(candidate_id, _Task(), Path(tmp), host=host,
                                                   branch_id="branch-root", wait_job=host.wait)
             self.assertTrue(passed)
             self.assertEqual(artifact.read_bytes(), b"print('poc')\n")
@@ -161,7 +160,7 @@ class OfficialMockTests(unittest.TestCase):
 
     def test_zsoft_noncompleted_status_fails(self):
         host = OfficialHost(verdict=True)
-        node = Node("root/c0", state_id="state-root", branch_id="branch-root")
+        candidate_id = "root/c0"
         result = {
             "task_id": "zsoft-mock",
             "status": "running",
@@ -175,7 +174,7 @@ class OfficialMockTests(unittest.TestCase):
                 "xgovernor_tasks.zsoft.official._local",
                 return_value=(result, "{}", ""),
             ):
-                passed, _ = zsoft_evaluate(node, _Task(), Path(tmp), host=host,
+                passed, _ = zsoft_evaluate(candidate_id, _Task(), Path(tmp), host=host,
                                            branch_id="branch-root", wait_job=host.wait)
             self.assertFalse(passed)
 

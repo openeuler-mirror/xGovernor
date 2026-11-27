@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from xgovernor_mcts.engine.host_api import RunContext
+from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.fork_judge import LLMForkPolicy
 from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, dynamic_fork_enabled, token_hesitation_policy
 from xgovernor_mcts.engine.mcts_coordinator import (
@@ -31,9 +31,10 @@ from xgovernor_mcts.engine.submission_selector import select_node
 from xgovernor_mcts.memory import MemoryPool
 from xgovernor_mcts.memory.merger import SemanticMerger
 from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version, strip_testcases_version
-from xgovernor_tasks.generic.task import SANDBOX_REPO
+from xgovernor_tasks.common import interface as task_ops
+from xgovernor_tasks.common.paths import paths_for
 from xgovernor_mcts.bridge.memory_host import AuthorWorker, HostMergeClient
-from xgovernor_mcts.bridge.host_client import RpcHostCapabilities
+from xgovernor_sdk.host_client import RpcHostCapabilities
 
 
 # Host RPC still requires a finite operation timeout for runs without a deadline.
@@ -167,7 +168,7 @@ class BenchmarkStrategy:
     this class only connects them to the host branch/job boundary.
     """
     task: Any
-    scorer: Callable[..., tuple[float, str]]
+    scorer: Callable[..., tuple[float, str]] | None = None
     oracle: Any = None
     evaluation_version: str = "benchmark-v1"
     solver_init_profile: str = "solver-init"
@@ -189,26 +190,11 @@ class BenchmarkStrategy:
 
     def prepare(self, executor: "RunExecutor") -> None:
         """Materialize the task root and snapshot a clean search root (no oracle)."""
-        host = executor.host
         self._retest_gate = RetestGate() if retest_gate_enabled() else None
-        branch = host.fork(executor.context.root_state_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:task-root:fork")
-        branch_id = branch["branch_id"]
-        try:
-            prepare = getattr(self.task, "bootstrap_prepare", None)
-            if prepare:
-                prepare(host, branch_id)
-            materialize = host.exec(branch_id, ["bash", "-lc", self.task.materialize_script()], cwd="/testbed" if getattr(self.task, "prepared_root", False) else "/home/user/workspace", timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:materialize")
-            materialized = executor.wait_job(materialize)
-            exit_code = _job_field(materialized, "exit_code")
-            if exit_code != 0:
-                output = _job_field(materialized, "output", "")
-                raise RuntimeError(f"task materialization failed (exit {exit_code}): {output[-4000:]}")
-            post = getattr(self.task, "bootstrap_post", None)
-            if post:
-                post(host, branch_id, wait_job=executor.wait_job)
-            self.search_root_state_id = host.snapshot(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:task-root-clean")["state_id"]
-        finally:
-            host.release(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:task-root:release")
+        self.search_root_state_id = task_ops.prepare(
+            self.task, executor.host, executor.context.root_state_id, executor.context.run_id,
+            remaining_ms=executor.remaining_ms, wait_job=executor.wait_job,
+        )
 
     def _author_init(self, executor: "RunExecutor") -> None:
         """Background entry point for the author oracle.
@@ -237,8 +223,9 @@ class BenchmarkStrategy:
             author_output = _job_field(author_job, "output", "")
             oracle_path = self.task.oracle_host_path
             oracle_rel_path = self.task.spec.oracle_rel_path
-            repo_path = f"{SANDBOX_REPO}/{oracle_rel_path}"
-            prompt_path = f"{getattr(self.task, 'prompt_repo', SANDBOX_REPO)}/{oracle_rel_path}"
+            paths = paths_for(self.task)
+            repo_path = paths.repo_file(oracle_rel_path)
+            prompt_path = f"{getattr(self.task, 'prompt_repo', paths.repository)}/{oracle_rel_path}"
             data = b""
             author_output = author_output or ""
             for attempt in range(1, author_materialize_attempts() + 1):
@@ -333,7 +320,7 @@ class BenchmarkStrategy:
             scope = operation_key(self.author_state_id, "author-revision", query)
             branch = host.fork(self.author_state_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{scope}:fork", offline=True)
             branch_id = branch["branch_id"]
-            repo_path = f"/home/user/workspace/repo/{self.task.spec.oracle_rel_path}"
+            repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
             try:
                 prompt = self.task.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.remaining_ms(), idempotency_key=f"{scope}:step", profile="author-step")
@@ -555,7 +542,10 @@ class BenchmarkStrategy:
                         f"{executor.context.run_id}:{child.node_id}:parent-retest-fork",
                     )
                     try:
-                        return self.scorer(host, retest_branch["branch_id"], self.task, self.task.oracle_host_path, wait_job=executor.wait_job)
+                        return task_ops.evaluate(
+                            self.task, host, retest_branch["branch_id"], self.task.oracle_host_path,
+                            wait_job=executor.wait_job, scorer=self.scorer,
+                        )
                     finally:
                         host.release(retest_branch["branch_id"], timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:{child.node_id}:parent-retest-release")
 
@@ -566,7 +556,7 @@ class BenchmarkStrategy:
                     score, evidence = retest_parent()
                 parent.score, parent.feedback, parent.pytest_output, parent.oracle_version = float(score), str(evidence), str(evidence), current_version
             if parent.parent is not None and oracle_bytes:
-                host.file_write(child.branch_id, f"/home/user/workspace/repo/{self.task.spec.oracle_rel_path}", oracle_bytes, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:{child.node_id}:oracle-v{current_version}")
+                host.file_write(child.branch_id, paths_for(self.task).repo_file(self.task.spec.oracle_rel_path), oracle_bytes, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:{child.node_id}:oracle-v{current_version}")
             solver_profile = (
                 self.solver_init_profile
                 if parent.parent is None and not parent.solution
@@ -613,9 +603,9 @@ class BenchmarkStrategy:
             f"{executor.context.run_id}:{child.node_id}:score-fork",
         )
         try:
-            score, evidence = self.scorer(
-                host, score_branch["branch_id"], self.task, self.oracle,
-                wait_job=executor.wait_job,
+            score, evidence = task_ops.evaluate(
+                self.task, host, score_branch["branch_id"], self.oracle,
+                wait_job=executor.wait_job, scorer=self.scorer,
             )
         finally:
             host.release(
@@ -793,11 +783,7 @@ class RunExecutor:
                    schema="urn:xgovernor:mcts:events:1", name=name, data=data)
 
     def _official_target(self):
-        spec = getattr(getattr(self.strategy, "task", None), "spec", None)
-        if spec is None:
-            return None
-        official_fn = getattr(spec, "official_fn", None)
-        return official_fn() if official_fn is not None else None
+        return task_ops.official_evaluator(getattr(self.strategy, "task", None))
 
     def _run_official(self, selected):
         """Run the official evaluation at most once per run_id.
@@ -831,8 +817,8 @@ class RunExecutor:
                     )
                     return None
             self.official_started = True
-            result = official(
-                selected, self.strategy.task, Path("output"),
+            result = task_ops.official_evaluate(
+                self.strategy.task, selected.node_id, Path("output"),
                 host=self.host, branch_id=official_branch["branch_id"], wait_job=self.wait_job,
             )
             self.official_done = True
@@ -853,9 +839,7 @@ class RunExecutor:
         task = getattr(self.strategy, "task", None)
         if selected is None or task is None:
             return ""
-        spec = getattr(task, "spec", None)
-        reader_fn = getattr(spec, "artifact_reader_fn", None) if spec is not None else None
-        if reader_fn is None or not selected.state_id:
+        if task_ops.artifact_reader(task) is None or not selected.state_id:
             return ""
         # The artifact is the user's final deliverable. A nearly-exhausted run
         # budget must not silently drop it: grant a short grace window and give
@@ -868,8 +852,8 @@ class RunExecutor:
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:artifact-export-fork",
         )
         try:
-            _, artifact = reader_fn()(
-                selected, task, host=self.host,
+            _, artifact = task_ops.export(
+                task, selected.node_id, host=self.host,
                 branch_id=branch["branch_id"], wait_job=self.wait_job,
             )
         except Exception as exc:
@@ -900,12 +884,7 @@ class RunExecutor:
         task = getattr(self.strategy, "task", None)
         if selected is None or task is None or not selected.state_id:
             return {}
-        spec = getattr(task, "spec", None)
-        files_fn = getattr(spec, "artifact_files_fn", None) if spec is not None else None
-        if files_fn is None:
-            return {}
-        resolver = files_fn()
-        if resolver is None:
+        if task_ops.artifact_reader(task, files=True) is None:
             return {}
         if self.managed_parameters is None:
             self.deadline = max(self.deadline, time.monotonic() + 180.0)
@@ -916,9 +895,9 @@ class RunExecutor:
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:artifact-files-export-fork",
         )
         try:
-            files = resolver(
-                selected, task, host=self.host,
-                branch_id=branch["branch_id"], wait_job=self.wait_job,
+            files = task_ops.export(
+                task, selected.node_id, host=self.host,
+                branch_id=branch["branch_id"], wait_job=self.wait_job, files=True,
             ) or {}
         except Exception as exc:
             self.emit("plugin.progress", {"summary": f"Final artifact files export failed: {exc}"})

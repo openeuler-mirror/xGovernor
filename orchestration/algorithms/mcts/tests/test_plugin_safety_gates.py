@@ -100,7 +100,7 @@ class TrialDefaultOffTests(unittest.TestCase):
 class OfficialOnceGateTests(unittest.TestCase):
     def test_official_runs_at_most_once(self):
         calls = []
-        task = _Task(lambda *args, **kwargs: calls.append(args[0].node_id) or (True, "passed"))
+        task = _Task(lambda *args, **kwargs: calls.append(args[0]) or (True, "passed"))
         executor = RunExecutor(_params(), None, lambda *args: None, strategy=_Strategy(task))
         executor.host = _OfficialHost()
         selected = Node("root/c0", state_id="state-1")
@@ -114,7 +114,7 @@ class OfficialOnceGateTests(unittest.TestCase):
     def test_failed_official_is_not_retried(self):
         calls = []
         def official(*args, **kwargs):
-            calls.append(args[0].node_id)
+            calls.append(args[0])
             raise RuntimeError("official boom")
         executor = RunExecutor(_params(), None, lambda *args: None, strategy=_Strategy(_Task(official)))
         executor.host = _OfficialHost()

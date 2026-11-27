@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import uuid
 from xgovernor_tasks.common.benchmark_util import operation_key
 from pathlib import Path
 
@@ -26,11 +27,11 @@ def _read(host, branch_id, path, *, wait_job, default=b""):
         return default
 
 
-def _host_evaluate(node, task, out, *, host, branch_id, wait_job):
+def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
     import shutil
     import subprocess
 
-    status, patch = task.spec.artifact_reader_fn()(node, task, host=host, branch_id=branch_id, wait_job=wait_job)
+    status, patch = task.spec.artifact_reader_fn()(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job)
     patch_file = out / "artifact.patch"
     patch_file.write_text(patch, encoding="utf-8")
     (out / "status.txt").write_text(status, encoding="utf-8")
@@ -63,7 +64,7 @@ def _host_evaluate(node, task, out, *, host, branch_id, wait_job):
                                        "model_patch": patch}) + "\n", encoding="utf-8")
     command = [python, "-m", "swebench.harness.run_evaluation", "--dataset_name", task.dataset_name,
                "--split", task.split, "--predictions_path", str(predictions.resolve()),
-               "--instance_ids", task.instance_id, "--max_workers", "1", "--run_id", _run_id(node.node_id, branch_id),
+               "--instance_ids", task.instance_id, "--max_workers", "1", "--run_id", _run_id(candidate_id, branch_id),
                "--namespace", "swebench", "--cache_level", "instance", "--clean", "False",
                "--timeout", "600"]
     with (out / "official.stdout.log").open("wb") as stdout, (out / "official.stderr.log").open("wb") as stderr:
@@ -97,7 +98,7 @@ def _host_evaluate(node, task, out, *, host, branch_id, wait_job):
     return finish()
 
 
-def evaluate(node, task, output_root: Path, *, host=None, branch_id=None, wait_job=None):
+def evaluate(candidate_id, task, output_root: Path, *, host=None, branch_id=None, wait_job=None):
     """Run the official harness once and persist patch, logs and verdict."""
     if host is None or branch_id is None or wait_job is None:
         raise RuntimeError("official SWE evaluation requires host, branch and wait_job")
@@ -106,19 +107,19 @@ def evaluate(node, task, output_root: Path, *, host=None, branch_id=None, wait_j
     out = output_root / task.spec.id / task.instance_id if output_root.name == "output" else output_root
     out.mkdir(parents=True, exist_ok=True)
     if getattr(task, "prepared_root", False):
-        return _host_evaluate(node, task, out.resolve(), host=host, branch_id=branch_id, wait_job=wait_job)
-    status, patch = task.spec.artifact_reader_fn()(node, task, host=host, branch_id=branch_id, wait_job=wait_job)
+        return _host_evaluate(candidate_id, task, out.resolve(), host=host, branch_id=branch_id, wait_job=wait_job)
+    status, patch = task.spec.artifact_reader_fn()(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job)
     patch_file = out / "artifact.patch"
     patch_file.write_text(patch, encoding="utf-8")
     (out / "status.txt").write_text(status or "", encoding="utf-8")
-    (out / "node.txt").write_text(node.node_id + "\n", encoding="utf-8")
+    (out / "node.txt").write_text(candidate_id + "\n", encoding="utf-8")
 
-    run_id = _run_id(node.node_id, branch_id)
+    run_id = _run_id(candidate_id, branch_id)
     prediction = json.dumps({"instance_id": task.instance_id, "model_name_or_path": MODEL, "model_patch": patch}, ensure_ascii=False) + "\n"
-    prep = wait_job(host.exec(branch_id, ["bash", "-lc", f"mkdir -p {shlex.quote(REMOTE)}/results"], cwd="/home/user/workspace", timeout_ms=120_000, idempotency_key=operation_key(branch_id, "official:prepare", node.node_id)))
+    prep = wait_job(host.exec(branch_id, ["bash", "-lc", f"mkdir -p {shlex.quote(REMOTE)}/results"], cwd="/home/user/workspace", timeout_ms=120_000, idempotency_key=operation_key(branch_id, "official:prepare", candidate_id)))
     if _field(prep, "exit_code") not in (0, None):
         raise RuntimeError("cannot prepare official SWE evaluation directory")
-    host.file_write(branch_id, f"{REMOTE}/predictions.jsonl", prediction.encode(), timeout_ms=120_000, idempotency_key=operation_key(branch_id, "official:prediction", node.node_id))
+    host.file_write(branch_id, f"{REMOTE}/predictions.jsonl", prediction.encode(), timeout_ms=120_000, idempotency_key=operation_key(branch_id, "official:prediction", candidate_id))
     dataset, split, instance, qrun = map(shlex.quote, (task.dataset_name, task.split, task.instance_id, run_id))
     venv = "/home/user/workspace/swebench-harness-verified/.venv" if task.testbench == "sweverified" else "/home/user/workspace/swebench-harness/.venv"
     script = f'''set -u
@@ -145,7 +146,7 @@ for path in root.rglob("*.json"):
 (root/"verdict.json").write_text(json.dumps({{"passed":passed,"reports":reports}}))
 PY
 '''
-    result = wait_job(host.exec(branch_id, ["bash", "-lc", script], cwd=f"{REMOTE}/results", timeout_ms=3_600_000, idempotency_key=operation_key(branch_id, "official:run", node.node_id)))
+    result = wait_job(host.exec(branch_id, ["bash", "-lc", script], cwd=f"{REMOTE}/results", timeout_ms=3_600_000, idempotency_key=operation_key(branch_id, "official:run", candidate_id)))
     stdout = _read(host, branch_id, f"{REMOTE}/stdout.log", wait_job=wait_job, default=str(_field(result, "output", "")).encode())
     stderr = _read(host, branch_id, f"{REMOTE}/stderr.log", wait_job=wait_job)
     verdict_raw = _read(host, branch_id, f"{REMOTE}/verdict.json", wait_job=wait_job)
@@ -156,3 +157,48 @@ PY
         raise RuntimeError("official SWE evaluator did not produce verdict.json")
     (out / "official_result.json").write_bytes(verdict_raw)
     return bool(json.loads(verdict_raw).get("passed")), patch_file
+
+
+def evaluate_instance(spec, row, prediction, folder, *, docker, cpus, memory_mb, timeout, save):
+    """Grade on the host with an existing immutable image and no container network."""
+    from swebench.harness.grading import get_eval_report
+    evaluation = folder / "evaluation"
+    evaluation.mkdir()
+    check = docker("image", "inspect", spec.instance_image_key, check=False)
+    if check.returncode:
+        raise RuntimeError(f"host task image is unavailable: {spec.instance_image_key}")
+    image = json.loads(check.stdout)[0]["Id"]
+    name = "swe-eval-" + uuid.uuid4().hex[:24]
+    (evaluation / "eval.sh").write_text(spec.eval_script)
+    (evaluation / "model.patch").write_text(prediction["model_patch"] or "")
+    save(evaluation / "image.json", {"name": spec.instance_image_key, "digest": image})
+    created = False
+    try:
+        docker("create", "--name", name, "--network", "none",
+            "--cpus", str(cpus), "--memory", f"{memory_mb}m", "--pids-limit", "512",
+            "--entrypoint", "/usr/bin/sleep", image, "infinity")
+        created = True
+        docker("start", name)
+        docker("exec", "-w", "/testbed", name, "git", "reset", "--hard", row["base_commit"])
+        docker("exec", "-w", "/testbed", name, "git", "clean", "-fd")
+        for filename in ("eval.sh", "model.patch"):
+            docker("cp", evaluation / filename, f"{name}:/tmp/{filename}")
+        if prediction["model_patch"]:
+            docker("exec", "-w", "/testbed", name, "git", "apply", "--verbose", "/tmp/model.patch",
+                            log_path=evaluation / "apply-patch.log")
+        result = docker("exec", name, "bash", "/tmp/eval.sh",
+            log_path=evaluation / "test-output.log", timeout=timeout, check=False)
+        report = get_eval_report(spec, prediction, str(evaluation / "test-output.log"), include_tests_status=True)
+        save(evaluation / "report.json", report)
+        detail = report[row["instance_id"]]
+        status = detail.get("tests_status", {})
+        baseline_valid = (len(status.get("FAIL_TO_PASS", {}).get("failure", [])) == len(spec.FAIL_TO_PASS)
+            and not status.get("PASS_TO_PASS", {}).get("failure", [])
+            and detail.get("patch_successfully_applied", False))
+        output = {"resolved": bool(detail.get("resolved")), "eval_exit_code": result.returncode,
+                  "tests_status": status, "baseline_valid": baseline_valid}
+        save(folder / "result.json", output)
+        return output
+    finally:
+        if created:
+            docker("rm", "-f", name, timeout=60)

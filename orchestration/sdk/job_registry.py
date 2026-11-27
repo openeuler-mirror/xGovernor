@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, validate_notification_params
+from xgovernor_sdk.protocol import ProtocolError, validate_notification_params
 
 
 @dataclass

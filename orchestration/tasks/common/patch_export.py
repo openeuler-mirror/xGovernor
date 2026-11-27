@@ -1,0 +1,97 @@
+"""Task-owned exclusions for file and patch delivery."""
+
+import re
+import sys
+from pathlib import PurePosixPath
+
+SKIP_DIRS = (
+    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    "target", "dist", "build", ".mypy_cache", ".pytest_cache",
+)
+
+_QUOTED = r'(?:[^"\\\n]|\\.)+'
+_GIT_PATH = rf'(?:"{_QUOTED}"|[ab]/[^ \n]+)'
+_UNIFIED = r"--- [^\n]+\n\+\+\+ [^\n]+\n(?=@@ )"
+
+# Consume the unified header together with its Git header, when present.
+# A mode line alone also represents an empty file addition or deletion.
+_SECTION = re.compile(
+    rf"^diff --git {_GIT_PATH} (?P<git_path>{_GIT_PATH})\n"
+    rf"(?:(?P<mode>new|deleted) file mode [0-7]+\n)?(?P<hunks>{_UNIFIED})?"
+    r"|^--- (?P<old>[^\n]+)\n\+\+\+ (?P<new>[^\n]+)\n(?=@@ )"
+    r"|^Binary files (?:/dev/null and (?P<binary_add>[^\n]+)"
+    r"|a/(?P<binary_change>[^\n]+) and b/(?P=binary_change)"
+    rf'|"a/(?P<quoted_binary>{_QUOTED})" and "b/(?P=quoted_binary)"'
+    r"|(?P<binary_delete>[^\n]+) and /dev/null) differ\n",
+    re.MULTILINE,
+)
+_GIT_ESCAPE = re.compile(rb'\\([0-7]{3}|["\\])')
+
+
+def excluded_oracle(spec) -> str | None:
+    if getattr(spec, "exclude_oracle_from_patch", False):
+        return spec.oracle_rel_path
+    return None
+
+
+def _relative_path(path: str) -> PurePosixPath:
+    if path.startswith('"') and path.endswith('"'):
+        def unescape(match: re.Match[bytes]) -> bytes:
+            value = match[1]
+            return bytes([int(value, 8)]) if len(value) == 3 else value
+
+        path = _GIT_ESCAPE.sub(unescape, path[1:-1].encode("utf-8")).decode("utf-8")
+    if not path.startswith(("a/", "b/")):
+        raise ValueError("backend workspace diff has an invalid file path")
+    return PurePosixPath(path[2:])
+
+
+def _section_file(section: re.Match[str]) -> tuple[PurePosixPath, bool, bool]:
+    if section["git_path"]:
+        if not (section["mode"] or section["hunks"]):
+            raise ValueError("backend workspace diff is missing a file header")
+        return _relative_path(section["git_path"]), section["mode"] == "new", False
+    if section["old"]:
+        added = section["old"] == "/dev/null"
+        return _relative_path(section["new"] if added else section["old"]), added, False
+    path = section["binary_add"] or section["binary_delete"]
+    if section["binary_change"]:
+        path = f'a/{section["binary_change"]}'
+    elif section["quoted_binary"]:
+        path = f'"a/{section["quoted_binary"]}"'
+    return _relative_path(path), section["binary_add"] is not None, True
+
+
+def filter_workspace_patch(
+    patch: str, *, oracle: str | None = None, reject_binary: bool = False,
+) -> str:
+    if not patch:
+        return ""
+    sections = list(_SECTION.finditer(patch))
+    if not sections or sections[0].start() != 0:
+        raise ValueError("backend workspace diff is not a unified patch")
+    ends = [section.start() for section in sections[1:]] + [len(patch)]
+    product = []
+    for section, end in zip(sections, ends):
+        path, added, binary = _section_file(section)
+        if str(path) == oracle or (added and any(part in SKIP_DIRS for part in path.parts[:-1])):
+            continue
+        if reject_binary and binary:
+            raise RuntimeError("backend workspace diff cannot export binary product changes")
+        product.append(patch[section.start():end])
+    return "".join(product)
+
+
+def main() -> None:
+    """Filter the backend patch from stdin for the run manager."""
+    from .mode import MODES
+
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    mode = {"swe_bench": "sweverified", "swe-bench": "sweverified", "deep_swe": "deepswe"}.get(mode, mode)
+    oracle = excluded_oracle(MODES.all().get(mode)) if mode else None
+    patch = sys.stdin.buffer.read().decode("utf-8")
+    sys.stdout.buffer.write(filter_workspace_patch(patch, oracle=oracle).encode("utf-8"))
+
+
+if __name__ == "__main__":
+    main()

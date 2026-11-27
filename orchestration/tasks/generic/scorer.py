@@ -10,7 +10,6 @@ script exits 0 only when every check passes.
 from __future__ import annotations
 
 import re
-import shlex
 from typing import Any, Callable
 
 from xgovernor_tasks.common.benchmark_util import (
@@ -22,7 +21,7 @@ from xgovernor_tasks.common.benchmark_util import (
 )
 from xgovernor_tasks.common.mode import SCORERS, register
 
-from .task import SANDBOX_REPO
+from xgovernor_tasks.common.paths import paths_for
 
 _PASS_RE = re.compile(r"^\s*(?:[^:\n]*:\s*)?PASS\b", re.MULTILINE | re.IGNORECASE)
 _FAIL_RE = re.compile(r"^\s*(?:[^:\n]*:\s*)?FAIL\b", re.MULTILINE | re.IGNORECASE)
@@ -38,13 +37,14 @@ def generic_test(
     wait_job: Callable[[Any], Any],
 ) -> tuple[float, str]:
     """Run the Author's verification script in the branch."""
+    paths = paths_for(task)
     script = task.spec.oracle_rel_path
     if oracle is not None and getattr(oracle, "is_file", lambda: False)():
-        push_testcases(host, branch_id, oracle, repo_path=f"{SANDBOX_REPO}/{script}")
+        push_testcases(host, branch_id, oracle, repo_path=paths.repo_file(script))
     receipt = host.exec(
         branch_id,
-        ["bash", "-lc", f"bash {shlex.quote(script)}"],
-        cwd=SANDBOX_REPO,
+        ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "--", script],
+        cwd=paths.repository,
         timeout_ms=900_000,
         idempotency_key=operation_key(branch_id, "generic-test", script),
     )

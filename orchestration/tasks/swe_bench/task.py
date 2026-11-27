@@ -7,9 +7,11 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from xgovernor_tasks.common.mode import MATERIALIZERS, ModeSpec
+from xgovernor_tasks.common.paths import SANDBOX_PATHS, TaskPaths
 
-SANDBOX_WORKSPACE = "/home/user/workspace"
-SANDBOX_REPO = f"{SANDBOX_WORKSPACE}/repo"
+from .materializer import NO_GIT_ROOT, TESTBED
+
+SANDBOX_REPO = SANDBOX_PATHS.repository
 SWEPRO_DATASET = "ScaleAI/SWE-bench_Pro"
 SWELITE_DATASET = "princeton-nlp/SWE-bench_Lite"
 SWEVERIFIED_DATASET = "SWE-bench/SWE-bench_Verified"
@@ -44,6 +46,29 @@ class SweTask:
         self.official_python = official_python
         self.official_status = None
         self.official_reason = ""
+        self.paths = SANDBOX_PATHS
+        self.runner = f"{SANDBOX_PATHS.workspace}/run_in_instance.sh"
+        self.historyless_base_state_id: str | None = None
+
+    def bind_prepared_root(self, state_id: str, materialization_output: str) -> None:
+        if self.prepared_root:
+            for line in materialization_output.splitlines():
+                marker, _, runner = line.partition(" ")
+                if marker == NO_GIT_ROOT:
+                    if not runner.startswith("/"):
+                        raise RuntimeError("the prepared SWE runner requires an absolute path")
+                    self.historyless_base_state_id = state_id
+                    self.paths = TaskPaths(TESTBED, TESTBED)
+                    self.runner = runner
+                    break
+
+    def _workspace_instruction(self) -> str:
+        if self.historyless_base_state_id is None:
+            return ""
+        return (
+            f"This instance uses {self.paths.repository} in place of {SANDBOX_REPO}. "
+            f"Use {self.runner} in place of {SANDBOX_PATHS.workspace}/run_in_instance.sh.\n\n"
+        )
 
     # --- identity --------------------------------------------------------
     @property
@@ -74,7 +99,7 @@ class SweTask:
 
     @property
     def testcases_path(self) -> str:
-        return f"{SANDBOX_REPO}/{self.spec.oracle_rel_path}"
+        return self.paths.repo_file(self.spec.oracle_rel_path)
 
     # --- task text -------------------------------------------------------
     def issue_text(self) -> str:
@@ -93,16 +118,17 @@ class SweTask:
         )
 
     def init_solver(self) -> str:
-        return "\n\n".join(
+        repository = self.paths.repository
+        return self._workspace_instruction() + "\n\n".join(
             [
-                f"Repository: {SANDBOX_REPO}",
+                f"Repository: {repository}",
                 "Task: Fix the bug described below so the behavior illustrated in the problem statement is correct.",
                 _constraints_block(
-                    f"You may modify only product code under {SANDBOX_REPO}/ that is relevant to this bug.",
+                    f"You may modify only product code under {repository}/ that is relevant to this bug.",
                     "You may run the repository's own existing tests to verify your fix "
                     "(always name the project's own test dirs/files explicitly, e.g. `pytest tests/`; "
                     "do not run bare `pytest` from the repo root).",
-                    "Use /home/user/workspace/run_in_instance.sh for commands inside the instance container.",
+                    f"Use {self.runner} for commands inside the instance container.",
                 ),
                 self.issue_text(),
             ]
@@ -115,13 +141,14 @@ class SweTask:
         header = f"Test result for {self.testcases_path}"
         if score != "":
             header = f"{header} (score={score})"
-        return "\n\n".join(
+        repository = self.paths.repository
+        return self._workspace_instruction() + "\n\n".join(
             [
-                f"Repository: {SANDBOX_REPO}",
+                f"Repository: {repository}",
                 f"The orchestrator ran tests on {self.testcases_path}. "
                 "Analyze the failure below and fix the product code.",
                 f"{header}:\n\n{prior['pytest_output']}",
-                f"Task: Analyze the test failure and fix the issue in product code under {SANDBOX_REPO}/. "
+                f"Task: Analyze the test failure and fix the issue in product code under {repository}/. "
                 "If the output instead shows a generated-test or execution-mechanism defect, leave product code and "
                 "test infrastructure unchanged and report it to Author as test_bug.",
                 _constraints_block(
@@ -133,20 +160,20 @@ class SweTask:
                     "You may run the repository's own existing tests to verify your fix "
                     "(scope the command to the project's own test dirs/files, e.g. `pytest tests/`).",
                     "Do not install packages or adjust test execution infrastructure to rescue generated tests; "
-                    "use /home/user/workspace/run_in_instance.sh only for scoped product/repository checks.",
+                    f"use {self.runner} only for scoped product/repository checks.",
                 ),
             ]
         )
 
     def init_author(self, *, reference_example_paths: list[str] | None = None) -> str:
         ready = (
-            f"Repository is at {SANDBOX_REPO} (materialized from the {self.display_name} instance). "
-            "Python/pytest/pip run inside the instance container via /home/user/workspace/run_in_instance.sh; "
+            f"Repository is at {self.paths.repository} (materialized from the {self.display_name} instance). "
+            f"Python/pytest/pip run inside the instance container via {self.runner}; "
             f"read the repository as evidence, but write only {self.testcases_path}."
         )
         parts = [ready]
         parts.append(self.issue_text())
-        return "\n\n".join(parts)
+        return self._workspace_instruction() + "\n\n".join(parts)
 
     def step_author(self, prior: dict[str, str], *, node_id: str = "") -> str:
         snapshot = (prior.get("memory") or prior.get("query") or "").strip()
@@ -155,7 +182,7 @@ class SweTask:
             "snapshot. Raise the bar for gaps; fix/remove broken oracles for test_bug."
         )
         body = snapshot if snapshot else "(memory snapshot empty — no test revision needed)"
-        return f"{header}\n\n{body}\n\n{self.issue_text()}"
+        return self._workspace_instruction() + f"{header}\n\n{body}\n\n{self.issue_text()}"
 
     # --- materialize -----------------------------------------------------
     def materialize_script(self) -> str:

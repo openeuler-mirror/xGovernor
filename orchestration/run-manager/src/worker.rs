@@ -1070,10 +1070,8 @@ impl Worker<'_> {
                     }),
                 )
                 .await??;
-            atomic_write(
-                &self.directory.join("selected.patch"),
-                patch.content.as_bytes(),
-            )?;
+            let patch = self.filter_selected_patch(&patch.content).await?;
+            atomic_write(&self.directory.join("selected.patch"), &patch)?;
             result
                 .artifacts
                 .push(artifact("selected.patch", "patch", "text/x-diff"));
@@ -1100,6 +1098,76 @@ impl Worker<'_> {
                 .push(artifact("workspace.tar", "workspace", "application/x-tar"));
         }
         Ok(())
+    }
+
+    async fn filter_selected_patch(&self, patch: &str) -> Result<Vec<u8>> {
+        let algorithm = &self.request.config.algorithm;
+        let mode = if algorithm.namespace == "mcts" {
+            algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task.get("mode"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
+        let mode = mode.or(match &self.request.code_source {
+            CodeSource::Task { task, .. } => Some(task.as_str()),
+            _ => None,
+        });
+        let mut command = Command::new(&self.config.python_executable);
+        command
+            .args(["-B", "-P", "-m", "xgovernor_tasks.common.patch_export"])
+            .args(mode)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let mut input = child.stdin.take().ok_or("patch filter stdin unavailable")?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or("patch filter stderr unavailable")?;
+        let deadline = Duration::from_millis(self.delivery_timeout());
+        let output = tokio::time::timeout(deadline, async {
+            let (write, output, stderr) = tokio::join!(
+                async move { input.write_all(patch.as_bytes()).await },
+                child.wait_with_output(),
+                async move {
+                    let mut tail = StderrTail::default();
+                    let mut chunk = [0; STDERR_CAPTURE_BYTES];
+                    loop {
+                        let size = stderr.read(&mut chunk).await?;
+                        if size == 0 {
+                            tail.eof = true;
+                            return Ok::<_, std::io::Error>(tail);
+                        }
+                        tail.push(&chunk[..size]);
+                    }
+                },
+            );
+            let output = output?;
+            let stderr = stderr?;
+            if !output.status.success() {
+                let (tail, truncated) = stderr.diagnostic(self.config);
+                let mut detail = format!("task patch filter exited with {}", output.status);
+                if truncated {
+                    detail.push_str(" (stderr truncated)");
+                }
+                if !tail.is_empty() {
+                    detail.push_str("\n");
+                    detail.push_str(&tail);
+                }
+                return Err(std::io::Error::other(detail));
+            }
+            write?;
+            Ok(output.stdout)
+        })
+        .await??;
+        Ok(output)
     }
 }
 
@@ -1135,6 +1203,13 @@ mod tests {
     use crate::config::BackendRegistration;
 
     struct TestBackend;
+
+    const PRODUCT_PATCH: &str = concat!(
+        "diff --git a/build/x.py b/build/x.py\n",
+        "--- a/build/x.py\n+++ b/build/x.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n",
+        "--- /dev/null\n+++ b/pkg/created.py\n@@ -0,0 +1 @@\n+value = 1\n",
+        "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\n",
+    );
 
     #[async_trait::async_trait]
     impl ExecutionBackend for TestBackend {
@@ -1201,7 +1276,11 @@ mod tests {
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
             assert!(r.context.timeout_ms > 30_000 && r.context.timeout_ms <= 90_000);
             Ok(Content {
-                content: "selected patch".into(),
+                content: format!(
+                    "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
+                    --- /dev/null\n+++ b/build/cache.txt\n@@ -0,0 +1 @@\n+generated\n\
+                    --- /dev/null\n+++ b/testcases.py\n@@ -0,0 +1 @@\n+assert True\n"
+                ),
             })
         }
         async fn export_workspace(
@@ -1306,7 +1385,26 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_timeout_preserves_selection_and_published_patch() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
         let directory = tempfile::tempdir().unwrap();
+        symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tasks"),
+            directory.path().join("xgovernor_tasks"),
+        )
+        .unwrap();
+        symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
+            directory.path().join("xgovernor_sdk"),
+        )
+        .unwrap();
+        let python = directory.path().join("python");
+        std::fs::write(
+            &python,
+            "#!/bin/sh\nexport PYTHONPATH=\"$(dirname \"$0\")\" PYTHONDONTWRITEBYTECODE=1\nexec python3 \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
         let backend = Arc::new(TestBackend);
         let manager = RunManager::open(
             directory.path(),
@@ -1316,9 +1414,16 @@ mod tests {
             }],
         )
         .unwrap();
-        let run_id = manager.start_run(test_request("mcts")).unwrap().run_id;
+        let mut request = test_request("mcts");
+        request
+            .config
+            .algorithm
+            .parameters
+            .insert("task".into(), json!({"mode":"sweverified"}));
+        let run_id = manager.start_run(request).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{}
+            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+            "python_executable":python,
         }))
         .unwrap();
         let mut worker = Worker {
@@ -1347,15 +1452,16 @@ mod tests {
             .unwrap();
         let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
         assert_eq!(terminal.run.status, RunStatus::Failed);
-        assert!(terminal
-            .failure
-            .unwrap()
-            .message
-            .contains("export timed out"));
+        let failure = terminal.failure.unwrap();
+        assert!(failure.message.contains("export timed out"), "{failure:?}");
         let result = terminal.result.unwrap();
         assert_eq!(result.selected_candidate_id.as_deref(), Some("node"));
         assert_eq!(result.answer, "answer");
         assert_eq!(result.stop_reason, "budget_exhausted");
+        assert_eq!(
+            std::fs::read_to_string(worker.directory.join("selected.patch")).unwrap(),
+            PRODUCT_PATCH
+        );
         assert_eq!(
             result
                 .artifacts
@@ -1375,5 +1481,12 @@ mod tests {
             .unwrap(),
             selection
         );
+        let error = worker
+            .filter_selected_patch("invalid patch")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("backend workspace diff is not a unified patch"));
     }
 }

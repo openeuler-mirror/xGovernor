@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-from .benchmark_util import operation_key
+from .benchmark_util import login_script, operation_key
 
-from xgovernor_mcts.engine.host_api import HostCapabilities
+from xgovernor_sdk.host_api import HostCapabilities
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class BenchmarkBranch:
         self.host, self.branch_id, self.wait_job = host, branch_id, wait_job
 
     def exec(self, command: str, *, cwd="/home/user/workspace", timeout_ms=300_000):
-        receipt = self.host.exec(self.branch_id, ["bash", "-lc", command], cwd=cwd,
+        receipt = self.host.exec(self.branch_id, login_script(command), cwd=cwd,
                                  timeout_ms=timeout_ms, idempotency_key=operation_key(self.branch_id, "benchmark:exec", cwd, command))
         job = self.wait_job(receipt)
         get = job.get if isinstance(job, dict) else lambda key, default=None: getattr(job, key, default)

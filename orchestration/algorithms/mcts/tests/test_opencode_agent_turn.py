@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from xgovernor_mcts.engine.mcts_coordinator import Node
-from xgovernor_mcts.engine.host_api import RunContext
+from xgovernor_sdk.host_api import RunContext
 from xgovernor_opencode_host.opencode_adapter import FakeSessionApi, OpenCodeAdapter, load_agent_profiles
 from xgovernor_mcts.engine.submission_selector import collect_candidates
 from xgovernor_opencode_host.run_opencode_mcts import (

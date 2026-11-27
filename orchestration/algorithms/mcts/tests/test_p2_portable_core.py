@@ -1,7 +1,7 @@
 import unittest
 import threading
 
-from xgovernor_mcts.engine.host_api import FakeClock, RunContext
+from xgovernor_sdk.host_api import FakeClock, RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.mcts_coordinator import Expansion, Coordinator as HostCoordinator
 from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities

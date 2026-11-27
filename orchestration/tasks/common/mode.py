@@ -1,20 +1,4 @@
-"""模式注册层：把「任务模式」的全部差异收敛到一个注册表里。
-
-大代码（MCTS 双塔循环、AuthorWorker、Coordinator、selector）完全不感知模式，
-只通过 :func:`get_mode` 拿到一个 :class:`ModeSpec`，再按注册的名字取内置的
-loader / scorer / materializer / artifact reader / official evaluator。
-
-新增一个模式的成本（尽量压到最小，详见 README「新增一个模式」）：
-
-- 成本 0（最常见，只改提示词）：任务形状与现有模式同构 ——
-  1) 复制 ``tasks/<现有模式>/``，修改 prompts 下的 5 个 txt；
-  2) 在新插件的 ``plugin.py`` 里注册一个 :class:`ModeSpec`（复用已注册的
-     loader/scorer/materialize/artifact_reader，通常 8 行左右）；
-  3) 无需修改主程序；启动时会自动发现含 ``plugin.py`` 的任务目录。
-- 成本 1（改配置）：评分/物化/产物读取换成另一个已注册的内置器，只改字段。
-- 成本 2（注册一个小函数，10-50 行）：全新执行形状，往对应注册表注册一个函数，
-  核心循环不动。
-"""
+"""Discover task plugins and register their task implementations."""
 
 from __future__ import annotations
 
@@ -32,15 +16,14 @@ Scorer = Callable[..., tuple[float, str]]
 Materializer = Callable[..., Any]
 # loader: (spec, **kwargs) -> task
 Loader = Callable[..., Task]
-# artifact reader: (node, task) -> (path, text) —— selector 读候选产物
+# artifact reader: (candidate_id, task) -> (path, text) —— selector 读候选产物
 ArtifactReader = Callable[..., tuple[str, str]]
-# artifact files reader: (node, task) -> dict[path, content] —— 最终写回产物文件
+# artifact files reader: (candidate_id, task) -> dict[path, content] —— 最终写回产物文件
 ArtifactFilesReader = Callable[..., dict[str, str]]
-# official: (node, task) -> bool —— union 默认不实现官测（None），提交时机逻辑保留
-OfficialEval = Callable[..., bool]
+# Official adapters return a verdict (or None) and the exported artifact path.
+OfficialEval = Callable[..., tuple[bool | None, Path]]
 
 RES = Path(__file__).resolve().parents[1]
-PROMPTS_ROOT = RES
 
 
 # --- 注册表 ----------------------------------------------------------------------
@@ -64,14 +47,10 @@ def register(registry: dict, name: str | None = None) -> Callable:
 
 @dataclass(frozen=True)
 class ModeSpec:
-    """一个任务模式的全部配置。除前四个字段外都有合理默认值。"""
+    """Registration of a task loader and its execution adapters."""
 
     id: str
     name: str
-    # 提示词目录名（tasks/<prompts_dir>/ 下 5 个文件）：
-    #   prompt_solver_init.txt / prompt_solver_step.txt
-    #   prompt_author_init.txt / prompt_author_step.txt / prompt_submission_selector.txt
-    prompts_dir: str
     # 已注册的 loader 名（构造任务对象）。
     load_task: str
     # 已注册的 scorer / materializer / artifact reader / official 名。
@@ -83,6 +62,7 @@ class ModeSpec:
     # 沙箱内 oracle 文件（相对 repo 根）；host 侧暂存文件名。
     oracle_rel_path: str = "testcases.py"
     oracle_host_name: str = "testcases.py"
+    exclude_oracle_from_patch: bool = False
     # 产物文件（相对 repo 根）；"" 表示产物是整个 repo 的 git diff（SWE 风格）。
     artifact_rel_path: str = ""
     # 模式级环境变量（如 E2B_TEMPLATE_NAME），主程序启动时设置。
@@ -91,16 +71,6 @@ class ModeSpec:
     runtime_backend: str = "e2b"
     configure_cli: Callable[[Any], None] | None = None
     opencode_adapter: Callable[..., Any] | None = None
-
-    def prompts(self) -> dict[str, str]:
-        """返回 {role: 提示词文件名}，用于设置 XIAOO_PROMPT_* 环境变量。"""
-        return {
-            "solver_init": f"{self.prompts_dir}/prompt_solver_init.txt",
-            "solver_step": f"{self.prompts_dir}/prompt_solver_step.txt",
-            "author_init": f"{self.prompts_dir}/prompt_author_init.txt",
-            "author_step": f"{self.prompts_dir}/prompt_author_step.txt",
-            "submission_selector": f"{self.prompts_dir}/prompt_submission_selector.txt",
-        }
 
     def loader(self) -> Loader:
         return LOADERS[self.load_task]

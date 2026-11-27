@@ -1,7 +1,7 @@
 """可选、只读的 LLM 提交选择器：在满分/并列最高分节点里挑最终提交物。
 
 union 版：候选产物类型（git diff / PoC 文件）和评分维度都由模式注册层决定——
-``task.spec.artifact_reader`` 决定怎么读候选，``prompt_submission_selector.txt``
+任务层的 export 接口读取候选产物，``prompt_submission_selector.txt``
 里的 ``DIMENSIONS:`` 行声明评分维度（名字:上限，逗号分隔），因此新增模式只需
 改提示词文件，不必碰本模块。
 
@@ -12,8 +12,6 @@ LLM 总是对并列最高分候选做最终挑选；只有候选为空/唯一或
 
 from __future__ import annotations
 
-from xgovernor_tasks.common.benchmark_util import operation_key
-
 import hashlib
 import json
 import os
@@ -22,13 +20,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from xgovernor_mcts.bridge.launch_spec import LaunchSpecError, resolve_profile_source
+from xgovernor_tasks.common import interface as task_ops
+from xgovernor_tasks.common.benchmark_util import operation_key
+
 
 PROFILE_ID = "submission-selector"
-REPO = "/home/user/workspace/repo"
 MAX_ARTIFACT_CHARS = 60_000
 MAX_TOTAL_ARTIFACT_CHARS = 360_000
 MAX_CANDIDATES = 10
-from xgovernor_tasks.common.mode import PROMPTS_ROOT as _PROMPTS_ROOT
+
+_PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "roles" / "tasks"
 _DIMENSIONS_RE = re.compile(
     r"^\s*DIMENSIONS\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
 )
@@ -60,23 +62,21 @@ def _node_score(node: Any) -> float:
 
 
 def _selector_prompt_path(task: Any) -> Path | None:
-    """Resolve the selector rubric path for a mode.
-
-    Priority: ``XIAOO_PROMPT_SUBMISSION_SELECTOR`` override, then the task's own
-    ``spec.prompts_dir``, then a legacy flat ``prompt_submission_selector.txt``.
-    """
+    """Resolve a role override or the registered selector profile."""
     override = os.environ.get("XIAOO_PROMPT_SUBMISSION_SELECTOR")
     if override:
-        candidate = _PROMPTS_ROOT / override
-        if candidate.is_file():
-            return candidate
-    prompts_dir = getattr(getattr(task, "spec", None), "prompts_dir", None)
-    if prompts_dir:
-        candidate = _PROMPTS_ROOT / prompts_dir / "prompt_submission_selector.txt"
-        if candidate.is_file():
-            return candidate
-    legacy = _PROMPTS_ROOT / "prompt_submission_selector.txt"
-    return legacy if legacy.is_file() else None
+        for relative in (override, override.replace("/prompts/", "/")):
+            candidate = _PROMPTS_ROOT / relative
+            if candidate.is_file():
+                return candidate
+    mode = getattr(getattr(task, "spec", None), "id", None)
+    if mode == "opencode-generic":
+        mode = "generic"
+    try:
+        path = resolve_profile_source(mode, "submission-selector")
+    except LaunchSpecError:
+        return None
+    return path if path.is_file() else None
 
 
 def _rubric_text(task: Any = None) -> str:
@@ -124,8 +124,9 @@ def _read_artifact(node: Any, task: Any, host=None, wait_job=None) -> tuple[str,
                        idempotency_key=f"selector:{node.node_id}:artifact-fork")
     branch_id = branch["branch_id"]
     try:
-        reader = task.spec.artifact_reader_fn()
-        status, artifact = reader(node, task, host=host, branch_id=branch_id, wait_job=wait_job)
+        status, artifact = task_ops.export(
+            task, node.node_id, host=host, branch_id=branch_id, wait_job=wait_job,
+        )
         if not artifact.strip():
             raise RuntimeError(f"empty artifact for {node.node_id}")
         return status, artifact
@@ -160,13 +161,6 @@ def collect_candidates(
     return list(unique.values())
 
 
-def _task_text(task: Any) -> str:
-    issue_text = getattr(task, "issue_text", None)
-    if callable(issue_text):
-        return str(issue_text())
-    return str(task)
-
-
 def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
     dims = _dimensions(task)
     dim_names = [name for name, _max in dims]
@@ -177,7 +171,7 @@ def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
         "do not award points for test results or candidate claims. Judge the actual "
         "artifact.",
         f"Score independently (total sums to 100): {dim_desc}.",
-        "\n[TASK]\n" + _task_text(task),
+        "\n[TASK]\n" + task_ops.describe(task),
     ]
     used = 0
     for candidate in candidates:

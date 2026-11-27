@@ -1,8 +1,9 @@
 """Export candidate changes without writing to the candidate repository."""
 import shlex
 
-from xgovernor_tasks.common.benchmark_util import operation_key
+from xgovernor_tasks.common.benchmark_util import login_script, operation_key
 from xgovernor_tasks.common.mode import ARTIFACT_READERS, register
+from xgovernor_tasks.common.patch_export import SKIP_DIRS, filter_workspace_patch
 
 REPO = "/home/user/workspace/repo"
 
@@ -22,7 +23,8 @@ export GIT_INDEX_FILE="$tmp/index" GIT_OBJECT_DIRECTORY="$tmp/objects"
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES
 git() { command git -c core.filemode=true -c core.splitIndex=false "$@"; }
 git read-tree HEAD
-git add -A -- . ORACLE_PATH
+git add -u -- . ORACLE_PATH
+git add -A -- . ORACLE_PATH SKIP_DIR_PATHS
 git diff --cached --no-ext-diff --no-textconv --no-renames --binary --full-index HEAD -- . ORACLE_PATH
 '''
 
@@ -41,14 +43,22 @@ def _output(job, action):
 
 
 @register(ARTIFACT_READERS, "git_diff")
-def git_diff(node, task, *, host, branch_id, wait_job=None, **kwargs):
+def git_diff(candidate_id, task, *, host, branch_id, wait_job=None, **kwargs):
+    base_state_id = getattr(task, "historyless_base_state_id", None)
+    oracle = task.spec.oracle_rel_path
+    if base_state_id is not None:
+        patch = host.diff(branch_id, base_state_id, timeout_ms=60_000)
+        return f"Base commit: {task.row['base_commit']}\n", filter_workspace_patch(
+            patch, oracle=oracle, reject_binary=True,
+        )
     if wait_job is None:
         raise RuntimeError("git_diff requires wait_job for host command receipts")
     status = wait_job(host.exec(branch_id, ["bash", "-lc", "GIT_OPTIONAL_LOCKS=0 git status --short"], cwd=REPO,
                                timeout_ms=60000, idempotency_key=operation_key(branch_id, "artifact:status")))
     status = _output(status, "read product status")
-    oracle = shlex.quote(f":(top,exclude,literal){task.spec.oracle_rel_path}")
-    script = _DIFF_SCRIPT.replace("ORACLE_PATH", oracle)
-    diff = wait_job(host.exec(branch_id, ["bash", "-lc", script], cwd=REPO,
+    excluded_dirs = shlex.join(f":(glob,exclude)**/{name}/**" for name in SKIP_DIRS)
+    oracle_pathspec = shlex.quote(f":(top,exclude,literal){oracle}")
+    script = _DIFF_SCRIPT.replace("SKIP_DIR_PATHS", excluded_dirs).replace("ORACLE_PATH", oracle_pathspec)
+    diff = wait_job(host.exec(branch_id, login_script(script), cwd=REPO,
                              timeout_ms=60000, idempotency_key=operation_key(branch_id, "artifact:diff", task.spec.oracle_rel_path)))
     return status, _output(diff, "export product diff")

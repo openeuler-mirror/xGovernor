@@ -8,33 +8,33 @@
         "author-init": {
           "role": "author_initial",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_author_init.txt"
+          "source": "roles/tasks/zsoft/prompt_author_init.txt"
         },
         "author-step": {
           "role": "author_step",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_author_step.txt"
+          "source": "roles/tasks/zsoft/prompt_author_step.txt"
         },
         "solver-init": {
           "role": "solver_initial",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_solver_init.txt"
+          "source": "roles/tasks/zsoft/prompt_solver_init.txt"
         },
         "solver-step": {
           "role": "solver_step",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_solver_step.txt"
+          "source": "roles/tasks/zsoft/prompt_solver_step.txt"
         },
         "submission-selector": {
           "role": "submission_selector",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_submission_selector.txt",
+          "source": "roles/tasks/zsoft/prompt_submission_selector.txt",
           "output_mode": "final_text"
         },
         "trial-assessor": {
           "role": "trial_assessor",
           "owner": "xgovernor",
-          "source": "tasks/zsoft/prompts/prompt_trial_assessor.txt"
+          "source": "roles/tasks/zsoft/prompt_trial_assessor.txt"
         },
         "memory-merge": {
           "role": "memory_merge",
@@ -57,27 +57,27 @@
         "author-init": {
           "role": "author_initial",
           "owner": "xgovernor",
-          "source": "tasks/swe_bench/prompts/prompt_author_init.txt"
+          "source": "roles/tasks/swe_bench/prompt_author_init.txt"
         },
         "author-step": {
           "role": "author_step",
           "owner": "xgovernor",
-          "source": "tasks/swe_bench/prompts/prompt_author_step.txt"
+          "source": "roles/tasks/swe_bench/prompt_author_step.txt"
         },
         "solver-init": {
           "role": "solver_initial",
           "owner": "xgovernor",
-          "source": "tasks/swe_bench/prompts/prompt_solver_init.txt"
+          "source": "roles/tasks/swe_bench/prompt_solver_init.txt"
         },
         "solver-step": {
           "role": "solver_step",
           "owner": "xgovernor",
-          "source": "tasks/swe_bench/prompts/prompt_solver_step.txt"
+          "source": "roles/tasks/swe_bench/prompt_solver_step.txt"
         },
         "submission-selector": {
           "role": "submission_selector",
           "owner": "xgovernor",
-          "source": "tasks/swe_bench/prompts/prompt_submission_selector.txt",
+          "source": "roles/tasks/swe_bench/prompt_submission_selector.txt",
           "output_mode": "final_text"
         },
         "memory-merge": {
@@ -101,27 +101,27 @@
         "author-init": {
           "role": "author_initial",
           "owner": "xgovernor",
-          "source": "tasks/generic/prompts/prompt_author_init.txt"
+          "source": "roles/tasks/generic/prompt_author_init.txt"
         },
         "author-step": {
           "role": "author_step",
           "owner": "xgovernor",
-          "source": "tasks/generic/prompts/prompt_author_step.txt"
+          "source": "roles/tasks/generic/prompt_author_step.txt"
         },
         "solver-init": {
           "role": "solver_initial",
           "owner": "xgovernor",
-          "source": "tasks/generic/prompts/prompt_solver_init.txt"
+          "source": "roles/tasks/generic/prompt_solver_init.txt"
         },
         "solver-step": {
           "role": "solver_step",
           "owner": "xgovernor",
-          "source": "tasks/generic/prompts/prompt_solver_step.txt"
+          "source": "roles/tasks/generic/prompt_solver_step.txt"
         },
         "submission-selector": {
           "role": "submission_selector",
           "owner": "xgovernor",
-          "source": "tasks/generic/prompts/prompt_submission_selector.txt",
+          "source": "roles/tasks/generic/prompt_submission_selector.txt",
           "output_mode": "final_text"
         },
         "memory-merge": {
@@ -145,17 +145,17 @@
         "author-init": {
           "role": "author_initial",
           "owner": "xgovernor",
-          "source": "tasks/deepswe/prompts/prompt_author_init.txt"
+          "source": "roles/tasks/deepswe/prompt_author_init.txt"
         },
         "author-step": {
           "role": "author_step",
           "owner": "xgovernor",
-          "source": "tasks/deepswe/prompts/prompt_author_step.txt"
+          "source": "roles/tasks/deepswe/prompt_author_step.txt"
         },
         "solver-init": {
           "role": "solver_initial",
           "owner": "xgovernor",
-          "source": "tasks/deepswe/prompts/prompt_solver_init.txt",
+          "source": "roles/tasks/deepswe/prompt_solver_init.txt",
           "prompt_metadata": {
             "mcts_deepswe_solver": true
           }
@@ -163,7 +163,7 @@
         "solver-step": {
           "role": "solver_step",
           "owner": "xgovernor",
-          "source": "tasks/deepswe/prompts/prompt_solver_step.txt",
+          "source": "roles/tasks/deepswe/prompt_solver_step.txt",
           "prompt_metadata": {
             "mcts_deepswe_solver": true
           }
@@ -171,7 +171,7 @@
         "submission-selector": {
           "role": "submission_selector",
           "owner": "xgovernor",
-          "source": "tasks/deepswe/prompts/prompt_submission_selector.txt",
+          "source": "roles/tasks/deepswe/prompt_submission_selector.txt",
           "output_mode": "final_text",
           "tools_enabled": false
         },

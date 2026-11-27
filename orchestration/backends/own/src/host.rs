@@ -191,26 +191,24 @@ impl OwnBackend {
                     // An offline template contains the repository and dependencies.
                     // Missing objects fail offline; only an admitted online root may fetch.
                     let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
-                    let script = r#"import subprocess,sys
-repo,commit,online,strip_history=sys.argv[1:]
+                    let script = r#"import os,shutil,subprocess,sys
+repo,commit,online=sys.argv[1:]
 def git(*args): return subprocess.run(['git',*args],capture_output=True)
 if git('cat-file','-e',commit+'^{commit}').returncode:
  if online!='true' or git('fetch','--no-tags',repo,commit).returncode: raise SystemExit(2)
 if git('checkout','--detach','--force',commit).returncode: raise SystemExit(3)
 if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): raise SystemExit(4)
-if strip_history == 'true':
- import os,shutil
- def fail(error): raise error
- for parent, dirs, files in os.walk('.', onerror=fail):
-  if '.git' in dirs:
-   dirs.remove('.git')
-   path=os.path.join(parent,'.git')
-   if os.path.islink(path): os.unlink(path)
-   else: shutil.rmtree(path)
-  if '.git' in files: os.unlink(os.path.join(parent,'.git'))
+def fail(error): raise error
+for parent, dirs, files in os.walk('.', onerror=fail):
+ if '.git' in dirs:
+  dirs.remove('.git')
+  path=os.path.join(parent,'.git')
+  if os.path.islink(path): os.unlink(path)
+  else: shutil.rmtree(path)
+ if '.git' in files: os.unlink(os.path.join(parent,'.git'))
 
 "#;
-                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string(), (b.0.environment == Environment::Docker).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
+                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
                     if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into()); }
                 }
             }
