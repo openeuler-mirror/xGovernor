@@ -1,8 +1,8 @@
 use async_trait::async_trait;
+use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{decode_worker_response, RuntimeError, WorkerResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use session_core::SessionDomainError;
 use std::{path::PathBuf, process::Stdio};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -16,9 +16,9 @@ pub struct PersistedLlm {
     #[serde(default)]
     pub(crate) api_base: Option<String>,
     #[serde(default)]
-    pub(crate) api: Option<session_contract::LlmApi>,
+    pub(crate) api: Option<platform_contracts_agent::LlmApi>,
     #[serde(default)]
-    pub(crate) capabilities: Option<session_contract::LlmCapabilities>,
+    pub(crate) capabilities: Option<platform_contracts_agent::LlmCapabilities>,
 }
 
 #[derive(Serialize)]
@@ -457,11 +457,10 @@ impl xiaoo_api::backend::OperationExport for HttpOperationBackend {
 pub async fn spawn_worker_process(
     executable: &PathBuf,
     config: &WorkerConfig,
-) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), SessionDomainError> {
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), RuntimeHostError> {
     let config_json =
-        serde_json::to_string(config).map_err(|error| SessionDomainError::Internal {
+        serde_json::to_string(config).map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to serialize xiaoO worker config: {error}"),
-            source: None,
         })?;
     let mut command = Command::new(executable);
     command
@@ -474,7 +473,7 @@ pub async fn spawn_worker_process(
         .kill_on_drop(true);
     let mut child = command
         .spawn()
-        .map_err(|error| SessionDomainError::Unavailable {
+        .map_err(|error| RuntimeHostError::Unavailable {
             message: format!(
                 "failed to spawn xiaoO worker '{}': {error}",
                 executable.display()
@@ -486,7 +485,7 @@ pub async fn spawn_worker_process(
     stdin
         .write_all(format!("{config_json}\n").as_bytes())
         .await
-        .map_err(|error| SessionDomainError::Unavailable {
+        .map_err(|error| RuntimeHostError::Unavailable {
             message: format!("failed to send xiaoO worker config: {error}"),
         })?;
     let stdout = child.stdout.take().expect("xiaoO worker stdout was piped");
@@ -495,12 +494,12 @@ pub async fn spawn_worker_process(
     stdout
         .read_line(&mut ready)
         .await
-        .map_err(|error| SessionDomainError::Unavailable {
+        .map_err(|error| RuntimeHostError::Unavailable {
             message: format!("failed to read xiaoO worker readiness: {error}"),
         })?;
     match decode_worker_response(&ready) {
         Ok(WorkerResponse::Ready) => Ok((child, stdin, stdout)),
-        Ok(WorkerResponse::Error { error }) => Err(SessionDomainError::Unavailable {
+        Ok(WorkerResponse::Error { error }) => Err(RuntimeHostError::Unavailable {
             message: match error {
                 RuntimeError::WorkerUnavailable { message, .. }
                 | RuntimeError::StateCorrupt { message }
@@ -508,10 +507,10 @@ pub async fn spawn_worker_process(
                 other => format!("xiaoO worker startup failed: {other:?}"),
             },
         }),
-        Ok(other) => Err(SessionDomainError::Unavailable {
+        Ok(other) => Err(RuntimeHostError::Unavailable {
             message: format!("xiaoO worker sent unexpected readiness response: {other:?}"),
         }),
-        Err(error) => Err(SessionDomainError::Unavailable {
+        Err(error) => Err(RuntimeHostError::Unavailable {
             message: format!("invalid xiaoO worker readiness response: {error}"),
         }),
     }
@@ -620,9 +619,7 @@ mod bridge_tests {
         ) -> Result<platform_contracts_operation::capability::exec::ExecResult, OperationError>
         {
             self.calls.lock().unwrap().push(
-                platform_sandbox::execution::OPERATION_CONTEXT
-                    .try_with(Clone::clone)
-                    .expect("bridge must scope tools"),
+                platform_agent_support::operation_context().expect("bridge must scope tools"),
             );
             self.inner.exec().exec(request).await
         }
@@ -644,7 +641,7 @@ mod bridge_tests {
             inner,
             calls: Mutex::new(Vec::new()),
         });
-        let bridge = platform_agent_pi::bridge::Bridge::spawn().unwrap();
+        let bridge = platform_agent_support::bridge::Bridge::spawn().unwrap();
         bridge.register(
             "test-token".into(),
             backend.clone(),

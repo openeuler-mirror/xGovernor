@@ -166,6 +166,7 @@ struct E2bInstanceRecord {
 pub struct E2bProvider {
     kind: ProviderKind,
     registry: Mutex<HashMap<String, E2bInstanceRecord>>,
+    cleanup_options: Value,
 }
 
 fn configured_default_timeout_secs() -> u64 {
@@ -186,7 +187,15 @@ impl E2bProvider {
         Self {
             kind: ProviderKind(E2B_PROVIDER_KIND.to_string()),
             registry: Mutex::new(HashMap::new()),
+            cleanup_options: Value::Null,
         }
+    }
+
+    /// Use the same host connection when settling resources that are no
+    /// longer present in the process-local registry.
+    pub fn with_cleanup_options(mut self, options: Value) -> Self {
+        self.cleanup_options = options;
+        self
     }
 
     fn lock_registry(
@@ -641,7 +650,7 @@ impl E2bProvider {
         &self,
         id: &str,
     ) -> Result<Vec<CreateSnapshotResponse>, ProviderControlError> {
-        let options = parse_options(&Value::Null)?;
+        let options = parse_options(&self.cleanup_options)?;
         let connection = resolve_connection_options(&options)?;
         let name = snapshot_request_name(id);
         let response = new_e2b_http_client()?
@@ -713,6 +722,7 @@ impl E2bProvider {
                 })
                 .map(|record| record.provider_options.clone());
             if found.is_none()
+                && self.cleanup_options.is_null()
                 && std::env::var("E2B_API_KEY")
                     .ok()
                     .filter(|value| !value.trim().is_empty())
@@ -722,7 +732,7 @@ impl E2bProvider {
                     message: "E2B snapshot deletion requires resolvable credentials".into(),
                 });
             }
-            found.unwrap_or(Value::Null)
+            found.unwrap_or_else(|| self.cleanup_options.clone())
         };
 
         let options = parse_options(&provider_options)?;
@@ -1148,7 +1158,8 @@ impl ProviderLifecycle for E2bProvider {
             });
         }
         if let Some(id) = request.correlation["abort_load_instance"].as_str() {
-            self.reclaim_orphan_sandbox(Value::Null, id).await?;
+            self.reclaim_orphan_sandbox(self.cleanup_options.clone(), id)
+                .await?;
             return Ok(ProviderDeleteOutcome {
                 backend_id: request.backend_id,
                 provider: self.kind.clone(),
@@ -1305,7 +1316,7 @@ impl ProviderLifecycle for E2bProvider {
     }
 
     async fn list_instances(&self) -> Result<Vec<ProviderInstance>, ProviderControlError> {
-        let options = parse_options(&Value::Null)?;
+        let options = parse_options(&self.cleanup_options)?;
         let api_key = resolve_api_key(&options)?;
         let connection = resolve_connection_options(&options)?;
         let http = new_e2b_http_client()?;

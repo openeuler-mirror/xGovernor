@@ -1,0 +1,427 @@
+//! Recovery of run-owned E2B resources by an independent host process.
+use super::*;
+use host::LeaseRecord;
+use platform_contracts_sandbox::ProviderKind;
+use platform_sandbox::{
+    e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
+};
+use serde_json::Value;
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+};
+
+/// The worker and external reaper serialize on the same run-local file.
+/// Keep the descriptor open for the whole worker or recovery attempt.
+pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("execution.lock"))?;
+    // SAFETY: the file descriptor remains open for the lifetime of the guard.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Ok(None);
+    }
+    Err(error)
+}
+
+#[derive(Deserialize)]
+struct Admission {
+    run: String,
+    plugin: String,
+    owner: String,
+    grants: BTreeSet<Capability>,
+    network_policy: NetworkPolicy,
+    execution_version: Option<u32>,
+    environment: Option<String>,
+}
+
+impl OwnBackend {
+    /// Keep trusted connection settings and the credential reference available
+    /// for recovery. Call under the worker lock before leasing the run.
+    pub fn record_recovery_connection(&self, descriptor: &Value) -> BackendResult<()> {
+        match self.0.store.get::<Value>("recovery", "connection")? {
+            Some(existing) if existing != *descriptor => Err(error(
+                ErrorCode::CapabilityDenied,
+                "E2B recovery connection differs from the original run",
+            )),
+            Some(_) => Ok(()),
+            None => self.0.store.insert("recovery", "connection", descriptor),
+        }
+    }
+
+    /// Inspect the durable lease under the worker lock and settle this run's
+    /// provider resources and deployment reservations if it is eligible.
+    pub async fn reap_expired_e2b(
+        directory: &Path,
+        deployment_db: &Path,
+        run_id: &str,
+        owner: &str,
+        descriptor: &Value,
+        provider: Arc<E2bProvider>,
+        runtime: Arc<dyn AgentRuntime>,
+    ) -> BackendResult<Option<RunReclaimed>> {
+        let path = directory.join("backend.sqlite");
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(internal("run ledger must be a regular file")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(internal(err)),
+        }
+        let Some(_lock) = lock_run(directory).map_err(internal)? else {
+            return Ok(None);
+        };
+        let store = store::Store::open_existing(&path)?;
+        let Some(admission) = store.get::<Admission>("admission", "run")? else {
+            return Ok(None);
+        };
+        if admission.environment.is_some()
+            || admission.execution_version != Some(1)
+            || admission.run != run_id
+            || admission.owner != owner
+        {
+            return Ok(None);
+        }
+        let Some(lease) = store.get::<LeaseRecord>("lease", "run")? else {
+            // Lease creation precedes all admission to provider resources.
+            return Ok(None);
+        };
+        let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
+        if !lease.reclaiming && expiry > chrono::Utc::now() {
+            return Ok(None);
+        }
+        if store
+            .get::<Value>("recovery", "connection")?
+            .is_some_and(|saved| saved != *descriptor)
+        {
+            return Err(error(
+                ErrorCode::CapabilityDenied,
+                "E2B recovery connection differs from the original run",
+            ));
+        }
+        let private_ledger = directory.join("platform.sqlite");
+        if !private_ledger
+            .symlink_metadata()
+            .map_err(internal)?
+            .is_file()
+        {
+            return Err(internal("provider ledger must be a regular file"));
+        }
+        let ledger = Arc::new(
+            SqliteProviderInstanceLedger::open_with_deployment_quota(
+                &private_ledger,
+                deployment_db,
+                run_id,
+            )
+            .map_err(internal)?,
+        );
+        let kind = ProviderKind("e2b".into());
+        let reservations = ledger
+            .run_capacity_reservations(kind.clone())
+            .await
+            .map_err(internal)?;
+        if reservations
+            .iter()
+            .any(|row| row.owner_ref != owner || Uuid::parse_str(&row.runtime_id).is_err())
+        {
+            return Err(error(
+                ErrorCode::CapabilityDenied,
+                "unrecognized capacity identity in this run's scope",
+            ));
+        }
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            ledger,
+            kind,
+            InstanceManagerConfig::new(1),
+        ));
+        let backend = Self::open_for_environment(
+            &path,
+            runtime,
+            manager,
+            Value::Null,
+            owner.into(),
+            CallContext {
+                plugin_id: admission.plugin,
+                run_id: admission.run,
+                timeout_ms: 1_000,
+            },
+            admission.grants,
+            admission.network_policy,
+            None,
+            Default::default(),
+            Environment::E2b,
+            chrono::Duration::hours(24),
+        )?;
+        for row in reservations {
+            backend.recover_reservation(&row.runtime_id, row.created_at_ms)?;
+        }
+        // Make one pass. An inconclusive provider result remains in the
+        // journals, without delaying the other runs in the timer batch.
+        backend
+            .reclaim_resources(Duration::ZERO, true)
+            .await
+            .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform_contracts_agent::{
+        RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
+    };
+    use platform_contracts_sandbox::{
+        BackendId, ProviderInstance, ProviderInstanceId, ProviderLifecycleState, ProviderSnapshotId,
+    };
+    use platform_sandbox::ProviderInstanceLedger;
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn independent_reaper_settles_expired_capacity_and_preserves_unproven_ownership() {
+        let root = std::env::temp_dir().join(id());
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _scratch = Scratch(root.clone());
+        let deployment = root.join("xgovernor.db");
+        let kind = ProviderKind("e2b".into());
+        let owner = "run-owner";
+        let make_run = |owner: &str, expiry: chrono::DateTime<chrono::Utc>| {
+            let run = id();
+            let dir = root.join(&run);
+            std::fs::create_dir(&dir).unwrap();
+            let store = store::Store::open(&dir.join("backend.sqlite")).unwrap();
+            store
+                .put(
+                    "admission",
+                    "run",
+                    &json!({
+                        "run":run, "plugin":"test", "owner":owner, "grants":[],
+                        "network_policy":"offline", "execution_version":1
+                    }),
+                )
+                .unwrap();
+            store
+                .put(
+                    "lease",
+                    "run",
+                    &LeaseRecord {
+                        expires_at: expiry.to_rfc3339(),
+                        reclaiming: false,
+                    },
+                )
+                .unwrap();
+            let ledger = SqliteProviderInstanceLedger::open_with_deployment_quota(
+                &dir.join("platform.sqlite"),
+                &deployment,
+                &run,
+            )
+            .unwrap();
+            (run, dir, store, ledger)
+        };
+        let now = chrono::Utc::now();
+        let expiry = now - chrono::Duration::minutes(10);
+        let (run, dir, store, ledger) = make_run(owner, expiry);
+        let (live_run, live_dir, _, live_ledger) =
+            make_run(owner, now + chrono::Duration::minutes(10));
+        let (foreign_run, foreign_dir, _, foreign_ledger) = make_run("foreign", expiry);
+        let (known, pending, absent, ambiguous) = (id(), id(), id(), id());
+        for key in [&known, &pending, &absent, &ambiguous] {
+            ledger.reserve_capacity(&kind, key, owner, 6).await.unwrap();
+        }
+        live_ledger
+            .reserve_capacity(&kind, &id(), owner, 6)
+            .await
+            .unwrap();
+        foreign_ledger
+            .reserve_capacity(&kind, &id(), "foreign", 6)
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&deployment)
+            .unwrap()
+            .execute(
+                "UPDATE provider_capacity SET created_at_ms=?1 WHERE scope=?2",
+                rusqlite::params![expiry.timestamp_millis(), format!("run:{run}")],
+            )
+            .unwrap();
+        ledger
+            .record_created(
+                &known,
+                owner,
+                &ProviderInstance {
+                    backend_id: BackendId("e2b".into()),
+                    provider: kind.clone(),
+                    instance_id: ProviderInstanceId("known".into()),
+                    state: ProviderLifecycleState::Active,
+                    endpoint: None,
+                    snapshot: None,
+                    capabilities: Default::default(),
+                    resources: Default::default(),
+                    metadata: json!({"owner_ref":owner}),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                "state",
+                "owned-checkpoint",
+                &StateRecord {
+                    manifest: SnapshotManifest::new(
+                        BackendId("e2b".into()),
+                        ProviderSnapshotId("owned-checkpoint".into()),
+                        RuntimeWorkspace {
+                            workspace_id: known,
+                            root: "/testbed".into(),
+                            access: RuntimeWorkspaceAccess::ReadWrite,
+                            revision: None,
+                            metadata: Value::Null,
+                        },
+                        RuntimeStateSnapshot::try_new("opencode", 1, &json!({})).unwrap(),
+                    )
+                    .unwrap(),
+                    expires_at: expiry.to_rfc3339(),
+                },
+            )
+            .unwrap();
+
+        // The detached provider exposes an owned create and an identically
+        // correlated resource belonging to someone else.
+        let inventory = json!([
+            {"sandboxID":"pending","templateID":"base","state":"running",
+             "metadata":{"xgovernor_backend_id":"e2b","xgovernor_owner_ref":owner,"xgovernor_create_request":format!("create:{pending}")}},
+            {"sandboxID":"foreign","templateID":"base","state":"running",
+             "metadata":{"xgovernor_backend_id":"e2b","xgovernor_owner_ref":"foreign","xgovernor_create_request":format!("create:{ambiguous}")}},
+        ]).to_string();
+        let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = sockets.local_addr().unwrap();
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        let observed = deletes.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = sockets.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(headers).unwrap();
+                let first = request.lines().next().unwrap();
+                let (status, body) = if first.starts_with("GET /v2/sandboxes?") {
+                    ("200 OK", inventory.as_str())
+                } else {
+                    let path = first
+                        .strip_prefix("DELETE ")
+                        .unwrap()
+                        .split(' ')
+                        .next()
+                        .unwrap();
+                    observed.lock().unwrap().push(path.to_owned());
+                    ("204 No Content", "")
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let descriptor = json!({"api_base": format!("http://{addr}")});
+        let provider = Arc::new(E2bProvider::new().with_cleanup_options(json!({
+            "api_base": format!("http://{addr}"), "api_key":"test",
+        })));
+        let runtime = Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused"));
+        let reap = |dir: std::path::PathBuf, run: String| {
+            let provider = provider.clone();
+            let runtime = runtime.clone();
+            let descriptor = &descriptor;
+            let deployment = &deployment;
+            async move {
+                OwnBackend::reap_expired_e2b(
+                    &dir, deployment, &run, owner, descriptor, provider, runtime,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let lock = lock_run(&dir).unwrap().unwrap();
+        assert!(reap(dir.clone(), run.clone()).await.is_none());
+        assert!(reap(live_dir, live_run).await.is_none());
+        assert!(reap(foreign_dir, foreign_run).await.is_none());
+        assert!(deletes.lock().unwrap().is_empty());
+        drop(lock);
+
+        let result = reap(dir.clone(), run.clone()).await.unwrap();
+        assert_eq!(result.status, ReclaimStatus::Unknown);
+        let remaining = ledger
+            .run_capacity_reservations(kind.clone())
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|entry| entry.runtime_id == absent));
+        assert!(remaining.iter().any(|entry| entry.runtime_id == ambiguous));
+        assert!(store
+            .get::<StateRecord>("state", "owned-checkpoint")
+            .unwrap()
+            .is_none());
+
+        // Simulate the next timer pass after the required absence interval.
+        store
+            .update("provision", &absent, |intent: &mut Value| {
+                assert!(intent["absent_since_ms"].is_number());
+                intent["absent_since_ms"] = json!(expiry.timestamp_millis());
+            })
+            .unwrap();
+        let result = reap(dir, run).await.unwrap();
+        assert_eq!(result.status, ReclaimStatus::Unknown);
+        let remaining = ledger
+            .run_capacity_reservations(kind.clone())
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].runtime_id, ambiguous);
+        assert_eq!(
+            live_ledger
+                .run_capacity_reservations(kind.clone())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            foreign_ledger
+                .run_capacity_reservations(kind)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut deletes = deletes.lock().unwrap().clone();
+        deletes.sort();
+        assert_eq!(
+            deletes,
+            [
+                "/sandboxes/known",
+                "/sandboxes/pending",
+                "/templates/owned-checkpoint"
+            ]
+        );
+        server.abort();
+    }
+}

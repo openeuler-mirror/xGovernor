@@ -237,6 +237,53 @@ impl InstanceManager {
         Ok(())
     }
 
+    async fn reserve_instance(
+        &self,
+        runtime_id: &str,
+        owner_ref: &str,
+    ) -> Result<(), ProviderControlError> {
+        self.reserve(owner_ref)?;
+        if let Err(error) = self
+            .ledger
+            .reserve_capacity(
+                &self.kind,
+                runtime_id,
+                owner_ref,
+                self.config.max_sandboxes_global,
+            )
+            .await
+        {
+            self.rollback_reservation(owner_ref);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn provision_failed(
+        &self,
+        runtime_id: &str,
+        owner_ref: &str,
+        error: &ProviderControlError,
+    ) {
+        self.rollback_reservation(owner_ref);
+        if matches!(error, ProviderControlError::ResourceLimitExceeded { .. })
+            || matches!(error, ProviderControlError::ProviderFailure { details, .. } if details["creation_rejected"] == true)
+        {
+            if let Err(error) = self.ledger.release_capacity(runtime_id).await {
+                tracing::warn!(%runtime_id, %error, "failed to clear rejected capacity reservation");
+            }
+        }
+    }
+
+    /// Settle durable admission after an owning reconciliation pass proves
+    /// that an uncertain provider operation has no live resource.
+    pub async fn confirm_instance_absent(
+        &self,
+        runtime_id: &str,
+    ) -> Result<(), ProviderControlError> {
+        self.ledger.record_deleted(runtime_id).await
+    }
+
     /// Undo a `reserve()` whose subsequent step failed.
     fn rollback_reservation(&self, owner_ref: &str) {
         if let Ok(mut state) = self.quota_state() {
@@ -281,7 +328,7 @@ impl InstanceManager {
         }
     }
 
-    async fn rollback_create(&self, instance: &ProviderInstance) {
+    async fn rollback_create(&self, runtime_id: &str, instance: &ProviderInstance) {
         let outcome = self
             .lifecycle
             .delete(ProviderDeleteRequest {
@@ -292,18 +339,24 @@ impl InstanceManager {
                 correlation: Value::Null,
             })
             .await;
-        if let Err(error) = outcome {
-            tracing::warn!(
+        match outcome {
+            Ok(_) | Err(ProviderControlError::NotFound { .. }) => {
+                if let Err(error) = self.confirm_instance_absent(runtime_id).await {
+                    tracing::warn!(%runtime_id, %error, "rollback could not settle the instance ledger");
+                }
+            }
+            Err(error) => tracing::warn!(
                 target: "instance_manager",
                 instance_id = %instance.instance_id,
                 %error,
-                "rollback delete after a failed start_instance step also failed; instance may be leaked"
-            );
+                "rollback could not confirm provider instance removal"
+            ),
         }
     }
 
     async fn create_with_retry(
         &self,
+        runtime_id: &str,
         backend_id: BackendId,
         owner_ref: String,
         provider_options: Value,
@@ -311,7 +364,7 @@ impl InstanceManager {
         let request_id = provider_options["metadata"]["xgovernor_create_request"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .unwrap_or_else(|| format!("create:{runtime_id}"));
         let mut attempt = 0u32;
         let mut delay = self.config.retry.base_delay;
         loop {
@@ -539,7 +592,7 @@ impl InstanceManager {
                 ),
             });
         }
-        self.reserve(&owner_ref)?;
+        self.reserve_instance(runtime_id, &owner_ref).await?;
         let instance = match self
             .lifecycle
             .load(ProviderLoadRequest {
@@ -555,39 +608,12 @@ impl InstanceManager {
         {
             Ok(v) => v,
             Err(e) => {
-                self.rollback_reservation(&owner_ref);
+                self.provision_failed(runtime_id, &owner_ref, &e).await;
                 return Err(e);
             }
         };
-        let backend = match self.attach.attach(&instance).await {
-            Ok(v) => v,
-            Err(e) => {
-                self.rollback_create(&instance).await;
-                self.rollback_reservation(&owner_ref);
-                return Err(e);
-            }
-        };
-        if let Err(e) = self
-            .ledger
-            .record_created(runtime_id, &owner_ref, &instance)
+        self.register_provisioned(runtime_id, &owner_ref, instance)
             .await
-        {
-            self.rollback_create(&instance).await;
-            self.rollback_reservation(&owner_ref);
-            return Err(e);
-        }
-        self.track_instance(instance.instance_id.0.as_str(), &owner_ref);
-        self.instances
-            .lock()
-            .expect("InstanceManager registry lock poisoned")
-            .insert(
-                runtime_id.to_string(),
-                BoundInstance {
-                    instance,
-                    backend: backend.clone(),
-                },
-            );
-        Ok(backend)
     }
 
     async fn start_instance_locked(
@@ -611,39 +637,47 @@ impl InstanceManager {
             });
         }
 
-        self.reserve(&owner_ref)?;
+        self.reserve_instance(runtime_id, &owner_ref).await?;
 
         let instance = match self
-            .create_with_retry(backend_id, owner_ref.clone(), provider_options)
+            .create_with_retry(runtime_id, backend_id, owner_ref.clone(), provider_options)
             .await
         {
             Ok(instance) => instance,
             Err(error) => {
-                self.rollback_reservation(&owner_ref);
+                self.provision_failed(runtime_id, &owner_ref, &error).await;
                 return Err(error);
             }
         };
 
+        self.register_provisioned(runtime_id, &owner_ref, instance)
+            .await
+    }
+
+    async fn register_provisioned(
+        &self,
+        runtime_id: &str,
+        owner_ref: &str,
+        instance: ProviderInstance,
+    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
+        if let Err(error) = self
+            .ledger
+            .record_created(runtime_id, owner_ref, &instance)
+            .await
+        {
+            self.rollback_create(runtime_id, &instance).await;
+            self.rollback_reservation(owner_ref);
+            return Err(error);
+        }
         let backend = match self.attach.attach(&instance).await {
             Ok(backend) => backend,
             Err(error) => {
-                self.rollback_create(&instance).await;
-                self.rollback_reservation(&owner_ref);
+                self.rollback_create(runtime_id, &instance).await;
+                self.rollback_reservation(owner_ref);
                 return Err(error);
             }
         };
-
-        if let Err(error) = self
-            .ledger
-            .record_created(runtime_id, &owner_ref, &instance)
-            .await
-        {
-            self.rollback_create(&instance).await;
-            self.rollback_reservation(&owner_ref);
-            return Err(error);
-        }
-
-        self.track_instance(instance.instance_id.0.as_str(), &owner_ref);
+        self.track_instance(instance.instance_id.0.as_str(), owner_ref);
         self.instances
             .lock()
             .expect("InstanceManager registry lock poisoned")
@@ -654,7 +688,6 @@ impl InstanceManager {
                     backend: backend.clone(),
                 },
             );
-
         Ok(backend)
     }
 
@@ -683,11 +716,10 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
-        if self.kind.0 != "e2b" {
-            return Ok(None);
-        }
-        if let Some(instance) = self.recorded_instance(runtime_id).await? {
-            return Ok(Some(instance));
+        if matches!(self.kind.0.as_str(), "e2b" | "docker") {
+            if let Some(instance) = self.recorded_instance(runtime_id).await? {
+                return Ok(Some(instance));
+            }
         }
         self.pending_correlated_instance("xgovernor_load_request", &format!("load:{runtime_id}"))
             .await
@@ -697,9 +729,6 @@ impl InstanceManager {
         &self,
         runtime_id: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
-        if self.kind.0 != "e2b" {
-            return Ok(None);
-        }
         self.pending_correlated_instance(
             "xgovernor_create_request",
             &format!("create:{runtime_id}"),
@@ -712,17 +741,56 @@ impl InstanceManager {
         metadata_key: &str,
         request: &str,
     ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        if !matches!(self.kind.0.as_str(), "e2b" | "docker") {
+            return Ok(None);
+        }
         let instances = self.lifecycle.list_instances().await?;
-        let mut matching = instances
-            .into_iter()
-            .filter(|i| i.metadata["platform_metadata"][metadata_key].as_str() == Some(request));
+        let mut matching = instances.into_iter().filter(|i| {
+            let found = if self.kind.0 == "e2b" {
+                &i.metadata["platform_metadata"][metadata_key]
+            } else {
+                &i.metadata["request_id"]
+            };
+            found.as_str() == Some(request)
+        });
         let instance = matching.next();
         if matching.next().is_some() {
             return Err(ProviderControlError::Conflict {
-                message: "multiple E2B resources match the restore identity".into(),
+                message: "multiple provider resources match the provisioning identity".into(),
             });
         }
         Ok(instance)
+    }
+
+    /// Retire an exact provider identity after the caller has persisted and
+    /// verified its owner and operation correlation.
+    pub async fn reclaim_provisioned_instance(
+        &self,
+        backend_id: BackendId,
+        instance_id: platform_contracts_sandbox::ProviderInstanceId,
+    ) -> Result<(), ProviderControlError> {
+        let (instance_id, correlation) = if self.kind.0 == "e2b" {
+            (
+                None,
+                serde_json::json!({"abort_load_instance": instance_id.0}),
+            )
+        } else {
+            (Some(instance_id), Value::Null)
+        };
+        match self
+            .lifecycle
+            .delete(ProviderDeleteRequest {
+                backend_id,
+                instance_id,
+                snapshot_id: None,
+                reason: ProviderLifecycleReason::ErrorCleanup,
+                correlation,
+            })
+            .await
+        {
+            Ok(_) | Err(ProviderControlError::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Delete only an identity already persisted by the owning restore intent.
@@ -1095,14 +1163,7 @@ impl InstanceManager {
             return Ok(());
         };
 
-        self.lifecycle
-            .delete(ProviderDeleteRequest {
-                backend_id: entry.instance.backend_id.clone(),
-                instance_id: Some(entry.instance.instance_id.clone()),
-                snapshot_id: None,
-                reason: ProviderLifecycleReason::Release,
-                correlation: Value::Null,
-            })
+        self.reclaim_provisioned_instance(entry.instance.backend_id, entry.instance.instance_id)
             .await?;
 
         if let Err(error) = self.ledger.record_deleted(runtime_id).await {

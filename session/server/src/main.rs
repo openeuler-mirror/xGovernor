@@ -1,5 +1,5 @@
-use platform_agent_pi::{PiRuntime, PiSessionEnvironment};
-use platform_agent_xiaoo::{XiaooRuntime, XiaooSessionEnvironment};
+use platform_agent_pi::{PiEnvironment, PiRuntime};
+use platform_agent_xiaoo::{XiaooEnvironment, XiaooRuntime};
 use platform_contracts_sandbox::ProviderKind;
 use platform_sandbox::e2b::E2bProvider;
 use platform_sandbox::local::LocalProvider;
@@ -8,7 +8,7 @@ use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
 use session_core::{
     spawn_orphan_reaper_with_config, spawn_reclaim_sweeper_with_config, Clock, OrphanReaperConfig,
     ReclaimSweeperConfig, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
-    SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
+    SessionEnvironment, SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
 };
 use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
@@ -417,7 +417,7 @@ async fn main() {
     };
 
     // Snapshot the configured `backend_id`s before `PiRuntime::new` moves
-    // the map — `PiSessionEnvironment` must admit exactly the backends the
+    // the map — `PiEnvironment` must admit exactly the backends the
     // runtime can actually provision (and no others), so the two stay in
     // lockstep by construction.
     let configured_backend_ids: Vec<String> = runtime_managers.keys().cloned().collect();
@@ -456,21 +456,21 @@ async fn main() {
             RuntimeRegistration::with_providers(
                 pi_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(
-                    PiSessionEnvironment::new(
+                Arc::new(SessionEnvironment::new(
+                    PiEnvironment::new(
                         default_workspace_root.clone(),
                         configured_backend_ids.clone(),
                     )
                     .with_docker_snapshots(docker_snapshots),
-                ),
+                )),
             ),
             RuntimeRegistration::with_providers(
                 xiaoo_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(
-                    XiaooSessionEnvironment::new(default_workspace_root, configured_backend_ids)
+                Arc::new(SessionEnvironment::new(
+                    XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
                         .with_docker_snapshots(docker_snapshots),
-                ),
+                )),
             ),
         ],
         Arc::new(session_repository),

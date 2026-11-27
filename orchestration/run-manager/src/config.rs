@@ -116,23 +116,7 @@ pub fn select_backend(
     request: &StartRequest,
     backends: &[BackendRegistration],
 ) -> Result<BackendKind> {
-    let selected = match request.config.backend {
-        BackendSelection::Explicit(kind) => backends.iter().find(|b| b.kind == kind),
-        BackendSelection::Auto => [
-            BackendKind::Thinkprocess,
-            BackendKind::E2b,
-            BackendKind::Docker,
-            BackendKind::Worktree,
-        ]
-        .iter()
-        .find_map(|kind| backends.iter().find(|b| b.kind == *kind)),
-    }
-    .ok_or_else(|| {
-        RunError::new(
-            RunErrorCode::BackendUnavailable,
-            "requested backend is not configured",
-        )
-    })?;
+    let selected = preferred_backend(&request.config.backend, backends, |backend| backend.kind)?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
     if !needs.capabilities.is_subset(&caps.capabilities)
@@ -151,6 +135,49 @@ pub fn select_backend(
         .into());
     }
     Ok(selected.kind)
+}
+
+/// Resolve the configured backend before performing live admission checks.
+pub fn configured_backend<'a>(
+    config: &'a Configuration,
+    selection: &BackendSelection,
+) -> Result<&'a BackendDescriptor> {
+    let backend = preferred_backend(selection, &config.backends, |backend| backend.kind)?;
+    if config
+        .backends
+        .iter()
+        .filter(|entry| entry.kind == backend.kind)
+        .count()
+        != 1
+    {
+        return Err("duplicate backend registration".into());
+    }
+    Ok(backend)
+}
+
+fn preferred_backend<'a, T>(
+    selection: &BackendSelection,
+    backends: &'a [T],
+    kind: impl Fn(&T) -> BackendKind,
+) -> Result<&'a T> {
+    match selection {
+        BackendSelection::Explicit(selected) => backends.iter().find(|b| kind(b) == *selected),
+        BackendSelection::Auto => [
+            BackendKind::Thinkprocess,
+            BackendKind::E2b,
+            BackendKind::Docker,
+            BackendKind::Worktree,
+        ]
+        .into_iter()
+        .find_map(|selected| backends.iter().find(|b| kind(b) == selected)),
+    }
+    .ok_or_else(|| {
+        RunError::new(
+            RunErrorCode::BackendUnavailable,
+            "requested backend is not configured",
+        )
+        .into()
+    })
 }
 
 /// The common StartRequest already contains a required effective policy.
@@ -180,6 +207,8 @@ pub struct BackendDescriptor {
     pub driver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2b: Option<E2bDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<DockerDescriptor>,
 }
 
 /// Connection settings for the own-backend assembly; contains no credential.
@@ -197,6 +226,23 @@ pub struct E2bDescriptor {
     pub opencode_executable: PathBuf,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
+}
+
+/// Host-selected local image and model configuration for the Docker backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerDescriptor {
+    pub image: String,
+    #[serde(default = "default_docker_socket")]
+    pub socket: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_opencode")]
+    pub opencode_executable: PathBuf,
+}
+
+fn default_docker_socket() -> String {
+    "/var/run/docker.sock".into()
 }
 
 fn default_model() -> String {

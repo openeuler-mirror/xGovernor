@@ -1,9 +1,11 @@
 //! Run-owned stdio algorithm process and execution dispatch.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::future::Future;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orchestration_contract::event::{EventPayload, EventSource};
@@ -12,7 +14,6 @@ use orchestration_contract::rpc::*;
 use orchestration_contract::run::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
@@ -22,6 +23,104 @@ use crate::{Result, RunManager, Usage};
 
 const CALL_MS: u64 = 1000;
 const MAX_LINE: u64 = 1024 * 1024;
+const STDERR_CAPTURE_BYTES: usize = 4096;
+const STDERR_TAIL_BYTES: usize = 2048;
+const STDERR_TAIL_LINES: usize = 8;
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        let discard = (self.bytes.len() + chunk.len()).saturating_sub(STDERR_CAPTURE_BYTES);
+        self.bytes.drain(..discard);
+        self.bytes.extend(chunk);
+        self.truncated |= discard != 0;
+    }
+
+    fn diagnostic(&self, config: &Configuration) -> (String, bool) {
+        let bytes: Vec<_> = self.bytes.iter().copied().collect();
+        // Drop boundary fragments so truncation cannot expose part of a credential.
+        let first = if self.truncated {
+            bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |i| i + 1)
+        } else {
+            0
+        };
+        let bytes = &bytes[first..];
+        let partial = !self.eof && !bytes.is_empty() && !bytes.ends_with(b"\n");
+        let bytes = if partial {
+            &bytes[..bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)]
+        } else {
+            bytes
+        };
+        let refs = config
+            .models
+            .values()
+            .map(|model| model.credential_ref.as_str())
+            .chain(
+                config
+                    .backends
+                    .iter()
+                    .filter_map(|backend| backend.e2b.as_ref())
+                    .map(|backend| backend.credential_ref.as_str()),
+            );
+        // The CLI resolves file credentials into private environment bindings.
+        let mut secrets: Vec<_> = refs
+            .filter_map(|reference| reference.strip_prefix("env:"))
+            .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
+            .filter_map(|name| std::env::var(name).ok())
+            .filter(|value| !value.is_empty())
+            .collect();
+        secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        for secret in secrets {
+            text = text.replace(&secret, "[REDACTED]");
+        }
+        let mut tail = Vec::new();
+        let mut remaining = STDERR_TAIL_BYTES;
+        let mut truncated = self.truncated || partial;
+        for line in text.lines().rev() {
+            let size = line.len() + usize::from(!tail.is_empty());
+            if tail.len() == STDERR_TAIL_LINES || size > remaining {
+                truncated = true;
+                break;
+            }
+            remaining -= size;
+            tail.push(line);
+        }
+        tail.reverse();
+        (tail.join("\n"), truncated)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct InitializationTimeout {
+    elapsed_ms: u128,
+    pid: Option<u32>,
+    exec_succeeded: bool,
+    initialize_written: bool,
+    child_exited: Option<bool>,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
+    stderr_tail: String,
+    stderr_truncated: bool,
+}
+
+impl fmt::Display for InitializationTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let details = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        write!(f, "algorithm initialization timed out: {details}")
+    }
+}
+
+impl std::error::Error for InitializationTimeout {}
 
 struct EventValidator {
     _child: Child,
@@ -119,6 +218,7 @@ pub async fn execute(
     let outcome = worker.run().await;
     let mut result = None;
     let mut status = RunStatus::Failed;
+    let mut diagnostic = Ok(());
     match outcome {
         Ok((state, value)) => {
             status = state;
@@ -126,6 +226,15 @@ pub async fn execute(
         }
         Err(error) => {
             manager.fail(run_id, error.to_string())?;
+            if let Some(timeout) = error.downcast_ref::<InitializationTimeout>() {
+                diagnostic = worker.event(EventPayload::Extension {
+                    namespace: "run-manager".into(),
+                    version: "1".into(),
+                    schema: "urn:xgovernor:run-manager:diagnostics:1".into(),
+                    name: "algorithm_initialization_timeout".into(),
+                    data: serde_json::to_value(timeout)?,
+                });
+            }
         }
     }
     // No algorithm process remains at this point. Backend reclamation is the
@@ -148,7 +257,8 @@ pub async fn execute(
             RunStatus::Failed
         };
     }
-    manager.finish(run_id, status, cleanup, result)
+    manager.finish(run_id, status, cleanup, result)?;
+    diagnostic
 }
 
 impl Worker<'_> {
@@ -385,7 +495,7 @@ impl Worker<'_> {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
         // Kill the algorithm if its owning worker disappears unexpectedly.
@@ -401,8 +511,9 @@ impl Worker<'_> {
                 Ok(())
             });
         }
+        let launched_at = Instant::now();
         let mut child = command.spawn()?;
-        let outcome = self.algorithm(&mut child).await;
+        let outcome = self.algorithm(&mut child, launched_at).await;
         // Terminate the complete algorithm process group, including descendants.
         if let Some(pid) = child.id() {
             unsafe {
@@ -413,9 +524,27 @@ impl Worker<'_> {
         outcome
     }
 
-    async fn algorithm(&mut self, child: &mut Child) -> Result<(RunStatus, RunResult)> {
+    async fn algorithm(
+        &mut self,
+        child: &mut Child,
+        launched_at: Instant,
+    ) -> Result<(RunStatus, RunResult)> {
         let mut input = child.stdin.take().ok_or("algorithm stdin unavailable")?;
         let output = child.stdout.take().ok_or("algorithm stdout unavailable")?;
+        let mut stderr = child.stderr.take().ok_or("algorithm stderr unavailable")?;
+        let tail = Arc::new(Mutex::new(StderrTail::default()));
+        let capture = Arc::clone(&tail);
+        let stderr_reader = tokio::spawn(async move {
+            let mut chunk = [0; STDERR_CAPTURE_BYTES];
+            while let Ok(size) = stderr.read(&mut chunk).await {
+                let mut capture = capture.lock().unwrap();
+                if size == 0 {
+                    capture.eof = true;
+                    break;
+                }
+                capture.push(&chunk[..size]);
+            }
+        });
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
         let reader = tokio::spawn(async move {
             let mut output = BufReader::new(output);
@@ -436,10 +565,32 @@ impl Worker<'_> {
                 }
             }
         });
-        let outcome = self.conversation(&mut input, &mut receiver).await;
+        let pid = child.id();
+        let config = self.config;
+        let outcome = self
+            .conversation(&mut input, &mut receiver, || {
+                let elapsed_ms = launched_at.elapsed().as_millis();
+                let status = child.try_wait();
+                let exit = status.as_ref().ok().and_then(Option::as_ref);
+                let (stderr_tail, stderr_truncated) = tail.lock().unwrap().diagnostic(config);
+                InitializationTimeout {
+                    elapsed_ms,
+                    pid,
+                    exec_succeeded: true,
+                    // The initialize deadline is armed only after send succeeds.
+                    initialize_written: true,
+                    child_exited: status.as_ref().ok().map(Option::is_some),
+                    exit_code: exit.and_then(ExitStatus::code),
+                    exit_signal: exit.and_then(ExitStatusExt::signal),
+                    stderr_tail,
+                    stderr_truncated,
+                }
+            })
+            .await;
         let _ = send(&mut input, json!({"jsonrpc":"2.0","id":"manager-shutdown","method":"plugin.shutdown","params":ShutdownParams {plugin_id:self.context().plugin_id,grace_period_ms:100}})).await;
         let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
         reader.abort();
+        stderr_reader.abort();
         outcome
     }
 
@@ -470,6 +621,7 @@ impl Worker<'_> {
         &mut self,
         input: &mut ChildStdin,
         receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        initialization_timeout: impl FnOnce() -> InitializationTimeout,
     ) -> Result<(RunStatus, RunResult)> {
         let capabilities: BTreeSet<_> = self
             .backend
@@ -609,7 +761,7 @@ impl Worker<'_> {
                         if since.elapsed() >= Duration::from_secs(2) { return Ok((if reason == "user_cancelled" { RunStatus::Cancelled } else { RunStatus::Failed }, stopped_result(reason))); }
                     }
                     self.jobs(input).await?;
-                    if !started && Instant::now() > deadline { return Err("algorithm initialization timed out".into()); }
+                    if !started && Instant::now() > deadline { return Err(initialization_timeout().into()); }
                 }
             }
         }
@@ -982,10 +1134,10 @@ mod tests {
     use super::*;
     use crate::config::BackendRegistration;
 
-    struct ExportTimeout;
+    struct TestBackend;
 
     #[async_trait::async_trait]
-    impl ExecutionBackend for ExportTimeout {
+    impl ExecutionBackend for TestBackend {
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
                 capabilities: BTreeSet::new(),
@@ -995,6 +1147,19 @@ mod tests {
                 independent_branches: false,
                 can_reset_history: false,
             }
+        }
+        async fn prepare_root(&self, _: PrepareRootRequest) -> BackendResult<Snapshot> {
+            Ok(Snapshot {
+                state_id: "root".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+            })
+        }
+        async fn reclaim_run(&self, _: ReclaimRunRequest) -> BackendResult<RunReclaimed> {
+            Ok(RunReclaimed {
+                status: ReclaimStatus::Complete,
+                remaining: vec![],
+                message: String::new(),
+            })
         }
         async fn snapshot(&self, _: SnapshotRequest) -> BackendResult<Snapshot> {
             unreachable!()
@@ -1051,10 +1216,37 @@ mod tests {
         }
     }
 
+    fn test_request(namespace: &str) -> StartRequest {
+        serde_json::from_value(json!({
+            "start_key":"test", "goal":"repair", "content":"",
+            "code_source":{"kind":"snapshot","state_id":"root"},
+            "config":{"budget":{"max_tokens":1,"max_time_ms":90_000},"network_policy":"offline",
+                "backend":{"selection":"auto"}, "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
+                "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
+            "approval":{"budget":{"max_tokens":1,"max_time_ms":90_000}}
+        })).unwrap()
+    }
+
     #[tokio::test]
-    async fn delivery_timeout_preserves_selection_and_published_patch() {
+    async fn initialization_timeout_records_process_and_redacted_stderr_tail() {
+        const SECRET_ENV: &str = "XG_TEST_INITIALIZATION_TIMEOUT_CREDENTIAL";
+        const SECRET: &str = "synthetic-test-credential-not-for-logs";
         let directory = tempfile::tempdir().unwrap();
-        let backend = Arc::new(ExportTimeout);
+        let script_dir = directory.path().join("silent");
+        std::fs::create_dir(&script_dir).unwrap();
+        std::fs::write(
+            script_dir.join("__main__.py"),
+            format!(
+                "import json, sys, time\n\
+                 assert json.loads(sys.stdin.readline())['method'] == 'plugin.initialize'\n\
+                 print('old output\\n' * 10000, file=sys.stderr)\n\
+                 print('x' * 3000, file=sys.stderr)\n\
+                 print('still initializing: {SECRET}', file=sys.stderr)\n\
+                 time.sleep(60)\n"
+            ),
+        )
+        .unwrap();
+        let backend = Arc::new(TestBackend);
         let manager = RunManager::open(
             directory.path(),
             vec![BackendRegistration {
@@ -1063,15 +1255,68 @@ mod tests {
             }],
         )
         .unwrap();
-        let request = serde_json::from_value(json!({
-            "start_key":"delivery", "goal":"repair", "content":"",
-            "code_source":{"kind":"snapshot","state_id":"root"},
-            "config":{"budget":{"max_tokens":1,"max_time_ms":90_000},"network_policy":"offline",
-                "backend":{"selection":"auto"}, "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
-                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":1,"max_time_ms":90_000}}
-        })).unwrap();
-        let run_id = manager.start_run(request).unwrap().run_id;
+        let run_id = manager.start_run(test_request("silent")).unwrap().run_id;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":directory.path(), "algorithms_dir":directory.path(),
+            "models":{"solver":{"provider":"test","model":"test","api_base":"http://localhost",
+                "credential_ref":format!("env:{SECRET_ENV}")}}
+        }))
+        .unwrap();
+        std::env::set_var(SECRET_ENV, SECRET);
+        let execution = execute(&manager, &config, backend, &run_id).await;
+        std::env::remove_var(SECRET_ENV);
+        execution.unwrap();
+
+        let terminal = manager
+            .result_run(ResultRequest {
+                run_id: run_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(terminal.run.status, RunStatus::Failed);
+        assert_eq!(terminal.run.cleanup, CleanupStatus::Complete);
+        assert!(terminal.result.is_none());
+        let message = terminal.failure.unwrap().message;
+        let details: Value = serde_json::from_str(
+            message
+                .strip_prefix("algorithm initialization timed out: ")
+                .expect(&message),
+        )
+        .unwrap();
+        assert!(details["elapsed_ms"].as_u64().unwrap() >= 10_000);
+        assert!(details["pid"].as_u64().unwrap() > 0);
+        assert_eq!(details["exec_succeeded"], true);
+        assert_eq!(details["initialize_written"], true);
+        assert_eq!(details["child_exited"], false);
+        assert_eq!(details.get("exit_code"), Some(&Value::Null));
+        assert_eq!(details.get("exit_signal"), Some(&Value::Null));
+        assert_eq!(details["stderr_truncated"], true);
+        assert_eq!(details["stderr_tail"], "still initializing: [REDACTED]");
+        let events =
+            std::fs::read_to_string(manager.run_directory(&run_id).unwrap().join("events.jsonl"))
+                .unwrap();
+        assert!(events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(
+                |event| event["payload"]["name"] == "algorithm_initialization_timeout"
+                    && event["payload"]["data"] == details
+            ));
+        assert!(!events.contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn delivery_timeout_preserves_selection_and_published_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = Arc::new(TestBackend);
+        let manager = RunManager::open(
+            directory.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )
+        .unwrap();
+        let run_id = manager.start_run(test_request("mcts")).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
             "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{}
         }))

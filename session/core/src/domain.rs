@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeSet;
 use thiserror::Error;
+
+pub use platform_execution::{
+    IsolationBoundary, IsolationFacts, NetworkIsolation, SandboxCapability,
+};
 
 pub use platform_contracts_agent::{
     RuntimeStateSnapshot as OpaqueRuntimeState, RuntimeWorkspace as WorkspaceFacts,
@@ -17,17 +20,6 @@ pub enum SessionStatus {
     Paused,
     Failed,
     Closed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxCapability {
-    Exec,
-    FileRead,
-    FileWrite,
-    Pause,
-    Snapshot,
-    Network,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,33 +55,6 @@ pub struct EffectiveCapabilities {
     pub sandbox: BTreeSet<SandboxCapability>,
     #[serde(default)]
     pub runtime: BTreeSet<RuntimeCapability>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationBoundary {
-    Host,
-    Process,
-    Container,
-    VirtualMachine,
-    Remote,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NetworkIsolation {
-    None,
-    Restricted,
-    Isolated,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IsolationFacts {
-    pub boundary: IsolationBoundary,
-    pub workspace_access: WorkspaceAccess,
-    pub network: NetworkIsolation,
-    #[serde(default)]
-    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

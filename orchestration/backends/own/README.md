@@ -1,17 +1,23 @@
 # Own execution backend
 
 `OwnBackend` implements `orchestration_contract::execution::ExecutionBackend`
-through the existing `SessionApplication` and `InstanceManager` with a selected provider.
-It does not use session HTTP. The Agent runtime is supplied by the caller;
-the real compatibility fixture uses the installed Pi runtime and worker.
+through the shared execution layer and the selected provider's
+`InstanceManager`. The caller supplies the Agent runtime and the admitted
+host-only provider configuration.
 
 Create one backend and SQLite store per run. Pass the authenticated platform
 owner, persisted run/plugin identities, admitted grants and network policy,
-model configuration, Agent bootstrap extensions and run lease claim to `open`.
-The root is read-only to algorithm calls; forks enforce the admitted policy.
-Renew execution leases with `heartbeat` from the run supervisor, and keep the
-existing manager retry/reaper tasks running. Use host environment credentials (`api_key_env`); keys must not enter the
-sandbox or persisted run records. Strict E2B process cleanup is required.
+model configuration and Agent bootstrap extensions to `open`. The root is
+read-only to algorithm calls. Forks enforce the admitted network policy, and
+the run supervisor renews them through the run lease. Use host environment
+credentials (`api_key_env`). Strict E2B process cleanup is required.
+
+The CLI opens the run's provider ledger in `platform.sqlite` and shares
+deployment capacity with the session service through
+`$XGOVERNOR_DATA_DIR/xgovernor.db` (default `~/.xgovernor/xgovernor.db`).
+Use the same `XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL` across both entry points
+(default 1024). SQLite serializes admission and retains uncertain reservations
+until the owning process confirms cleanup.
 
 Establish `renew_run_lease` before provisioning. The backend persists expiry and
 runs its own reaper; the owning host must reopen durable runs after process
@@ -21,8 +27,8 @@ Use `prepare_root` with an E2B template, exact Git commit, workspace directory
 and admitted policy. Offline templates must already contain that commit and
 task dependencies. OCI images require an explicit host-resolved mapping through
 `register_image_template`; a local Docker image ID cannot be used by E2B.
-Alternatively open the root execution instance through the coordinator, then
-call `register_root`. The root transfers to this run's ownership. `fork` enforces
+A trusted host can open a run-owned root through `provision_root` and publish
+its initial state with `register_root`. `fork` enforces
 exactly the admitted network policy. `inherit_history=false` starts a fresh
 Agent on the restored filesystem without inspecting opaque Agent state.
 Snapshot metadata expires after 24 hours; call `cleanup` from run reclamation
@@ -30,9 +36,8 @@ to delete platform snapshots and stop execution instances. A process crash
 requires reclamation, not resuming old jobs. Unresolved operations and resource
 identities remain in SQLite; a deadline does not authorize a replacement key.
 
-For Docker, assemble a local provider with snapshots enabled, register its
-manager and `runtime::DockerEnvironment` with the coordinator, and call
-`OwnBackend::open_docker`. Docker requires a preinstalled image reference for
+For Docker, assemble a local provider with snapshots enabled and supply its
+manager and Agent runtime to `OwnBackend::open_docker`. Docker requires a preinstalled image reference for
 a Git root. Root preparation verifies the requested commit and removes Git
 metadata before publishing the snapshot. The host should run the provider's
 maintenance and configure its independent expiry sweep.
@@ -62,8 +67,8 @@ special files. Over-limit exports never publish a partial destination. Exported
 artifacts survive `reclaim_run`. Reclamation waits for running work and retains
 unknown resource and operation identities.
 
-Hosts can register OpenCode with `runtime::opencode_registration`. The existing
-coordinator supplies the run-owned operation backend; the adapter controls
-session/turn generations. Restores receive the current host model configuration
+Hosts pass OpenCode as the runtime implementation. The execution layer
+supplies the run-owned operation backend, and the adapter owns operation token
+and turn generations. Restores receive the current host model configuration
 and environment credential reference explicitly; credentials are not restored
 from snapshots. Model overrides are not sent during a turn.

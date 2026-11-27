@@ -14,17 +14,17 @@ orchestration-workspace-pack = { path = "../workspace-pack" }
 orchestration-run-manager = { path = "../run-manager" }
 orchestration-backend-own = { path = "../backends/own" }
 platform-sandbox = { path = "../../platform/sandbox" }
-session-core = { path = "../../session/core" }
+platform-contracts-agent = { path = "../../platform/contracts/agent" }
 platform-agent-opencode = { path = "../../platform/agents/opencode" }
 platform-contracts-sandbox = { path = "../../platform/contracts/sandbox" }
-session-contract = { path = "../../session/contract" }
+dirs.workspace = true
 async-trait.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 orchestration-mcp = { path = "../mcp" }
 clap.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "io-std"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-std", "net", "time"] }
 
 [dev-dependencies]
 rusqlite.workspace = true

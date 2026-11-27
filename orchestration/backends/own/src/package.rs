@@ -78,35 +78,14 @@ impl OwnBackend {
         match self
             .mutation(&r.context, "host.prepare_root", &arguments, async move {
                 let branch = id();
-                b.0.store.put(
-                    "branch",
-                    &branch,
-                    &BranchRecord {
-                        released: false,
-                        output: String::new(),
-                        root: true,
-                    },
-                )?;
                 let root = r.root.working_directory;
-                b.0.app.open(&b.0.owner, session::SessionOpenRequest {
-                    runtime_id: Some(branch.clone()),
-                    runtime_kind: None,
-                    conversation_id: branch.clone(),
-                    sender_id: b.0.owner.principal.clone(),
-                    workspace: session::WorkspaceSpec::DaemonDefault,
-                    deployment: session::DeploymentProfile {
-                        options: json!({"provider_options":{
-                            "template_id": template,
-                            "workspace_root": root,
-                            "allow_internet_access": b.0.policy == NetworkPolicy::AllowInternet,
-                        }}),
-                        ..Default::default()
-                    },
-                    requested_capabilities: Default::default(),
-                    llm: b.0.llm.clone(),
-                    ext: b.0.bootstrap.clone(),
-                    lease: b.0.lease.clone(),
-                }).await.map_err(internal)?;
+                b.provision_root_inner(
+                    &branch,
+                    &root,
+                    json!({"template_id": template}),
+                    b.0.llm.clone(),
+                )
+                .await?;
 
                 if let Err(failure) = b
                     .upload_package(&branch, &root, archive, manifest.archive_sha256, timeout)

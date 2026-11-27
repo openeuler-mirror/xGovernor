@@ -1,17 +1,23 @@
 //! Native backend assembly. Admission and worker instances use backend declarations.
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use orchestration_backend_own::OwnBackend;
-use orchestration_contract::{execution::*, run::BackendKind};
+use orchestration_contract::{
+    execution::*,
+    run::{BackendKind, RunError, RunErrorCode},
+};
 use orchestration_run_manager::{config::*, Result};
 use platform_agent_opencode::OpenCodeRuntime;
+use platform_contracts_agent::LlmOverrideRequest;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
-use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
+use platform_sandbox::{
+    docker::{DockerConfig, DockerProvider},
+    e2b::E2bProvider,
+    SqliteProviderInstanceLedger,
+};
 use serde_json::json;
-use session_contract::{LlmOverrideRequest, SessionOpenRequest};
-use session_core::*;
 
-pub fn assemble(
+pub async fn assemble(
     descriptor: &BackendDescriptor,
     config: &Configuration,
     directory: &Path,
@@ -19,22 +25,27 @@ pub fn assemble(
     policy: NetworkPolicy,
     resolve_files: bool,
 ) -> Result<Arc<dyn ExecutionBackend>> {
-    if descriptor.driver != "own" || descriptor.kind != BackendKind::E2b {
+    if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
     }
-    let e2b = descriptor
-        .e2b
-        .as_ref()
-        .ok_or("own E2B connection configuration is required")?;
+    let (model_name, executable) = match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
+        (BackendKind::E2b, Some(e2b), None) => {
+            if e2b.timeout_secs == 0 {
+                return Err("E2B timeout must be positive".into());
+            }
+            (&e2b.model, &e2b.opencode_executable)
+        }
+        (BackendKind::Docker, None, Some(docker)) => (&docker.model, &docker.opencode_executable),
+        _ => return Err("own backend requires matching E2B or Docker configuration".into()),
+    };
     let model = config
         .models
-        .get(&e2b.model)
-        .ok_or("configured E2B model is missing")?;
-    if !e2b.opencode_executable.is_absolute() || e2b.timeout_secs == 0 {
-        return Err("OpenCode executable must be absolute and E2B timeout must be positive".into());
+        .get(model_name)
+        .ok_or("configured backend model is missing")?;
+    if !executable.is_absolute() {
+        return Err("OpenCode executable must be absolute".into());
     }
-    // Environment references stay references; platform/Agent resolve them only
-    // when opening an execution instance, never in the algorithm process.
+    // The runtime resolves the host-only credential reference when it opens an instance.
     let llm = LlmOverrideRequest {
         provider: Some(model.provider.clone()),
         model: Some(model.model.clone()),
@@ -46,68 +57,204 @@ pub fn assemble(
         )?),
         ..Default::default()
     };
-    let environment = Arc::new(Environment {
-        options: json!({"api_base":e2b.api_url,"domain":e2b.domain,"envd_scheme":e2b.envd_scheme,
-            "api_key_env":credential_environment(&e2b.credential_ref, "MCTS_OWN_E2B_KEY", resolve_files)?,"timeout_secs":e2b.timeout_secs,"workspace_root":"/testbed"}),
-        model: llm.clone(),
-        policy,
-    });
-    let repository = Arc::new(SqliteSessionRepository::open(
+    let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
+        &deployment_db(),
+        &context.run_id,
     )?);
-    let provider = Arc::new(E2bProvider::new());
-    let manager = Arc::new(InstanceManager::new(
-        provider.clone(),
-        provider,
-        Arc::new(SqliteProviderInstanceLedger::open(
-            &directory.join("platform.sqlite"),
-        )?),
-        platform_contracts_sandbox::ProviderKind("e2b".into()),
-        InstanceManagerConfig::new(6),
-    ));
-    let leases = Arc::new(SessionLeaseTable::default());
-    let app = Arc::new(
-        SessionApplication::new(
-            Arc::new(OpenCodeRuntime::new(&e2b.opencode_executable)),
-            HashMap::from([("e2b".into(), manager.clone())]),
-            repository.clone(),
-            Arc::new(Ids),
-            Arc::new(Ids),
-            environment,
-            Arc::new(Ids),
+    let runtime = Arc::new(OpenCodeRuntime::new(executable));
+    let owner = OWN_BACKEND_OWNER.into();
+    let store = directory.join("backend.sqlite");
+    let (own, manager) = if let Some(e2b) = &descriptor.e2b {
+        let options = e2b_provider_options(e2b, resolve_files)?;
+        let maximum = match std::env::var("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL") {
+            Ok(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|limit| *limit > 0)
+                .ok_or("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL must be a positive integer")?
+                as usize,
+            Err(std::env::VarError::NotPresent) => 1024,
+            Err(error) => return Err(error.into()),
+        };
+        let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            ledger,
+            platform_contracts_sandbox::ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(maximum),
+        ));
+        let own = OwnBackend::open(
+            &store,
+            runtime,
+            manager.clone(),
+            options,
+            owner,
+            context,
+            grants(true),
+            policy,
+            Some(llm),
+            Default::default(),
+        )?;
+        if resolve_files {
+            own.record_recovery_connection(&e2b_recovery_descriptor(e2b))?;
+        }
+        for (image, template) in &e2b.image_templates {
+            own.register_image_template(image, template)?;
+        }
+        (own, manager)
+    } else {
+        let settings = descriptor
+            .docker
+            .as_ref()
+            .expect("Docker configuration validated");
+        let mut config = DockerConfig::from_env().map_err(docker_unavailable)?;
+        config.image = settings.image.clone();
+        config.socket = settings.socket.clone();
+        config.deployment = format!("mcts-{}", context.run_id);
+        config.state_dir = directory.join("docker-state");
+        config.limits.snapshot_enabled = true;
+        let maximum = config.limits.max_containers;
+        let monitor_ms = config.limits.monitor_ms;
+        let socket = config.socket.clone();
+        let provider = Arc::new(DockerProvider::new(config).map_err(docker_unavailable)?);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::UnixStream::connect(&socket),
         )
-        .with_lease_table(leases.clone()),
-    );
-    let lease = serde_json::from_value(json!({"client_id":context.run_id}))?;
-    let own = OwnBackend::open(
-        &directory.join("backend.sqlite"),
-        app.clone(),
-        manager.clone(),
-        repository,
-        SecurityContext::new("mcts-local-user"),
-        context,
-        grants(),
-        policy,
-        Some(llm),
-        Default::default(),
-        lease,
-    )?;
-    for (image, template) in &e2b.image_templates {
-        own.register_image_template(image, template)?;
-    }
+        .await
+        .map_err(|_| docker_unavailable(format!("Docker socket connection timed out at {socket}")))?
+        .map_err(|error| {
+            docker_unavailable(format!("cannot connect to Docker socket {socket}: {error}"))
+        })?;
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            ledger,
+            platform_contracts_sandbox::ProviderKind("docker".into()),
+            InstanceManagerConfig::new(maximum),
+        ));
+        let own = OwnBackend::open_docker(
+            &store,
+            runtime,
+            manager.clone(),
+            json!({}),
+            owner,
+            context,
+            grants(false),
+            policy,
+            Some(llm),
+            Default::default(),
+            &provider,
+        )
+        .await
+        .map_err(docker_unavailable)?;
+        if resolve_files {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(monitor_ms)).await;
+                    if let Err(error) = provider.maintenance().await {
+                        eprintln!("Docker maintenance pending: {error}");
+                    }
+                }
+            });
+        }
+        (own, manager)
+    };
     if resolve_files {
         manager.spawn_retry_loop();
-        spawn_orphan_reaper((*app).clone(), leases);
-        spawn_reclaim_sweeper((*app).clone());
     }
     Ok(Arc::new(own))
 }
 
+const OWN_BACKEND_OWNER: &str = "mcts-local-user";
+
+fn deployment_db() -> std::path::PathBuf {
+    std::env::var("XGOVERNOR_DATA_DIR")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".xgovernor")))
+        .unwrap_or_else(|| std::env::temp_dir().join(".xgovernor"))
+        .join("xgovernor.db")
+}
+
+fn e2b_provider_options(e2b: &E2bDescriptor, resolve_files: bool) -> Result<serde_json::Value> {
+    Ok(json!({
+        "api_base": e2b.api_url,
+        "domain": e2b.domain,
+        "envd_scheme": e2b.envd_scheme,
+        "api_key_env": credential_environment(&e2b.credential_ref, "MCTS_OWN_E2B_KEY", resolve_files)?,
+        "timeout_secs": e2b.timeout_secs,
+    }))
+}
+
+fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
+    json!({
+        "api_base": e2b.api_url,
+        "domain": e2b.domain,
+        "envd_scheme": e2b.envd_scheme,
+        "credential_ref": e2b.credential_ref,
+    })
+}
+
+/// A timer can invoke this without opening the run manager or an Agent worker.
+pub async fn reap_e2b(config: &Configuration) -> Result<serde_json::Value> {
+    let e2b = config
+        .backends
+        .iter()
+        .find(|descriptor| descriptor.kind == BackendKind::E2b && descriptor.driver == "own")
+        .and_then(|descriptor| descriptor.e2b.as_ref())
+        .ok_or("no configured own E2B backend")?;
+    let provider =
+        Arc::new(E2bProvider::new().with_cleanup_options(e2b_provider_options(e2b, true)?));
+    let runtime = Arc::new(OpenCodeRuntime::new(&e2b.opencode_executable));
+    let path = deployment_db();
+    let descriptor = e2b_recovery_descriptor(e2b);
+    let mut results = Vec::new();
+    if !config.runs_dir.exists() {
+        return Ok(json!({"runs": results}));
+    }
+    for directory in std::fs::read_dir(&config.runs_dir)? {
+        let directory = directory?;
+        if !directory.file_type()?.is_dir() {
+            continue;
+        }
+        let name = directory.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        match OwnBackend::reap_expired_e2b(
+            &directory.path(),
+            &path,
+            id,
+            OWN_BACKEND_OWNER,
+            &descriptor,
+            provider.clone(),
+            runtime.clone(),
+        )
+        .await
+        {
+            Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+            Ok(None) => {}
+            Err(error) => results.push(json!({"run_id": id, "error": error})),
+        }
+    }
+    Ok(json!({"runs": results}))
+}
+
+fn docker_unavailable(error: impl std::fmt::Display) -> RunError {
+    RunError::new(
+        RunErrorCode::BackendUnavailable,
+        format!("Docker admission failed: {error}"),
+    )
+}
+
 // Grants cover the assembled backend's host and algorithm execution operations.
-fn grants() -> std::collections::BTreeSet<Capability> {
+fn grants(workspace_package: bool) -> std::collections::BTreeSet<Capability> {
     [
         Capability::PrepareRoot,
-        Capability::PrepareWorkspacePackage,
         Capability::RenewRunLease,
         Capability::ReclaimRun,
         Capability::ExportWorkspace,
@@ -122,7 +269,9 @@ fn grants() -> std::collections::BTreeSet<Capability> {
         Capability::Diff,
         Capability::Release,
     ]
-    .into()
+    .into_iter()
+    .chain(workspace_package.then_some(Capability::PrepareWorkspacePackage))
+    .collect()
 }
 
 fn credential_environment(
@@ -157,152 +306,4 @@ fn credential_environment(
         return Err("invalid credential environment reference".into());
     }
     Ok(name.into())
-}
-
-struct Ids;
-impl TurnIdGenerator for Ids {
-    fn next_turn_id(&self) -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-}
-impl RuntimeIdGenerator for Ids {
-    fn next_runtime_id(&self) -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-}
-impl Clock for Ids {
-    fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
-    }
-}
-
-struct Environment {
-    options: serde_json::Value,
-    model: LlmOverrideRequest,
-    policy: NetworkPolicy,
-}
-#[async_trait::async_trait]
-impl SessionEnvironmentNormalizer for Environment {
-    async fn normalize(
-        &self,
-        _ctx: &SecurityContext,
-        request: &SessionOpenRequest,
-    ) -> std::result::Result<NormalizedSessionEnvironment, SessionDomainError> {
-        let invalid = || SessionDomainError::InvalidRequest {
-            message: "own root provisioning requires backend support".into(),
-        };
-        let configured_root = request.deployment.options["provider_options"]["workspace_root"]
-            .as_str()
-            .filter(|root| Path::new(root).is_absolute());
-        let root = match &request.workspace {
-            session_contract::WorkspaceSpec::DaemonDefault => configured_root.unwrap_or("/testbed"),
-            session_contract::WorkspaceSpec::Git { .. } => configured_root.ok_or_else(invalid)?,
-            _ => return Err(invalid()),
-        }
-        .to_owned();
-        let mut options = self.options.clone();
-        if let Some(supplied) = request.deployment.options.get("provider_options") {
-            let supplied = supplied.as_object().ok_or_else(invalid)?;
-            for (key, value) in supplied {
-                match key.as_str() {
-                    "workspace_root" | "template_id" => {
-                        let text = value
-                            .as_str()
-                            .filter(|v| !v.is_empty())
-                            .ok_or_else(invalid)?;
-                        options[key] = json!(text);
-                    }
-                    // OwnBackend includes this assertion in its root request.
-                    // It may confirm, but can never override, the recorded policy.
-                    "allow_internet_access"
-                        if value.as_bool() == Some(self.policy == NetworkPolicy::AllowInternet) => {
-                    }
-                    _ => {
-                        return Err(SessionDomainError::InvalidRequest {
-                            message: format!("provider option is not permitted: {key}"),
-                        })
-                    }
-                }
-            }
-        }
-        options["allow_internet_access"] = json!(self.policy == NetworkPolicy::AllowInternet);
-        Ok(NormalizedSessionEnvironment {
-            workspace: WorkspaceFacts {
-                workspace_id: request.conversation_id.clone(),
-                root,
-                access: WorkspaceAccess::ReadWrite,
-                revision: None,
-                metadata: serde_json::Value::Null,
-            },
-            isolation: IsolationFacts {
-                boundary: IsolationBoundary::Remote,
-                workspace_access: WorkspaceAccess::ReadWrite,
-                network: if self.policy == NetworkPolicy::Offline {
-                    NetworkIsolation::Isolated
-                } else {
-                    NetworkIsolation::None
-                },
-                metadata: json!({"backend_id":"e2b","provider_options":options}),
-            },
-            sandbox_capabilities: [
-                SandboxCapability::Exec,
-                SandboxCapability::FileRead,
-                SandboxCapability::FileWrite,
-                SandboxCapability::Snapshot,
-                SandboxCapability::Network,
-            ]
-            .into(),
-            llm: Some(ResolvedLlm {
-                provider: self.model.provider.clone().unwrap(),
-                model: self.model.model.clone().unwrap(),
-                api_base: self.model.api_base.clone(),
-                api: None,
-                capabilities: None,
-                credential_source: format!("env:{}", self.model.api_key_env.as_ref().unwrap()),
-            }),
-            lease: None,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn root_options_cannot_override_host_connection_or_network_policy() {
-        let environment = Environment {
-            options: json!({"api_base":"https://trusted.invalid"}),
-            model: LlmOverrideRequest {
-                provider: Some("provider".into()),
-                model: Some("model".into()),
-                api_key_env: Some("KEY".into()),
-                ..Default::default()
-            },
-            policy: NetworkPolicy::Offline,
-        };
-        let mut request: SessionOpenRequest = serde_json::from_value(json!({
-            "conversation_id":"root", "sender_id":"host", "workspace":{"kind":"daemon_default"}
-        }))
-        .unwrap();
-        request.deployment.options = json!({"provider_options":{"template_id":"template","workspace_root":"/testbed","allow_internet_access":false}});
-        let ctx = SecurityContext::new("host");
-        let resolved = environment.normalize(&ctx, &request).await.unwrap();
-        assert_eq!(
-            resolved.isolation.metadata["provider_options"]["allow_internet_access"],
-            false
-        );
-        request.deployment.options["provider_options"]["api_base"] =
-            json!("https://untrusted.invalid");
-        assert!(environment.normalize(&ctx, &request).await.is_err());
-        request.deployment.options["provider_options"]
-            .as_object_mut()
-            .unwrap()
-            .remove("api_base");
-        request.deployment.options["provider_options"]["allow_internet_access"] = json!(true);
-        assert!(environment.normalize(&ctx, &request).await.is_err());
-    }
 }

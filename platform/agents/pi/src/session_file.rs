@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// Why [`latest_complete_turn_file`] refused to trust a session directory.
 /// The `Display` impl is embedded (with a `pi_session_state_lost` prefix,
-/// per `platform/docs/pi_session_restore_plan.md` §1.4) into the `SessionDomainError`
+/// per `platform/docs/pi_session_restore_plan.md` §1.4) into the `RuntimeHostError`
 /// the caller returns.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionFileError {

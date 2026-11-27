@@ -1,5 +1,5 @@
 //! Compatibility cases against a local Docker engine and the real OpenCode runtime.
-use orchestration_backend_own::{runtime::DockerEnvironment, OwnBackend};
+use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use platform_agent_opencode::OpenCodeRuntime;
@@ -10,69 +10,35 @@ use platform_sandbox::{
     SqliteProviderInstanceLedger,
 };
 use serde_json::json;
-use session_core::*;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
-
-struct Ids;
-impl TurnIdGenerator for Ids {
-    fn next_turn_id(&self) -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-}
-impl RuntimeIdGenerator for Ids {
-    fn next_runtime_id(&self) -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-}
-impl Clock for Ids {
-    fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    }
-}
+use std::{path::PathBuf, sync::Arc};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires local Linux Docker, a SWE image, OpenCode and host model credentials"]
 async fn execution_interface_on_docker() {
     let root = PathBuf::from(std::env::var("OWN_DOCKER_STATE_DIR").unwrap());
+    let owner = std::env::var("OWN_RESOURCE_OWNER").unwrap_or_else(|_| "docker-compat".into());
     let mut config = DockerConfig::from_env().unwrap();
     config.state_dir = root.join("provider");
     let image = config.image.clone();
     let max_containers = config.limits.max_containers;
     let provider = Arc::new(DockerProvider::new(config).unwrap());
-    let repository = Arc::new(SqliteSessionRepository::open(&root.join("sessions.db")).unwrap());
     let manager = Arc::new(InstanceManager::new(
         provider.clone(),
         provider.clone(),
-        Arc::new(SqliteProviderInstanceLedger::open(&root.join("sessions.db")).unwrap()),
+        Arc::new(SqliteProviderInstanceLedger::open(&root.join("platform.sqlite")).unwrap()),
         ProviderKind("docker".into()),
         InstanceManagerConfig::new(max_containers),
     ));
-    let app = Arc::new(
-        SessionApplication::new(
-            Arc::new(OpenCodeRuntime::new(
-                std::env::var_os("OPENCODE_EXECUTABLE").unwrap(),
-            )),
-            HashMap::from([("docker".into(), manager.clone())]),
-            repository.clone(),
-            Arc::new(Ids),
-            Arc::new(Ids),
-            Arc::new(DockerEnvironment),
-            Arc::new(Ids),
-        )
-        .with_lease_table(Arc::new(SessionLeaseTable::default())),
-    );
-    let llm: session_contract::LlmOverrideRequest = serde_json::from_value(json!({
+    let runtime = Arc::new(OpenCodeRuntime::new(
+        std::env::var_os("OPENCODE_EXECUTABLE").unwrap(),
+    ));
+    let llm: platform_contracts_agent::LlmOverrideRequest = serde_json::from_value(json!({
         "provider":"deepseek",
         "model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
         "api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
         "api_key_env":"MODEL_API_KEY"
     }))
     .unwrap();
-    let lease: session_contract::SessionLeaseClaim =
-        serde_json::from_value(json!({"client_id":"docker-compat"})).unwrap();
     for case in [
         "prepare_root",
         "renew_run_lease",
@@ -103,7 +69,6 @@ async fn execution_interface_on_docker() {
         } else {
             "/workspace"
         };
-        let owner = SecurityContext::new("docker-compat");
         let context = CallContext {
             plugin_id: "compat".into(),
             run_id: case.into(),
@@ -111,9 +76,9 @@ async fn execution_interface_on_docker() {
         };
         let backend = OwnBackend::open_docker(
             &root.join(format!("{case}.db")),
-            app.clone(),
+            runtime.clone(),
             manager.clone(),
-            repository.clone(),
+            json!({}),
             owner.clone(),
             context.clone(),
             [
@@ -136,7 +101,6 @@ async fn execution_interface_on_docker() {
             NetworkPolicy::Offline,
             Some(llm.clone()),
             Default::default(),
-            lease.clone(),
             &provider,
         )
         .await
@@ -153,42 +117,38 @@ async fn execution_interface_on_docker() {
             })
             .await
             .unwrap();
-        let state =
-            if case == "swe_environment" {
-                backend
-                    .prepare_root(PrepareRootRequest {
-                        context: mutation("git-root"),
-                        root: RootDescription {
-                            environment: EnvironmentRef::Image(image.clone()),
-                            workspace: WorkspaceSource::Git {
-                                repository: "https://github.com/sympy/sympy.git".into(),
-                                commit: "a36caf5c74fe654cedc488e8a8a05fad388f8406".into(),
-                            },
-                            working_directory: cwd.into(),
-                            network_policy: NetworkPolicy::Offline,
+        let state = if case == "swe_environment" {
+            backend
+                .prepare_root(PrepareRootRequest {
+                    context: mutation("git-root"),
+                    root: RootDescription {
+                        environment: EnvironmentRef::Image(image.clone()),
+                        workspace: WorkspaceSource::Git {
+                            repository: "https://github.com/sympy/sympy.git".into(),
+                            commit: "a36caf5c74fe654cedc488e8a8a05fad388f8406".into(),
                         },
-                    })
-                    .await
-                    .unwrap()
-            } else {
-                let source = uuid::Uuid::new_v4().to_string();
-                app.open(&owner, serde_json::from_value(json!({
-                "runtime_id":source, "conversation_id":source, "sender_id":"docker-compat",
-                "deployment":{"options":{"provider_options":{
-                    "image":image, "workspace_root":cwd, "network_mode":"none", "bootstrap":true
-                }}},
-                "llm":llm, "lease":lease
-            })).unwrap()).await.unwrap();
-                let snapshot = backend.register_root(&source).await.unwrap();
-                backend
-                    .release(ReleaseRequest {
-                        context: mutation("release-root"),
-                        branch_id: source,
-                    })
-                    .await
-                    .unwrap();
-                snapshot
-            };
+                        working_directory: cwd.into(),
+                        network_policy: NetworkPolicy::Offline,
+                    },
+                })
+                .await
+                .unwrap()
+        } else {
+            let source = uuid::Uuid::new_v4().to_string();
+            backend
+                .provision_root(&source, cwd, json!({"image": image, "bootstrap": true}))
+                .await
+                .unwrap();
+            let snapshot = backend.register_root(&source).await.unwrap();
+            backend
+                .release(ReleaseRequest {
+                    context: mutation("release-root"),
+                    branch_id: source,
+                })
+                .await
+                .unwrap();
+            snapshot
+        };
         let fixture = compat::Fixture {
             backend: &backend,
             context: context.clone(),

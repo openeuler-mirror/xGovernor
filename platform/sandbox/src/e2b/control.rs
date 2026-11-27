@@ -2,9 +2,11 @@
 //! never drops the start/cleanup task, and unknown cleanup fences the turn.
 use crate::execution::OPERATION_CONTEXT;
 use platform_contracts_operation::{OperationContext, OperationError};
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct E2bExecutionControl {
@@ -28,11 +30,50 @@ pub(crate) struct FlightStatus {
     pub(crate) cancelled: bool,
     pub(crate) done: bool,
     pub(crate) clean: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<&'static str>,
+    pub(crate) failure_kind: Option<&'static str>,
 }
 fn failure(message: &str) -> OperationError {
     OperationError::Transport {
         message: message.into(),
     }
+}
+
+fn drain_failure(
+    reason: &str,
+    started: Instant,
+    flights: &[&Arc<Flight>],
+    affected: impl Fn(&FlightStatus) -> bool,
+) -> OperationError {
+    let mut supervisors = Vec::new();
+    let mut omitted = 0;
+    for flight in flights {
+        let status = flight.status.lock().unwrap();
+        if !affected(&status) {
+            continue;
+        }
+        if supervisors.len() == 6 {
+            omitted += 1;
+            continue;
+        }
+        supervisors.push(json!({
+            "tag": flight.tag,
+            "ready": status.ready,
+            "done": status.done,
+            "exit_code": status.exit_code,
+            "signal": status.signal,
+            "failure_kind": status.failure_kind,
+        }));
+    }
+    let diagnostic = json!({
+        "elapsed_ms": started.elapsed().as_millis(),
+        "supervisors": supervisors,
+        "omitted": omitted,
+    });
+    failure(&format!(
+        "E2B process cleanup {reason}; turn remains blocked; {diagnostic}"
+    ))
 }
 
 /// When enabled, a supervised process whose cleanup is "unconfirmed" does not
@@ -121,7 +162,8 @@ impl E2bExecutionControl {
     }
     pub(crate) async fn drain(&self, turn: &str, finish: bool) -> Result<(), OperationError> {
         self.block_turn(turn);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
         loop {
             {
                 let mut state = self.state.lock().unwrap();
@@ -149,8 +191,11 @@ impl E2bExecutionControl {
                         }
                         return Ok(());
                     }
-                    return Err(failure(
-                        "E2B process cleanup is unconfirmed; turn remains blocked",
+                    return Err(drain_failure(
+                        "is unconfirmed",
+                        started,
+                        &flights,
+                        |status| status.done && !status.clean,
                     ));
                 }
                 if flights
@@ -165,11 +210,11 @@ impl E2bExecutionControl {
                     }
                     return Ok(());
                 }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(failure(
-                    "E2B process cleanup timed out; turn remains blocked",
-                ));
+                if Instant::now() >= deadline {
+                    return Err(drain_failure("timed out", started, &flights, |status| {
+                        !status.clean
+                    }));
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -239,6 +284,20 @@ mod tests {
         assert!(control.drain("turn", true).await.is_err());
         assert!(control.begin_turn("next").is_err());
         assert!(control.register(context("turn")).is_err());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn drain_timeout_reports_pending_supervisor() {
+        let control = E2bExecutionControl::default();
+        control.begin_turn("turn").unwrap();
+        let flight = control.register(context("turn")).unwrap();
+        let error = control.drain("turn", true).await.unwrap_err().to_string();
+        assert!(error.contains("cleanup timed out"));
+        let (_, details) = error.rsplit_once("; ").unwrap();
+        let details: serde_json::Value = serde_json::from_str(details).unwrap();
+        assert!(details["elapsed_ms"].as_u64().unwrap() >= 15_000);
+        assert_eq!(details["supervisors"][0]["tag"], flight.tag);
+        assert_eq!(details["supervisors"][0]["done"], false);
+        assert!(control.begin_turn("next").is_err());
     }
     #[tokio::test]
     async fn confirmed_sandbox_deletion_retires_unknown_cleanup_without_readmitting() {

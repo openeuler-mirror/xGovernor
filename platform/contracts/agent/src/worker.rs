@@ -1,10 +1,10 @@
+use crate::RuntimeUsage;
 use crate::{
     RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeFailure, RuntimeInteractionRequest,
     RuntimeStateSnapshot, RuntimeTurnRequest, WorkerRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use session_contract::SessionUsage;
 use std::collections::BTreeSet;
 
 /// Internal worker response envelope shared by runtime worker supervisors.
@@ -61,7 +61,7 @@ pub fn worker_error_event(error: RuntimeError) -> RuntimeEvent {
             retryable,
             details: Value::Null,
         },
-        usage: SessionUsage::default(),
+        usage: RuntimeUsage::default(),
     }
 }
 
@@ -143,7 +143,7 @@ impl WorkerTurnTracker {
                 RuntimeEvent::Completed {
                     outcome,
                     ..
-                } if *outcome != session_contract::SessionTurnOutcome::Cancelled
+                } if *outcome != crate::RuntimeTurnOutcome::Cancelled
             )
         {
             return Err(RuntimeError::Conflict {

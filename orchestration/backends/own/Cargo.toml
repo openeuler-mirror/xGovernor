@@ -16,15 +16,15 @@ chrono = "0.4"
 similar = "2"
 sha2 = "0.10.9"
 libc = "0.2"
-platform-agent-opencode = { path = "../../../platform/agents/opencode" }
 orchestration-contract = { path = "../../contract" }
 orchestration-workspace-pack = { path = "../../workspace-pack" }
-session-core = { path = "../../../session/core" }
+platform-execution = { path = "../../../platform/execution" }
+platform-contracts-agent = { path = "../../../platform/contracts/agent" }
 platform-sandbox = { path = "../../../platform/sandbox" }
 platform-contracts-operation = { path = "../../../platform/contracts/operation" }
-session-contract = { path = "../../../session/contract" }
+platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }
 
 [dev-dependencies]
+platform-agent-opencode = { path = "../../../platform/agents/opencode" }
 orchestration-compat = { path = "../../tests" }
 platform-agent-pi = { path = "../../../platform/agents/pi" }
-platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }

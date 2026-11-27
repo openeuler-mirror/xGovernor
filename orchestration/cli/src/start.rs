@@ -1,18 +1,57 @@
 use std::io::{self, IsTerminal, Write};
 
 use async_trait::async_trait;
-use orchestration_contract::run::*;
+use orchestration_contract::{execution::CallContext, run::*};
 use orchestration_mcp::RunClient;
-use orchestration_run_manager::{config::Configuration, service::Service, Result};
+use orchestration_run_manager::{
+    config::{configured_backend, BackendRegistration, Configuration},
+    service::Service,
+    Result, RunManager,
+};
 use serde_json::{json, Value};
 
-fn start(
+async fn admitted_service(
+    service: &Service,
+    config: &Configuration,
+    request: &StartRequest,
+) -> Result<Service> {
+    let descriptor = configured_backend(config, &request.config.backend)?;
+    let probe = tempfile::tempdir()?;
+    let backend = crate::assembly::assemble(
+        descriptor,
+        config,
+        probe.path(),
+        CallContext {
+            plugin_id: "admission".into(),
+            run_id: "admission".into(),
+            timeout_ms: 1000,
+        },
+        request.config.network_policy,
+        false,
+    )
+    .await?;
+    let manager = RunManager::open(
+        &config.runs_dir,
+        vec![BackendRegistration {
+            kind: descriptor.kind,
+            capabilities: backend.capabilities(),
+        }],
+    )?;
+    Ok(Service {
+        manager,
+        configuration: service.configuration.clone(),
+        executable: service.executable.clone(),
+    })
+}
+
+async fn start(
     service: &Service,
     config: &Configuration,
     mut request: StartRequest,
     explicit: Option<String>,
     interactive: bool,
 ) -> Result<Value> {
+    let service = admitted_service(service, config, &request).await?;
     let CodeSource::LocalRepository { path } = &request.code_source else {
         if explicit.is_some() {
             return Err("--confirm-workspace requires a local repository".into());
@@ -85,7 +124,7 @@ fn start(
     Ok(serde_json::to_value(service.start_run(request)?)?)
 }
 
-pub fn run(
+pub async fn run(
     service: &Service,
     config: &Configuration,
     request: StartRequest,
@@ -98,6 +137,7 @@ pub fn run(
         confirmation,
         io::stdin().is_terminal(),
     )
+    .await
 }
 
 pub struct McpEntry {
@@ -108,15 +148,16 @@ pub struct McpEntry {
 #[async_trait]
 impl RunClient for McpEntry {
     async fn start(&self, request: StartRequest) -> std::result::Result<StartResponse, String> {
-        self.service.start(request).await
+        let service = admitted_service(&self.service, &self.config, &request)
+            .await
+            .map_err(render_error)?;
+        service.start(request).await
     }
 
     async fn start_entry(&self, request: StartRequest) -> std::result::Result<Value, String> {
-        start(&self.service, &self.config, request, None, false).map_err(|error| {
-            error
-                .downcast_ref::<RunError>()
-                .map_or_else(|| error.to_string(), RunError::json)
-        })
+        start(&self.service, &self.config, request, None, false)
+            .await
+            .map_err(render_error)
     }
 
     async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
@@ -134,4 +175,10 @@ impl RunClient for McpEntry {
     async fn list(&self, request: ListRequest) -> std::result::Result<ListResponse, String> {
         self.service.list(request).await
     }
+}
+
+fn render_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
+    error
+        .downcast_ref::<RunError>()
+        .map_or_else(|| error.to_string(), RunError::json)
 }

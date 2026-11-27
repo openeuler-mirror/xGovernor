@@ -2,15 +2,8 @@ mod assembly;
 mod start;
 
 use clap::{Parser, Subcommand};
-use orchestration_contract::{
-    execution::{CallContext, NetworkPolicy},
-    run::*,
-};
-use orchestration_run_manager::{
-    config::{BackendRegistration, Configuration},
-    service::Service,
-    Result, RunManager,
-};
+use orchestration_contract::{execution::CallContext, run::*};
+use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -57,6 +50,8 @@ enum Action {
         limit: u32,
     },
     Mcp,
+    /// Settle expired own E2B resources from durable run journals.
+    Reap,
     Install {
         #[arg(long)]
         target: String,
@@ -122,34 +117,12 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let mut registrations = Vec::new();
-
-    if matches!(args.action, Action::Run { .. } | Action::Mcp) {
-        for descriptor in &config.backends {
-            if registrations
-                .iter()
-                .any(|r: &BackendRegistration| r.kind == descriptor.kind)
-            {
-                return Err("duplicate backend registration".into());
-            }
-            let probe = tempfile::tempdir()?;
-            let provider = assembly::assemble(
-                descriptor,
-                &config,
-                probe.path(),
-                CallContext {
-                    plugin_id: "admission".into(),
-                    run_id: "admission".into(),
-                    timeout_ms: 1000,
-                },
-                NetworkPolicy::Offline,
-                false,
-            )?;
-            registrations.push(BackendRegistration {
-                kind: descriptor.kind,
-                capabilities: provider.capabilities(),
-            });
-        }
+    if matches!(args.action, Action::Reap) {
+        println!(
+            "{}",
+            serde_json::to_string(&assembly::reap_e2b(&config).await?)?
+        );
+        return Ok(());
     }
     let manager = if matches!(
         args.action,
@@ -157,7 +130,7 @@ async fn run() -> Result<()> {
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
-        RunManager::open(&config.runs_dir, registrations)?
+        RunManager::open(&config.runs_dir, Vec::new())?
     };
     let service = Service {
         manager,
@@ -176,7 +149,7 @@ async fn run() -> Result<()> {
                     .or_insert_with(|| serde_json::json!({"selection":"auto"}));
             }
             let request: StartRequest = serde_json::from_value(value)?;
-            start::run(&service, &config, request, confirm_workspace)?
+            start::run(&service, &config, request, confirm_workspace).await?
         }
         Action::Status {
             run_id,
@@ -229,6 +202,14 @@ async fn run() -> Result<()> {
                 .ok_or("recorded backend is no longer configured")?;
             let request = service.manager.request(&run_id)?;
             let directory = service.manager.run_directory(&run_id)?;
+            let _execution_lock = if selected == BackendKind::E2b {
+                Some(
+                    orchestration_backend_own::lock_run(&directory)?
+                        .ok_or("run is locked by its worker or recovery process")?,
+                )
+            } else {
+                None
+            };
             let provider = assembly::assemble(
                 descriptor,
                 &config,
@@ -240,7 +221,8 @@ async fn run() -> Result<()> {
                 },
                 request.config.network_policy,
                 true,
-            )?;
+            )
+            .await?;
             orchestration_run_manager::worker::execute(
                 &service.manager,
                 &config,
@@ -250,7 +232,7 @@ async fn run() -> Result<()> {
             .await?;
             return Ok(());
         }
-        Action::Install { .. } => unreachable!(),
+        Action::Install { .. } | Action::Reap => unreachable!(),
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(())

@@ -9,14 +9,16 @@ use agent_contracts::llm::{LlmProvider, ProviderCapabilities};
 use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StreamChunk};
 use async_trait::async_trait;
 use llm_client::{resolve_config, ProtocolFamily, ResolveInput, ResolvedConfig};
-use session_contract::{LlmApi, LlmCapabilities, LlmOverrideRequest, ResolvedLlmDescriptor};
-use session_core::SessionDomainError;
+use platform_agent_support::RuntimeHostError;
+use platform_contracts_agent::{
+    LlmApi, LlmCapabilities, LlmOverrideRequest, ResolvedLlmDescriptor,
+};
 use std::sync::{Arc, Mutex};
 use tracing::instrument::WithSubscriber;
 
 pub(crate) fn validate_override(
     value: Option<&LlmOverrideRequest>,
-) -> Result<(), SessionDomainError> {
+) -> Result<(), RuntimeHostError> {
     if let Some(value) = value {
         if value.api_key.is_some() {
             return Err(invalid("xiaoO rejects inline api_key; use llm.api_key_env"));
@@ -41,7 +43,7 @@ pub(crate) fn validate_override(
 pub(crate) fn initial_llm(
     ext: &XiaooRuntimeExt,
     value: Option<&LlmOverrideRequest>,
-) -> Result<PersistedLlm, SessionDomainError> {
+) -> Result<PersistedLlm, RuntimeHostError> {
     PersistedLlm {
         provider: ext.provider.clone(),
         model: ext.model.clone(),
@@ -57,7 +59,7 @@ impl PersistedLlm {
     pub(crate) fn apply(
         &self,
         value: Option<&LlmOverrideRequest>,
-    ) -> Result<Self, SessionDomainError> {
+    ) -> Result<Self, RuntimeHostError> {
         validate_override(value)?;
         let mut next = self.clone();
         if let Some(value) = value {
@@ -103,7 +105,7 @@ impl PersistedLlm {
         Ok(next)
     }
 
-    pub(crate) fn resolve(&self) -> Result<ResolvedConfig, SessionDomainError> {
+    pub(crate) fn resolve(&self) -> Result<ResolvedConfig, RuntimeHostError> {
         if self.provider.trim().is_empty()
             || self.model.trim().is_empty()
             || self.api_key_env.trim().is_empty()
@@ -211,7 +213,7 @@ impl PersistedLlm {
 pub(crate) fn provider(
     llm: &PersistedLlm,
     state: Arc<Mutex<ResponsesState>>,
-) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
+) -> Result<Arc<dyn LlmProvider>, RuntimeHostError> {
     let mut resolved = llm.resolve()?;
     // An explicit protocol uses its canonical endpoint instead of the SDK's
     // legacy URL guessing. Legacy configurations retain their fallback rules.
@@ -354,7 +356,7 @@ fn classify_sdk_api_error(message: &str) -> &'static str {
     }
 }
 
-pub(crate) async fn probe(llm: &PersistedLlm) -> Result<(), SessionDomainError> {
+pub(crate) async fn probe(llm: &PersistedLlm) -> Result<(), RuntimeHostError> {
     let provider = provider(llm, Arc::new(Mutex::new(Default::default())))?;
     let request: LlmRequest = serde_json::from_value(serde_json::json!({
         "messages":[{"role":"user","blocks":[{"type":"text","text":"Hi"}],"message_id":null,"timestamp_ms":0,"api_usage_tokens":null}],

@@ -1,17 +1,16 @@
 use agent_types::{ContentBlock, MessageRole};
 use async_trait::async_trait;
-use platform_agent_pi::bridge::Bridge;
+use platform_agent_support::bridge::Bridge;
+use platform_agent_support::OperationExecutionExt;
+use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{
     decode_worker_response, encode_worker_request, worker_error_event, AgentRuntime,
-    RuntimeCancelRequest, RuntimeCapability, RuntimeCapabilityContext, RuntimeError, RuntimeEvent,
-    RuntimeEventReceiver, RuntimeExecutionContext,
+    RecentTurnText, RuntimeCancelRequest, RuntimeCapability, RuntimeCapabilityContext,
+    RuntimeError, RuntimeEvent, RuntimeEventReceiver, RuntimeExecutionContext,
     RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
-    RecentTurnText, RuntimeStateSnapshot, RuntimeTurnRequest as RuntimeTurnInput, WorkerRequest,
-    WorkerResponse,
+    RuntimeStateSnapshot, RuntimeTurnRequest as RuntimeTurnInput, WorkerRequest, WorkerResponse,
 };
-use platform_sandbox::execution::OperationExecutionExt;
 use serde_json::{json, Value};
-use session_core::{CapabilityFamily, OpaqueRuntimeState, SessionDomainError};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,29 +37,6 @@ struct XiaooWorkerInstance {
     active_turn: Mutex<Option<String>>,
     pending_interactions: Arc<Mutex<HashMap<String, String>>>,
     persisted: Mutex<XiaooPersistedState>,
-}
-
-fn map_runtime_error(error: RuntimeError) -> SessionDomainError {
-    match error {
-        RuntimeError::InvalidRequest { message, .. } | RuntimeError::StateCorrupt { message } => {
-            SessionDomainError::InvalidRequest { message }
-        }
-        RuntimeError::NotFound { runtime_id } => SessionDomainError::NotFound { runtime_id },
-        RuntimeError::Conflict { message, .. } => SessionDomainError::Conflict { message },
-        RuntimeError::UnsupportedCapability { capability } => {
-            SessionDomainError::UnsupportedCapability {
-                family: CapabilityFamily::Runtime,
-                capability,
-            }
-        }
-        RuntimeError::WorkerUnavailable { message, .. } => {
-            SessionDomainError::Unavailable { message }
-        }
-        RuntimeError::Internal { message } => SessionDomainError::Internal {
-            message,
-            source: None,
-        },
-    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -94,13 +70,13 @@ impl XiaooRuntime {
     async fn instance_for(
         &self,
         runtime_id: &str,
-    ) -> Result<Arc<XiaooWorkerInstance>, SessionDomainError> {
+    ) -> Result<Arc<XiaooWorkerInstance>, RuntimeHostError> {
         self.instances
             .read()
             .await
             .get(runtime_id)
             .cloned()
-            .ok_or_else(|| SessionDomainError::NotFound {
+            .ok_or_else(|| RuntimeHostError::NotFound {
                 runtime_id: runtime_id.into(),
             })
     }
@@ -109,22 +85,21 @@ impl XiaooRuntime {
         &self,
         instance: &XiaooWorkerInstance,
         request: WorkerRequest,
-    ) -> Result<(), SessionDomainError> {
-        let line = encode_worker_request(&request).map_err(|e| SessionDomainError::Internal {
+    ) -> Result<(), RuntimeHostError> {
+        let line = encode_worker_request(&request).map_err(|e| RuntimeHostError::Internal {
             message: e.to_string(),
-            source: None,
         })?;
         let mut stdin = instance.stdin.lock().await;
         stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| SessionDomainError::Unavailable {
+            .map_err(|e| RuntimeHostError::Unavailable {
                 message: format!("xiaoO worker write failed: {e}"),
             })?;
         stdin
             .flush()
             .await
-            .map_err(|e| SessionDomainError::Unavailable {
+            .map_err(|e| RuntimeHostError::Unavailable {
                 message: format!("xiaoO worker flush failed: {e}"),
             })
     }
@@ -160,39 +135,39 @@ impl AgentRuntime for XiaooRuntime {
         self.validate_llm_config(request.llm.as_ref())?;
         self.start_inner(request, context)
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
     async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
         self.validate_llm_config(request.llm.as_ref())?;
         let llm = if let Some(state) = &request.state {
             state_from_opaque(state)
-                .map_err(to_runtime_error)?
+                .map_err(RuntimeError::from)?
                 .llm
                 .apply(request.llm.as_ref())
-                .map_err(to_runtime_error)?
+                .map_err(RuntimeError::from)?
         } else {
-            let ext = read_ext(&request.ext).map_err(to_runtime_error)?;
-            crate::model::initial_llm(&ext, request.llm.as_ref()).map_err(to_runtime_error)?
+            let ext = read_ext(&request.ext).map_err(RuntimeError::from)?;
+            crate::model::initial_llm(&ext, request.llm.as_ref()).map_err(RuntimeError::from)?
         };
-        crate::model::probe(&llm).await.map_err(to_runtime_error)
+        crate::model::probe(&llm).await.map_err(RuntimeError::from)
     }
 
     fn validate_llm_config(
         &self,
-        llm: Option<&session_contract::LlmOverrideRequest>,
+        llm: Option<&platform_contracts_agent::LlmOverrideRequest>,
     ) -> Result<(), RuntimeError> {
-        crate::model::validate_override(llm).map_err(to_runtime_error)
+        crate::model::validate_override(llm).map_err(RuntimeError::from)
     }
 
     async fn describe_llm(
         &self,
         runtime_id: &str,
-    ) -> Result<Option<session_contract::ResolvedLlmDescriptor>, RuntimeError> {
+    ) -> Result<Option<platform_contracts_agent::ResolvedLlmDescriptor>, RuntimeError> {
         let instance = self
             .instance_for(runtime_id)
             .await
-            .map_err(to_runtime_error)?;
+            .map_err(RuntimeError::from)?;
         let descriptor = instance.persisted.lock().await.llm.descriptor();
         Ok(Some(descriptor))
     }
@@ -205,7 +180,7 @@ impl AgentRuntime for XiaooRuntime {
         let instance = self
             .instance_for(runtime_id)
             .await
-            .map_err(to_runtime_error)?;
+            .map_err(RuntimeError::from)?;
         let persisted = instance.persisted.lock().await;
         let mut collected = Vec::new();
         for message in &persisted.loop_state.messages {
@@ -238,7 +213,9 @@ impl AgentRuntime for XiaooRuntime {
     }
 
     async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError> {
-        self.stop_inner(runtime_id).await.map_err(to_runtime_error)
+        self.stop_inner(runtime_id)
+            .await
+            .map_err(RuntimeError::from)
     }
 
     async fn attach(
@@ -249,14 +226,14 @@ impl AgentRuntime for XiaooRuntime {
         self.instance_for(runtime_id)
             .await
             .map(|_| ())
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
     async fn check_alive(&self, runtime_id: &str) -> Result<bool, RuntimeError> {
         let instance = self
             .instance_for(runtime_id)
             .await
-            .map_err(to_runtime_error)?;
+            .map_err(RuntimeError::from)?;
         let alive = instance
             .child
             .lock()
@@ -277,35 +254,35 @@ impl AgentRuntime for XiaooRuntime {
         self.validate_llm_config(input.llm.as_ref())?;
         self.submit_turn_inner(input)
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
     async fn answer_interaction(&self, input: RuntimeInteractionInput) -> Result<(), RuntimeError> {
         self.answer_interaction_inner(input)
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
     async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
         self.cancel_inner(&request.runtime_id, request.turn_id.as_deref())
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
-    async fn export_state(&self, runtime_id: &str) -> Result<OpaqueRuntimeState, RuntimeError> {
+    async fn export_state(&self, runtime_id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
         self.export_state_inner(runtime_id)
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 
     async fn load_state(
         &self,
         runtime_id: &str,
-        state: OpaqueRuntimeState,
+        state: RuntimeStateSnapshot,
     ) -> Result<(), RuntimeError> {
         self.load_state_inner(runtime_id, state)
             .await
-            .map_err(to_runtime_error)
+            .map_err(RuntimeError::from)
     }
 }
 
@@ -314,14 +291,14 @@ impl XiaooRuntime {
         &self,
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
-    ) -> Result<(), SessionDomainError> {
+    ) -> Result<(), RuntimeHostError> {
         if self
             .instances
             .read()
             .await
             .contains_key(&request.runtime_id)
         {
-            return Err(SessionDomainError::Conflict {
+            return Err(RuntimeHostError::Conflict {
                 message: format!("runtime '{}' is already started", request.runtime_id),
             });
         }
@@ -339,7 +316,7 @@ impl XiaooRuntime {
                 .and_then(|llm| llm.api_key.as_ref())
                 .is_some()
             {
-                return Err(SessionDomainError::InvalidRequest {
+                return Err(RuntimeHostError::InvalidRequest {
                     message: "xiaoO rejects inline api_key".into(),
                 });
             }
@@ -425,13 +402,13 @@ impl XiaooRuntime {
         Ok(())
     }
 
-    async fn stop_inner(&self, runtime_id: &str) -> Result<(), SessionDomainError> {
+    async fn stop_inner(&self, runtime_id: &str) -> Result<(), RuntimeHostError> {
         let instance = self
             .instances
             .write()
             .await
             .remove(runtime_id)
-            .ok_or_else(|| SessionDomainError::NotFound {
+            .ok_or_else(|| RuntimeHostError::NotFound {
                 runtime_id: runtime_id.into(),
             })?;
         let _ = self.send_worker(&instance, WorkerRequest::Shutdown).await;
@@ -447,14 +424,14 @@ impl XiaooRuntime {
     async fn submit_turn_inner(
         &self,
         input: RuntimeTurnInput,
-    ) -> Result<RuntimeEventReceiver, SessionDomainError> {
+    ) -> Result<RuntimeEventReceiver, RuntimeHostError> {
         if input
             .llm
             .as_ref()
             .and_then(|llm| llm.api_key.as_ref())
             .is_some()
         {
-            return Err(SessionDomainError::InvalidRequest {
+            return Err(RuntimeHostError::InvalidRequest {
                 message: "xiaoO rejects inline api_key".into(),
             });
         }
@@ -462,7 +439,7 @@ impl XiaooRuntime {
         {
             let mut active = instance.active_turn.lock().await;
             if active.is_some() {
-                return Err(SessionDomainError::Conflict {
+                return Err(RuntimeHostError::Conflict {
                     message: "xiaoO worker already has an active turn".into(),
                 });
             }
@@ -597,16 +574,16 @@ impl XiaooRuntime {
     async fn answer_interaction_inner(
         &self,
         input: RuntimeInteractionInput,
-    ) -> Result<(), SessionDomainError> {
+    ) -> Result<(), RuntimeHostError> {
         let instance = self.instance_for(&input.runtime_id).await?;
         let mut pending = instance.pending_interactions.lock().await;
         let turn = pending.get(&input.interaction_id).cloned().ok_or_else(|| {
-            SessionDomainError::Conflict {
+            RuntimeHostError::Conflict {
                 message: format!("interaction '{}' is not pending", input.interaction_id),
             }
         })?;
         if turn != input.turn_id {
-            return Err(SessionDomainError::Conflict {
+            return Err(RuntimeHostError::Conflict {
                 message: format!(
                     "interaction '{}' belongs to turn '{}'",
                     input.interaction_id, turn
@@ -623,7 +600,7 @@ impl XiaooRuntime {
         &self,
         runtime_id: &str,
         turn_id: Option<&str>,
-    ) -> Result<(), SessionDomainError> {
+    ) -> Result<(), RuntimeHostError> {
         let instance = self.instance_for(runtime_id).await?;
         let _completion = instance.completion.lock().await;
         let active = instance.active_turn.lock().await.clone();
@@ -656,10 +633,10 @@ impl XiaooRuntime {
     async fn export_state_inner(
         &self,
         runtime_id: &str,
-    ) -> Result<OpaqueRuntimeState, SessionDomainError> {
+    ) -> Result<RuntimeStateSnapshot, RuntimeHostError> {
         let instance = self.instance_for(runtime_id).await?;
         if instance.active_turn.lock().await.is_some() {
-            return Err(SessionDomainError::Conflict {
+            return Err(RuntimeHostError::Conflict {
                 message: "cannot export xiaoO state during an active turn".into(),
             });
         }
@@ -670,8 +647,8 @@ impl XiaooRuntime {
     async fn load_state_inner(
         &self,
         runtime_id: &str,
-        state: OpaqueRuntimeState,
-    ) -> Result<(), SessionDomainError> {
+        state: RuntimeStateSnapshot,
+    ) -> Result<(), RuntimeHostError> {
         let instance = self.instance_for(runtime_id).await?;
         let persisted = state_from_opaque(&state)?;
         validate_persisted_llm(&persisted.llm)?;
@@ -679,7 +656,7 @@ impl XiaooRuntime {
         persisted.role_settings.discovery.validate()?;
         let active = instance.active_turn.lock().await;
         if active.is_some() {
-            return Err(SessionDomainError::Conflict {
+            return Err(RuntimeHostError::Conflict {
                 message: "cannot load state during an active turn".into(),
             });
         }
@@ -691,7 +668,7 @@ impl XiaooRuntime {
                     STATE_SCHEMA_VERSION,
                     &crate::worker::WorkerTurnState::from(&persisted),
                 )
-                .map_err(map_runtime_error)?,
+                .map_err(RuntimeHostError::from)?,
             ),
         )
         .await?;
@@ -700,32 +677,8 @@ impl XiaooRuntime {
     }
 }
 
-fn to_runtime_error(error: SessionDomainError) -> RuntimeError {
-    match error {
-        SessionDomainError::InvalidRequest { message } => RuntimeError::InvalidRequest {
-            code: "invalid_request".into(),
-            message,
-        },
-        SessionDomainError::NotFound { runtime_id } => RuntimeError::NotFound { runtime_id },
-        SessionDomainError::Conflict { message } => RuntimeError::Conflict {
-            code: "conflict".into(),
-            message,
-        },
-        SessionDomainError::UnsupportedCapability { capability, .. } => {
-            RuntimeError::UnsupportedCapability { capability }
-        }
-        SessionDomainError::Unavailable { message } => RuntimeError::WorkerUnavailable {
-            message,
-            retryable: true,
-        },
-        error => RuntimeError::Internal {
-            message: error.to_string(),
-        },
-    }
-}
-
-fn operation_error(error: platform_contracts_operation::OperationError) -> SessionDomainError {
-    SessionDomainError::Unavailable {
+fn operation_error(error: platform_contracts_operation::OperationError) -> RuntimeHostError {
+    RuntimeHostError::Unavailable {
         message: error.to_string(),
     }
 }

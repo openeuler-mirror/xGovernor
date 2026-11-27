@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Serialize, Deserialize)]
-struct LeaseRecord {
-    expires_at: String,
-    reclaiming: bool,
+pub(super) struct LeaseRecord {
+    pub(super) expires_at: String,
+    pub(super) reclaiming: bool,
 }
 impl OwnBackend {
     pub(super) fn run_live(&self) -> BackendResult<bool> {
@@ -37,12 +37,19 @@ impl OwnBackend {
     pub(super) fn start_reaper(&self) {
         let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
+            let mut next_maintenance = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
                 let backend = OwnBackend(inner);
+                if tokio::time::Instant::now() >= next_maintenance
+                    && matches!(backend.run_live(), Ok(true))
+                {
+                    next_maintenance = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let _ = backend.heartbeat().await;
+                }
                 if backend
                     .0
                     .store
@@ -152,20 +159,17 @@ impl OwnBackend {
                 WorkspaceSource::Package { .. } => unreachable!(),
                 WorkspaceSource::Snapshot { state_id } => {
                     let state = b.state(state_id)?;
-                    let checkpoint = b.0.repository.get_checkpoint(&state.checkpoint).await.map_err(internal)?
-                        .ok_or_else(|| error(ErrorCode::StateExpired, "root snapshot missing"))?;
-                    if checkpoint.workspace.root != request.root.working_directory {
+                    if state.manifest.workspace.root != request.root.working_directory {
                         return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
                     }
-                    b.load(state, &branch, true).await?;
+                    b.load(state_id, &branch, true).await?;
                 }
                 WorkspaceSource::Git { repository, commit } => {
                     if !repository.starts_with("https://") || repository.contains('@') || repository.contains('?')
                         || !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
-                    let mut options = b.0.environment.network_options(b.0.policy);
-                    options["workspace_root"] = json!(request.root.working_directory);
+                    let mut options = json!({});
                     match b.0.environment {
                         Environment::E2b => {
                             let template = match &request.root.environment {
@@ -177,20 +181,13 @@ impl OwnBackend {
                             options["template_id"] = json!(template);
                         }
                         Environment::Docker => {
-                            let EnvironmentRef::Image(image) = &request.root.environment else {
-                                return Err(error(ErrorCode::Unsupported, "Docker requires a local image reference").into());
-                            };
-                            options["image"] = json!(image);
+                            // The provider resolves the image from host configuration.
                             options["bootstrap"] = json!(true);
                         }
                     }
-                    b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
-                    b.0.app.open(&b.0.owner, session::SessionOpenRequest {
-                        runtime_id: Some(branch.clone()), runtime_kind: None, conversation_id: branch.clone(), sender_id: b.0.owner.principal.clone(),
-                        workspace: session::WorkspaceSpec::Git { url: repository.clone(), reference: Some(commit.clone()), subdirectory: None },
-                        deployment: session::DeploymentProfile { options: json!({"provider_options":options}), ..Default::default() },
-                        requested_capabilities: Default::default(), llm: b.0.llm.clone(), ext: b.0.bootstrap.clone(), lease: b.0.lease.clone(),
-                    }).await.map_err(internal)?;
+                    b.provision_root_inner(
+                        &branch, &request.root.working_directory, options, b.0.llm.clone(),
+                    ).await?;
                     // An offline template contains the repository and dependencies.
                     // Missing objects fail offline; only an admitted online root may fetch.
                     let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
@@ -225,65 +222,31 @@ if strip_history == 'true':
     }
     async fn remaining_resources(&self) -> BackendResult<Vec<ResourceIdentity>> {
         let mut remaining = Vec::new();
-        let branches: BTreeSet<_> = self
-            .0
-            .store
-            .list::<BranchRecord>("branch")?
-            .into_iter()
-            .map(|(id, b)| {
-                if !b.released {
-                    remaining.push(ResourceIdentity {
-                        kind: "branch".into(),
-                        id: id.clone(),
-                    });
-                }
-                id
-            })
-            .collect();
-        for (state, record) in self.0.store.list::<StateRecord>("state")? {
-            if self
-                .0
-                .repository
-                .get_checkpoint(&record.checkpoint)
-                .await
-                .map_err(internal)?
-                .is_some()
-            {
+        for (id, branch) in self.0.store.list::<BranchRecord>("branch")? {
+            if !branch.released {
                 remaining.push(ResourceIdentity {
-                    kind: "snapshot".into(),
-                    id: state,
+                    kind: "branch".into(),
+                    id,
                 });
             }
         }
-        let states: BTreeSet<_> = self
-            .0
-            .store
-            .list::<StateRecord>("state")?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        for (intent, body) in self
-            .0
-            .repository
-            .operation_intents()
-            .await
-            .map_err(internal)?
-        {
-            if body["checkpoint"]
-                .as_str()
-                .is_some_and(|t| states.contains(t))
-                || body["target"]
-                    .as_str()
-                    .is_some_and(|t| branches.contains(t))
-                || body["source"]
-                    .as_str()
-                    .is_some_and(|t| branches.contains(t))
-            {
-                remaining.push(ResourceIdentity {
-                    kind: "intent".into(),
-                    id: intent,
-                });
-            }
+        for (id, _) in self.0.store.list::<StateRecord>("state")? {
+            remaining.push(ResourceIdentity {
+                kind: "snapshot".into(),
+                id,
+            });
+        }
+        for (id, _) in self.0.store.list::<runtime::CaptureIntent>("capture")? {
+            remaining.push(ResourceIdentity {
+                kind: "intent".into(),
+                id,
+            });
+        }
+        for (id, _) in self.0.store.list::<runtime::ProvisionIntent>("provision")? {
+            remaining.push(ResourceIdentity {
+                kind: "intent".into(),
+                id,
+            });
         }
         for (job, record) in self.0.store.list::<JobRecord>("job")? {
             if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
@@ -305,7 +268,7 @@ if strip_history == 'true':
         );
         Ok(remaining)
     }
-    async fn reclaim_resources(
+    pub(super) async fn reclaim_resources(
         &self,
         budget: Duration,
         expired_only: bool,
@@ -356,33 +319,20 @@ if strip_history == 'true':
         let remaining = self.remaining_resources().await?;
         if remaining.iter().all(|r| r.kind == "operation") {
             let proof = async {
-                // Fork persists its branch before dispatch. Under the exclusive
-                // run gate, this set includes every possible fork target, even
-                // when an older operation has no direct target association.
-                for (branch, _) in self.0.store.list::<BranchRecord>("branch")? {
-                    let instance = self
-                        .0
-                        .manager
-                        .pending_snapshot_load_instance(&branch)
-                        .await
-                        .map_err(internal)?
-                        .ok_or_else(|| {
-                            error(ErrorCode::BranchBusy, "fork target absence is unconfirmed")
-                        })?;
-                    self.0
-                        .manager
-                        .abort_pending_snapshot_load(&branch, Some(instance))
-                        .await
-                        .map_err(internal)?;
+                if self
+                    .0
+                    .store
+                    .list::<BranchRecord>("branch")?
+                    .iter()
+                    .all(|(_, branch)| branch.released)
+                {
+                    Ok(())
+                } else {
+                    Err(error(
+                        ErrorCode::BranchBusy,
+                        "fork target absence is unconfirmed",
+                    ))
                 }
-                Ok(())
-            };
-            let proof = async {
-                tokio::time::timeout_at(deadline, proof)
-                    .await
-                    .map_err(|_| {
-                        error(ErrorCode::DeadlineExceeded, "reclamation proof timed out")
-                    })?
             };
             if let Err(e) = settle_reclaimed_forks(&self.0.store, proof).await {
                 message = format!("{e:?}");
@@ -441,7 +391,7 @@ if strip_history == 'true':
                     }
                     WorkspaceRef::Snapshot(state) => {
                         let branch = id();
-                        b.load(b.state(state)?, &branch, true).await?;
+                        b.load(state, &branch, true).await?;
                         (branch, true)
                     }
                 };

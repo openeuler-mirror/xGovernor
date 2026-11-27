@@ -1,16 +1,26 @@
-//! Own execution backend using the existing joint-checkpoint coordinator.
+//! Run-owned execution over the shared execution platform.
 mod host;
 mod package;
-pub mod runtime;
+mod reap;
+pub use reap::lock_run;
+mod runtime;
 mod store;
 
 use async_trait::async_trait;
+use base64::Engine;
 use orchestration_contract::execution::*;
-use platform_sandbox::execution::{OperationExecutionExt, OPERATION_CONTEXT};
+use platform_contracts_agent::{
+    AgentRuntime, LlmOverrideRequest, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
+    RuntimeTurnRequest, RuntimeUsage,
+};
+use platform_contracts_operation::capability::filesystem::{
+    ReadBytesRequest, WriteBytesRequest, WriteMode,
+};
+use platform_execution::{
+    self as execution, OperationExecutionExt, SnapshotAccess, SnapshotManifest, TurnGate,
+};
 use platform_sandbox::quota::InstanceManager;
 use serde::{Deserialize, Serialize};
-use session_contract as session;
-use session_core::{SecurityContext, SessionApplication, SessionRepository};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -60,31 +70,6 @@ impl MutationFailure {
     }
 }
 
-fn classify_restore_error(
-    error: session_core::SessionDomainError,
-    identity_known: bool,
-) -> MutationFailure {
-    use session_core::SessionDomainError as E;
-    let code = match &error {
-        E::InvalidRequest { .. } => ErrorCode::InvalidParams,
-        E::NotFound { .. } => ErrorCode::BranchNotFound,
-        E::Conflict { .. } | E::LeaseRequired { .. } | E::LeaseConflict { .. } => {
-            ErrorCode::BranchBusy
-        }
-        E::UnsupportedCapability { .. } => ErrorCode::Unsupported,
-        E::Timeout { .. } => ErrorCode::DeadlineExceeded,
-        E::QuotaExceeded { .. } => ErrorCode::BudgetExhausted,
-        E::Unavailable { .. } | E::Internal { .. } => ErrorCode::Internal,
-    };
-    let uncertain = matches!(error, E::Timeout { .. }) || !identity_known;
-    let error = crate::error(code, error.to_string());
-    if uncertain {
-        MutationFailure::Uncertain(error)
-    } else {
-        MutationFailure::Definite(error)
-    }
-}
-
 fn unknown(op: &OperationIdentity) -> BackendError {
     BackendError::OutcomeUnknown {
         operation: op.clone(),
@@ -104,7 +89,7 @@ struct BranchRecord {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct StateRecord {
-    checkpoint: String,
+    manifest: SnapshotManifest,
     expires_at: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -149,20 +134,21 @@ impl Environment {
 }
 
 struct Inner {
-    app: Arc<SessionApplication>,
+    runtime: Arc<dyn AgentRuntime>,
     manager: Arc<InstanceManager>,
-    repository: Arc<dyn SessionRepository>,
-    owner: SecurityContext,
+    provider_options: serde_json::Value,
+    owner: String,
     context: CallContext,
     grants: BTreeSet<Capability>,
     policy: NetworkPolicy,
     environment: Environment,
     snapshot_ttl: chrono::Duration,
-    llm: Option<session::LlmOverrideRequest>,
-    bootstrap: session::SessionExtensions,
+    llm: Option<LlmOverrideRequest>,
+    bootstrap: RuntimeExtensions,
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    lease: session::SessionLeaseClaim,
+    turns: TurnGate,
+    snapshots: SnapshotAccess,
     run_gate: RwLock<()>,
     reclaim_gate: AsyncMutex<()>,
 }
@@ -171,48 +157,47 @@ impl OwnBackend {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: &Path,
-        app: Arc<SessionApplication>,
+        runtime: Arc<dyn AgentRuntime>,
         manager: Arc<InstanceManager>,
-        repository: Arc<dyn SessionRepository>,
-        owner: SecurityContext,
+        provider_options: serde_json::Value,
+        owner: String,
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<session::LlmOverrideRequest>,
-        bootstrap: session::SessionExtensions,
-        lease: session::SessionLeaseClaim,
+        llm: Option<LlmOverrideRequest>,
+        bootstrap: RuntimeExtensions,
     ) -> BackendResult<Self> {
-        Self::open_for_environment(
+        let backend = Self::open_for_environment(
             path,
-            app,
+            runtime,
             manager,
-            repository,
+            provider_options,
             owner,
             context,
             grants,
             policy,
             llm,
             bootstrap,
-            lease,
             Environment::E2b,
             chrono::Duration::hours(24),
-        )
+        )?;
+        backend.start_reaper();
+        Ok(backend)
     }
 
     /// Admit a run against a host-configured Docker provider and coordinator.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_docker(
         path: &Path,
-        app: Arc<SessionApplication>,
+        runtime: Arc<dyn AgentRuntime>,
         manager: Arc<InstanceManager>,
-        repository: Arc<dyn SessionRepository>,
-        owner: SecurityContext,
+        provider_options: serde_json::Value,
+        owner: String,
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<session::LlmOverrideRequest>,
-        bootstrap: session::SessionExtensions,
-        lease: session::SessionLeaseClaim,
+        llm: Option<LlmOverrideRequest>,
+        bootstrap: RuntimeExtensions,
         provider: &platform_sandbox::docker::DockerProvider,
     ) -> BackendResult<Self> {
         let ttl = provider.snapshot_ttl().ok_or_else(|| {
@@ -232,36 +217,36 @@ impl OwnBackend {
                 .await
                 .map_err(|e| error(ErrorCode::CapabilityDenied, e.to_string()))?;
         }
-        Self::open_for_environment(
+        let backend = Self::open_for_environment(
             path,
-            app,
+            runtime,
             manager,
-            repository,
+            provider_options,
             owner,
             context,
             grants,
             policy,
             llm,
             bootstrap,
-            lease,
             Environment::Docker,
             ttl,
-        )
+        )?;
+        backend.start_reaper();
+        Ok(backend)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn open_for_environment(
         path: &Path,
-        app: Arc<SessionApplication>,
+        runtime: Arc<dyn AgentRuntime>,
         manager: Arc<InstanceManager>,
-        repository: Arc<dyn SessionRepository>,
-        owner: SecurityContext,
+        provider_options: serde_json::Value,
+        owner: String,
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<session::LlmOverrideRequest>,
-        bootstrap: session::SessionExtensions,
-        lease: session::SessionLeaseClaim,
+        llm: Option<LlmOverrideRequest>,
+        bootstrap: RuntimeExtensions,
         environment: Environment,
         snapshot_ttl: chrono::Duration,
     ) -> BackendResult<Self> {
@@ -276,26 +261,21 @@ impl OwnBackend {
                 "strict E2B cleanup is required",
             ));
         }
-        if lease.client_id.as_deref().is_none_or(str::is_empty) {
-            return Err(error(
-                ErrorCode::InvalidParams,
-                "run lease client identity is required",
-            ));
-        }
         if llm.as_ref().is_some_and(|llm| llm.api_key.is_some()) {
             return Err(error(
                 ErrorCode::InvalidParams,
                 "use host environment model credentials",
             ));
         }
-        if context.run_id.is_empty() || context.plugin_id.is_empty() {
+        if owner.is_empty() || context.run_id.is_empty() || context.plugin_id.is_empty() {
             return Err(error(
                 ErrorCode::InvalidParams,
-                "run and plugin identities are required",
+                "owner, run and plugin identities are required",
             ));
         }
         let store = store::Store::open(path)?;
-        let mut admission = serde_json::json!({"run":context.run_id,"plugin":context.plugin_id,"grants":grants,"network_policy":policy,"owner":owner.owner_ref()});
+        let mut admission = serde_json::json!({"run":context.run_id,"plugin":context.plugin_id,"grants":grants,"network_policy":policy,"owner":owner});
+        admission["execution_version"] = serde_json::json!(1);
         if environment == Environment::Docker {
             admission["environment"] = serde_json::json!(environment.backend_id());
         }
@@ -310,9 +290,9 @@ impl OwnBackend {
             store.put("admission", "run", &admission)?;
         }
         let backend = Self(Arc::new(Inner {
-            app,
+            runtime,
             manager,
-            repository,
+            provider_options,
             owner,
             context,
             grants,
@@ -323,11 +303,11 @@ impl OwnBackend {
             bootstrap,
             store,
             locks: Mutex::new(HashMap::new()),
-            lease,
+            turns: TurnGate::default(),
+            snapshots: SnapshotAccess::default(),
             run_gate: RwLock::new(()),
             reclaim_gate: AsyncMutex::new(()),
         }));
-        backend.start_reaper();
         Ok(backend)
     }
     fn check(&self, c: &CallContext, cap: Option<Capability>) -> BackendResult<()> {
@@ -349,6 +329,23 @@ impl OwnBackend {
         Ok(())
     }
     fn lock(&self, branch: &str) -> BackendResult<OwnedMutexGuard<()>> {
+        self.check_idle(branch)?;
+        self.branch_lock(branch)
+            .try_lock_owned()
+            .map_err(|_| error(ErrorCode::BranchBusy, "branch has an active mutation"))
+    }
+
+    fn branch_lock(&self, branch: &str) -> Arc<AsyncMutex<()>> {
+        self.0
+            .locks
+            .lock()
+            .unwrap()
+            .entry(branch.into())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn check_idle(&self, branch: &str) -> BackendResult<()> {
         if self
             .0
             .store
@@ -361,16 +358,9 @@ impl OwnBackend {
         {
             return Err(error(ErrorCode::BranchBusy, "branch has an unresolved job"));
         }
-        self.0
-            .locks
-            .lock()
-            .unwrap()
-            .entry(branch.into())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| error(ErrorCode::BranchBusy, "branch has an active mutation"))
+        Ok(())
     }
+
     fn branch(&self, branch: &str) -> BackendResult<BranchRecord> {
         if !self.run_live()? {
             return Err(error(
@@ -385,6 +375,14 @@ impl OwnBackend {
             .ok_or_else(|| error(ErrorCode::BranchNotFound, "branch not found"))
     }
     fn state(&self, state: &str) -> BackendResult<StateRecord> {
+        if self
+            .0
+            .store
+            .get::<bool>("retiring_snapshot", state)?
+            .unwrap_or(false)
+        {
+            return Err(error(ErrorCode::StateExpired, "snapshot is retiring"));
+        }
         let s = self
             .0
             .store
@@ -464,21 +462,7 @@ impl OwnBackend {
     pub async fn register_root(&self, runtime_id: &str) -> BackendResult<Snapshot> {
         self.check(&self.0.context, Some(Capability::Snapshot))?;
         self.require_live()?;
-        let record = self
-            .0
-            .repository
-            .get(runtime_id)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| error(ErrorCode::BranchNotFound, "root execution instance missing"))?;
-        if record.created_by != self.0.owner.principal {
-            return Err(error(ErrorCode::CapabilityDenied, "root owner mismatch"));
-        }
-        self.0
-            .app
-            .heartbeat(&self.0.owner, runtime_id, self.0.lease.clone())
-            .await
-            .map_err(internal)?;
+        let workspace = self.execution_workspace(runtime_id)?;
         let backend = self.0.manager.backend_for(runtime_id).map_err(internal)?;
         if backend.backend_id() != self.0.environment.backend_id() {
             return Err(error(
@@ -509,7 +493,7 @@ impl OwnBackend {
             }
             let git = platform_contracts_operation::BackendPath(format!(
                 "{}/.git",
-                record.workspace.root.trim_end_matches('/')
+                workspace.root.trim_end_matches('/')
             ));
             if backend.files().stat(&git).await.map_err(internal)?.exists {
                 return Err(error(
@@ -553,178 +537,6 @@ impl OwnBackend {
             _ => Err(internal("invalid root snapshot result")),
         }
     }
-    async fn save_snapshot(&self, branch: &str) -> BackendResult<Snapshot> {
-        self.0
-            .app
-            .heartbeat(&self.0.owner, branch, self.0.lease.clone())
-            .await
-            .map_err(internal)?;
-        let capture_started = chrono::Utc::now();
-        let r = self
-            .0
-            .app
-            .checkpoint_filesystem(
-                &self.0.owner,
-                session::SessionCheckpointRequest {
-                    runtime_id: branch.into(),
-                    name: None,
-                    requested_scope: Some(session::SessionCheckpointScope::Full),
-                    lease: self.0.lease.clone(),
-                },
-            )
-            .await
-            .map_err(internal)?;
-        let ttl_start = if self.0.environment == Environment::Docker {
-            capture_started
-        } else {
-            chrono::Utc::now()
-        };
-        let state = StateRecord {
-            checkpoint: r.checkpoint_id.clone(),
-            expires_at: (ttl_start + self.0.snapshot_ttl).to_rfc3339(),
-        };
-        self.0.store.put("state", &r.checkpoint_id, &state)?;
-        Ok(Snapshot {
-            state_id: r.checkpoint_id,
-            expires_at: state.expires_at,
-        })
-    }
-    async fn load(
-        &self,
-        state: StateRecord,
-        branch: &str,
-        inherit: bool,
-    ) -> Result<(), MutationFailure> {
-        self.0.store.put(
-            "branch",
-            branch,
-            &BranchRecord {
-                released: false,
-                output: String::new(),
-                root: false,
-            },
-        )?;
-        if self.0.environment == Environment::Docker {
-            let checkpoint = self
-                .0
-                .repository
-                .get_checkpoint(&state.checkpoint)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| error(ErrorCode::StateExpired, "snapshot checkpoint missing"))?;
-            if checkpoint.isolation.metadata["backend_id"] != self.0.environment.backend_id() {
-                return Err(error(
-                    ErrorCode::CapabilityDenied,
-                    "snapshot uses a different environment",
-                )
-                .into());
-            }
-        }
-        let options = self.0.environment.network_options(self.0.policy);
-        let restored = self
-            .0
-            .app
-            .load_checkpoint_with_fresh_runtime(
-                &self.0.owner,
-                session::SessionLoadRequest {
-                    checkpoint_id: state.checkpoint,
-                    runtime_id: Some(branch.into()),
-                    conversation_id: Some(branch.into()),
-                    sender_id: Some(self.0.owner.principal.clone()),
-                    requested_capabilities: Default::default(),
-                    deployment: session::DeploymentProfile {
-                        options: serde_json::json!({"provider_options":options}),
-                        ..Default::default()
-                    },
-                    lease: self.0.lease.clone(),
-                    llm: self.0.llm.clone(),
-                },
-                (!inherit).then(|| self.0.bootstrap.clone()),
-            )
-            .await;
-        if let Err(error) = restored {
-            // A ledger identity is written only after provider load and attach
-            // complete. Agent failures additionally need confirmed termination.
-            // An absent intent proves dispatch was rejected or never started.
-            let known = self
-                .0
-                .manager
-                .recorded_instance(branch)
-                .await
-                .is_ok_and(|instance| instance.is_some());
-            let intents = self.0.repository.operation_intents().await;
-            let confirmed = intents.is_ok_and(|intents| {
-                match intents
-                    .iter()
-                    .find(|(id, _)| id == &format!("load:{branch}"))
-                {
-                    None => true,
-                    Some((_, body)) => known && body["runtime_failure_confirmed"] == true,
-                }
-            });
-            return Err(classify_restore_error(error, confirmed));
-        }
-        if let Some(mut record) = self.0.repository.get(branch).await.map_err(internal)? {
-            if !record.isolation.metadata.is_object() {
-                record.isolation.metadata = serde_json::json!({});
-            }
-            if self.0.environment == Environment::Docker {
-                let stored = &mut record.isolation.metadata["provider_options"];
-                if !stored.is_object() {
-                    *stored = serde_json::json!({});
-                }
-                stored["network_mode"] = options["network_mode"].clone();
-                if let Some(isolate) = options.get("isolate_peers") {
-                    stored["isolate_peers"] = isolate.clone();
-                }
-            } else {
-                record.isolation.metadata["provider_options"] = options;
-            }
-            record.isolation.network = match (self.0.policy, self.0.environment) {
-                (NetworkPolicy::Offline, _) => session_core::NetworkIsolation::Isolated,
-                (NetworkPolicy::AllowInternet, Environment::Docker) => {
-                    session_core::NetworkIsolation::Restricted
-                }
-                (NetworkPolicy::AllowInternet, Environment::E2b) => {
-                    session_core::NetworkIsolation::None
-                }
-            };
-            self.0.repository.save(record).await.map_err(internal)?;
-        }
-        self.0
-            .app
-            .heartbeat(&self.0.owner, branch, self.0.lease.clone())
-            .await
-            .map_err(internal)?;
-        self.0
-            .store
-            .put(
-                "branch",
-                branch,
-                &BranchRecord {
-                    released: false,
-                    output: String::new(),
-                    root: false,
-                },
-            )
-            .map_err(Into::into)
-    }
-    async fn stop_branch(&self, branch: &str) -> BackendResult<()> {
-        self.0
-            .app
-            .close(&self.0.owner, branch, self.0.lease.clone())
-            .await
-            .map_err(internal)?;
-        self.0.store.put(
-            "branch",
-            branch,
-            &BranchRecord {
-                released: true,
-                output: String::new(),
-                root: false,
-            },
-        )
-    }
     fn job(&self, job: &str) -> BackendResult<JobRecord> {
         self.0
             .store
@@ -759,15 +571,9 @@ impl OwnBackend {
             });
         }
         if r.agent {
-            self.0
-                .app
-                .cancel(
-                    &self.0.owner,
-                    &r.branch,
-                    (!r.turn_id.is_empty()).then_some(r.turn_id.as_str()),
-                )
+            execution::cancel_turn(self.0.runtime.as_ref(), &r.branch, Some(&r.turn_id))
                 .await
-                .map_err(internal)?;
+                .map_err(|e| internal(format!("{e:?}")))?;
         } else {
             let backend = self.0.manager.backend_for(&r.branch).map_err(internal)?;
             backend.cancel_turn(job).await.map_err(internal)?;
@@ -779,150 +585,62 @@ impl OwnBackend {
             status: CancelJobStatus::Cancelling,
         })
     }
-    /// Renew the existing execution leases from the run supervisor's heartbeat.
+    /// Retry run-owned cleanup and expire published snapshots.
     pub async fn heartbeat(&self) -> BackendResult<()> {
-        for (branch, record) in self.0.store.list::<BranchRecord>("branch")? {
-            if !record.released
-                && self
-                    .0
-                    .repository
-                    .get(&branch)
-                    .await
-                    .map_err(internal)?
-                    .is_some()
-            {
-                self.0
-                    .app
-                    .heartbeat(&self.0.owner, &branch, self.0.lease.clone())
-                    .await
-                    .map_err(internal)?;
-            }
-        }
-        self.0
-            .app
-            .reconcile_snapshot_intents()
-            .await
-            .map_err(internal)
+        let _run = self.0.run_gate.read().await;
+        self.reconcile_provisions().await?;
+        self.reconcile_capture_intents().await?;
+        self.expire_snapshots().await
     }
 
-    /// Called by run reclamation after it has stopped admitting new calls.
-    /// Leaves failed/unknown resources in durable records for the next pass.
+    /// Reclaim only run-owned resources. Failed or uncertain identities
+    /// remain durable until the provider confirms settlement.
     pub async fn cleanup(&self) -> BackendResult<()> {
         for (job, record) in self.0.store.list::<JobRecord>("job")? {
             if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
                 let _ = self.cancel_inner(&job).await;
             }
         }
-        // Closing the whole execution instance is also the proof of cleanup
-        // after a restart, when an old process supervisor cannot be reattached.
+        let mut failure = None;
         for (branch, record) in self.0.store.list::<BranchRecord>("branch")? {
-            if record.released {
-                continue;
-            }
-            let lock = self
-                .0
-                .locks
-                .lock()
-                .unwrap()
-                .entry(branch.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone();
-            let _guard = lock
-                .try_lock_owned()
-                .map_err(|_| error(ErrorCode::BranchBusy, "execution has not stopped"))?;
-            match self.0.repository.get(&branch).await.map_err(internal)? {
-                Some(_) => self.stop_branch(&branch).await?,
-                None => {
-                    self.0
-                        .app
-                        .reconcile_snapshot_intents()
-                        .await
-                        .map_err(internal)?;
-                    if self
-                        .0
-                        .repository
-                        .operation_intents()
-                        .await
-                        .map_err(internal)?
-                        .iter()
-                        .any(|(_, body)| body["target"].as_str() == Some(branch.as_str()))
-                    {
-                        return Err(error(ErrorCode::BranchBusy, "restore remains unresolved"));
-                    }
-                    self.0.store.put(
-                        "branch",
-                        &branch,
-                        &BranchRecord {
-                            released: true,
-                            output: String::new(),
-                            root: false,
-                        },
-                    )?;
-                }
-            }
-            for (job, record) in self.0.store.list::<JobRecord>("job")? {
-                if record.branch == branch
-                    && !matches!(record.state, JobState::Completed(_) | JobState::Failed(_))
-                {
-                    self.terminal(
-                        &job,
-                        failed(
-                            "interrupted",
-                            "execution instance reclaimed",
-                            BTreeMap::new(),
-                        ),
-                    )?;
+            if !record.released {
+                if let Err(error) = self.reclaim_branch(&branch).await {
+                    failure.get_or_insert(error);
                 }
             }
         }
-        let branches: BTreeSet<String> = self
-            .0
-            .store
-            .list::<BranchRecord>("branch")?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        let mut offset = 0;
-        loop {
-            let page = self
-                .0
-                .app
-                .list_checkpoints(&self.0.owner, 100, offset)
-                .await
-                .map_err(internal)?;
-            for checkpoint in &page.checkpoints {
-                if branches.contains(&checkpoint.source_runtime_id) {
-                    self.0
-                        .app
-                        .delete_checkpoint(
-                            &self.0.owner,
-                            session::SessionCheckpointDeleteRequest {
-                                checkpoint_id: checkpoint.checkpoint_id.clone(),
-                                lease: self.0.lease.clone(),
-                            },
-                        )
-                        .await
-                        .map_err(internal)?;
-                }
+        for (snapshot, _) in self.0.store.list::<StateRecord>("state")? {
+            if let Err(error) = self.delete_snapshot(&snapshot).await {
+                failure.get_or_insert(error);
             }
-            if !page.has_more {
-                break;
-            }
-            // Deleting this run's rows shifts the remaining page, so restart
-            // at the same offset until no owned row remains in it.
-            if !page
-                .checkpoints
-                .iter()
-                .any(|c| branches.contains(&c.source_runtime_id))
+        }
+        if let Err(error) = self.reconcile_capture_intents().await {
+            failure.get_or_insert(error);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn reclaim_branch(&self, branch: &str) -> BackendResult<()> {
+        let _guard = self
+            .branch_lock(branch)
+            .try_lock_owned()
+            .map_err(|_| error(ErrorCode::BranchBusy, "execution has not stopped"))?;
+        self.stop_branch(branch).await?;
+        for (job, record) in self.0.store.list::<JobRecord>("job")? {
+            if record.branch == branch
+                && !matches!(record.state, JobState::Completed(_) | JobState::Failed(_))
             {
-                offset += page.checkpoints.len();
+                self.terminal(
+                    &job,
+                    failed(
+                        "interrupted",
+                        "execution instance reclaimed",
+                        BTreeMap::new(),
+                    ),
+                )?;
             }
         }
-        self.0
-            .app
-            .reconcile_snapshot_intents()
-            .await
-            .map_err(internal)
+        Ok(())
     }
 }
 
@@ -988,7 +706,9 @@ impl ExecutionBackend for OwnBackend {
         let result = self
             .mutation(&r.context, "host.snapshot", &r, async move {
                 b.branch(&request.branch_id)?;
-                let _guard = b.lock(&request.branch_id)?;
+                let _guard = b.branch_lock(&request.branch_id).lock_owned().await;
+                b.branch(&request.branch_id)?;
+                b.check_idle(&request.branch_id)?;
                 b.save_snapshot(&request.branch_id)
                     .await
                     .map(MutationResult::Snapshot)
@@ -1012,19 +732,9 @@ impl ExecutionBackend for OwnBackend {
         let request = r.clone();
         let result = self
             .mutation(&r.context, "host.fork", &r, async move {
-                let state = b.state(&request.parent_state_id)?;
                 let branch = id();
-                // Persist the target before provider dispatch for interrupted cleanup.
-                b.0.store.put(
-                    "branch",
-                    &branch,
-                    &BranchRecord {
-                        released: false,
-                        output: String::new(),
-                        root: false,
-                    },
-                )?;
-                b.load(state, &branch, request.inherit_history).await?;
+                b.load(&request.parent_state_id, &branch, request.inherit_history)
+                    .await?;
                 Ok(MutationResult::Fork(Branch { branch_id: branch }))
             })
             .await?;
@@ -1053,21 +763,18 @@ impl ExecutionBackend for OwnBackend {
         self.check(&r.context, Some(Capability::FileRead))?;
         self.branch(&r.branch_id)?;
         self.read(&r.context, async {
-            let v = self
-                .0
-                .app
-                .read_file(
-                    &self.0.owner,
-                    session::SessionFileReadRequest {
-                        runtime_id: r.branch_id.clone(),
-                        path: r.path.clone(),
-                        lease: self.0.lease.clone(),
-                    },
-                )
+            let _guard = self.lock(&r.branch_id)?;
+            let backend = self.0.manager.backend_for(&r.branch_id).map_err(internal)?;
+            let path = runtime::resolve_path(backend.as_ref(), r.path)
+                .await
+                .map_err(internal)?;
+            let bytes = backend
+                .files()
+                .read_bytes(ReadBytesRequest { path })
                 .await
                 .map_err(internal)?;
             Ok(FileContent {
-                content_base64: v.content_base64,
+                content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
         })
         .await
@@ -1080,23 +787,43 @@ impl ExecutionBackend for OwnBackend {
             .mutation(&r.context, "host.file_write", &r, async move {
                 b.branch(&request.branch_id)?;
                 let _guard = b.lock(&request.branch_id)?;
-                let v =
-                    b.0.app
-                        .write_file(
-                            &b.0.owner,
-                            session::SessionFileWriteRequest {
-                                runtime_id: request.branch_id,
-                                path: request.path,
-                                content_base64: request.content_base64,
-                                create_parents: true,
-                                lease: b.0.lease.clone(),
-                            },
+                let content = base64::engine::general_purpose::STANDARD
+                    .decode(request.content_base64)
+                    .map_err(|_| {
+                        error(
+                            ErrorCode::InvalidParams,
+                            "content_base64 is not valid base64",
                         )
-                        .await
+                    })?;
+                let written_bytes = content.len() as u64;
+                let backend =
+                    b.0.manager
+                        .backend_for(&request.branch_id)
                         .map_err(internal)?;
-                Ok(MutationResult::FileWrite(FileWritten {
-                    written_bytes: v.bytes_written,
-                }))
+                let path = runtime::resolve_path(backend.as_ref(), request.path)
+                    .await
+                    .map_err(internal)?;
+                if let Some((parent, _)) = path.0.rsplit_once('/') {
+                    if !parent.is_empty() {
+                        backend
+                            .files()
+                            .create_dir_all(&platform_contracts_operation::BackendPath(
+                                parent.into(),
+                            ))
+                            .await
+                            .map_err(internal)?;
+                    }
+                }
+                backend
+                    .files()
+                    .write_bytes(WriteBytesRequest {
+                        path,
+                        content,
+                        mode: WriteMode::Overwrite,
+                    })
+                    .await
+                    .map_err(internal)?;
+                Ok(MutationResult::FileWrite(FileWritten { written_bytes }))
             })
             .await?;
         match result {
@@ -1220,25 +947,32 @@ impl ExecutionBackend for OwnBackend {
                 let job_id = job.clone();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let result = OPERATION_CONTEXT
-                        .scope(
-                            platform_contracts_operation::OperationContext {
-                                turn_id: job_id.clone(),
-                                operation_id: job_id.clone(),
-                            },
-                            worker.0.app.exec(
-                                &worker.0.owner,
-                                session::SessionExecRequest {
-                                    runtime_id: request.branch_id,
-                                    command: request.argv,
-                                    cwd: Some(request.cwd),
-                                    env: Default::default(),
-                                    timeout_ms: Some(request.context.call.timeout_ms),
-                                    lease: worker.0.lease.clone(),
-                                },
-                            ),
-                        )
-                        .await;
+                    let result = execution::with_operation_context(
+                        platform_contracts_operation::OperationContext {
+                            turn_id: job_id.clone(),
+                            operation_id: job_id.clone(),
+                        },
+                        async {
+                            let path = runtime::resolve_path(backend.as_ref(), request.cwd).await?;
+                            let mut argv = request.argv.into_iter();
+                            backend
+                                .exec()
+                                .exec(
+                                    platform_contracts_operation::capability::exec::ExecRequest {
+                                        command: argv
+                                            .next()
+                                            .expect("command validated before dispatch"),
+                                        args: argv.collect(),
+                                        cwd: Some(path),
+                                        env: Some(Default::default()),
+                                        timeout_ms: Some(request.context.call.timeout_ms),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                        },
+                    )
+                    .await;
                     let control = backend.finish_turn(&job_id).await;
                     if control.is_err() {
                         // Keep the job unresolved and the branch fenced until run
@@ -1251,7 +985,11 @@ impl ExecutionBackend for OwnBackend {
                             failed("cancelled", "command cancelled", BTreeMap::new())
                         }
                         (Ok(v), Ok(())) if !v.timed_out => JobState::Completed(JobCompleted {
-                            output: format!("{}{}", v.stdout, v.stderr),
+                            output: format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&v.stdout),
+                                String::from_utf8_lossy(&v.stderr)
+                            ),
                             usage: BTreeMap::new(),
                             exit_code: v.exit_code.map(i64::from),
                             truncated: false,
@@ -1292,38 +1030,68 @@ impl ExecutionBackend for OwnBackend {
         }
         let b = self.clone();
         let request = r.clone();
-        let result=self.mutation(&r.context,"host.agent_turn",&r,async move {
-            b.branch(&request.branch_id)?;let guard=b.lock(&request.branch_id)?;let job=id();
-            b.0.store.put("job",&job,&JobRecord{branch:request.branch_id.clone(),agent:true,turn_id:String::new(),state:JobState::Accepted,cancelling:false})?;
-            let submission=b.0.app.submit_turn(&b.0.owner,session::SessionTurnRequest{runtime_id:request.branch_id.clone(),text:request.input,entry:Default::default(),llm:None,reasoning_effort:None,client_request_id:Some(job.clone()),ext:Default::default(),lease:b.0.lease.clone()}).await.map_err(internal)?;
-            let mut record=b.job(&job)?;record.turn_id=submission.receipt.turn_id.clone();record.state=JobState::Running;b.0.store.put("job",&job,&record)?;
-            let mut events=submission.events.ok_or_else(||internal("new Agent turn has no event stream"))?;
-            let worker=b.clone();let job_id=job.clone();
+        let result = self.mutation(&r.context, "host.agent_turn", &r, async move {
+            b.branch(&request.branch_id)?;
+            let guard = b.lock(&request.branch_id)?;
+            let job = id();
+            let mut record = JobRecord {
+                branch: request.branch_id.clone(),
+                agent: true,
+                turn_id: job.clone(),
+                state: JobState::Accepted,
+                cancelling: false,
+            };
+            b.0.store.put("job", &job, &record)?;
+            let input = RuntimeTurnRequest {
+                runtime_id: request.branch_id.clone(), turn_id: job.clone(),
+                text: request.input, entry: Default::default(), llm: None,
+                reasoning_effort: None, ext: Default::default(),
+            };
+            let mut events = execution::submit_turn(&b.0.turns, b.0.runtime.as_ref(), input)
+                .await.map_err(|e| match e {
+                    execution::SubmitTurnError::Busy(active) => error(ErrorCode::BranchBusy, active),
+                    execution::SubmitTurnError::Runtime(e) => internal(format!("{e:?}")),
+                })?;
+            record.state = JobState::Running;
+            b.0.store.put("job", &job, &record)?;
+            let worker = b.clone();
+            let job_id = job.clone();
             tokio::spawn(async move {
-                let _guard=guard;let mut output=String::new();let mut expired=false;
-                let deadline=tokio::time::sleep(Duration::from_millis(request.context.call.timeout_ms));tokio::pin!(deadline);
-                let state=loop {
+                let _guard = guard;
+                let mut output = String::new();
+                let mut expired = false;
+                let deadline = tokio::time::sleep(Duration::from_millis(request.context.call.timeout_ms));
+                tokio::pin!(deadline);
+                let state = loop {
                     tokio::select! {
-                        _=&mut deadline, if !expired => {expired=true;let _=worker.cancel_inner(&job_id).await;}
-                        event=events.recv()=>match event {
-                            Some(session::SessionEvent::OutputDelta{delta,..})=>output.push_str(&delta),
-                            Some(session::SessionEvent::TurnCompleted{outcome,usage,..})=>{
-                                let usage=usage_counts(usage);
-                                break if expired {failed("deadline_exceeded","Agent deadline expired",usage)}
-                                else if outcome==session::SessionTurnOutcome::Cancelled {failed("cancelled","Agent turn cancelled",usage)}
-                                else {JobState::Completed(JobCompleted{output,usage,exit_code:None,truncated:false})};
+                        _ = &mut deadline, if !expired => {
+                            expired = true;
+                            let _ = worker.cancel_inner(&job_id).await;
+                        }
+                        event = events.recv() => match event {
+                            Some(RuntimeEvent::OutputDelta { delta, .. }) => output.push_str(&delta),
+                            Some(RuntimeEvent::Completed { outcome, usage }) => {
+                                let usage = usage_counts(usage);
+                                break if expired { failed("deadline_exceeded", "Agent deadline expired", usage) }
+                                else if outcome == RuntimeTurnOutcome::Cancelled { failed("cancelled", "Agent turn cancelled", usage) }
+                                else { JobState::Completed(JobCompleted { output, usage, exit_code: None, truncated: false }) };
                             }
-                            Some(session::SessionEvent::TurnFailed{error,usage,..})=>break failed(&error.code,&error.message,usage_counts(usage)),
-                            None=>{
-                                if worker.stop_branch(&request.branch_id).await.is_err() {return;}
-                                break failed("stream_closed","Agent event stream ended before a terminal",BTreeMap::new());
-                            },
-                            _=>{}
+                            Some(RuntimeEvent::Failed { error, usage }) => {
+                                let usage = if error.details["usage_complete"] == false { BTreeMap::new() } else { usage_counts(usage) };
+                                break failed(&error.code, &error.message, usage);
+                            }
+                            None => {
+                                if worker.stop_branch(&request.branch_id).await.is_err() { return; }
+                                break failed("stream_closed", "Agent event stream ended before a terminal", BTreeMap::new());
+                            }
+                            _ => {}
                         }
                     }
-                };let _=worker.terminal(&job_id,state);
+                };
+                worker.0.turns.release(&request.branch_id, &job_id);
+                let _ = worker.terminal(&job_id, state);
             });
-            Ok(MutationResult::AgentTurn(JobReceipt{job_id:job,status:Accepted::Accepted}))
+            Ok(MutationResult::AgentTurn(JobReceipt { job_id: job, status: Accepted::Accepted }))
         }).await?;
         match result {
             MutationResult::AgentTurn(v) => Ok(v),
@@ -1333,7 +1101,6 @@ impl ExecutionBackend for OwnBackend {
     async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
         self.check(&r.context, Some(Capability::Diff))?;
         self.branch(&r.branch_id)?;
-        let state = self.state(&r.base_state_id)?;
         let _guard = self.lock(&r.branch_id)?;
         let backend = self.clone();
         let request = r.clone();
@@ -1344,13 +1111,15 @@ impl ExecutionBackend for OwnBackend {
             let _run = this.0.run_gate.read().await;
             this.require_live()?;
             let baseline = id();
-            this.load(state, &baseline, false).await.map_err(|e| {
-                e.project(&OperationIdentity {
-                    run_id: r.context.run_id.clone(),
-                    method: "host.diff".into(),
-                    idempotency_key: baseline.clone(),
-                })
-            })?;
+            this.load(&r.base_state_id, &baseline, false)
+                .await
+                .map_err(|e| {
+                    e.project(&OperationIdentity {
+                        run_id: r.context.run_id.clone(),
+                        method: "host.diff".into(),
+                        idempotency_key: baseline.clone(),
+                    })
+                })?;
             let result = async {
                 let base = this.workspace_files(&baseline).await?;
                 let current = this.workspace_files(&r.branch_id).await?;
@@ -1442,43 +1211,23 @@ fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
         usage,
     })
 }
-fn usage_counts(usage: session::SessionUsageReport) -> BTreeMap<String, u64> {
-    match usage {
-        session::SessionUsageReport::Known(v) => [
-            ("input_tokens".into(), v.input_tokens),
-            ("output_tokens".into(), v.output_tokens),
-            ("total_tokens".into(), v.total_tokens),
-        ]
-        .into(),
-        session::SessionUsageReport::Unknown => BTreeMap::new(),
-    }
+fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
+    [
+        ("input_tokens".into(), usage.input_tokens),
+        ("output_tokens".into(), usage.output_tokens),
+        ("total_tokens".into(), usage.total_tokens),
+    ]
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use session_core::SessionDomainError;
+    use runtime::classify_restore_error;
 
     #[tokio::test]
     async fn restore_failures_keep_definite_results_and_reconcile_uncertain_calls() {
         use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
-        struct Ids;
-        impl session_core::Clock for Ids {
-            fn now_ms(&self) -> u64 {
-                1
-            }
-        }
-        impl session_core::RuntimeIdGenerator for Ids {
-            fn next_runtime_id(&self) -> String {
-                id()
-            }
-        }
-        impl session_core::TurnIdGenerator for Ids {
-            fn next_turn_id(&self) -> String {
-                id()
-            }
-        }
-        let repo = Arc::new(session_core::SqliteSessionRepository::open_in_memory().unwrap());
         let provider = Arc::new(E2bProvider::new());
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
@@ -1487,17 +1236,6 @@ mod tests {
             platform_contracts_sandbox::ProviderKind("e2b".into()),
             platform_sandbox::quota::InstanceManagerConfig::new(1),
         ));
-        let app = Arc::new(
-            SessionApplication::with_runtime_registry(
-                "opencode",
-                [runtime::opencode_registration("unused", manager.clone())],
-                repo.clone(),
-                Arc::new(Ids),
-                Arc::new(Ids),
-                Arc::new(Ids),
-            )
-            .unwrap(),
-        );
         let context = CallContext {
             run_id: "run".into(),
             plugin_id: "plugin".into(),
@@ -1505,16 +1243,15 @@ mod tests {
         };
         let backend = OwnBackend::open(
             Path::new(":memory:"),
-            app,
+            Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused")),
             manager,
-            repo,
-            SecurityContext::new("owner"),
+            serde_json::json!({}),
+            "owner".into(),
             context.clone(),
             BTreeSet::new(),
             NetworkPolicy::Offline,
             None,
             Default::default(),
-            serde_json::from_value(serde_json::json!({"client_id":"client"})).unwrap(),
         )
         .unwrap();
         backend.0.store.put("lease", "run", &serde_json::json!({"expires_at":(chrono::Utc::now()+chrono::Duration::minutes(1)).to_rfc3339(),"reclaiming":false})).unwrap();
@@ -1525,19 +1262,15 @@ mod tests {
         let result = backend
             .mutation(&request, "host.fork", &serde_json::json!({}), async {
                 Err(classify_restore_error(
-                    SessionDomainError::Unavailable {
-                        message: "plugin activation failed".into(),
-                    },
+                    ErrorCode::Internal,
+                    "plugin activation failed",
                     true,
                 ))
             })
             .await;
         assert_eq!(
             result,
-            Err(error(
-                ErrorCode::Internal,
-                "session unavailable: plugin activation failed"
-            ))
+            Err(error(ErrorCode::Internal, "plugin activation failed"))
         );
         assert_eq!(
             backend
@@ -1561,13 +1294,8 @@ mod tests {
             }
         ));
         assert!(store.unresolved().unwrap().is_empty());
-        let unknown = classify_restore_error(
-            SessionDomainError::Unavailable {
-                message: "provider response lost".into(),
-            },
-            false,
-        )
-        .project(&op);
+        let unknown = classify_restore_error(ErrorCode::Internal, "provider response lost", false)
+            .project(&op);
         assert!(matches!(unknown, BackendError::OutcomeUnknown { .. }));
         store.finish(&op, &Err(unknown)).unwrap();
         assert!(matches!(
@@ -1576,14 +1304,8 @@ mod tests {
         ));
         assert_eq!(store.unresolved().unwrap().len(), 1);
         assert!(matches!(
-            classify_restore_error(
-                SessionDomainError::Timeout {
-                    operation: "restore".into(),
-                    timeout_ms: 10,
-                },
-                true
-            )
-            .project(&op),
+            classify_restore_error(ErrorCode::DeadlineExceeded, "provider load timed out", true)
+                .project(&op),
             BackendError::OutcomeUnknown { .. }
         ));
     }

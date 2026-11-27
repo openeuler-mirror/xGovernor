@@ -1,5 +1,5 @@
+use platform_agent_support::RuntimeHostError;
 use serde::{Deserialize, Serialize};
-use session_core::SessionDomainError;
 use std::collections::BTreeSet;
 
 pub(crate) const TOOLS: &[&str] = &[
@@ -19,7 +19,7 @@ pub(crate) struct ToolPolicy {
     pub deny: Option<BTreeSet<String>>,
 }
 impl ToolPolicy {
-    pub fn validate(&self) -> Result<(), SessionDomainError> {
+    pub fn validate(&self) -> Result<(), RuntimeHostError> {
         for name in self.allow.iter().chain(self.deny.iter()).flatten() {
             if !TOOLS.contains(&name.as_str()) {
                 return Err(invalid(format!("unknown xiaoO tool: {name}")));
@@ -54,7 +54,7 @@ pub(crate) struct DiscoveryPolicy {
     pub context_files: Option<bool>,
 }
 impl DiscoveryPolicy {
-    pub fn validate(&self) -> Result<(), SessionDomainError> {
+    pub fn validate(&self) -> Result<(), RuntimeHostError> {
         for (name, enabled) in [
             ("extensions", self.extensions),
             ("skills", self.skills),
@@ -71,8 +71,8 @@ impl DiscoveryPolicy {
         Ok(())
     }
 }
-pub(crate) fn invalid(message: impl Into<String>) -> SessionDomainError {
-    SessionDomainError::InvalidRequest {
+pub(crate) fn invalid(message: impl Into<String>) -> RuntimeHostError {
+    RuntimeHostError::InvalidRequest {
         message: message.into(),
     }
 }

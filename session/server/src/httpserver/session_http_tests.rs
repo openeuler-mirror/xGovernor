@@ -192,8 +192,8 @@ impl AgentRuntime for CompletingRuntime {
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
         let (tx, rx) = mpsc::channel(1);
         tx.send(RuntimeEvent::Completed {
-            outcome: session_contract::SessionTurnOutcome::Complete,
-            usage: session_contract::SessionUsage::default(),
+            outcome: platform_contracts_agent::RuntimeTurnOutcome::Complete,
+            usage: platform_contracts_agent::RuntimeUsage::default(),
         })
         .await
         .unwrap();

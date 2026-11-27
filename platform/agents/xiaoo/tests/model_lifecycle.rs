@@ -201,9 +201,11 @@ async fn rejected_preflight_never_allocates_a_sandbox() {
         Arc::new(SqliteSessionRepository::open_in_memory().unwrap()),
         Arc::new(Ids),
         Arc::new(Ids),
-        Arc::new(platform_agent_xiaoo::XiaooSessionEnvironment::new(
-            root.path().to_str().unwrap(),
-            ["local".into()],
+        Arc::new(session_core::SessionEnvironment::new(
+            platform_agent_xiaoo::XiaooEnvironment::new(
+                root.path().to_str().unwrap(),
+                ["local".into()],
+            ),
         )),
         Arc::new(Ids),
     );

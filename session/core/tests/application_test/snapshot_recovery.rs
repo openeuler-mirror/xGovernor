@@ -507,11 +507,95 @@ async fn failed_recovery_retains_its_intent_without_blocking_an_independent_publ
     );
 }
 
+struct FencedAttach(
+    Arc<platform_sandbox::local::LocalProvider>,
+    Arc<IntentFaults>,
+);
+
+#[async_trait]
+impl platform_sandbox::OperationAttach for FencedAttach {
+    async fn attach(
+        &self,
+        instance: &platform_contracts_sandbox::ProviderInstance,
+    ) -> Result<
+        Arc<dyn platform_contracts_operation::OperationBackend>,
+        platform_contracts_sandbox::ProviderControlError,
+    > {
+        let inner = self.0.attach(instance).await?;
+        Ok(Arc::new(FencedBackend(inner, self.1.clone())))
+    }
+}
+
+struct FencedBackend(
+    Arc<dyn platform_contracts_operation::OperationBackend>,
+    Arc<IntentFaults>,
+);
+
+#[async_trait]
+impl platform_contracts_operation::OperationBackend for FencedBackend {
+    fn backend_id(&self) -> &str {
+        self.0.backend_id()
+    }
+    fn capabilities(&self) -> platform_contracts_operation::OperationBackendCapabilities {
+        self.0.capabilities()
+    }
+    fn paths(&self) -> &dyn platform_contracts_operation::capability::OperationPathResolver {
+        self.0.paths()
+    }
+    fn files(&self) -> &dyn platform_contracts_operation::capability::OperationFileSystem {
+        self.0.files()
+    }
+    fn search(&self) -> &dyn platform_contracts_operation::capability::OperationSearch {
+        self.0.search()
+    }
+    fn exec(&self) -> &dyn platform_contracts_operation::capability::OperationExec {
+        self.0.exec()
+    }
+    fn export(&self) -> &dyn platform_contracts_operation::capability::OperationExport {
+        self.0.export()
+    }
+    fn execution_control(
+        &self,
+    ) -> Option<&dyn platform_contracts_operation::OperationExecutionControl> {
+        Some(self)
+    }
+    async fn shutdown(&self) -> Result<(), platform_contracts_operation::OperationError> {
+        self.0.shutdown().await
+    }
+}
+
+#[async_trait]
+impl platform_contracts_operation::OperationExecutionControl for FencedBackend {
+    async fn begin_turn(
+        &self,
+        _id: &str,
+    ) -> Result<(), platform_contracts_operation::OperationError> {
+        Ok(())
+    }
+    fn block_turn(&self, _id: &str) -> Result<(), platform_contracts_operation::OperationError> {
+        assert!(!self.1.checkpoint_fenced.swap(true, Ordering::SeqCst));
+        Ok(())
+    }
+    async fn finish_turn(
+        &self,
+        _id: &str,
+    ) -> Result<(), platform_contracts_operation::OperationError> {
+        assert!(self.1.checkpoint_fenced.swap(false, Ordering::SeqCst));
+        Ok(())
+    }
+    async fn cancel_turn(
+        &self,
+        _id: &str,
+    ) -> Result<(), platform_contracts_operation::OperationError> {
+        unreachable!("snapshot fences finish without cancellation")
+    }
+}
+
 fn intent_fault_managers(faults: Arc<IntentFaults>) -> HashMap<String, Arc<InstanceManager>> {
     let local = Arc::new(platform_sandbox::local::LocalProvider::new());
     let lifecycle = Arc::new(SnapshotLifecycle {
         local: local.clone(),
-        faults: Some(faults),
+        faults: Some(faults.clone()),
         fail_snapshot_delete: false,
         snapshot_deletes: None,
     });
@@ -519,7 +603,7 @@ fn intent_fault_managers(faults: Arc<IntentFaults>) -> HashMap<String, Arc<Insta
         "e2b".into(),
         Arc::new(InstanceManager::new(
             lifecycle,
-            local,
+            Arc::new(FencedAttach(local, faults)),
             Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
             platform_contracts_sandbox::ProviderKind("e2b".into()),
             platform_sandbox::quota::InstanceManagerConfig::new(10),

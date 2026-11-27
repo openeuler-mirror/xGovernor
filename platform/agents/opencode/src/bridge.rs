@@ -7,6 +7,8 @@ use axum::{
     Json, Router,
 };
 use futures_util::StreamExt;
+use platform_agent_support::with_operation_context;
+use platform_contracts_agent::RuntimeUsage;
 use platform_contracts_operation::{
     capability::{
         exec::ExecRequest,
@@ -16,9 +18,7 @@ use platform_contracts_operation::{
     },
     BackendPath, OperationBackend, OperationContext, PathKind,
 };
-use platform_sandbox::execution::OPERATION_CONTEXT;
 use serde_json::{json, Value};
-use session_contract::SessionUsage;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -34,7 +34,7 @@ pub(crate) struct Bridge {
     pub turn: RwLock<Option<String>>,
     pub activity: RwLock<()>,
     pub model_activity: Arc<RwLock<()>>,
-    pub usage: Mutex<SessionUsage>,
+    pub usage: Mutex<RuntimeUsage>,
     pub usage_complete: AtomicBool,
     mutations: Mutex<()>,
     pub ready: AtomicBool,
@@ -64,7 +64,7 @@ impl Bridge {
             turn: RwLock::new(None),
             activity: RwLock::new(()),
             model_activity: Arc::new(RwLock::new(())),
-            usage: Mutex::new(SessionUsage::default()),
+            usage: Mutex::new(RuntimeUsage::default()),
             usage_complete: AtomicBool::new(true),
             mutations: Mutex::new(()),
             ready: AtomicBool::new(false),
@@ -316,8 +316,7 @@ async fn tool(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value>) 
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let result = OPERATION_CONTEXT
-        .scope(
+    let result = with_operation_context(
             OperationContext {
                 turn_id: turn.into(),
                 operation_id: op.into(),
@@ -481,9 +480,9 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
 }
 
 // OpenAI-compatible usage includes cached input and reasoning output in these totals.
-fn provider_usage(value: &Value) -> Option<SessionUsage> {
+fn provider_usage(value: &Value) -> Option<RuntimeUsage> {
     let u = &value["usage"];
-    Some(SessionUsage {
+    Some(RuntimeUsage {
         input_tokens: u["prompt_tokens"].as_u64()?,
         output_tokens: u["completion_tokens"].as_u64()?,
         total_tokens: u["total_tokens"].as_u64()?,

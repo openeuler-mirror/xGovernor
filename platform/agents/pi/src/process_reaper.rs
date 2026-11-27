@@ -1,11 +1,11 @@
-use platform_sandbox::process_group;
-use session_core::SessionDomainError;
+use platform_agent_support::process_group;
+use platform_agent_support::RuntimeHostError;
 use std::path::Path;
 
 pub(crate) const WORKER_PGID_FILE: &str = "worker.pgid";
 
-fn unavailable(message: impl Into<String>) -> SessionDomainError {
-    SessionDomainError::Unavailable {
+fn unavailable(message: impl Into<String>) -> RuntimeHostError {
+    RuntimeHostError::Unavailable {
         message: message.into(),
     }
 }
@@ -48,7 +48,7 @@ pub(crate) async fn clear_worker_pgid(session_dir: &Path) {
 /// Kills a worker group left over from a previous daemon process, if and only
 /// if it is still the group belonging to this session. Must run before
 /// touching the session JSONL or spawning a replacement worker.
-pub(crate) async fn reap_orphan_worker_group(session_dir: &Path) -> Result<(), SessionDomainError> {
+pub(crate) async fn reap_orphan_worker_group(session_dir: &Path) -> Result<(), RuntimeHostError> {
     let path = session_dir.join(WORKER_PGID_FILE);
     let contents = match tokio::fs::read_to_string(&path).await {
         Ok(contents) => contents,

@@ -1,7 +1,9 @@
-use crate::RuntimeStateSnapshot;
+use crate::{LlmOverrideRequest, RuntimeInteractionAnswer, RuntimeStateSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use session_contract::{LlmOverrideRequest, SessionExtensions, SessionInteractionAnswer};
+use std::collections::BTreeMap;
+
+pub type RuntimeExtensions = BTreeMap<String, Value>;
 
 /// Runtime-neutral workspace description supplied at process/session start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,7 +35,7 @@ pub struct RuntimeStartRequest {
     #[serde(default)]
     pub llm: Option<LlmOverrideRequest>,
     #[serde(default)]
-    pub ext: SessionExtensions,
+    pub ext: RuntimeExtensions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +62,7 @@ pub struct RuntimeTurnRequest {
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
-    pub ext: SessionExtensions,
+    pub ext: RuntimeExtensions,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,9 +70,9 @@ pub struct RuntimeInteractionRequest {
     pub runtime_id: String,
     pub turn_id: String,
     pub interaction_id: String,
-    pub answer: SessionInteractionAnswer,
+    pub answer: RuntimeInteractionAnswer,
     #[serde(default)]
-    pub ext: SessionExtensions,
+    pub ext: RuntimeExtensions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +85,7 @@ pub struct RuntimeCancelRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeCapabilityContext {
     #[serde(default)]
-    pub ext: SessionExtensions,
+    pub ext: RuntimeExtensions,
 }
 
 /// Internal worker command envelope. This is deliberately separate from the

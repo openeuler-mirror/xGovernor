@@ -7,16 +7,19 @@ use agent_types::tool::{ToolRegistryConfig, ToolVisibilityConfig};
 use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
 use async_trait::async_trait;
 use compact::{build_context_manager, CompactionPolicy};
+use platform_agent_support::{
+    ExecutionEnvironment, ExecutionEnvironmentNormalizer, ExecutionEnvironmentRequest,
+    IsolationBoundary, IsolationFacts, NetworkIsolation, RuntimeHostError, SandboxCapability,
+    WorkspaceSource,
+};
 use platform_contracts_agent::RuntimeEvent;
+use platform_contracts_agent::{
+    RuntimeError, RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
+};
+use platform_contracts_agent::{RuntimeToolActivityPhase, RuntimeToolActivityStatus, RuntimeUsage};
 use platform_contracts_operation::capability::exec::ExecRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use session_contract::{SessionToolActivityPhase, SessionToolActivityStatus, SessionUsage};
-use session_core::{
-    IsolationBoundary, IsolationFacts, NetworkIsolation, NormalizedSessionEnvironment,
-    OpaqueRuntimeState, SandboxCapability, SecurityContext, SessionDomainError,
-    SessionEnvironmentNormalizer, WorkspaceAccess,
-};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -106,7 +109,7 @@ struct RoleOverrides {
 }
 
 impl RoleSettings {
-    fn apply(&self, overrides: RoleOverrides) -> Result<Self, SessionDomainError> {
+    fn apply(&self, overrides: RoleOverrides) -> Result<Self, RuntimeHostError> {
         overrides.tool_policy.validate()?;
         let mut settings = self.clone();
         settings.tool_policy.merge(overrides.tool_policy);
@@ -115,7 +118,7 @@ impl RoleSettings {
         }
         if let Some(limit) = overrides.max_turns {
             if limit == 0 {
-                return Err(SessionDomainError::InvalidRequest {
+                return Err(RuntimeHostError::InvalidRequest {
                     message: "ext.xiaoo.max_turns must be positive".into(),
                 });
             }
@@ -132,13 +135,13 @@ impl RoleSettings {
 
     fn for_turn(
         &self,
-        ext: &session_contract::SessionExtensions,
-    ) -> Result<Self, SessionDomainError> {
+        ext: &platform_contracts_agent::RuntimeExtensions,
+    ) -> Result<Self, RuntimeHostError> {
         let Some(value) = ext.get(EXT_NAMESPACE) else {
             return Ok(self.clone());
         };
         let overrides = serde_json::from_value(value.clone()).map_err(|error| {
-            SessionDomainError::InvalidRequest {
+            RuntimeHostError::InvalidRequest {
                 message: format!("invalid ext.xiaoo turn policy: {error}"),
             }
         })?;
@@ -147,7 +150,7 @@ impl RoleSettings {
 }
 
 impl XiaooRuntimeExt {
-    fn role_settings(&self) -> Result<RoleSettings, SessionDomainError> {
+    fn role_settings(&self) -> Result<RoleSettings, RuntimeHostError> {
         self.discovery.validate()?;
         let mut settings = RoleSettings::default().apply(RoleOverrides {
             system_prompt: self.system_prompt.clone(),
@@ -175,13 +178,13 @@ pub(crate) struct XiaooPersistedState {
     responses_state: responses::ResponsesState,
 }
 
-pub struct XiaooSessionEnvironment {
+pub struct XiaooEnvironment {
     default_local_root: String,
     configured_backends: BTreeSet<String>,
     docker_snapshots: bool,
 }
 
-impl XiaooSessionEnvironment {
+impl XiaooEnvironment {
     pub fn with_docker_snapshots(mut self, enabled: bool) -> Self {
         self.docker_snapshots = enabled;
         self
@@ -199,15 +202,15 @@ impl XiaooSessionEnvironment {
 }
 
 fn read_ext(
-    ext: &session_contract::SessionExtensions,
-) -> Result<XiaooRuntimeExt, SessionDomainError> {
+    ext: &platform_contracts_agent::RuntimeExtensions,
+) -> Result<XiaooRuntimeExt, RuntimeHostError> {
     let value = ext
         .get(EXT_NAMESPACE)
-        .ok_or_else(|| SessionDomainError::InvalidRequest {
+        .ok_or_else(|| RuntimeHostError::InvalidRequest {
             message: "missing required 'ext.xiaoo' configuration".into(),
         })?;
     let parsed: XiaooRuntimeExt = serde_json::from_value(value.clone()).map_err(|error| {
-        SessionDomainError::InvalidRequest {
+        RuntimeHostError::InvalidRequest {
             message: format!("invalid 'ext.xiaoo' configuration: {error}"),
         }
     })?;
@@ -218,43 +221,48 @@ fn read_ext(
     Ok(parsed)
 }
 
-#[async_trait]
-impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
-    async fn normalize(
+impl ExecutionEnvironmentNormalizer for XiaooEnvironment {
+    fn normalize(
         &self,
-        _ctx: &SecurityContext,
-        request: &session_contract::SessionOpenRequest,
-    ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
+        request: &ExecutionEnvironmentRequest<'_>,
+    ) -> Result<ExecutionEnvironment, RuntimeError> {
+        self.resolve(request).map_err(Into::into)
+    }
+}
+
+impl XiaooEnvironment {
+    fn resolve(
+        &self,
+        request: &ExecutionEnvironmentRequest<'_>,
+    ) -> Result<ExecutionEnvironment, RuntimeHostError> {
         if request
             .llm
-            .as_ref()
             .and_then(|llm| llm.api_key.as_ref())
             .is_some()
         {
-            return Err(SessionDomainError::InvalidRequest {
+            return Err(RuntimeHostError::InvalidRequest {
                 message: "xiaoO rejects inline api_key; use ext.xiaoo.api_key_env".into(),
             });
         }
-        let ext = read_ext(&request.ext)?;
-        let llm = model::initial_llm(&ext, request.llm.as_ref())?;
+        let ext = read_ext(request.ext)?;
+        let llm = model::initial_llm(&ext, request.llm)?;
         if !self.configured_backends.contains(&ext.backend_id) {
-            return Err(SessionDomainError::InvalidRequest {
+            return Err(RuntimeHostError::InvalidRequest {
                 message: format!("xiaoo backend_id '{}' is not configured", ext.backend_id),
             });
         }
         let mut docker_options = None;
         if ext.backend_id == DOCKER_BACKEND_ID {
             docker_options = Some(
-                platform_sandbox::docker::DockerProviderOptions::parse(
-                    &request.deployment.options["provider_options"],
-                )
-                .map_err(|error| SessionDomainError::InvalidRequest {
-                    message: error.to_string(),
-                })?,
+                platform_agent_support::docker_workspace(request.provider_options).map_err(
+                    |error| RuntimeHostError::InvalidRequest {
+                        message: error.to_string(),
+                    },
+                )?,
             );
-            if let session_contract::WorkspaceSpec::Git { url, .. } = &request.workspace {
+            if let WorkspaceSource::Git { url, .. } = &request.workspace {
                 if !url.starts_with("https://") {
-                    return Err(SessionDomainError::InvalidRequest {
+                    return Err(RuntimeHostError::InvalidRequest {
                         message: "Docker Git workspaces require HTTPS".into(),
                     });
                 }
@@ -262,37 +270,38 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
         }
         let docker_root = docker_options
             .as_ref()
-            .map(|options| options.workspace_root())
+            .map(|options| options.root.as_str())
             .unwrap_or("/workspace");
-        let docker_network = if docker_options.as_ref().is_some_and(|options| {
-            options.network_mode == platform_sandbox::docker::DockerNetworkMode::None
-        }) {
+        let docker_network = if docker_options
+            .as_ref()
+            .is_some_and(|options| options.network_isolated)
+        {
             NetworkIsolation::Isolated
         } else {
             NetworkIsolation::None
         };
         let (root, boundary, network, metadata) =
             match (&request.workspace, ext.backend_id.as_str()) {
-                (session_contract::WorkspaceSpec::DaemonDefault, LOCAL_BACKEND_ID) => (
+                (WorkspaceSource::DaemonDefault, LOCAL_BACKEND_ID) => (
                     self.default_local_root.clone(),
                     IsolationBoundary::Host,
                     NetworkIsolation::None,
                     Value::Null,
                 ),
-                (session_contract::WorkspaceSpec::LocalPath { path }, LOCAL_BACKEND_ID) => (
+                (WorkspaceSource::LocalPath { path }, LOCAL_BACKEND_ID) => (
                     path.clone(),
                     IsolationBoundary::Host,
                     NetworkIsolation::None,
                     Value::Null,
                 ),
-                (session_contract::WorkspaceSpec::DaemonDefault, E2B_BACKEND_ID) => (
+                (WorkspaceSource::DaemonDefault, E2B_BACKEND_ID) => (
                     E2B_WORKSPACE_ROOT.into(),
                     IsolationBoundary::Remote,
                     NetworkIsolation::Restricted,
                     Value::Null,
                 ),
                 (
-                    session_contract::WorkspaceSpec::Git {
+                    WorkspaceSource::Git {
                         url,
                         reference,
                         subdirectory,
@@ -304,14 +313,14 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
                     NetworkIsolation::Restricted,
                     json!({"url": url, "reference": reference, "subdirectory": subdirectory}),
                 ),
-                (session_contract::WorkspaceSpec::DaemonDefault, DOCKER_BACKEND_ID) => (
+                (WorkspaceSource::DaemonDefault, DOCKER_BACKEND_ID) => (
                     docker_root.into(),
                     IsolationBoundary::Container,
                     docker_network.clone(),
                     Value::Null,
                 ),
                 (
-                    session_contract::WorkspaceSpec::Git {
+                    WorkspaceSource::Git {
                         url,
                         reference,
                         subdirectory,
@@ -324,7 +333,7 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
                     json!({"url":url,"reference":reference,"subdirectory":subdirectory}),
                 ),
                 (workspace, backend_id) => {
-                    return Err(SessionDomainError::InvalidRequest {
+                    return Err(RuntimeHostError::InvalidRequest {
                         message: format!(
                         "workspace {workspace:?} is not supported by xiaoO backend '{backend_id}'"
                     ),
@@ -342,23 +351,22 @@ impl SessionEnvironmentNormalizer for XiaooSessionEnvironment {
         if ext.backend_id == DOCKER_BACKEND_ID && self.docker_snapshots {
             sandbox.insert(SandboxCapability::Snapshot);
         }
-        Ok(NormalizedSessionEnvironment {
-            workspace: session_core::WorkspaceFacts {
+        Ok(ExecutionEnvironment {
+            workspace: RuntimeWorkspace {
                 workspace_id: format!("xiaoo:{}", ext.backend_id),
                 root,
-                access: WorkspaceAccess::ReadWrite,
+                access: RuntimeWorkspaceAccess::ReadWrite,
                 revision: None,
                 metadata,
             },
             isolation: IsolationFacts {
                 boundary,
-                workspace_access: WorkspaceAccess::ReadWrite,
+                workspace_access: RuntimeWorkspaceAccess::ReadWrite,
                 network,
                 metadata: json!({"backend_id": ext.backend_id, "controller_boundary":"host"}),
             },
             sandbox_capabilities: sandbox,
-            llm: Some(llm.descriptor().into()),
-            lease: None,
+            llm: Some(llm.descriptor()),
         })
     }
 }
@@ -419,9 +427,9 @@ async fn clone_git_workspace(
     backend: &dyn platform_contracts_operation::OperationBackend,
     metadata: &Value,
     workspace_root: &str,
-) -> Result<(), SessionDomainError> {
+) -> Result<(), RuntimeHostError> {
     let url = metadata.get("url").and_then(Value::as_str).ok_or_else(|| {
-        SessionDomainError::InvalidRequest {
+        RuntimeHostError::InvalidRequest {
             message: "xiaoO git workspace metadata has no url".into(),
         }
     })?;
@@ -439,11 +447,11 @@ async fn clone_git_workspace(
             ..Default::default()
         })
         .await
-        .map_err(|error| SessionDomainError::Unavailable {
+        .map_err(|error| RuntimeHostError::Unavailable {
             message: format!("xiaoO git clone failed: {error}"),
         })?;
     if result.exit_code != Some(0) {
-        return Err(SessionDomainError::Unavailable {
+        return Err(RuntimeHostError::Unavailable {
             message: format!(
                 "xiaoO git clone exited {:?}: {}",
                 result.exit_code,
@@ -454,42 +462,39 @@ async fn clone_git_workspace(
     Ok(())
 }
 
-fn state_to_opaque(state: &XiaooPersistedState) -> Result<OpaqueRuntimeState, SessionDomainError> {
-    Ok(OpaqueRuntimeState {
+fn state_to_opaque(state: &XiaooPersistedState) -> Result<RuntimeStateSnapshot, RuntimeHostError> {
+    Ok(RuntimeStateSnapshot {
         runtime_kind: "xiaoo".into(),
         schema_version: STATE_SCHEMA_VERSION,
-        state: serde_json::to_value(state).map_err(|error| SessionDomainError::Internal {
+        state: serde_json::to_value(state).map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to serialize xiaoO runtime state: {error}"),
-            source: None,
         })?,
     })
 }
 
 fn state_from_opaque(
-    state: &OpaqueRuntimeState,
-) -> Result<XiaooPersistedState, SessionDomainError> {
+    state: &RuntimeStateSnapshot,
+) -> Result<XiaooPersistedState, RuntimeHostError> {
     if state.runtime_kind != "xiaoo" || state.schema_version != STATE_SCHEMA_VERSION {
-        return Err(SessionDomainError::InvalidRequest {
+        return Err(RuntimeHostError::InvalidRequest {
             message: format!(
                 "unsupported xiaoO state kind/version: {}/{}",
                 state.runtime_kind, state.schema_version
             ),
         });
     }
-    serde_json::from_value(state.state.clone()).map_err(|error| {
-        SessionDomainError::InvalidRequest {
-            message: format!("invalid xiaoO runtime state: {error}"),
-        }
+    serde_json::from_value(state.state.clone()).map_err(|error| RuntimeHostError::InvalidRequest {
+        message: format!("invalid xiaoO runtime state: {error}"),
     })
 }
 
-fn validate_persisted_llm(llm: &PersistedLlm) -> Result<(), SessionDomainError> {
+fn validate_persisted_llm(llm: &PersistedLlm) -> Result<(), RuntimeHostError> {
     llm.resolve().map(|_| ())
 }
 
 fn build_tool_registry(
     role_settings: &RoleSettings,
-) -> Result<Box<dyn agent_contracts::tool::ToolRegistry>, SessionDomainError> {
+) -> Result<Box<dyn agent_contracts::tool::ToolRegistry>, RuntimeHostError> {
     let source = CoreToolSource::with_policy(
         role_settings.tools_enabled,
         role_settings.allow_interaction,
@@ -510,9 +515,8 @@ fn build_tool_registry(
             },
         })
         .build()
-        .map_err(|error| SessionDomainError::Internal {
+        .map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to build xiaoO core tool registry: {error}"),
-            source: None,
         })
 }
 
@@ -521,7 +525,7 @@ pub(crate) async fn build_runtime(
     responses_state: Arc<std::sync::Mutex<responses::ResponsesState>>,
     backend: Arc<dyn xiaoo_api::backend::OperationBackend>,
     role_settings: &RoleSettings,
-) -> Result<(Runtime, Arc<UsageMeter>), SessionDomainError> {
+) -> Result<(Runtime, Arc<UsageMeter>), RuntimeHostError> {
     let provider = model::provider(llm, responses_state)?;
     let capabilities = llm.effective_capabilities();
     let context = capabilities.context_window.unwrap() as usize;
@@ -541,9 +545,8 @@ pub(crate) async fn build_runtime(
         None,
     ));
     let compression = build_context_manager(None, Arc::clone(&provider)).map_err(|error| {
-        SessionDomainError::Internal {
+        RuntimeHostError::Internal {
             message: error.to_string(),
-            source: None,
         }
     })?;
     let registry = build_tool_registry(role_settings)?;
@@ -563,9 +566,8 @@ pub(crate) async fn build_runtime(
     builder
         .build()
         .map(|runtime| (runtime, meter))
-        .map_err(|error| SessionDomainError::Internal {
+        .map_err(|error| RuntimeHostError::Internal {
             message: error.to_string(),
-            source: None,
         })
 }
 
@@ -631,12 +633,12 @@ impl LoopEventSink for GovernorEventSink {
     ) {
         self.try_send(RuntimeEvent::ToolActivity {
             activity_id: event.call_id.clone(),
-            phase: SessionToolActivityPhase::End,
+            phase: RuntimeToolActivityPhase::End,
             name: event.tool_name.clone(),
             status: if event.is_error {
-                SessionToolActivityStatus::Failed
+                RuntimeToolActivityStatus::Failed
             } else {
-                SessionToolActivityStatus::Succeeded
+                RuntimeToolActivityStatus::Succeeded
             },
             summary: Some(event.output_preview.clone()),
             ext: [("xiaoo".into(), json!({"args_preview": event.args_preview}))]
@@ -656,7 +658,7 @@ impl LoopEventSink for GovernorEventSink {
 /// Per-request accounting is independent of LoopState's last-response usage.
 /// The same provider also serves compaction, so those calls are included.
 #[derive(Default)]
-pub(crate) struct UsageMeter(std::sync::Mutex<SessionUsage>);
+pub(crate) struct UsageMeter(std::sync::Mutex<RuntimeUsage>);
 
 impl UsageMeter {
     fn record(&self, usage: &agent_types::llm::response::Usage) {
@@ -675,7 +677,7 @@ impl UsageMeter {
         total.total_tokens = total.total_tokens.saturating_add(tokens as u64);
     }
 
-    pub(crate) fn read(&self) -> SessionUsage {
+    pub(crate) fn read(&self) -> RuntimeUsage {
         self.0.lock().expect("usage lock poisoned").clone()
     }
 }
@@ -769,7 +771,7 @@ mod role_tests {
         parent.record(&call);
         assert_eq!(parent.read().total_tokens, 32);
         let child = UsageMeter::default();
-        assert_eq!(child.read(), SessionUsage::default());
+        assert_eq!(child.read(), RuntimeUsage::default());
         child.record(&call);
         child.record(&agent_types::llm::response::Usage {
             prompt_tokens: 2,
@@ -779,7 +781,7 @@ mod role_tests {
         });
         assert_eq!(
             child.read(),
-            SessionUsage {
+            RuntimeUsage {
                 input_tokens: 13,
                 output_tokens: 6,
                 total_tokens: 19
@@ -859,10 +861,12 @@ mod role_tests {
 #[cfg(test)]
 mod docker_admission_tests {
     use super::*;
+    use session_core::{SecurityContext, SessionEnvironment, SessionEnvironmentNormalizer};
 
     #[tokio::test]
     async fn docker_uses_server_controlled_workspace() {
-        let normalizer = XiaooSessionEnvironment::new("/unused", ["docker".into()]);
+        let normalizer =
+            SessionEnvironment::new(XiaooEnvironment::new("/unused", ["docker".into()]));
         // This test never contacts a model; PATH supplies a nonempty existing env value.
         let mut request: session_contract::SessionOpenRequest = serde_json::from_value(json!({
             "runtime_kind":"xiaoo", "conversation_id":"test", "sender_id":"test",
@@ -918,7 +922,7 @@ mod test_support;
 #[cfg(test)]
 mod policy_tests {
     use super::*;
-    fn turn(settings: &RoleSettings, value: Value) -> Result<RoleSettings, SessionDomainError> {
+    fn turn(settings: &RoleSettings, value: Value) -> Result<RoleSettings, RuntimeHostError> {
         settings.for_turn(&[(EXT_NAMESPACE.into(), value)].into_iter().collect())
     }
     fn names(settings: &RoleSettings) -> Vec<String> {

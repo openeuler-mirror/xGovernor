@@ -1,11 +1,27 @@
 use super::*;
 use futures_util::FutureExt;
+use platform_contracts_agent::LlmOverrideRequest;
 use platform_contracts_operation::capability::filesystem::ReadBytesRequest;
 use platform_contracts_sandbox::*;
 use platform_sandbox::{e2b::E2bProvider, OperationAttach};
-use session_contract::LlmOverrideRequest;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn cleanup_failure_message_keeps_category_and_redacts_before_truncating() {
+    let cleanup = OperationError::Transport {
+        message: format!(
+            "supervisor timeout credential-placeholder {}",
+            "界".repeat(900)
+        ),
+    };
+    let message = cleanup_failure_message(&cleanup, None, &["credential-placeholder"]);
+    assert!(message
+        .starts_with("Sandbox cleanup failed: transport error: supervisor timeout [redacted]"));
+    assert!(!message.contains("credential-placeholder"));
+    assert!(message.len() <= 2048 && message.ends_with('…'));
+}
+
 fn checked<T>(r: Result<T, RuntimeError>) -> Result<T, Box<dyn std::error::Error>> {
     r.map_err(|e| format!("{e:?}").into())
 }
@@ -58,8 +74,8 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
         while let Some(event)=rx.recv().await {
             log.push_str(&serde_json::to_string(&event)?);
             match event {
-                RuntimeEvent::ToolActivity{name,status:session_contract::SessionToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
-                RuntimeEvent::Completed{outcome:SessionTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
+                RuntimeEvent::ToolActivity{name,status:platform_contracts_agent::RuntimeToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
+                RuntimeEvent::Completed{outcome:RuntimeTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
                 RuntimeEvent::Failed{error,..}=>{
                     return Err(format!("turn failed: {}",error.message).into());
                 },
@@ -218,7 +234,7 @@ async fn controlled_active_plugins_and_model_tools() -> TestResult {
     let mut complete = false;
     while let Some(event) = rx.recv().await {
         if let RuntimeEvent::Completed {
-            outcome: SessionTurnOutcome::Complete,
+            outcome: RuntimeTurnOutcome::Complete,
             ..
         } = event
         {
@@ -290,12 +306,12 @@ async fn turn_step_limit_completes_with_usage() -> TestResult {
             match event {
                 RuntimeEvent::Completed { outcome, usage } => terminal = Some((outcome, usage)),
                 RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
-                RuntimeEvent::ToolActivity { phase: session_contract::SessionToolActivityPhase::Begin, .. } => tools += 1,
+                RuntimeEvent::ToolActivity { phase: platform_contracts_agent::RuntimeToolActivityPhase::Begin, .. } => tools += 1,
                 _ => {}
             }
         }
         let (outcome, usage) = terminal.ok_or("missing terminal event")?;
-        assert_eq!(outcome, SessionTurnOutcome::MaxTurns);
+        assert_eq!(outcome, RuntimeTurnOutcome::MaxTurns);
         assert_eq!(tools, 1, "only the first step may run tools");
         assert_eq!(session.bridge.model_requests.load(Ordering::Acquire), 2);
         assert!(usage.total_tokens > 0);
@@ -386,7 +402,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
             RuntimeEvent::Completed { outcome, usage } => {
-                assert_eq!(outcome, SessionTurnOutcome::BudgetExhausted);
+                assert_eq!(outcome, RuntimeTurnOutcome::BudgetExhausted);
                 assert!(usage.total_tokens > 0);
             },
             other => panic!("expected completed time budget, got {other:?}"),
@@ -444,8 +460,8 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         let mut tool = false; let mut completed = false;
         while let Some(event) = events.recv().await {
             match event {
-                RuntimeEvent::ToolActivity { status: session_contract::SessionToolActivityStatus::Succeeded, .. } => tool = true,
-                RuntimeEvent::Completed { outcome: SessionTurnOutcome::Complete, usage } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
+                RuntimeEvent::ToolActivity { status: platform_contracts_agent::RuntimeToolActivityStatus::Succeeded, .. } => tool = true,
+                RuntimeEvent::Completed { outcome: RuntimeTurnOutcome::Complete, usage } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
                 RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
                 _ => {},
             }

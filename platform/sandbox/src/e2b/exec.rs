@@ -307,6 +307,10 @@ pub(crate) async fn start_process(
         };
         {
             let mut status = flight.status.lock().unwrap();
+            status.failure_kind = result
+                .as_ref()
+                .err()
+                .map(|error| error.failure.kind.as_str());
             status.clean = status.ready
                 && result
                     .as_ref()
@@ -392,10 +396,9 @@ async fn start_process_raw(
     while let Some(next) = stream.next().await {
         match next {
             Ok(chunk) => {
-                if let Err(failure) = decoder
-                    .push(chunk.as_ref())
-                    .and_then(|()| decoder.strip_guard_prefix(flight))
-                {
+                let parsed = decoder.push(chunk.as_ref());
+                decoder.record_supervisor_exit(flight);
+                if let Err(failure) = parsed.and_then(|()| decoder.strip_guard_prefix(flight)) {
                     failure.log(
                         "read_process_stream",
                         Some(state.sandbox_id.as_str()),
@@ -436,7 +439,7 @@ async fn start_process_raw(
         }
     }
 
-    match decoder.finish() {
+    match decoder.finish(flight) {
         Ok(output) => Ok(output),
         Err(failure) => {
             failure.log(
@@ -464,7 +467,7 @@ fn parse_start_stream(bytes: &[u8]) -> Result<E2bExecOutput, OperationError> {
     let mut decoder = ConnectStartStreamDecoder::default();
     decoder
         .push(bytes)
-        .and_then(|()| decoder.finish())
+        .and_then(|()| decoder.finish(None))
         .map_err(|failure| OperationError::Transport {
             message: failure.message,
         })
@@ -483,6 +486,7 @@ struct StartStreamCollector {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     exit_code: Option<i32>,
+    signal: Option<&'static str>,
     completed: bool,
 }
 
@@ -506,6 +510,7 @@ impl StartStreamCollector {
                 }
             }
             Some(ProcessEvent { end: Some(end), .. }) => {
+                self.signal = end.status.as_deref().and_then(supervisor_signal);
                 self.exit_code = end
                     .exit_code
                     .or_else(|| parse_status_exit_code(end.status.as_deref().unwrap_or_default()));
@@ -613,7 +618,7 @@ impl ConnectStartStreamDecoder {
         }
     }
 
-    fn finish(&mut self) -> Result<E2bExecOutput, E2bFailure> {
+    fn finish(&mut self, flight: Option<&Arc<Flight>>) -> Result<E2bExecOutput, E2bFailure> {
         match self.mode {
             Some(StreamMode::PlainJson) => {
                 let response = serde_json::from_slice::<StartResponse>(self.buffer.as_slice())
@@ -636,7 +641,16 @@ impl ConnectStartStreamDecoder {
             None => return Err(E2bFailure::body_interrupted("empty e2b process stream")),
             Some(StreamMode::Framed) => {}
         }
+        self.record_supervisor_exit(flight);
         Ok(std::mem::take(&mut self.collector).into_output())
+    }
+
+    fn record_supervisor_exit(&self, flight: Option<&Arc<Flight>>) {
+        if let Some(flight) = flight.filter(|_| self.collector.completed) {
+            let mut status = flight.status.lock().unwrap();
+            status.exit_code = self.collector.exit_code;
+            status.signal = self.collector.signal;
+        }
     }
 
     fn strip_guard_prefix(&mut self, flight: Option<&Arc<Flight>>) -> Result<(), E2bFailure> {
@@ -688,6 +702,30 @@ fn parse_status_exit_code(status: &str) -> Option<i32> {
                 .rsplit_once(' ')
                 .and_then(|(_, tail)| tail.parse().ok())
         })
+}
+
+fn supervisor_signal(status: &str) -> Option<&'static str> {
+    let name = status.strip_prefix("signal: ")?;
+    let name = name.strip_suffix(" (core dumped)").unwrap_or(name);
+    // Only retain known signal labels from the process status, never raw envd text.
+    [
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/breakpoint trap",
+        "aborted",
+        "bus error",
+        "floating point exception",
+        "killed",
+        "segmentation fault",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "bad system call",
+    ]
+    .into_iter()
+    .find(|known| *known == name)
 }
 
 fn parse_end_stream_payload(payload: &[u8]) -> Result<(), E2bFailure> {
@@ -869,7 +907,7 @@ mod tests {
             let mut decoder = ConnectStartStreamDecoder::default();
             decoder.push(&bytes[..split]).expect("first chunk");
             decoder.push(&bytes[split..]).expect("second chunk");
-            let output = decoder.finish().expect("complete stream");
+            let output = decoder.finish(None).expect("complete stream");
             assert_eq!(output.stdout, b"split output", "split at {split}");
             assert_eq!(output.exit_code, Some(0), "split at {split}");
         }
@@ -884,7 +922,7 @@ mod tests {
 
         let mut decoder = ConnectStartStreamDecoder::default();
         decoder.push(bytes.as_slice()).expect("first event parses");
-        let failure = decoder.finish().expect_err("truncated frame fails");
+        let failure = decoder.finish(None).expect_err("truncated frame fails");
         assert_eq!(failure.kind, E2bFailureKind::BodyInterrupted);
         assert_eq!(decoder.collector.stdout, b"partial");
     }
@@ -945,8 +983,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_status_exit_code() {
+    fn parses_supervisor_terminal_metadata() {
         assert_eq!(parse_status_exit_code("exit status 124"), Some(124));
+        let end = br#"{"event":{"end":{"exitCode":-1,"status":"signal: killed"}}}"#;
+        let mut decoder = ConnectStartStreamDecoder::default();
+        decoder.push(&framed_payloads(&[end])).unwrap();
+        assert_eq!(decoder.collector.exit_code, Some(-1));
+        assert_eq!(decoder.collector.signal, Some("killed"));
     }
     #[test]
     fn exit_metadata_does_not_change_stderr_bytes() {

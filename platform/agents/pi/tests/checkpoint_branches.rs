@@ -259,7 +259,7 @@ async fn inline_checkpoint_credential_survives_source_removal_until_explicit_del
     let runtime =
         PiRuntime::new_with_worker(sessions.path().into(), support::pi_worker_path()).unwrap();
     let mut open = request("source", root, None);
-    open.llm = Some(session_contract::LlmOverrideRequest {
+    open.llm = Some(platform_contracts_agent::LlmOverrideRequest {
         provider: Some("openai".into()),
         model: Some("checkpoint-test-model".into()),
         api_base: None,
