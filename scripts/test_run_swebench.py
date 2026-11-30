@@ -213,12 +213,27 @@ class BatchTests(unittest.TestCase):
             files = sorted(str(path.relative_to(root / "test")) for path in (root / "test").rglob("*") if path.is_file())
             self.assertEqual(files, [f"{FIRST}/trace.jsonl", f"{SECOND}/trace.jsonl", "summary.json", "summary.md"])
 
+    def test_main_thread_interrupt_preserves_finished_results(self):
+        def interrupt_before_collection(futures):
+            for future in futures:
+                future.result(timeout=5)
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(runner, "as_completed", interrupt_before_collection):
+            root = Path(directory)
+            code, _, _ = self.batch(root, {FIRST: True, SECOND: False}, mode="evaluate", jobs=2)
+            summary = json.loads((root / "test/summary.json").read_text())
+            self.assertEqual([case["status"] for case in summary["cases"]], ["resolved", "unresolved"])
+            self.assertEqual(code, 130)
+
     def test_interruption_preserves_context_and_removes_work_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            code, output, _ = self.batch(root, {FIRST: KeyboardInterrupt(), SECOND: True}, mode="run")
+            code, _, _ = self.batch(root, {FIRST: KeyboardInterrupt(), SECOND: True}, mode="run")
             self.assertEqual(code, 130)
-            self.assertIn("1 not run", output)
+            summary = json.loads((root / "test/summary.json").read_text())
+            self.assertEqual([case["status"] for case in summary["cases"]], ["interrupted", "not_run"])
             files = [path for path in (root / "test").rglob("*") if path.is_file()]
             self.assertIn(root / "test/summary.json", files)
             self.assertIn(root / "test/summary.md", files)
