@@ -8,30 +8,19 @@ use platform_contracts_operation::{
     capability::{exec::ExecRequest, exec::ExecResult, OperationExec},
     OperationError,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 pub(crate) struct LocalExec {
     _state: Arc<LocalBackendState>,
+    pub(super) control: Arc<crate::exec_control::CommandControl>,
 }
 
 impl LocalExec {
-    pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {
-        Self { _state: state }
-    }
-}
-
-#[async_trait]
-impl OperationExec for LocalExec {
-    fn default_shell(&self) -> Option<&str> {
-        self._state.default_shell.as_deref()
-    }
-
-    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
-        let command_spec = build_command_spec(&request)?;
+    pub(super) fn prepare(&self, request: &ExecRequest) -> Result<Command, OperationError> {
+        let command_spec = build_command_spec(request)?;
         let command_cwd = if let Some(cwd) = request.cwd.as_ref() {
             let cwd = self._state.backend_path_to_host(cwd)?;
             self._state.policy.check_exec_cwd(cwd.as_path())?;
@@ -68,6 +57,7 @@ impl OperationExec for LocalExec {
             command.current_dir(cwd);
         }
 
+        command.kill_on_drop(true);
         command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
@@ -77,156 +67,212 @@ impl OperationExec for LocalExec {
             command.process_group(0);
         }
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| OperationError::ExecutionFailed {
-                message: error.to_string(),
-            })?;
+        Ok(command)
+    }
 
-        #[cfg(unix)]
-        let pgid = child.id().unwrap_or(0) as i32;
-        #[cfg(unix)]
-        if pgid > 0 {
-            crate::process_group::register_pgid(pgid);
+    pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {
+        Self {
+            _state: state,
+            control: Default::default(),
         }
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| OperationError::ExecutionFailed {
-                message: "failed to capture stdout".to_string(),
-            })?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| OperationError::ExecutionFailed {
-                message: "failed to capture stderr".to_string(),
-            })?;
-
-        // Drain stdout/stderr into shared buffers while the child runs. We use
-        // incremental chunked reads into an `Arc<Mutex<Vec<u8>>>` (rather than
-        // `read_to_end` into a task-owned `Vec`) so that any output captured
-        // *before* a reader task is aborted is preserved. This matters when a
-        // background process spawned by the command (e.g. `foo &`) inherits the
-        // bash stdout pipe: that process keeps the pipe's write end open, so
-        // `read_to_end` would never observe EOF and the reader task would hang
-        // forever. The shared buffer lets us return the output captured up to
-        // that point instead of dropping it (or deadlocking) when we abort the
-        // reader below.
-        let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut stdout_task = spawn_pipe_drainer(stdout, stdout_buf.clone());
-        let mut stderr_task = spawn_pipe_drainer(stderr, stderr_buf.clone());
-
-        let (exit_code, timed_out) = if let Some(timeout_ms) = request.timeout_ms {
-            match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-                Ok(status) => {
-                    let status = status.map_err(|error| OperationError::ExecutionFailed {
-                        message: error.to_string(),
-                    })?;
-                    #[cfg(unix)]
-                    crate::process_group::unregister_pgid(pgid);
-                    (status.code(), false)
-                }
-                Err(_) => {
-                    #[cfg(unix)]
-                    {
-                        crate::process_group::send_sigterm_to_group(pgid);
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        crate::process_group::send_sigkill_to_group(pgid);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = child.kill().await;
-                    }
-                    let _ = child.wait().await;
-                    (None, true)
-                }
-            }
-        } else {
-            let status = child
-                .wait()
-                .await
-                .map_err(|error| OperationError::ExecutionFailed {
-                    message: error.to_string(),
-                })?;
-            #[cfg(unix)]
-            crate::process_group::unregister_pgid(pgid);
-            (status.code(), false)
-        };
-
-        // After the child has exited (or the overall timeout fired and we
-        // killed the process group), give the reader tasks a short, bounded
-        // grace period to drain any remaining buffered output and reach EOF.
-        // On timeout, the group kill ensures lingering background processes
-        // release the pipe, so EOF arrives quickly. On a normal exit where a
-        // background process still holds the pipe, the grace bounds the wait so
-        // we never hang forever; whatever was captured into the shared buffers
-        // is returned as partial output. Previously the reader `.await`s here
-        // were unbounded, which deadlocked in the lingering-background-process
-        // case described above.
-        let _ = timeout(DRAIN_GRACE, async {
-            let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
-        })
-        .await;
-        // Stop the reader tasks regardless of whether the grace drain finished,
-        // so they cannot keep a background writer's pipe open or outlive the
-        // request. Any output already captured remains in the shared buffers.
-        stdout_task.abort();
-        stderr_task.abort();
-
-        let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
-        let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
-
-        Ok(ExecResult {
-            stdout,
-            stderr,
-            exit_code,
-            timed_out,
-        })
     }
 }
 
-/// Maximum time to wait for the stdout/stderr reader tasks to finish after the
-/// child process has exited (or been killed).
-///
-/// This is a safety bound only: in the common case the readers observe EOF as
-/// soon as the child exits and complete immediately, adding no latency. The
-/// bound exists for the case where a background process spawned by the command
-/// (`foo &`) inherited the pipe and keeps its write end open, which would
-/// otherwise cause the readers to block forever waiting for an EOF that never
-/// arrives. One second is enough to drain anything already buffered in the
-/// kernel pipe (typically 64 KiB) while still failing fast when the pipe is
-/// genuinely held open by a lingering background writer.
-const DRAIN_GRACE: Duration = Duration::from_millis(1000);
+#[async_trait]
+impl OperationExec for LocalExec {
+    fn default_shell(&self) -> Option<&str> {
+        self._state.default_shell.as_deref()
+    }
 
-/// Spawn a task that copies a child process pipe (`ChildStdout`/
-/// `ChildStderr`) into a shared buffer using incremental reads.
-///
-/// Using incremental chunked reads into an `Arc<Mutex<Vec<u8>>>` (rather than
-/// `read_to_end` into a task-owned `Vec`) means that if the task is aborted
-/// while still running, any output already captured survives in the shared
-/// buffer and can be returned as partial output. With `read_to_end` the buffer
-/// is owned by the task and is lost on abort, which would discard the entire
-/// captured stream when a lingering background writer forces us to abort.
-fn spawn_pipe_drainer<R>(reader: R, sink: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut reader = reader;
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.extend_from_slice(&chunk[..n]);
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        let mut command = self.prepare(&request)?;
+        let control = self.control.clone();
+        let flight = control.register_operation(
+            crate::execution::OPERATION_CONTEXT
+                .try_with(Clone::clone)
+                .ok(),
+        )?;
+        crate::execution::supervise(move |mut stopped| async move {
+            let cancel = async {
+                tokio::select! { _ = &mut stopped => flight.request_stop(), _ = flight.stopped() => {} }
+            };
+            let result = match command.spawn() {
+                Ok(child) => run_command(child, request.timeout_ms, cancel).await,
+                Err(error) => {
+                    control.complete(&flight, true);
+                    return Err(execution_failed(error));
                 }
-                Err(_) => break,
+            };
+            control.complete(&flight, result.is_ok());
+            result
+        })
+        .await
+        .map_err(execution_failed)?
+    }
+}
+
+fn execution_failed(error: impl std::fmt::Display) -> OperationError {
+    OperationError::ExecutionFailed {
+        message: error.to_string(),
+    }
+}
+
+async fn run_command(
+    mut child: tokio::process::Child,
+    timeout_ms: Option<u64>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<ExecResult, OperationError> {
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut output = ExecResult {
+        stdout: vec![],
+        stderr: vec![],
+        exit_code: None,
+        timed_out: false,
+    };
+    let stop = async {
+        let deadline = async {
+            match timeout_ms.filter(|ms| *ms > 0) {
+                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                None => std::future::pending().await,
             }
+        };
+        tokio::select! { _ = cancel => false, _ = deadline => true }
+    };
+    let result = async {
+        output.timed_out = {
+            let lifecycle = async {
+                #[cfg(unix)]
+                {
+                    let pid = child.id().expect("spawned command") as libc::pid_t;
+                    let mut observed = tokio::task::spawn_blocking(move || observe_exit(pid));
+                    let timed_out = tokio::select! {
+                        biased;
+                        value = &mut observed => { value??; return Ok(false); },
+                        timed_out = stop => timed_out,
+                    };
+                    crate::process_group::signal_owned_group(pid, libc::SIGTERM)?;
+                    match tokio::time::timeout(
+                        crate::process_group::TERMINATION_GRACE,
+                        &mut observed,
+                    )
+                    .await
+                    {
+                        Ok(exited) => exited??,
+                        Err(_) => {
+                            crate::process_group::signal_owned_group(pid, libc::SIGKILL)?;
+                            tokio::time::timeout(crate::exec_control::CLEANUP_WAIT, observed)
+                                .await???;
+                        }
+                    }
+                    Ok::<_, std::io::Error>(timed_out)
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        biased;
+                        value = child.wait() => { value?; Ok(false) }
+                        timed_out = stop => { child.kill().await?; Ok(timed_out) }
+                    }
+                }
+            };
+            tokio::pin!(lifecycle);
+            tokio::select! {
+                biased;
+                result = &mut lifecycle => result?,
+                drained = drain_pipes(&mut stdout, &mut stderr, &mut output) => {
+                    drained?;
+                    lifecycle.await?
+                }
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let (out, err) = (
+                pipe_pending(stdout.as_raw_fd())?,
+                pipe_pending(stderr.as_raw_fd())?,
+            );
+            let mut stdout = (&mut stdout).take(out);
+            let mut stderr = (&mut stderr).take(err);
+            tokio::try_join!(
+                stdout.read_to_end(&mut output.stdout),
+                stderr.read_to_end(&mut output.stderr)
+            )?;
         }
-    })
+        let status = child.wait().await?;
+        output.exit_code = status.code();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            output.exit_code = output.exit_code.or_else(|| {
+                status
+                    .signal()
+                    .map(|signal| crate::process_group::shell_exit_code(-signal))
+            });
+        }
+        Ok::<_, std::io::Error>(())
+    }
+    .await;
+    result.map_err(|error| OperationError::ExecutionInterrupted {
+        message: format!("local command cleanup unconfirmed: {error}"),
+        stdout: std::mem::take(&mut output.stdout),
+        stderr: std::mem::take(&mut output.stderr),
+        state: platform_contracts_operation::ExecutionState::RunningOrCompleted,
+        exit_code: output.exit_code,
+        timed_out: output.timed_out.then_some(true),
+    })?;
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn observe_exit(pid: libc::pid_t) -> std::io::Result<()> {
+    let mut info = std::mem::MaybeUninit::uninit();
+    loop {
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as _,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+async fn drain_pipes(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    result: &mut ExecResult,
+) -> std::io::Result<()> {
+    async fn drain(
+        read: &mut (impl tokio::io::AsyncRead + Unpin),
+        write: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        while read.read_buf(write).await? != 0 {}
+        Ok(())
+    }
+    tokio::try_join!(
+        drain(stdout, &mut result.stdout),
+        drain(stderr, &mut result.stderr)
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pipe_pending(fd: std::os::fd::RawFd) -> std::io::Result<u64> {
+    let mut bytes: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bytes as u64)
 }
 
 #[cfg(all(test, unix))]
@@ -485,6 +531,46 @@ mod pipe_drain_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    #[tokio::test]
+    async fn dropping_unlimited_exec_reaps_process_group() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = local_backend(root.path().into(), None, None, None).unwrap();
+        let pid_file = root.path().join("pid");
+        let caller = tokio::spawn(async move {
+            backend
+                .exec()
+                .exec(ExecRequest {
+                    command: "trap '' TERM; echo $$ > pid; exec sleep 30".into(),
+                    shell: Some("sh".into()),
+                    cwd: Some(BackendPath(backend.paths().workspace_root().0.clone())),
+                    ..Default::default()
+                })
+                .await
+        });
+        let pid = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unsafe { libc::kill(-pid, 0) }, 0);
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while unsafe { libc::kill(-pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("exec process group is gone after cancellation");
+    }
+
     // Regression test for the stdout-pipe deadlock: a background process spawned
     // by the script (`sleep 3 &`) inherits bash's piped stdout and keeps its
     // write end open for longer than the exec timeout. The old implementation
@@ -493,6 +579,26 @@ mod pipe_drain_tests {
     // background `sleep` finally exited (~3s) and released the pipe. With the
     // fix, the post-exit drain is bounded by `DRAIN_GRACE` (1s), so exec returns
     // promptly with the partial output captured before the drain gave up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_exit_is_reported_with_the_commands_output() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = local_backend(root.path().to_path_buf(), None, None, None).unwrap();
+        let output = backend
+            .exec()
+            .exec(ExecRequest {
+                command: "printf before; printf warning >&2; kill -TERM $$".into(),
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, Some(128 + libc::SIGTERM));
+        assert!(!output.timed_out);
+        assert_eq!(output.stdout, b"before");
+        assert_eq!(output.stderr, b"warning");
+    }
+
     #[test]
     fn exec_returns_promptly_when_background_process_holds_stdout_pipe() {
         let root = super::test_workspace_root("xgovernor-pipe-", "pipe");
@@ -543,7 +649,7 @@ mod pipe_drain_tests {
     // drain grace elapses, the reader observes EOF normally and we capture the
     // full stream including the background writer's output.
     #[test]
-    fn exec_captures_background_output_when_writer_exits_within_grace() {
+    fn foreground_exit_delivers_output_while_background_writer_is_alive() {
         let root = super::test_workspace_root("xgovernor-pipe-", "bg");
         let workspace = root.join("workspace");
 
@@ -554,31 +660,34 @@ mod pipe_drain_tests {
             .build()
             .unwrap();
 
-        // The background subshell writes three lines over ~0.3s then exits,
-        // releasing the inherited stdout pipe. All of it should be captured.
-        let command = "echo main; ( for i in 1 2 3; do echo bg-$i; sleep 0.1; done ) & echo done";
+        let command = "sleep 5 & echo $!; echo foreground-done; exit 124";
         let result = runtime.block_on(async {
-            backend
-                .exec()
-                .exec(ExecRequest {
-                    command: command.to_string(),
-                    args: vec![],
-                    shell: Some("bash".to_string()),
-                    cwd: Some(BackendPath(workspace.to_string_lossy().into_owned())),
-                    timeout_ms: Some(5_000),
-                    env: None,
-                    extra: None,
-                })
-                .await
-                .unwrap()
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                backend
+                    .exec()
+                    .exec(ExecRequest {
+                        command: command.to_string(),
+                        args: vec![],
+                        shell: Some("bash".to_string()),
+                        cwd: Some(BackendPath(workspace.to_string_lossy().into_owned())),
+                        timeout_ms: Some(5_000),
+                        env: None,
+                        extra: None,
+                    })
+                    .await
+                    .unwrap()
+            })
+            .await
+            .expect("foreground result must not depend on background EOF")
         });
 
-        assert_eq!(result.exit_code, Some(0));
-        let out = String::from_utf8_lossy(result.stdout.as_slice());
-        assert!(out.contains("main"), "stdout was: {out:?}");
-        assert!(out.contains("done"), "stdout was: {out:?}");
-        assert!(out.contains("bg-1"), "stdout was: {out:?}");
-        assert!(out.contains("bg-3"), "stdout was: {out:?}");
+        let out = String::from_utf8_lossy(&result.stdout);
+        let (pid, tail) = out.split_once('\n').unwrap();
+        let pid: i32 = pid.parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        assert_eq!(tail, "foreground-done\n");
+        assert_eq!(result.exit_code, Some(124));
+        assert!(!result.timed_out);
 
         let _ = std::fs::remove_dir_all(root.as_path());
     }

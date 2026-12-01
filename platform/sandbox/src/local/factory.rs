@@ -28,6 +28,22 @@ pub fn local_backend_with_isolation(
     default_shell: Option<String>,
     isolation: Option<serde_json::Value>,
 ) -> Result<Arc<dyn OperationBackend>, LocalBuildError> {
+    Ok(build_local_backend(
+        workspace_root,
+        home_dir,
+        temp_root,
+        default_shell,
+        isolation,
+    )?)
+}
+
+pub(crate) fn build_local_backend(
+    workspace_root: PathBuf,
+    home_dir: Option<PathBuf>,
+    temp_root: Option<PathBuf>,
+    default_shell: Option<String>,
+    isolation: Option<serde_json::Value>,
+) -> Result<Arc<LocalOperationBackend>, LocalBuildError> {
     let workspace_root_host = absolute_dir(
         "workspace_root",
         workspace_root

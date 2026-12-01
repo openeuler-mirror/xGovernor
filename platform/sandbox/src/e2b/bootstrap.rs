@@ -17,7 +17,7 @@
 //!
 //! Also unlike the original (which built the archive on disk via a
 //! `tempfile`-backed, `Drop`-cleaned file), this builds the archive
-//! in-memory (`Vec<u8>`, bounded by [`E2B_BOOTSTRAP_MAX_TOTAL_BYTES`]) since
+//! in-memory since
 //! there is no cross-process handoff to support here — avoids an extra
 //! dependency and disk-cleanup bookkeeping for what is a bounded, one-shot
 //! payload.
@@ -38,9 +38,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use super::backend::{http_error, shell_quote, E2bBackendState};
 use super::exec::E2bExec;
 
-pub const E2B_BOOTSTRAP_MAX_ENTRIES: u64 = 100_000;
-pub const E2B_BOOTSTRAP_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
-pub const E2B_BOOTSTRAP_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+use platform_deployment::limits::BootstrapLimits;
 
 /// Caller-resolved bootstrap payload: what to package, and where to put it
 /// remotely. The provider does not resolve or select skills itself —
@@ -217,7 +215,12 @@ fn build_archive(
     remote_skills_root: &str,
 ) -> Result<(Vec<u8>, String, u64, Vec<E2bBootstrapSkillEntry>), E2bBootstrapError> {
     let mut bytes = Vec::new();
-    let mut limits = ArchiveLimits::default();
+    let configured = BootstrapLimits::from_env()
+        .map_err(|message| E2bBootstrapError::InvalidPath { message })?;
+    let mut limits = ArchiveLimits {
+        configured,
+        ..Default::default()
+    };
     let mut skills = Vec::new();
     {
         let mut tar = tar::Builder::new(&mut bytes);
@@ -270,17 +273,19 @@ fn build_archive(
 struct ArchiveLimits {
     entries: u64,
     total_bytes: u64,
+    configured: BootstrapLimits,
 }
 
 impl ArchiveLimits {
     fn add_entry(&mut self, path: &Path) -> Result<(), E2bBootstrapError> {
         self.entries = self.entries.saturating_add(1);
-        if self.entries > E2B_BOOTSTRAP_MAX_ENTRIES {
+        if let Some(limit) = self
+            .configured
+            .max_entries
+            .filter(|limit| self.entries > *limit)
+        {
             return Err(E2bBootstrapError::CapacityExceeded {
-                message: format!(
-                    "more than {E2B_BOOTSTRAP_MAX_ENTRIES} entries (at {})",
-                    path.display()
-                ),
+                message: format!("more than {limit} entries (at {})", path.display()),
             });
         }
         Ok(())
@@ -288,20 +293,22 @@ impl ArchiveLimits {
 
     fn add_file(&mut self, path: &Path, size: u64) -> Result<(), E2bBootstrapError> {
         self.add_entry(path)?;
-        if size > E2B_BOOTSTRAP_MAX_FILE_BYTES {
+        if let Some(limit) = self.configured.max_file_bytes.filter(|limit| size > *limit) {
             return Err(E2bBootstrapError::CapacityExceeded {
                 message: format!(
-                    "file {} is {size} bytes; per-file limit is {E2B_BOOTSTRAP_MAX_FILE_BYTES}",
+                    "file {} is {size} bytes; per-file limit is {limit}",
                     path.display()
                 ),
             });
         }
         self.total_bytes = self.total_bytes.saturating_add(size);
-        if self.total_bytes > E2B_BOOTSTRAP_MAX_TOTAL_BYTES {
+        if let Some(limit) = self
+            .configured
+            .max_total_bytes
+            .filter(|limit| self.total_bytes > *limit)
+        {
             return Err(E2bBootstrapError::CapacityExceeded {
-                message: format!(
-                    "regular-file content exceeds {E2B_BOOTSTRAP_MAX_TOTAL_BYTES} bytes"
-                ),
+                message: format!("regular-file content exceeds {limit} bytes"),
             });
         }
         Ok(())

@@ -110,6 +110,8 @@ fn validate_requested_workspace(value: &Value, root: &str) -> Result<(), Provide
 
 mod config;
 mod control;
+pub(super) const HELPER_PROTOCOL: u64 = 4;
+
 pub use config::{DockerConfig, DockerLimits};
 use control::{Control, Journal};
 
@@ -202,11 +204,7 @@ impl DockerProvider {
         if let Some(control) = controls.get(id) {
             return Ok(control.clone());
         }
-        let control = Arc::new(Control::new(
-            self.config.clone(),
-            self.journal.clone(),
-            id.into(),
-        )?);
+        let control = Arc::new(Control::new(self.journal.clone(), id.into())?);
         controls.insert(id.into(), control.clone());
         Ok(control)
     }
@@ -325,10 +323,16 @@ impl DockerProvider {
                     self.config.checked(args(&["start", id])).await?;
                 }
             }
-            // Do not interfere with live requests; crash leftovers are retired at attach.
-            if state == "cleanup" {
+            if matches!(state.as_str(), "executing" | "cleanup")
+                && value["State"]["Running"] == false
+            {
                 let _guard = control.gate.lock().await;
-                control.recover().await?;
+                if matches!(control.state()?.as_str(), "executing" | "cleanup")
+                    && self.raw_inspect(id).await?["State"]["Running"] == false
+                {
+                    control.invalidate();
+                    control.set("resource_stopped")?;
+                }
             }
         }
         Ok(())
@@ -534,7 +538,7 @@ impl DockerProvider {
             metadata: json!({"workspace_root": value["Config"]["WorkingDir"], "image_id": value["Image"], "deployment": self.config.deployment,
                 "owner_ref": value["Config"]["Labels"][OWNER], "request_id": value["Config"]["Labels"][REQUEST],
                 "expires_at_ms": Self::expiry(value), "network_mode": value["HostConfig"]["NetworkMode"],
-                "pids_limit": self.config.limits.pids, "container_name": value["Name"], "effective_limits": self.config.limits, "helper_protocol": 2}),
+                "pids_limit": self.config.limits.pids, "container_name": value["Name"], "effective_limits": self.config.limits, "helper_protocol": HELPER_PROTOCOL}),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
         })
@@ -971,9 +975,11 @@ impl OperationAttach for DockerProvider {
             return Err(transport(format!("container is {state}")));
         }
         if matches!(state.as_str(), "executing" | "cleanup") {
-            control.invalidate();
-            control.recover().await?;
-        } else if value["State"]["Running"] != true {
+            return Err(transport(
+                "Docker command cleanup unconfirmed on this container",
+            ));
+        }
+        if value["State"]["Running"] != true {
             self.config
                 .checked(args(&["start", &instance.instance_id.0]))
                 .await?;
@@ -994,6 +1000,176 @@ impl OperationAttach for DockerProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cold_attach_preserves_the_container_with_unconfirmed_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir().unwrap();
+        let cli = directory.path().join("docker");
+        std::fs::write(&cli, r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+shift 2
+echo "$*" >> calls
+case "$1" in
+  container) cat inspect ;;
+  stop|start) : ;;
+  exec) request=$(cat)
+        case "$request" in
+          *'"op":"hello"'*) echo '{"ok":true,"value":{"protocol":4,"uid":10001,"exec_stdin":true}}' ;;
+          *'"op":"stat"'*) echo '{"ok":true,"value":{"exists":true,"kind":"directory"}}' ;;
+          *) exit 1 ;;
+        esac ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = DockerConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            socket: "/unused".into(),
+            image: "tool".into(),
+            deployment: "fixture".into(),
+            state_dir: directory.path().into(),
+            limits: Default::default(),
+        };
+        let memory = config.limits.memory_mb * 1024 * 1024;
+        let inspected = json!({
+            "Id":"fixture", "Image":"tool", "State":{"Running":true}, "Mounts":[],
+            "Config":{"WorkingDir":"/workspace", "User":TOOL_USER, "Labels":{(LABEL):"fixture"}},
+            "HostConfig":{"Privileged":false,"Init":true,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],
+                "PidMode":"","IpcMode":"private","NetworkMode":"none","NanoCpus":u64::from(config.limits.cpus)*1_000_000_000,
+                "Memory":memory,"MemorySwap":memory,"PidsLimit":config.limits.pids,
+                "LogConfig":{"Type":"local","Config":{"max-size":"5m","max-file":"2"}}}
+        });
+        std::fs::write(
+            directory.path().join("inspect"),
+            json!([inspected]).to_string(),
+        )
+        .unwrap();
+        let owner = DockerProvider::new(config.clone()).unwrap();
+        let instance = owner.instance(&inspected).unwrap();
+        let generation = {
+            let dirty = owner.control("fixture").unwrap();
+            dirty.set("cleanup").unwrap();
+            dirty.generation.load(Ordering::SeqCst)
+        };
+        drop(owner);
+        let cold = DockerProvider::new(config).unwrap();
+        let Err(error) = cold.attach(&instance).await else {
+            panic!("dirty container was reattached")
+        };
+        assert!(error.to_string().contains("cleanup unconfirmed"));
+        let control = cold.control("fixture").unwrap();
+        assert_eq!(control.state().unwrap(), "cleanup");
+        assert_eq!(control.generation.load(Ordering::SeqCst), generation);
+        let current = control.generation.load(Ordering::SeqCst);
+        let notification = control.watch_generation(current).unwrap();
+        control.invalidate();
+        assert!(futures::FutureExt::now_or_never(notification).is_some());
+        assert!(control.watch_generation(current).is_err());
+        let calls = std::fs::read_to_string(directory.path().join("calls")).unwrap();
+        assert_eq!(calls, "container inspect fixture\n");
+    }
+
+    #[tokio::test]
+    async fn docker_search_and_cancelled_read_leave_the_container_available() {
+        use platform_contracts_operation::{
+            capability::{exec::ExecRequest, search::GlobRequest},
+            BackendPath, OperationError,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let cli = dir.join("docker");
+        let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/src/docker/image");
+        std::fs::write(
+            &cli,
+            format!(
+                r#"#!/usr/bin/python3
+import json, pathlib, sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, {helper:?})
+import helper
+request = json.loads(sys.stdin.buffer.readline())
+if request.get("path") == {delayed:?}:
+    pathlib.Path({started:?}).touch()
+    time.sleep(30)
+print(json.dumps(dict(ok=True, value=helper.handle(request))))
+"#,
+                delayed = dir.join("delayed").to_string_lossy(),
+                started = dir.join("started").to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for index in 0..1001 {
+            std::fs::File::create(dir.join(format!("{index}.txt"))).unwrap();
+        }
+        let mut config = DockerConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            socket: "/unused".into(),
+            image: "tool".into(),
+            deployment: "fixture".into(),
+            limits: Default::default(),
+            state_dir: dir.into(),
+        };
+        let provider = DockerProvider::new(config.clone()).unwrap();
+        let control = provider.control("container").unwrap();
+        let attach = |config| {
+            operations::DockerBackend::new(
+                Arc::new(config),
+                "container".into(),
+                dir.to_string_lossy().into_owned(),
+                None,
+                control.clone(),
+            )
+        };
+        let backend = attach(config.clone());
+        let path = BackendPath(dir.join("delayed").to_string_lossy().into_owned());
+        let reading = tokio::spawn({
+            let backend = backend.clone();
+            async move { backend.files().stat(&path).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !dir.join("started").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        reading.abort();
+        let request = GlobRequest {
+            pattern: "*.txt".into(),
+            base_dir: None,
+            limit: None,
+        };
+        assert_eq!(
+            backend.search().glob(request.clone()).await.unwrap().len(),
+            1001
+        );
+        config.limits.search_entries = Some(2);
+        let error = attach(config).search().glob(request).await.unwrap_err();
+        assert!(matches!(error, OperationError::SearchTruncated { .. }));
+        assert!(error
+            .to_string()
+            .contains("XGOVERNOR_DOCKER_SEARCH_ENTRIES=2, actual=1001"));
+        assert_eq!(control.state().unwrap(), "ready");
+        let output = backend
+            .exec()
+            .exec(ExecRequest {
+                command: "printf done; kill -TERM $$".into(),
+                shell: Some("/bin/sh".into()),
+                timeout_ms: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, Some(128 + libc::SIGTERM));
+        assert_eq!(output.stdout, b"done");
+        assert!(!output.timed_out);
+    }
+
     #[test]
     fn workspace_options_validate_container_paths_and_keep_default() {
         assert_eq!(
@@ -1069,6 +1245,123 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a local Linux Docker daemon and the tool image"]
+    async fn docker_large_tools_and_export_keep_the_original_container() {
+        use futures::FutureExt;
+        use platform_contracts_operation::{
+            capability::{
+                exec::ExecRequest,
+                export::ExportFileRequest,
+                filesystem::{ReadBytesRequest, WriteBytesRequest, WriteMode},
+            },
+            BackendPath, OperationBackend,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let mut config = DockerConfig::from_env().unwrap();
+        config.state_dir = state.path().into();
+        config.deployment = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let name = config.deployment.clone();
+        let mut run = args(&[
+            "run",
+            "-d",
+            "--init",
+            "--network",
+            "none",
+            "--cpus",
+            "1",
+            "--memory",
+            "1g",
+            "--memory-swap",
+            "1g",
+            "--pids-limit",
+            "128",
+        ]);
+        if let Some(parent) = &config.limits.cgroup_parent {
+            run.extend(["--cgroup-parent".into(), parent.clone()]);
+        }
+        run.extend(["--name".into(), name.clone(), config.image.clone()]);
+        let container = String::from_utf8(config.checked(run).await.unwrap().stdout).unwrap();
+        let container = container.trim().to_string();
+        let control = std::sync::Arc::new(
+            Control::new(
+                std::sync::Arc::new(control::Journal::open(&config).unwrap()),
+                container.clone(),
+            )
+            .unwrap(),
+        );
+        let attach = |config: DockerConfig| {
+            operations::DockerBackend::new(
+                std::sync::Arc::new(config),
+                container.clone(),
+                "/workspace".into(),
+                None,
+                control.clone(),
+            )
+        };
+        let started_at = || {
+            config.checked(args(&[
+                "inspect",
+                "--format",
+                "{{.State.StartedAt}}",
+                &container,
+            ]))
+        };
+        let result = std::panic::AssertUnwindSafe(async {
+            let backend = attach(config.clone());
+            backend.health().await?;
+            let original_start = started_at().await?.stdout;
+            let path = BackendPath("/workspace/archive.tar".into());
+            let mut large = vec![0; 5 * 1024 * 1024];
+            large.extend_from_slice(b"file tail");
+            backend.files().write_bytes(WriteBytesRequest {
+                path: path.clone(), content: large.clone(), mode: WriteMode::AtomicOverwrite,
+            }).await?;
+            assert_eq!(backend.files().read_bytes(ReadBytesRequest { path: path.clone() }).await?, large);
+
+            let exec = backend.exec().exec(ExecRequest {
+                command: "sleep 6 & head -c 5242880 /dev/zero; printf end; printf diagnostic >&2; exit 124".into(),
+                shell: Some("/bin/bash".into()), timeout_ms: Some(5000), ..Default::default()
+            }).await?;
+            assert_eq!(exec.stdout.len(), 5 * 1024 * 1024 + 3);
+            assert!(exec.stdout.ends_with(b"end"));
+            assert_eq!(exec.stderr, b"diagnostic");
+            assert_eq!(exec.exit_code, Some(124));
+            assert!(!exec.timed_out);
+
+            let mut limited = config.clone();
+            limited.limits.file_bytes = Some(4);
+            limited.limits.output_bytes = Some(6);
+            let capped = attach(limited);
+            let clipped = capped.exec().exec(ExecRequest {
+                command: "printf 123456789; exit 7".into(), shell: Some("/bin/bash".into()),
+                ..Default::default()
+            }).await?;
+            assert_eq!(clipped.stdout, b"123456");
+            assert_eq!(clipped.exit_code, Some(7));
+            assert!(String::from_utf8_lossy(&clipped.stderr).contains("XGOVERNOR_DOCKER_OUTPUT_BYTES=6, actual=9 bytes"));
+            let error = capped.files().read_bytes(ReadBytesRequest { path: path.clone() }).await.unwrap_err();
+            assert!(error.to_string().contains(&format!("XGOVERNOR_DOCKER_TOOL_FILE_BYTES=4, actual={}", large.len())));
+
+            let export = capped.export().export_file(ExportFileRequest { path, preferred_name: None }).await?;
+            let mut reader = export.open_read().await?;
+            let mut content = vec![];
+            reader.read_to_end(&mut content).await?;
+            assert_eq!(content, large);
+            assert_eq!(started_at().await?.stdout, original_start);
+            let next = capped.exec().exec(ExecRequest { command: "true".into(), ..Default::default() }).await?;
+            assert_eq!(next.exit_code, Some(0));
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).catch_unwind().await;
+        config
+            .checked(args(&["rm", "-f", &container]))
+            .await
+            .unwrap();
+        result.unwrap().unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires a local Docker daemon whose bridge allows inter-container communication"]

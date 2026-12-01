@@ -2,7 +2,6 @@
 
 mod backend;
 mod bootstrap;
-mod control;
 mod error;
 mod exec;
 mod filesystem;

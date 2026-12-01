@@ -38,6 +38,22 @@ pub struct LocalOperationBackend {
 }
 
 impl LocalOperationBackend {
+    #[cfg(unix)]
+    pub(crate) fn worktree_helper(
+        &self,
+        args: Vec<String>,
+        cwd: BackendPath,
+    ) -> Result<tokio::process::Command, OperationError> {
+        self.exec.prepare(
+            &platform_contracts_operation::capability::exec::ExecRequest {
+                command: "python3".into(),
+                args,
+                cwd: Some(cwd),
+                ..Default::default()
+            },
+        )
+    }
+
     pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {
         Self {
             backend_id: state.backend_id.clone(),
@@ -255,8 +271,31 @@ impl OperationBackend for LocalOperationBackend {
         Some(self)
     }
 
+    fn execution_control(
+        &self,
+    ) -> Option<&dyn platform_contracts_operation::OperationExecutionControl> {
+        Some(self)
+    }
+
     async fn shutdown(&self) -> Result<(), OperationError> {
+        self.exec.control.shutdown_commands().await
+    }
+}
+
+#[async_trait]
+impl platform_contracts_operation::OperationExecutionControl for LocalOperationBackend {
+    async fn begin_turn(&self, id: &str) -> Result<(), OperationError> {
+        self.exec.control.begin_turn(id)
+    }
+    fn block_turn(&self, id: &str) -> Result<(), OperationError> {
+        self.exec.control.block_turn(id);
         Ok(())
+    }
+    async fn cancel_turn(&self, id: &str) -> Result<(), OperationError> {
+        self.exec.control.drain(id, false).await
+    }
+    async fn finish_turn(&self, id: &str) -> Result<(), OperationError> {
+        self.exec.control.drain(id, true).await
     }
 }
 

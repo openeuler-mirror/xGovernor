@@ -14,3 +14,5 @@ mod search;
 pub use error::LocalBuildError;
 pub use factory::{local_backend, local_backend_with_isolation};
 pub use provider::{local_provider, LocalProvider};
+#[cfg(unix)]
+pub(crate) use {backend::LocalOperationBackend, factory::build_local_backend};

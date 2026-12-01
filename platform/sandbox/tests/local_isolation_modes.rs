@@ -312,3 +312,36 @@ fn workspace_mode_fails_closed_without_bubblewrap() {
         platform_sandbox::local::LocalBuildError::Unsupported { .. }
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn group_exit_does_not_confirm_a_detached_child_with_closed_output() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let (_dir, workspace, _) = fixture();
+    let backend = unrestricted_backend(&workspace, None);
+    let listener = UnixListener::bind(workspace.join("child.sock")).unwrap();
+    let child = "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect('child.sock'); s.sendall(s.recv(1))";
+    let parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)";
+    let receipt = backend
+        .exec()
+        .exec(ExecRequest {
+            command: "python3".into(),
+            args: vec!["-c".into(), parent.into(), child.into()],
+            cwd: Some(BackendPath(workspace.to_string_lossy().into_owned())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.exit_code, Some(0));
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    stream.write_all(b"x").await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, b"x");
+}

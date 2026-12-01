@@ -27,20 +27,28 @@ class Handler(BaseHTTPRequestHandler):
         assert url.hostname == "49983-fixture.fixture.invalid"
         assert url.path == "/process.Process/Start"
         assert body[0] == 0 and int.from_bytes(body[1:5], "big") == len(body) - 5
-        process = json.loads(body[5:])["process"]
-        assert process["cwd"] == "/custom/repo"
-        args = process["args"]
-        assert process["cmd"] == "timeout" and args[2:6] == ["python3", "-I", "-B", "-c"]
-        assert args[6] == self.server.diff_script.read_text()
-        assert args[7:] in (["manifest", "10000"], ["read", "tracked.txt"])
+        start = json.loads(body[5:])
+        process = start["process"]
+        assert process["cwd"] is None
+        guard_args = process["args"]
+        assert process["cmd"] == "python3" and guard_args[:2] == ["-Iu", "-c"]
+        prefix = bytes.fromhex(guard_args[3])
+        assert prefix == f"\0XGOVERNOR-GUARD:{start['tag']}\0".encode()
+        assert int(guard_args[4]) > 0
+        assert guard_args[6] == "/custom/repo"
+        args = guard_args[8:]
+        assert args[:4] == ["python3", "-I", "-B", "-c"]
+        assert args[4] == self.server.diff_script.read_text()
+        assert args[5:] in (["manifest", "10000"], ["read", "tracked.txt"])
         assert self.server.attachments in (1, 2)
         directory = self.server.workspace / str(self.server.attachments)
         result = subprocess.check_output(
-            [sys.executable, "-I", "-B", str(self.server.diff_script), *args[7:]],
+            [sys.executable, "-I", "-B", str(self.server.diff_script), *args[5:]],
             cwd=directory,
             timeout=3,
         )
-        data = {"event": {"data": {"stdout": base64.b64encode(result).decode("ascii")}}}
+        receipt = b"\x01" + prefix[1:] + json.dumps([0, False, len(result), 0]).encode() + b"\0"
+        data = {"event": {"data": {"stdout": base64.b64encode(prefix + result + receipt).decode("ascii")}}}
         end = {"event": {"end": {"exitCode": 0}}}
         self.reply(frame(data) + frame(end), "application/connect+json")
 

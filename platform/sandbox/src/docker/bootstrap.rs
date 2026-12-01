@@ -6,9 +6,13 @@ pub(super) const BOOTSTRAP_USER: &str = "0:0";
 pub(super) const TOOL_USER: &str = "10001:10001";
 pub(super) const MOUNTED_SCRIPT: &str = "/opt/xgovernor-bootstrap/bootstrap.py";
 const MOUNTED_HELPER: &str = "/opt/xgovernor-bootstrap/helper.py";
-const BOOTSTRAP_FILES: [(&str, &str); 2] = [
+const BOOTSTRAP_FILES: [(&str, &str); 3] = [
     ("bootstrap.py", MOUNTED_SCRIPT),
     ("helper.py", MOUNTED_HELPER),
+    (
+        "command_tree.py",
+        "/opt/xgovernor-bootstrap/command_tree.py",
+    ),
 ];
 
 pub(super) fn deployment_bootstrap_dir() -> Result<PathBuf, ProviderControlError> {
@@ -30,7 +34,7 @@ pub(super) fn deployment_bootstrap_dir() -> Result<PathBuf, ProviderControlError
 
 pub(super) fn mount_sources(
     root: &Path,
-) -> Result<[(String, &'static str); 2], ProviderControlError> {
+) -> Result<[(String, &'static str); 3], ProviderControlError> {
     let installed = root
         .canonicalize()
         .map_err(|_| invalid("Docker bootstrap files are missing from the installation prefix"))?;
@@ -48,8 +52,8 @@ pub(super) fn mount_sources(
             .ok_or_else(|| invalid("invalid Docker bootstrap installation path"))?;
         Ok((path.to_owned(), target))
     };
-    let [bootstrap, helper] = BOOTSTRAP_FILES;
-    Ok([source(bootstrap)?, source(helper)?])
+    let [bootstrap, helper, command_tree] = BOOTSTRAP_FILES;
+    Ok([source(bootstrap)?, source(helper)?, source(command_tree)?])
 }
 
 pub(super) fn valid_mounts(mounts: &Value, expected: &[(String, &str)]) -> bool {

@@ -375,7 +375,10 @@ else:
         Err(ProviderControlError::UnsupportedCapability { .. })
     ));
     control.cancel_turn("running").await.unwrap();
-    assert_eq!(command.await.unwrap().unwrap().exit_code, None);
+    assert_eq!(
+        command.await.unwrap().unwrap().exit_code,
+        Some(128 + libc::SIGTERM)
+    );
     control.finish_turn("running").await.unwrap();
     assert_eq!(unsafe { libc::kill(process, 0) }, -1);
     make_snapshot(&provider, &instance).await;

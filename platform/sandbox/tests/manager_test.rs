@@ -751,8 +751,7 @@ async fn create_exhausts_retries_and_rolls_back_quota() {
 
     let error = expect_err(start(&manager, "r1", "owner-a").await);
     assert!(matches!(error, ProviderControlError::Transport { .. }));
-    // Default RetryPolicy::max_attempts is 3.
-    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 4);
     assert_eq!(manager.active_count("owner-a"), 0);
 }
 

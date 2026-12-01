@@ -60,10 +60,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn backend_without_control_keeps_noop_lifecycle() {
+    async fn local_backend_supports_turn_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let backend = crate::local::local_backend(dir.path().into(), None, None, None).unwrap();
-        assert!(backend.execution_control().is_none());
+        assert!(backend.execution_control().is_some());
         backend.begin_turn("turn").await.unwrap();
         backend.block_turn("turn").unwrap();
         backend.cancel_turn("turn").await.unwrap();

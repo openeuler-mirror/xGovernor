@@ -90,7 +90,12 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     let mut config = DockerConfig::from_env().unwrap();
     config.state_dir = state_dir.path().join("provider");
     let check_file_limit = std::env::var_os("XGOVERNOR_ACP_TEST_FILE_LIMIT").is_some();
-    let file_limit = config.limits.file_bytes;
+    let file_limit = check_file_limit.then(|| {
+        config
+            .limits
+            .file_bytes
+            .expect("XGOVERNOR_DOCKER_TOOL_FILE_BYTES must be configured for this test")
+    });
     let limit = config.limits.max_containers;
     let provider = Arc::new(DockerProvider::new(config).unwrap());
     let manager = InstanceManager::new(
@@ -133,7 +138,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
         b"def normalize_name(value):\n    return value.strip().lower()\n",
     )
     .await;
-    if check_file_limit {
+    if let Some(file_limit) = file_limit {
         let create = format!(
             r#"/opt/miniconda3/bin/python -c 'open("large.txt", "wb").write(b"x" * {})'"#,
             file_limit + 1
@@ -201,7 +206,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     })
     .await
     .unwrap();
-    if check_file_limit {
+    if let Some(file_limit) = file_limit {
         assert!(rejected_tools.contains("file_read") && rejected_tools.contains("file_write"));
         let check = format!(
             r#"test ! -e rejected.txt && test "$(wc -c < large.txt)" = {}"#,

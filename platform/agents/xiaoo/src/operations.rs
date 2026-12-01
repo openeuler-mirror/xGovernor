@@ -163,13 +163,15 @@ impl TurnOperations {
             ("write", argument_chunks(content))
         };
         let request = self.workspace_request(action, &params["path"], arguments)?;
-        let result = self.backend.exec().exec(request).await.map_err(|error| {
-            if reading {
-                CallbackError::Denied
-            } else {
-                self.operation_error(error, false)
-            }
-        })?;
+        let result = with_operation_context(self.context(), self.backend.exec().exec(request))
+            .await
+            .map_err(|error| {
+                if reading {
+                    CallbackError::Denied
+                } else {
+                    self.operation_error(error, false)
+                }
+            })?;
         if result.exit_code == Some(125) {
             return Err(CallbackError::Denied);
         }
@@ -274,11 +276,7 @@ impl Callbacks {
                 let operations = Arc::clone(&self.operations);
                 let method = method.to_owned();
                 self.replies.spawn(async move {
-                    let reply = with_operation_context(
-                        operations.context(),
-                        operations.file(&method, &params),
-                    )
-                    .await;
+                    let reply = operations.file(&method, &params).await;
                     (id, reply)
                 });
                 None
@@ -474,6 +472,7 @@ mod tests {
             true,
             tokio_util::sync::CancellationToken::new(),
         ));
+        operations.backend.begin_turn("scope").await.unwrap();
         let read = |name: &str| json!({"path":root.join(name)});
         assert!(
             matches!(operations.file("fs/read_text_file", &read("visible")).await,

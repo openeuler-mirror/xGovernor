@@ -13,15 +13,15 @@ use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 
-use super::control::E2bExecutionControl;
 use super::error::E2bFailure;
 use super::exec::E2bExec;
 use super::filesystem::E2bFileSystem;
 use super::http::send_replayable;
 use super::path::E2bPathResolver;
 use super::search::E2bSearch;
+use crate::exec_control::CommandControl;
 
 pub(crate) const E2B_PROVIDER_KIND: &str = "e2b";
 pub(crate) const DEFAULT_DOMAIN: &str = "e2b.app";
@@ -32,27 +32,34 @@ pub(crate) const DEFAULT_WORKSPACE_ROOT: &str = "/home/user/workspace";
 pub(crate) const DEFAULT_HOME_DIR: &str = "/home/user";
 pub(crate) const DEFAULT_TEMP_ROOT: &str = "/tmp";
 pub(crate) const DEFAULT_SHELL: &str = "/bin/sh";
-pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 3600;
-pub(crate) const ACTIVITY_REFRESH_THROTTLE: Duration = Duration::from_secs(60);
+pub(super) use platform_deployment::limits::e2b_refresh_interval as configured_activity_refresh_throttle;
 
-pub(crate) fn configured_activity_refresh_throttle() -> Duration {
-    match std::env::var("XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS") {
-        Ok(value) => match value.parse::<u64>() {
-            Ok(secs) if secs > 0 => Duration::from_secs(secs),
-            _ => {
-                tracing::warn!(value = %value, default_secs = ACTIVITY_REFRESH_THROTTLE.as_secs(), "invalid XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS; using default");
-                ACTIVITY_REFRESH_THROTTLE
-            }
-        },
-        Err(_) => ACTIVITY_REFRESH_THROTTLE,
-    }
+#[derive(Default)]
+pub(crate) struct E2bLifecycle {
+    phase: Phase,
+    users: usize,
+    turn: Option<String>,
+    renewing: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum E2bLifecycle {
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
     Active,
     ShuttingDown,
     Closed,
+}
+
+pub(crate) struct LeaseUse(Arc<E2bBackendState>);
+
+impl Drop for LeaseUse {
+    fn drop(&mut self) {
+        let mut lifecycle = self.0.lifecycle.lock().unwrap();
+        lifecycle.users -= 1;
+        if lifecycle.users == 0 && lifecycle.turn.is_none() {
+            self.0.lease_changed.notify_one();
+        }
+    }
 }
 
 pub(crate) struct E2bBackendState {
@@ -73,15 +80,14 @@ pub(crate) struct E2bBackendState {
     pub(crate) envd_file_upload_multipart: bool,
     pub(crate) http: reqwest::Client,
     pub(crate) lifecycle: Mutex<E2bLifecycle>,
-    pub(crate) execution: E2bExecutionControl,
+    pub(crate) execution: CommandControl,
     /// Configured lease in seconds, renewed on activity once the sandbox ID
     /// is known. The initial create can request a shorter lease.
     pub(crate) timeout_secs: u64,
     pub(crate) activity_refresh_throttle: Duration,
-    pub(crate) last_refresh: Arc<AsyncMutex<Option<Instant>>>,
-    /// Lets `touch_activity` (called from `&self`) obtain an owned `Arc` to
-    /// spawn a `'static` refresh task. Set via `Arc::new_cyclic` at
-    /// construction — see `provider.rs`.
+    pub(crate) last_refresh: AsyncMutex<Option<Instant>>,
+    pub(crate) lease_changed: Notify,
+    pub(crate) lease_failure: watch::Sender<Option<String>>,
     pub(crate) self_weak: Weak<E2bBackendState>,
 }
 
@@ -123,12 +129,12 @@ impl E2bBackendState {
             .map_err(|_| OperationError::Transport {
                 message: "e2b backend state lock poisoned".to_string(),
             })?;
-        match *lifecycle {
-            E2bLifecycle::Active => Ok(()),
-            E2bLifecycle::ShuttingDown => Err(OperationError::Transport {
+        match lifecycle.phase {
+            Phase::Active => self.lease_status(),
+            Phase::ShuttingDown => Err(OperationError::Transport {
                 message: format!("e2b backend {} is shutting down", self.backend_id),
             }),
-            E2bLifecycle::Closed => Err(OperationError::Transport {
+            Phase::Closed => Err(OperationError::Transport {
                 message: format!("e2b backend {} is already closed", self.backend_id),
             }),
         }
@@ -141,23 +147,25 @@ impl E2bBackendState {
             .map_err(|_| OperationError::Transport {
                 message: "e2b backend state lock poisoned".to_string(),
             })?;
-        match *lifecycle {
-            E2bLifecycle::Active => {
-                *lifecycle = E2bLifecycle::ShuttingDown;
+        match lifecycle.phase {
+            Phase::Active => {
+                lifecycle.phase = Phase::ShuttingDown;
                 Ok(true)
             }
-            E2bLifecycle::ShuttingDown | E2bLifecycle::Closed => Ok(false),
+            Phase::ShuttingDown | Phase::Closed => Ok(false),
         }
     }
 
-    fn finish_shutdown(&self) -> Result<(), OperationError> {
+    pub(super) fn confirm_deleted(&self) -> Result<(), OperationError> {
+        self.execution.confirm_shutdown();
         let mut lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| OperationError::Transport {
                 message: "e2b backend state lock poisoned".to_string(),
             })?;
-        *lifecycle = E2bLifecycle::Closed;
+        lifecycle.phase = Phase::Closed;
+        self.lease_changed.notify_one();
         Ok(())
     }
 
@@ -168,8 +176,8 @@ impl E2bBackendState {
             .map_err(|_| OperationError::Transport {
                 message: "e2b backend state lock poisoned".to_string(),
             })?;
-        if *lifecycle == E2bLifecycle::ShuttingDown {
-            *lifecycle = E2bLifecycle::Active;
+        if lifecycle.phase == Phase::ShuttingDown {
+            lifecycle.phase = Phase::Active;
         }
         Ok(())
     }
@@ -216,7 +224,6 @@ impl E2bBackendState {
     }
 
     pub(crate) fn envd_request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.touch_activity();
         let mut request = self.http.request(method, self.envd_url(path));
         if let Some(token) = self
             .envd_access_token
@@ -241,55 +248,119 @@ impl E2bBackendState {
             .delete(self.platform_url(format!("/sandboxes/{}", self.sandbox_id).as_str()))
             .header("X-API-Key", self.api_key.as_str())
             .timeout(Duration::from_secs(30));
-        let response = send_replayable(request, "delete_sandbox")
-            .await
-            .map_err(|error| {
-                let failure = E2bFailure::from_reqwest("failed to call e2b delete sandbox", error);
-                failure.log(
-                    "delete_sandbox",
-                    Some(self.sandbox_id.as_str()),
-                    None,
-                    started_at.elapsed().as_millis(),
-                );
-                OperationError::Transport {
-                    message: failure.message,
-                }
-            })?;
+        let response = send_replayable(
+            request,
+            "delete_sandbox",
+            "failed to call e2b delete sandbox",
+        )
+        .await
+        .map_err(|error| {
+            error.log(
+                "delete_sandbox",
+                Some(self.sandbox_id.as_str()),
+                None,
+                started_at.elapsed().as_millis(),
+            );
+            OperationError::Transport {
+                message: error.message,
+            }
+        })?;
 
         if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
         {
-            return Ok(());
+            return self.confirm_deleted();
         }
 
         Err(http_error("delete e2b sandbox", response).await)
     }
 
-    /// Best-effort keep-alive: called on every `envd_request`, throttled to
-    /// at most once per `ACTIVITY_REFRESH_THROTTLE`. Non-blocking — a
-    /// throttled or already-in-flight call is a no-op, and the actual HTTP
-    /// call runs on a detached task so it never delays the caller's real
-    /// operation.
-    pub(crate) fn touch_activity(&self) {
-        let mut last_refresh = match self.last_refresh.clone().try_lock_owned() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
-        if last_refresh.is_some_and(|last| last.elapsed() < self.activity_refresh_throttle) {
-            return;
-        }
+    pub(crate) fn lease_use(&self) -> LeaseUse {
+        let state = self.self_weak.upgrade().expect("live E2B backend");
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        lifecycle.users += 1;
+        self.start_renewal(&mut lifecycle);
+        LeaseUse(state)
+    }
 
-        let Some(state) = self.self_weak.upgrade() else {
-            return;
-        };
-        tokio::spawn(async move {
-            if let Err(error) = state.refresh_timeout(&mut last_refresh).await {
-                tracing::warn!(
-                    sandbox_id = %state.sandbox_id,
-                    error = %error,
-                    "e2b keep-alive timeout refresh failed"
-                );
+    fn start_renewal(&self, lifecycle: &mut E2bLifecycle) {
+        if !lifecycle.renewing {
+            lifecycle.renewing = true;
+            let state = self.self_weak.upgrade().expect("live E2B backend");
+            tokio::spawn(async move { state.renew_while_used().await });
+        }
+    }
+
+    pub(crate) fn lease_status(&self) -> Result<(), OperationError> {
+        match self.lease_failure.borrow().as_ref() {
+            Some(message) => Err(OperationError::Transport {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn lease_failed(&self) -> String {
+        let mut failure = self.lease_failure.subscribe();
+        let message = failure
+            .wait_for(Option::is_some)
+            .await
+            .expect("live E2B backend")
+            .clone()
+            .expect("lease failure");
+        message
+    }
+
+    async fn renew_while_used(&self) {
+        let ttl = Duration::from_secs(self.timeout_secs);
+        let interval = self.activity_refresh_throttle.min(ttl / 2);
+        let mut next = self
+            .last_refresh
+            .lock()
+            .await
+            .map_or_else(Instant::now, |last| last + interval);
+        loop {
+            let changed = self.lease_changed.notified();
+            {
+                let mut lifecycle = self.lifecycle.lock().unwrap();
+                if lifecycle.phase == Phase::Closed
+                    || (lifecycle.users == 0 && lifecycle.turn.is_none())
+                {
+                    lifecycle.renewing = false;
+                    return;
+                }
             }
-        });
+            tokio::select! {
+                biased;
+                _ = changed => continue,
+                _ = tokio::time::sleep_until(next.into()) => {}
+            }
+            let mut last = self.last_refresh.lock().await;
+            let renewed = tokio::select! {
+                biased;
+                _ = self.lease_changed.notified() => continue,
+                renewed = self.refresh_timeout(&mut last) => renewed,
+            };
+            next = Instant::now() + interval;
+            if let Err(error) = renewed {
+                if matches!(error, OperationError::NotFound { .. }) {
+                    self.lease_failure
+                        .send_replace(Some("E2B sandbox disappeared during lease renewal".into()));
+                    let _ = self.confirm_deleted();
+                } else if last.is_none_or(|last| last.elapsed() >= ttl) {
+                    self.lease_failure.send_replace(Some(format!(
+                        "E2B lease renewal failed before the {ttl:?} lease expired: {error}"
+                    )));
+                }
+                if let Some(expiry) = last
+                    .map(|last| last + ttl)
+                    .filter(|end| *end > Instant::now())
+                {
+                    next = next.min(expiry);
+                }
+            } else if let Some(last) = *last {
+                next = last + interval;
+            }
+        }
     }
 
     pub(crate) async fn renew_configured_lease(&self) -> Result<(), OperationError> {
@@ -310,7 +381,7 @@ impl E2bBackendState {
             .post(self.platform_url(format!("/sandboxes/{}/timeout", self.sandbox_id).as_str()))
             .header("X-API-Key", self.api_key.as_str())
             .json(&serde_json::json!({ "timeout": self.timeout_secs }))
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(10).min(Duration::from_secs(self.timeout_secs) / 2))
             .send()
             .await
             .map_err(|error| {
@@ -327,7 +398,11 @@ impl E2bBackendState {
             })?;
 
         if response.status().is_success() {
-            *last_refresh = Some(Instant::now());
+            *last_refresh = Some(started_at);
+            if self.lifecycle.lock().unwrap().phase != Phase::Closed {
+                self.lease_failure
+                    .send_if_modified(|failure| failure.take().is_some());
+            }
             return Ok(());
         }
 
@@ -374,11 +449,7 @@ impl OperationBackend for E2bOperationBackend {
             return Ok(());
         }
         match self.state.delete_sandbox().await {
-            Ok(()) => {
-                self.state.finish_shutdown()?;
-                self.state.execution.confirm_shutdown();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => {
                 self.state.abort_shutdown()?;
                 Err(error)
@@ -391,7 +462,16 @@ impl OperationBackend for E2bOperationBackend {
 impl OperationExecutionControl for E2bOperationBackend {
     async fn begin_turn(&self, turn_id: &str) -> Result<(), OperationError> {
         self.state.ensure_active()?;
-        self.state.execution.begin_turn(turn_id)
+        let mut lifecycle = self.state.lifecycle.lock().unwrap();
+        if lifecycle.phase != Phase::Active {
+            return Err(OperationError::Transport {
+                message: "E2B sandbox is closing".into(),
+            });
+        }
+        self.state.execution.begin_turn(turn_id)?;
+        lifecycle.turn = Some(turn_id.into());
+        self.state.start_renewal(&mut lifecycle);
+        Ok(())
     }
     fn block_turn(&self, turn_id: &str) -> Result<(), OperationError> {
         self.state.execution.block_turn(turn_id);
@@ -401,7 +481,15 @@ impl OperationExecutionControl for E2bOperationBackend {
         self.state.execution.drain(turn_id, false).await
     }
     async fn finish_turn(&self, turn_id: &str) -> Result<(), OperationError> {
-        self.state.execution.drain(turn_id, true).await
+        let result = self.state.execution.drain(turn_id, true).await;
+        let mut lifecycle = self.state.lifecycle.lock().unwrap();
+        if lifecycle.turn.as_deref() == Some(turn_id) {
+            lifecycle.turn = None;
+            if lifecycle.users == 0 {
+                self.state.lease_changed.notify_one();
+            }
+        }
+        result.and_then(|()| self.state.lease_status())
     }
 }
 
@@ -473,6 +561,7 @@ pub(crate) async fn connect_json<T: serde::de::DeserializeOwned>(
     path: &str,
     body: Value,
 ) -> Result<T, OperationError> {
+    let _lease = state.lease_use();
     let started_at = Instant::now();
     let request = state
         .envd_request(Method::POST, path)
@@ -480,13 +569,15 @@ pub(crate) async fn connect_json<T: serde::de::DeserializeOwned>(
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "application/json")
         .json(&body);
+    let context = format!("failed to call e2b envd {path}");
     let response = match path {
-        "/filesystem.Filesystem/Stat" => send_replayable(request, "envd_stat").await,
-        _ => request.send().await,
+        "/filesystem.Filesystem/Stat" => send_replayable(request, "envd_stat", &context).await,
+        _ => request
+            .send()
+            .await
+            .map_err(|error| E2bFailure::from_reqwest(&context, error)),
     }
-    .map_err(|error| {
-        let failure =
-            E2bFailure::from_reqwest(format!("failed to call e2b envd {path}").as_str(), error);
+    .map_err(|failure| {
         failure.log(
             "envd_json",
             Some(state.sandbox_id.as_str()),

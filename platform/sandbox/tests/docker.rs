@@ -168,8 +168,6 @@ async fn docker_lifecycle_operations_and_recovery() {
                 .await?
                 .exists
         );
-        // A setsid child escapes process-group cleanup, so timeout must retire
-        // the entire container while retaining its writable layer.
         let escaped=backend.exec().exec(ExecRequest {
             command:"setsid bash -c 'sleep 2; touch /workspace/escaped' >/dev/null 2>&1 & sleep 10".into(),
             shell:Some("/bin/bash".into()),timeout_ms:Some(100),..Default::default()
@@ -189,7 +187,9 @@ async fn docker_lifecycle_operations_and_recovery() {
         backend.cancel_turn("old-turn").await?;
         assert!(!task.is_finished());
         backend.cancel_turn("cancelled-turn").await?;
-        assert!(task.await?.is_err());
+        let cancelled = task.await??;
+        assert_eq!(cancelled.exit_code, None);
+        assert!(!cancelled.timed_out);
         backend.finish_turn("cancelled-turn").await?;
         let stale=platform_sandbox::execution::OPERATION_CONTEXT.scope(platform_contracts_operation::OperationContext {
             turn_id:"cancelled-turn".into(),operation_id:"late".into(),

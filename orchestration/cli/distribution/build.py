@@ -111,7 +111,7 @@ def stage_package(package, source, target, work, env):
     shutil.copy2(target / package.name, bin_dir)
     bootstrap = package / 'share/xgovernor/docker-bootstrap'
     bootstrap.mkdir(parents=True)
-    for name in ('bootstrap.py', 'helper.py'):
+    for name in ('bootstrap.py', 'helper.py', 'command_tree.py'):
         shutil.copy2(source / BOOTSTRAP / name, bootstrap)
     if package.name == 'xg-server':
         shutil.copy2(target / 'pi-worker', bin_dir)

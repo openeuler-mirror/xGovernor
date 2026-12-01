@@ -182,11 +182,14 @@ impl DockerProvider {
             .join(format!("{}-jobs", self.config.deployment))
             .join(id)
     }
-    fn start_commit_job(&self, r: &Record) -> Result<(), ProviderControlError> {
+    fn start_commit_job(
+        &self,
+        r: &Record,
+    ) -> Result<Option<tokio::process::Child>, ProviderControlError> {
         let dir = self.job_dir(&r.id);
         std::fs::create_dir_all(&dir).map_err(transport)?;
         if dir.join("done.json").exists() {
-            return Ok(());
+            return Ok(None);
         }
         let path = dir.join("request.json");
         if !path.exists() {
@@ -236,7 +239,7 @@ impl DockerProvider {
         // Detached receipt writer: HTTP cancellation / governor SIGKILL must not
         // erase knowledge of whether the Engine completed commit. flock prevents
         // duplicate jobs when recovery races a surviving writer.
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
+        let child = tokio::process::Command::new("/usr/bin/python3")
             .args(["-I", "-c", include_str!("snapshot_job.py")])
             .arg(&dir)
             .env_clear()
@@ -250,26 +253,34 @@ impl DockerProvider {
             .kill_on_drop(false)
             .spawn()
             .map_err(transport)?;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        Ok(())
+        Ok(Some(child))
     }
+
     async fn await_commit_job(&self, r: &Record) -> Result<(), ProviderControlError> {
-        self.start_commit_job(r)?;
-        let done = self.job_dir(&r.id).join("done.json");
-        tokio::time::timeout(
-            std::time::Duration::from_millis(self.config.limits.snapshot_timeout_ms),
-            async {
-                while !done.exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            },
-        )
-        .await
-        .map_err(|_| transport("commit still pending; durable job retained"))?;
+        if let Some(mut child) = self.start_commit_job(r)? {
+            let wait = child.wait();
+            let status = match self.config.limits.snapshot_timeout_ms {
+                Some(timeout_ms) => tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
+                    .await
+                    .map_err(|_| transport(format!("commit still pending after snapshot_timeout_ms={timeout_ms}; durable job retained")))?,
+                None => wait.await,
+            }.map_err(transport)?;
+            if !self.job_dir(&r.id).join("done.json").exists() {
+                return Err(transport(format!("Docker snapshot writer exited ({status}) without a receipt; reconciling the original snapshot")));
+            }
+        }
         Ok(())
     }
+
+    fn ensure_commit_job(&self, r: &Record) -> Result<(), ProviderControlError> {
+        if let Some(mut child) = self.start_commit_job(r)? {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        Ok(())
+    }
+
     fn commit_confirmed(&self, r: &Record) -> Result<bool, ProviderControlError> {
         let path = self.job_dir(&r.id).join("done.json");
         if !path.exists() {
@@ -347,7 +358,7 @@ impl DockerProvider {
             provider: self.kind.clone(),
             source_instance_id: Some(ProviderInstanceId(r.source.clone())),
             serialized_handle: None,
-            metadata: json!({"workspace_root":r.workspace_root,"image_id":r.image,"base_image_id":r.parent_image,"owner_ref":r.owner,"deployment":self.config.deployment,"helper_protocol":2,"policy_version":1,"filesystem_only":true,"bytes":r.bytes,"expires_at_ms":r.expires_at_ms}),
+            metadata: json!({"workspace_root":r.workspace_root,"image_id":r.image,"base_image_id":r.parent_image,"owner_ref":r.owner,"deployment":self.config.deployment,"helper_protocol":super::HELPER_PROTOCOL,"policy_version":1,"filesystem_only":true,"bytes":r.bytes,"expires_at_ms":r.expires_at_ms}),
             created_at_ms: r.created,
         }
     }
@@ -477,10 +488,7 @@ impl DockerProvider {
             if r.state != "committing" {
                 r.state = "deleting".into();
                 self.snapshots.put(&r)?;
-                if control.state()? == "snapshotting" {
-                    control.set("cleanup")?;
-                    let _ = control.recover().await;
-                }
+                let _ = self.restore_snapshot_source(&r, &control).await;
             }
         }
         result
@@ -504,7 +512,7 @@ impl DockerProvider {
         r.state = "committing".into();
         self.snapshots.put(r)?;
         let tag = self.snapshot_tag(&r.id);
-        self.await_commit_job(r).await?;
+        let writer = self.await_commit_job(r).await;
         let image = match self.image_info(&tag).await {
             Ok(v) => v,
             Err(e) => {
@@ -512,7 +520,7 @@ impl DockerProvider {
                     r.state = "captured".into();
                     self.snapshots.put(r)?;
                 }
-                return Err(e);
+                return Err(writer.err().unwrap_or(e));
             }
         };
         self.validate_snapshot_image(r, &image)?;
@@ -556,6 +564,27 @@ impl DockerProvider {
         self.snapshots.put(r)?;
         Ok(self.snapshot_value(r))
     }
+    async fn restore_snapshot_source(
+        &self,
+        r: &Record,
+        control: &Control,
+    ) -> Result<(), ProviderControlError> {
+        if control.state()? != "snapshotting" {
+            return Ok(());
+        }
+        let value = match self.raw_inspect(&r.source).await {
+            Ok(value) => value,
+            Err(ProviderControlError::NotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        self.validate_container(&value, Some(&Value::String(r.parent_image.clone())))?;
+        if value["State"]["Running"] == false {
+            self.config.checked(args(&["start", &r.source])).await?;
+            self.snapshot_health(&r.source).await?;
+        }
+        control.set("ready")
+    }
+
     async fn snapshot_health(&self, id: &str) -> Result<(), ProviderControlError> {
         let out = self
             .config
@@ -570,14 +599,18 @@ impl DockerProvider {
                     "-I",
                     "/usr/local/lib/xgovernor/helper.py",
                 ]),
-                Some(serde_json::to_vec(&json!({"protocol":2,"op":"hello"})).unwrap()),
+                Some(
+                    serde_json::to_vec(&json!({"protocol":super::HELPER_PROTOCOL,"op":"hello"}))
+                        .unwrap(),
+                ),
                 30_000,
             )
             .await?;
         let v: Value = serde_json::from_slice(&out.stdout).map_err(transport)?;
         if !out.status.success()
             || v["ok"] != true
-            || v["value"]["protocol"] != 2
+            || v["value"]["protocol"] != super::HELPER_PROTOCOL
+            || v["value"]["exec_stdin"] != true
             || v["value"]["uid"] != 10001
         {
             return Err(invalid("snapshot helper handshake failed"));
@@ -706,7 +739,7 @@ impl DockerProvider {
             return Ok(());
         }
         if r.state == "committing" {
-            self.start_commit_job(&r)?;
+            self.ensure_commit_job(&r)?;
             if !self.job_dir(&r.id).join("done.json").exists() {
                 return Err(transport("commit job is pending"));
             }
@@ -723,10 +756,7 @@ impl DockerProvider {
         self.snapshots.put(&r)?;
         let control = self.control(&r.source)?;
         let _gate = control.gate.lock().await;
-        if control.state()? == "snapshotting" {
-            control.set("cleanup")?;
-            control.recover().await?;
-        }
+        self.restore_snapshot_source(&r, &control).await?;
         drop(_gate);
         self.collect_snapshots().await
     }
@@ -741,7 +771,7 @@ impl DockerProvider {
             }
             if matches!(r.state.as_str(), "prepared" | "committing" | "captured") {
                 if r.state == "committing" {
-                    self.start_commit_job(&r)?;
+                    self.ensure_commit_job(&r)?;
                     if !self.job_dir(&r.id).join("done.json").exists() {
                         continue;
                     }
@@ -756,16 +786,11 @@ impl DockerProvider {
                         Err(e) => return Err(e),
                     }
                 }
-                r.state = "deleting".into();
-                self.snapshots.put(&r)?;
-            }
-            if r.state == "deleting" {
                 let control = self.control(&r.source)?;
                 let _gate = control.gate.lock().await;
-                if control.state()? == "snapshotting" {
-                    control.set("cleanup")?;
-                    control.recover().await?;
-                }
+                self.restore_snapshot_source(&r, &control).await?;
+                r.state = "deleting".into();
+                self.snapshots.put(&r)?;
             }
         }
         self.collect_snapshots().await
@@ -889,6 +914,31 @@ mod tests {
             retry_at_ms: 0,
         }
     }
+    #[tokio::test]
+    async fn killed_commit_writer_releases_snapshot_lock_and_returns_its_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("docker");
+        std::fs::write(&cli, "#!/bin/sh\nkill -KILL \"$PPID\"\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = config(dir.path());
+        c.executable = cli.to_string_lossy().into_owned();
+        let provider = DockerProvider::new(c).unwrap();
+        let r = record("original", "image");
+        let error = tokio::time::timeout(Duration::from_secs(3), async {
+            let _guard = provider.snapshot_lock.lock().await;
+            provider.await_commit_job(&r).await
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.to_string().contains("snapshot writer exited"));
+        assert!(!provider.commit_confirmed(&r).unwrap());
+        assert!(provider.snapshot_lock.try_lock().is_ok());
+    }
+
     #[test]
     fn durable_pins_and_abort_tombstones_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();

@@ -28,6 +28,7 @@ class InstallTest(unittest.TestCase):
             bootstrap.mkdir(parents=True)
             (bootstrap / 'bootstrap.py').write_text('# distribution initializer')
             (bootstrap / 'helper.py').write_text('# distribution helper')
+            (bootstrap / 'command_tree.py').write_text('# distribution command supervisor')
             (bundle / 'bin/xg-go').touch()
             shutil.copy2(install.__file__, bundle / 'install.py')
             (bundle / 'examples/config.json').write_text(json.dumps({

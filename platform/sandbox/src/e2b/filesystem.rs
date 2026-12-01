@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt};
 use platform_contracts_operation::{
     capability::{
         export::ExportFileRequest,
@@ -15,8 +16,11 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use std::io::Cursor;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::backend::{connect_json, http_error, shell_quote, E2bBackendState};
 use super::error::E2bFailure;
@@ -36,6 +40,7 @@ impl E2bFileSystem {
         }
     }
     async fn upload_raw(&self, path: &BackendPath, content: Vec<u8>) -> Result<(), OperationError> {
+        let _lease = self.state.lease_use();
         let request = self
             .state
             .envd_request(Method::POST, "/files")
@@ -78,14 +83,63 @@ impl ExportedFileHandle for E2bExportedFileHandle {
     }
 
     async fn open_read(&self) -> Result<ExportedFileReader, OperationError> {
-        let fs = E2bFileSystem::new(Arc::clone(&self.state));
-        let content = fs
-            .read_bytes(ReadBytesRequest {
-                path: self.path.clone(),
-            })
-            .await?;
-        Ok(Box::new(Cursor::new(content)))
+        let state = self.state.clone();
+        state.ensure_active()?;
+        let lease = state.lease_use();
+        let response = open_download(&state, &self.path).await?;
+        let chunks = futures::stream::try_unfold(
+            (response, state, lease),
+            |(mut response, state, lease)| async move {
+                let chunk = tokio::select! {
+                    biased;
+                    reason = state.lease_failed() => return Err(io::Error::other(reason)),
+                    chunk = response.chunk() => chunk.map_err(|error| io::Error::other(
+                        E2bFailure::from_reqwest("failed to read e2b file response", error).message
+                    ))?,
+                };
+                Ok(chunk.map(|chunk| (chunk, (response, state, lease))))
+            },
+        );
+        Ok(Box::new(ExportReader(chunks.boxed().into_async_read())))
     }
+}
+
+struct ExportReader<R>(R);
+
+impl<R: futures::io::AsyncRead + Unpin> AsyncRead for ExportReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let count =
+            std::task::ready!(Pin::new(&mut self.0).poll_read(cx, buffer.initialize_unfilled()))?;
+        buffer.advance(count);
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn open_download(
+    state: &E2bBackendState,
+    path: &BackendPath,
+) -> Result<reqwest::Response, OperationError> {
+    let download = state
+        .envd_request(Method::GET, "/files")
+        .query(&[("path", path.0.as_str())])
+        .header(ACCEPT, "application/octet-stream");
+    let response = tokio::select! {
+        reason = state.lease_failed() => return Err(OperationError::Transport { message: reason }),
+        response = send_replayable(download, "envd_read_file", "failed to download e2b file") => response,
+    }.map_err(|error| OperationError::Transport { message: error.message })?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(OperationError::NotFound {
+            path: path.0.clone(),
+        });
+    }
+    if !response.status().is_success() {
+        return Err(http_error("download e2b file", response).await);
+    }
+    Ok(response)
 }
 
 #[async_trait]
@@ -113,34 +167,15 @@ impl OperationFileSystem for E2bFileSystem {
 
     async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
         self.state.ensure_active()?;
-        let download = self
-            .state
-            .envd_request(Method::GET, "/files")
-            .query(&[("path", request.path.0.as_str())])
-            .header(ACCEPT, "application/octet-stream");
-        let response = send_replayable(download, "envd_read_file")
-            .await
-            .map_err(|error| OperationError::Transport {
-                message: E2bFailure::from_reqwest("failed to download e2b file", error).message,
-            })?;
+        let _lease = self.state.lease_use();
+        let response = open_download(&self.state, &request.path).await?;
 
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(OperationError::NotFound {
-                path: request.path.0,
-            });
+        tokio::select! {
+            reason = self.state.lease_failed() => Err(OperationError::Transport { message: reason }),
+            bytes = response.bytes() => bytes.map(|bytes| bytes.to_vec()).map_err(|error| OperationError::Transport {
+                message: E2bFailure::from_reqwest("failed to read e2b file response", error).message,
+            }),
         }
-        if !response.status().is_success() {
-            return Err(http_error("download e2b file", response).await);
-        }
-
-        response
-            .bytes()
-            .await
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| OperationError::Transport {
-                message: E2bFailure::from_reqwest("failed to read e2b file response", error)
-                    .message,
-            })
     }
 
     async fn write_bytes(
