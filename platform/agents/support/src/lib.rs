@@ -3,6 +3,7 @@ mod error;
 pub mod git;
 pub mod process;
 pub mod redact;
+pub mod tool_output;
 
 pub use error::RuntimeHostError;
 
