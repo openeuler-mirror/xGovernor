@@ -3,7 +3,6 @@
 (function (root) {
   "use strict";
 
-  const PATCH_LIMIT = 8 * 1024 * 1024;
   const FORMAT = "urn:xgovernor:run-record:1";
   const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch"];
   const TERMINAL = new Set(["completed", "cancelled", "failed", "interrupted"]);
@@ -40,7 +39,7 @@
     if (patchView.status === "delivered") {
       const bytes = files["selected.patch"];
       const isBuffer = bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes);
-      if (isBuffer && bytes.byteLength <= PATCH_LIMIT && bytes.byteLength === patchView.bytes) {
+      if (isBuffer && bytes.byteLength === patchView.bytes) {
         try {
           patch = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         } catch (_) {
@@ -66,7 +65,7 @@
       format: FORMAT,
       exported_at: null,
       run,
-      request: projected("request", "config.json"),
+      request: parseJson(files["config.json"]) || projected("request", "config.json"),
       usage: projected("usage", "usage.json"),
       result: projected("result", "result.json"),
       failure: projected("failure", "failure.json"),
@@ -95,6 +94,12 @@
       record.result = wrapped.result;
       if (!record.failure && wrapped.failure) record.failure = wrapped.failure;
       if (!record.run && wrapped.run) record.run = wrapped.run;
+    }
+    if (record.result && record.selection) {
+      record.result = Object.assign({}, record.result, {
+        answer: record.result.answer || record.selection.answer,
+        limitations: record.result.limitations?.length ? record.result.limitations : record.selection.limitations,
+      });
     }
     for (const key of ["run", "request", "usage", "result", "failure", "selection", "patch", "cleanup"]) {
       if (record[key] === undefined) record[key] = null;
@@ -136,7 +141,7 @@
     if (!node) {
       node = {
         id, parents: [], role: null, status: null, firstSequence: sequence, history: [], scores: [],
-        expandedFrom: null, oracleRevision: null, failure: null, sequences: [],
+        details: [], expandedFrom: null, oracleRevision: null, failure: null, sequences: [],
       };
       state.nodes.set(id, node);
       state.order.push(id);
@@ -176,11 +181,69 @@
     for (const parent of parents) if (typeof parent === "string" && !node.parents.includes(parent)) node.parents.push(parent);
   }
 
+  const detailLabels = {
+    author_round: "出题轮次", branch_message: "分支对话", parent_choice: "选父",
+    node_stage: "阶段", retry: "重试", evaluation: "评分反馈", official_evaluation: "官方评测",
+  };
+
+  function detailText(name, d) {
+    switch (name) {
+      case "author_round": return `第 ${d.round + 1} 轮 · ${d.phase} · ${d.trigger_nodes?.join("、") || "初稿或无来源记录"}${d.revision == null ? "" : " · v" + d.revision}${d.reason ? " · " + d.reason : ""}${d.revision_diff ? "\n" + d.revision_diff : ""}`;
+      case "branch_message": return [d.role, d.job_id, d.attempt ? `补救 #${d.attempt}` : null, d.summary, d.query, d.tools?.join(" → ")].filter(Boolean).join(" · ");
+      case "parent_choice": return `第 ${d.round} 轮选父 · UCT ${d.uct ?? "未访问"} · 访问 ${d.visits}${d.candidates ? " · 候选 " + JSON.stringify(d.candidates) : ""}`;
+      case "node_stage": return [d.stage, d.parent_id, d.fork_source, d.state_ref, d.error_class].filter(Boolean).join(" · ");
+      case "retry": return `第 ${d.attempt} 次补救 · ${d.reason}`;
+      case "evaluation": return `${d.purpose} · v${d.revision ?? "?"} · ${d.score} · ${d.feedback}${d.checks?.length ? "\n" + d.checks.map(c => c.line || c.test + " " + c.result).join("\n") : ""}`;
+      case "official_evaluation": return [d.status, d.reason].filter(Boolean).join(" · ");
+    }
+  }
+
+  function recordRound(state, event, data) {
+    if (!state.explicitRounds) {
+      state.authorRounds = [];
+      state.explicitRounds = true;
+    }
+    let round = state.authorRounds.find((r) => r.number === data.round);
+    if (!round) {
+      round = { number: data.round, node: data.node_id, start: null, end: null, version: null,
+        revision: data.base_revision != null, triggers: data.trigger_nodes || [], sequences: [] };
+      state.authorRounds.push(round);
+    }
+    round.sequences.push(event.sequence);
+    if (data.phase === "started") round.start = event.timestamp;
+    else {
+      round.end = event.timestamp;
+      round.failed = data.phase === "failed";
+      round.version = data.revision ?? null;
+    }
+  }
+
   // MCTS-specific extension handling; other namespaces stay generic.
   const MODULES = {
     mcts(state, event, data, sequence) {
       const name = event.payload.name;
       const id = typeof data.node_id === "string" ? data.node_id : null;
+      if (id && Object.hasOwn(detailLabels, name)) {
+        const node = nodeOf(state, id, sequence);
+        node.details.push(event);
+        node.sequences.push(sequence);
+        if (name === "author_round") {
+          recordRound(state, event, data);
+          node.role = "author";
+          node.status = data.phase === "started" ? "running" : data.phase;
+          if (data.revision != null) state.revision = data.revision;
+        } else if (name === "node_stage") {
+          if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
+          if (data.error_class) node.failure = data.error_class;
+          node.status = data.stage;
+          node.role ??= "solver";
+        } else if (name === "parent_choice") state.round = data.round;
+        else if (name === "official_evaluation") state.official = data;
+        else if (name === "evaluation" && data.purpose === "parent_retest") {
+          node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}` });
+        }
+        return true;
+      }
       if (name === "expansion" && id) {
         const node = nodeOf(state, id, sequence);
         node.expandedFrom = typeof data.parent_id === "string" ? data.parent_id : null;
@@ -192,7 +255,10 @@
         const node = nodeOf(state, id, sequence);
         node.oracleRevision = data.revision === undefined ? null : data.revision;
         node.sequences.push(sequence);
-        if (node.role === "author") authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
+        if (node.role === "author") {
+          state.revision = node.oracleRevision;
+          if (!state.explicitRounds) authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
+        }
         return true;
       }
       if (name === "turn_failed" && id) {
@@ -217,7 +283,7 @@
     const limit = upto === undefined ? Infinity : upto;
     const state = {
       sequence: 0, status: null, summary: null, cleanup: null, nodes: new Map(), order: [], selection: null,
-      algorithm: null, authorRounds: [],
+      algorithm: null, authorRounds: [], revision: null, round: null, official: null, currentEvent: null,
       artifacts: [], executions: 0, stopped: null, progress: [], unknown: 0,
       firstTimestamp: null, lastTimestamp: null, lastEvent: null,
     };
@@ -226,6 +292,11 @@
       if (sequence > limit) break;
       state.sequence = sequence;
       state.lastEvent = event;
+      if (["node", "score", "selection", "lifecycle"].includes(event.type) ||
+          (event.type === "extension" && event.payload?.namespace === "mcts" &&
+           typeof event.payload.name === "string" && !event.payload.name.startsWith("plugin."))) {
+        state.currentEvent = event;
+      }
       if (typeof event.timestamp === "string") {
         if (!state.firstTimestamp) state.firstTimestamp = event.timestamp;
         state.lastTimestamp = event.timestamp;
@@ -245,7 +316,7 @@
           node.status = payload.status ?? node.status;
           node.history.push({ sequence, status: payload.status ?? null, timestamp: event.timestamp || null });
           node.sequences.push(sequence);
-          if (node.role === "author") authorStatus(state, node, payload.status, event.timestamp || null, sequence);
+          if (node.role === "author" && !state.explicitRounds) authorStatus(state, node, payload.status, event.timestamp || null, sequence);
           break;
         }
         case "score": {
@@ -386,7 +457,7 @@
     let best = null;
     for (const id of state.order) {
       const score = nodeScore(state.nodes.get(id));
-      if (score && (!best || score.value > best.value)) best = Object.assign({ node: id }, score);
+      if (score && (state.revision == null || [String(state.revision), `oracle-v${state.revision}`].includes(String(score.version).split(":").pop())) && (!best || score.value > best.value || (score.value === best.value && id < best.node))) best = Object.assign({ node: id }, score);
     }
     const scored = state.order.filter((id) => state.nodes.get(id).scores.length).length;
     const result = atEnd ? record.result : null;
@@ -400,7 +471,7 @@
       task: codeSourceText(request.code_source),
       status, statusText: status ? (STATUS_TEXT[status] || status) : null, terminal: TERMINAL.has(status),
       backend: run.backend ?? null,
-      nodes: state.order.length, scored,
+      nodes: state.order.length, scored, round: state.round, revision: state.revision,
       best,
       duration: durationText(state.firstTimestamp, state.lastTimestamp),
       selected,
@@ -430,6 +501,10 @@
         const name = `${payload.namespace ?? "?"}.${payload.name ?? "?"}`;
         if (payload.namespace === "mcts") {
           const node = typeof data.node_id === "string" ? data.node_id : undefined;
+          if (Object.hasOwn(detailLabels, payload.name)) {
+            return { kind: "extension", label: detailLabels[payload.name], node,
+              text: `${node || "—"} · ${detailText(payload.name, data)}${data.detail_artifact ? " · 完整详情 " + data.detail_artifact : ""}` };
+          }
           switch (payload.name) {
             case "expansion": return { kind: "extension", label: "扩展", text: `${data.parent_id ?? "—"} → ${data.node_id ?? "—"}`, node };
             case "oracle": return { kind: "extension", label: "测试修订", text: `${data.node_id ?? "—"} · 第 ${data.revision ?? "—"} 版`, node };
@@ -452,7 +527,7 @@
   }
 
   const api = {
-    FORMAT, PATCH_LIMIT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT,
+    FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT,
     fromFiles, normalize, merge, lastSequence, project, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, durationText, formatNumber, officialEvaluation, codeSourceText,
   };

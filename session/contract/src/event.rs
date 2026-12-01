@@ -34,6 +34,7 @@ pub struct SessionInteractionOption {
 pub enum SessionTurnOutcome {
     Complete,
     MaxTurns,
+    ModelOutputLimit,
     BudgetExhausted,
     Cancelled,
 }

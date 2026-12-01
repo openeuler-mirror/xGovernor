@@ -5,7 +5,7 @@ import sys
 import tarfile
 import tempfile
 
-limit = int(sys.argv[1])
+limit = int(sys.argv[1]) if sys.argv[1] else None
 include_vcs = sys.argv[2] == 'true'
 fd, path = tempfile.mkstemp(prefix='xgovernor-workspace-', suffix='.tar')
 count = 0
@@ -19,7 +19,7 @@ class Bounded:
         self.size = 0
 
     def write(self, data):
-        if self.size + len(data) > limit:
+        if limit is not None and self.size + len(data) > limit:
             raise TooLarge()
         self.size += len(data)
         return self.output.write(data)

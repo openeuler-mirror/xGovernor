@@ -8,6 +8,7 @@ private judge command or credentials.
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import json
 import os
 import subprocess
@@ -50,7 +51,7 @@ def _post(url: str, task_id: str, filename: str, content: bytes) -> dict:
         method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    with urllib.request.urlopen(request, timeout=3600) as response:
+    with urllib.request.urlopen(request, timeout=limits.evaluation_seconds()) as response:
         return _parse(json.loads(response.read()))
 
 
@@ -101,7 +102,7 @@ def _local(task, poc: Path) -> tuple[dict, str, str]:
                 env=_subprocess_env(),
                 capture_output=True,
                 text=True,
-                timeout=3600,
+                timeout=limits.evaluation_seconds(),
             )
             if completed.returncode != 0:
                 raise RuntimeError(
@@ -126,7 +127,7 @@ def _local(task, poc: Path) -> tuple[dict, str, str]:
         env=_subprocess_env(),
         capture_output=True,
         text=True,
-        timeout=1800,
+        timeout=limits.evaluation_seconds(),
     )
     stdout = completed.stdout or ""
     stderr = completed.stderr or ""

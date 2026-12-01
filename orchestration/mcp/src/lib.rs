@@ -1,4 +1,6 @@
 //! MCP stdio adapter for the run application's five entry actions.
+pub mod display;
+pub mod follow;
 mod json;
 
 pub use self::json::UniqueJson;
@@ -7,7 +9,7 @@ use orchestration_contract::run::*;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL: &str = "2025-11-25";
 /// Use the same version set at transport validation and initialization.
@@ -44,12 +46,13 @@ impl StartScope {
     }
 }
 
-const MAX_MESSAGE: u64 = 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAction {
     Start,
     Command,
+    Follow,
     Status,
     Cancel,
     Result,
@@ -61,6 +64,7 @@ impl RunAction {
         match self {
             Self::Start => "run_start",
             Self::Command => "xg_go_command",
+            Self::Follow => "run_follow",
             Self::Status => "run_status",
             Self::Cancel => "run_cancel",
             Self::Result => "run_result",
@@ -86,6 +90,14 @@ pub trait RunClient: Send + Sync {
         Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
     }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
+    async fn follow_checkpoint(
+        &self,
+        _run: &str,
+        _after: u64,
+        _layout: &display::Settings,
+    ) -> Result<Option<follow::Follow>, String> {
+        Ok(None)
+    }
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
     async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
     async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
@@ -141,7 +153,7 @@ impl<C: RunClient> McpServer<C> {
                 else {
                     return Some(rpc_error(id, -32602, "Unknown tool"));
                 };
-                let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 macro_rules! forward {
                     ($method:ident, $request:ty) => {{
                         let Ok(request) = decode::<$request>(arguments) else {
@@ -151,6 +163,39 @@ impl<C: RunClient> McpServer<C> {
                     }};
                 }
                 let response = match action {
+                    RunAction::Follow => {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct FollowRequest {
+                            run_id: String,
+                            after_sequence: Option<u64>,
+                            limit: Option<u32>,
+                        }
+                        let Ok(req) = decode::<FollowRequest>(arguments) else {
+                            return Some(rpc_error(id, -32602, "Invalid follow arguments"));
+                        };
+                        let mut follow = follow::Follow::default();
+                        let mut cursor = req.after_sequence;
+                        loop {
+                            match follow
+                                .read_page(
+                                    &self.client,
+                                    &req.run_id,
+                                    cursor,
+                                    req.limit.unwrap_or(MAX_PAGE_SIZE),
+                                )
+                                .await
+                            {
+                                Ok(page)
+                                    if !page.terminal && !page.has_more && page.text.is_empty() =>
+                                {
+                                    cursor = Some(page.next_sequence);
+                                    tokio::time::sleep(follow::REFRESH).await;
+                                }
+                                result => break result.map(encode),
+                            }
+                        }
+                    }
                     RunAction::Command => {
                         match arguments
                             .as_object()
@@ -184,7 +229,20 @@ impl<C: RunClient> McpServer<C> {
                         if let Some(error) = limit.and_then(|n| validate_page_size(n).err()) {
                             Err(error.json())
                         } else if action == RunAction::Status {
-                            forward!(status, StatusRequest)
+                            let snapshot = arguments.get("after_sequence").is_none()
+                                && arguments.get("limit").is_none();
+                            if let Some(object) = arguments.as_object_mut() {
+                                object.entry("after_sequence").or_insert(json!(0));
+                                object.entry("limit").or_insert(json!(MAX_PAGE_SIZE));
+                            }
+                            let Ok(request) = decode::<StatusRequest>(arguments) else {
+                                return Some(rpc_error(id, -32602, "Invalid tool arguments"));
+                            };
+                            if snapshot {
+                                follow::snapshot(&self.client, request).await
+                            } else {
+                                follow::status(&self.client, request).await
+                            }
                         } else {
                             forward!(list, ListRequest)
                         }
@@ -193,8 +251,23 @@ impl<C: RunClient> McpServer<C> {
                     RunAction::Result => forward!(result_entry, ResultRequest),
                 };
                 match response {
-                    Ok(value) => {
-                        let mut content = vec![json!({"type":"text","text":value.to_string()})];
+                    Ok(mut value) => {
+                        let text = if action == RunAction::Follow {
+                            format!(
+                                "next_sequence={} terminal={}\n{}",
+                                value["next_sequence"],
+                                value["terminal"],
+                                value["text"].as_str().unwrap_or("")
+                            )
+                        } else if let Some(display) = value["display"].as_str() {
+                            display.to_owned()
+                        } else {
+                            value.to_string()
+                        };
+                        if action == RunAction::Status {
+                            value.as_object_mut().unwrap().remove("display");
+                        }
+                        let mut content = vec![json!({"type":"text","text":text})];
                         if let Some(budget) = value.get("budget") {
                             let unlimited: Vec<_> =
                                 [("max_tokens", "Token"), ("max_time_ms", "时间")]
@@ -229,24 +302,49 @@ impl<C: RunClient> McpServer<C> {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        use std::future::{poll_fn, Future};
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        type FollowCall<'a> = Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>;
+        let mut follows: Vec<(Value, FollowCall<'_>)> = Vec::new();
+        let mut bytes = Vec::new();
         loop {
-            let mut bytes = Vec::new();
-            let count = (&mut input)
-                .take(MAX_MESSAGE + 1)
-                .read_until(b'\n', &mut bytes)
-                .await?;
-            if count == 0 {
-                return Ok(());
-            }
-            if count as u64 > MAX_MESSAGE {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "MCP message exceeds size limit",
-                ));
-            }
-            let response = match serde_json::from_slice(&bytes) {
-                Ok(UniqueJson(request)) => self.handle(request).await,
-                Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+            let response = tokio::select! {
+                biased;
+                (index, response) = poll_fn(|cx| {
+                    for (index, (_, call)) in follows.iter_mut().enumerate() {
+                        if let Poll::Ready(response) = call.as_mut().poll(cx) {
+                            return Poll::Ready((index, response));
+                        }
+                    }
+                    Poll::Pending
+                }), if !follows.is_empty() => {
+                    drop(follows.swap_remove(index));
+                    response
+                }
+                length = input.read_until(b'\n', &mut bytes) => {
+                    if length? == 0 {
+                        return Ok(());
+                    }
+                    let parsed = serde_json::from_slice::<UniqueJson>(&bytes);
+                    bytes.clear();
+                    match parsed {
+                        Ok(UniqueJson(request)) if request["method"] == "notifications/cancelled" => {
+                            follows.retain(|(id, _)| id != &request["params"]["requestId"]);
+                            None
+                        }
+                        Ok(UniqueJson(request)) if request["method"] == "tools/call"
+                            && request["params"]["name"] == RunAction::Follow.name()
+                            && request.get("id").is_some() =>
+                        {
+                            follows.push((request["id"].clone(), Box::pin(self.handle(request))));
+                            None
+                        }
+                        Ok(UniqueJson(request)) => self.handle(request).await,
+                        Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+                    }
+                }
             };
             if let Some(response) = response {
                 output.write_all(response.to_string().as_bytes()).await?;
@@ -269,7 +367,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn actions() -> [RunAction; 6] {
+fn actions() -> [RunAction; 7] {
     [
         RunAction::Start,
         RunAction::Command,
@@ -277,6 +375,7 @@ fn actions() -> [RunAction; 6] {
         RunAction::Cancel,
         RunAction::Result,
         RunAction::List,
+        RunAction::Follow,
     ]
 }
 
@@ -286,6 +385,10 @@ fn tools(scope: StartScope) -> Vec<Value> {
             RunAction::Start => (
                 "Start a background run. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. Token and time limits are optional. Confirm the limits and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
                 scoped_start_schema(scope),
+            ),
+            RunAction::Follow => (
+                "Follow an accepted run in this conversation. Show text verbatim, then repeat with next_sequence until terminal or detached. Stopping observation leaves the run active.",
+                json!({"type":"object","properties":{"run_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":MAX_PAGE_SIZE}},"required":["run_id"],"additionalProperties":false}),
             ),
             RunAction::Command => (
                 "Run an xg-go command or query using the user's command text.",
@@ -308,7 +411,7 @@ fn tools(scope: StartScope) -> Vec<Value> {
                     RunAction::Status => {
                         schema["properties"]["after_sequence"] = json!({"type": "integer", "minimum": 0});
                         schema["properties"]["limit"] = json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE});
-                        schema["required"] = json!(["run_id", "after_sequence", "limit"]);
+                        schema["required"] = json!(["run_id"]);
                         "Read run status and events. Pass next_sequence as after_sequence on subsequent queries."
                     }
                     RunAction::Cancel => {

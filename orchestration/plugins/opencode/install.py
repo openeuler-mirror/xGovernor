@@ -12,9 +12,11 @@ from install_support import Installation, STATE, command_file, launch_args, laun
 
 COMMAND = "commands/xg-go.md"
 REMOTE = "xg-go-remote.py"
+PANEL = "plugins/xg-go-view/tui.tsx"
 FILES = {
     "plugins/xg-go.js": HERE / "xg-go.js",
     "skills/xg-go/SKILL.md": HERE.parents[1] / "skills/xg-go/SKILL.md",
+    PANEL: HERE / "tui.tsx",
     COMMAND: HERE / COMMAND,
     REMOTE: HERE.parent / "remote.py",
 }
@@ -26,7 +28,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     root = (config_dir or default).expanduser().absolute()
     sources = {root / name: source for name, source in FILES.items()}
     installation = Installation(root, "opencode", sources, uninstall=uninstall,
-                                added_paths=(root / COMMAND, root / REMOTE), dynamic=lambda p: command_file(root / "commands", p))
+                                added_paths=(root / COMMAND, root / REMOTE, root / PANEL), dynamic=lambda p: command_file(root / "commands", p))
     if not installation.active:
         return
     targets = installation.owned_paths if uninstall else sources

@@ -39,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
         args = guard_args[8:]
         assert args[:4] == ["python3", "-I", "-B", "-c"]
         assert args[4] == self.server.diff_script.read_text()
-        assert args[5:] in (["manifest", "10000"], ["read", "tracked.txt"])
+        assert args[5:] in (["manifest", ""], ["read", "6", "tracked.txt"], ["read", "7", "tracked.txt"])
         assert self.server.attachments in (1, 2)
         directory = self.server.workspace / str(self.server.attachments)
         result = subprocess.check_output(

@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_workspace_pack::{
-    validate_package, BackendTarget, Confirmation, Manifest, EXTRACT_SCRIPT, MAX_ARCHIVE_BYTES,
+    validate_with_limits, BackendTarget, Confirmation, Manifest, EXTRACT_SCRIPT,
 };
 use platform_contracts_operation::{
     capability::{
@@ -51,7 +51,7 @@ impl OwnBackend {
     pub(super) async fn prepare_package(
         &self,
         r: PrepareRootRequest,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> BackendResult<Snapshot> {
         if !self.supports_workspace_packages() {
             return Err(error(
@@ -94,7 +94,9 @@ impl OwnBackend {
                 .as_str()
                 .is_none_or(|key| key.trim().is_empty())
             || confirmation != expected.manifest_sha256
-            || content_base64.len() as u64 > MAX_ARCHIVE_BYTES.div_ceil(3) * 4
+            || self.1.archive_max_bytes.is_some_and(|limit| {
+                content_base64.len() as u64 > limit.div_ceil(3).saturating_mul(4)
+            })
         {
             return Err(invalid());
         }
@@ -107,7 +109,7 @@ impl OwnBackend {
         let confirmation = Confirmation {
             binding_sha256: confirmation,
         };
-        validate_package(&archive, &manifest, &confirmation).map_err(|_| invalid())?;
+        validate_with_limits(&archive, &manifest, &confirmation, self.1).map_err(|_| invalid())?;
 
         // Keep only identifiers and digests in the mutation journal.
         let arguments = json!({
@@ -154,7 +156,7 @@ impl OwnBackend {
         root: &str,
         archive: Vec<u8>,
         digest: String,
-        timeout: u64,
+        timeout: Option<u64>,
     ) -> BackendResult<()> {
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
         let stage = format!("/tmp/.xg-workspace-{branch}");
@@ -163,7 +165,7 @@ impl OwnBackend {
                 command: command.into(),
                 args,
                 cwd: Some(BackendPath("/tmp".into())),
-                timeout_ms: Some(timeout),
+                timeout_ms: timeout,
                 ..Default::default()
             })
         };
@@ -197,6 +199,7 @@ impl OwnBackend {
                     archive_path,
                     root.into(),
                     digest,
+                    serde_json::to_string(&self.1).map_err(internal)?,
                 ],
             )
             .await

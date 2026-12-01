@@ -1,6 +1,7 @@
 """Official SWE-bench evaluation on the host with the selected patch."""
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,7 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
             status = "passed" if verdict else "failed"
         task.official_status = status
         task.official_reason = evaluation["reason"]
+        task.official_tests = evaluation.get("tests_status")
         report = {"status": status, "passed": verdict, "reason": task.official_reason,
                   "evaluation": evaluation}
         (out / "official_result.json").write_text(json.dumps(report), encoding="utf-8")
@@ -122,11 +124,12 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
     predictions = out / "predictions.jsonl"
     predictions.write_text(json.dumps({"instance_id": task.instance_id, "model_name_or_path": MODEL,
                                        "model_patch": patch}) + "\n", encoding="utf-8")
+    evaluation_timeout = limits.evaluation_seconds(swebench=True)
     command = [python, "-m", "swebench.harness.run_evaluation", "--dataset_name", task.dataset_name,
                "--split", task.split, "--predictions_path", str(predictions.resolve()),
                "--instance_ids", task.instance_id, "--max_workers", "1", "--run_id", _run_id(candidate_id, branch_id),
                "--namespace", "swebench", "--cache_level", "instance", "--clean", "False",
-               "--timeout", "600"]
+               "--timeout", str(evaluation_timeout)]
     if getattr(task, "verified_instance", False):
         # The official dataset still owns the evaluation patch. Take its row
         # only after matching the instance used to prepare the solve root.
@@ -135,7 +138,7 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
     with (out / "official.stdout.log").open("wb") as stdout, (out / "official.stderr.log").open("wb") as stderr:
         try:
             result = subprocess.run(command, cwd=out, stdout=stdout, stderr=stderr,
-                                    timeout=660, env={**os.environ,
+                                    timeout=limits.evaluation_wrapper_seconds(evaluation_timeout), env={**os.environ,
                                                      "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
         except (OSError, subprocess.TimeoutExpired) as exc:
             return error(f"host harness did not finish: {type(exc).__name__}")
@@ -146,6 +149,7 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
         return error(f"host harness exited with status {result.returncode}")
     passed = False
     found = False
+    tests = None
     for path in out.rglob("*.json"):
         if path.name in {"instance.json", "official_result.json"}:
             continue
@@ -156,14 +160,20 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
         if isinstance(value, dict) and task.instance_id in value.get("resolved_ids", []):
             passed, found = True, True
         if isinstance(value, dict) and isinstance(value.get(task.instance_id), dict):
-            verdict = value[task.instance_id].get("resolved")
+            detail = value[task.instance_id]
+            if isinstance(detail.get("tests_status"), dict):
+                tests = detail["tests_status"]
+            verdict = detail.get("resolved")
             if isinstance(verdict, bool):
                 passed, found = verdict, True
         if isinstance(value, dict) and task.instance_id in value.get("unresolved_ids", []):
             found = True
     if not found:
         return error("host harness produced no verdict; inspect official stdout/stderr")
-    return finish(official_outcome("evaluated", resolved=passed))
+    outcome = official_outcome("evaluated", resolved=passed)
+    if tests is not None:
+        outcome["tests_status"] = tests
+    return finish(outcome)
 
 
 def evaluate(candidate_id, task, output_root: Path, *, host, branch_id, wait_job):

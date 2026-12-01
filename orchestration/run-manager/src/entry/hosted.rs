@@ -243,6 +243,10 @@ pub async fn start_hosted(
     request.source_session = Some(snapshot.source.clone());
     super::validate_start_request(&request)
         .map_err(|error| HostedStartError::Rejected(error.into()))?;
+    config
+        .limits
+        .validate_run_input(&request)
+        .map_err(|error| HostedStartError::Rejected(error.into()))?;
     let root = HostedRoot::from_checkpoint(&request, snapshot)?;
     if let Some(receipt) = service.manager.find_start(&request.start_key)? {
         let accepted = service.manager.request(&receipt.run_id)?;

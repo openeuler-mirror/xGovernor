@@ -61,13 +61,10 @@ MCTS expansion, oracle revisions and stop details use version 1 of the
 notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
-Managed host call deadlines are bounded by remaining time when a run has a
-time limit. Forks and snapshots allow up to 120 seconds, and other short calls
-allow up to 30 seconds.
-Agent turns and exec jobs use the manager's `job_timeout_ms` ceiling (default
-1800000, 30 minutes), with no additional algorithm-side ten-minute cap.
-Accepted jobs still run under the overall time budget.
-The manager prepares the root with up to 120 seconds within that same budget.
+Managed Host workload deadlines are optional. The manager applies
+`job_timeout_ms` for Agent turns and exec jobs and can bound other Host
+operations with `limits.host_operation_timeout_ms`. Both are tightened by
+remaining run time when a time budget is set.
 The hard time deadline cancels execution, including finishing; the reserve is
 an early expansion stop, not an extension of the approved deadline. Already
 admitted work can consume that reserve, so export is not guaranteed after the

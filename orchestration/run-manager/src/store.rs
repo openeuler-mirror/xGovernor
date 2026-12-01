@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,6 +10,7 @@ use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
 use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
+use orchestration_mcp::{display::Settings, follow::Follow};
 use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,8 @@ use crate::config::{select_backend, BackendRegistration, SolverIdentity};
 use crate::entry::HostedStartError;
 use crate::export;
 use crate::Result;
+
+const CHECKPOINT_INTERVAL: u64 = 1000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -78,6 +82,47 @@ struct Record {
 }
 
 impl Record {
+    fn redact_diagnostics(&mut self, secrets: &[String]) {
+        self.summary.summary =
+            crate::redaction::text(std::mem::take(&mut self.summary.summary), secrets);
+        if let Some(failure) = &mut self.failure {
+            failure.message = crate::redaction::text(std::mem::take(&mut failure.message), secrets);
+        }
+        if let Some(result) = &mut self.result {
+            crate::redaction::result_fields(result, secrets);
+        }
+    }
+
+    fn observer_event(&self, raw: &str, secrets: &[String]) -> Result<RunEvent> {
+        let mut event = crate::redaction::stored_event(raw, secrets)?;
+        let summary_only = self
+            .request
+            .config
+            .algorithm
+            .parameters
+            .get("task")
+            .is_some_and(|task| task["mode"] == "zsoft");
+        if summary_only {
+            if let EventPayload::Extension { data, .. } = &mut event.event {
+                if let Some(fields) = data.as_object_mut() {
+                    fields.retain(|name, _| {
+                        matches!(
+                            name.as_str(),
+                            "node_id"
+                                | "role"
+                                | "status"
+                                | "phase"
+                                | "revision"
+                                | "score"
+                                | "round"
+                        )
+                    });
+                }
+            }
+        }
+        Ok(event)
+    }
+
     fn projected_usage(&self) -> Usage {
         // Pending usage is a lower bound even before a vanished owner is observed.
         let mut usage = self.usage.clone();
@@ -97,10 +142,22 @@ fn run_not_found() -> RunError {
 pub struct RunManager {
     root: PathBuf,
     backends: Vec<BackendRegistration>,
+    pub(crate) secrets: std::sync::Arc<Vec<String>>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
 }
 
 impl RunManager {
+    pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
+        self.with_secrets(crate::worker::configured_secrets(config))
+    }
+
+    pub(crate) fn with_secrets(&self, secrets: Vec<String>) -> Self {
+        Self {
+            secrets: std::sync::Arc::new(secrets),
+            ..self.clone()
+        }
+    }
+
     pub fn open(root: impl AsRef<Path>, backends: Vec<BackendRegistration>) -> Result<Self> {
         fs::create_dir_all(root.as_ref())?;
         fs::set_permissions(root.as_ref(), fs::Permissions::from_mode(0o700))?;
@@ -108,6 +165,7 @@ impl RunManager {
         let manager = Self {
             root,
             backends,
+            secrets: Default::default(),
             admitted_solver: None,
         };
         manager.connection()?.execute_batch(
@@ -173,6 +231,7 @@ impl RunManager {
                 Err(error) => return Err(error.into()),
             },
             backends: Vec::new(),
+            secrets: Default::default(),
             admitted_solver: None,
         };
         manager.reader_if_present()?;
@@ -207,13 +266,14 @@ impl RunManager {
     ) -> Result<T> {
         let mut connection = self.reader_if_present()?.ok_or_else(run_not_found)?;
         let tx = connection.transaction()?;
-        let record: Record = serde_json::from_str(
+        let mut record: Record = serde_json::from_str(
             &tx.query_row("SELECT record FROM runs WHERE id=?1", [id], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?
             .ok_or_else(run_not_found)?,
         )?;
+        record.redact_diagnostics(&self.secrets);
         query(&tx, &record)
     }
 
@@ -417,14 +477,58 @@ impl RunManager {
         })
     }
 
+    pub fn follow_checkpoint(
+        &self,
+        run: &str,
+        after: u64,
+        layout: &Settings,
+    ) -> Result<Option<Follow>> {
+        self.read(run, |tx, record| {
+            let latest = after == u64::MAX;
+            let head: u64 = if latest {
+                tx.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
+                             [run], |row| row.get(0))?
+            } else {
+                after
+            };
+            let boundary = head - head % CHECKPOINT_INTERVAL;
+            let path = self.root.join(&record.summary.run_id).join(format!("follow-{boundary}.json"));
+            let (mut state, offset) = match export::read_optional_json(&path)? {
+                Some(value) => (serde_json::from_value::<Follow>(value)?, boundary),
+                None if latest => (Follow::default(), 0),
+                None => return Ok(None),
+            };
+            if latest {
+                let mut forward = tx.prepare(
+                    "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence",
+                )?;
+                for row in forward.query_map(params![run, offset, head], |row| row.get::<_, String>(0))? {
+                    state.consume(record.observer_event(&row?, &self.secrets)?);
+                }
+            }
+            let mut query = tx.prepare(
+                "SELECT event FROM events WHERE run_id=?1 AND sequence<=?2 ORDER BY sequence DESC",
+            )?;
+            for row in query.query_map(params![run, head], |row| row.get::<_, String>(0))? {
+                if state.prepend_history(
+                    record.observer_event(&row?, &self.secrets)?,
+                    layout,
+                ) {
+                    break;
+                }
+            }
+            Ok(Some(state))
+        })
+    }
+
     pub fn status_run(&self, request: StatusRequest) -> Result<StatusResponse> {
-        self.status_with_patch_limit(request, export::DEFAULT_PATCH_LIMIT)
+        self.status_with_patch_limit(request, None)
     }
 
     pub fn status_with_patch_limit(
         &self,
         request: StatusRequest,
-        patch_limit: u64,
+        patch_limit: impl Into<Option<u64>>,
     ) -> Result<StatusResponse> {
         orchestration_mcp::validate_page_size(request.limit)?;
         self.read(&request.run_id, |tx, record| {
@@ -434,20 +538,29 @@ impl RunManager {
             let events = query.query_map(
                 params![request.run_id, request.after_sequence, u64::from(request.limit) + 1],
                 |row| row.get::<_, String>(0),
-            )?.map(|r| Ok(serde_json::from_str::<RunEvent>(&r?)?)).collect::<Result<Vec<_>>>()?;
+            )?.map(|r| record.observer_event(&r?, &self.secrets)).collect::<Result<Vec<_>>>()?;
             let has_more = events.len() > request.limit as usize;
             let events: Vec<_> = events.into_iter().take(request.limit as usize).collect();
             let next_sequence = events.last().map_or(request.after_sequence, |event| event.sequence);
-            let patch_view = self.patch(record, patch_limit).0;
+            let patch_view = self.patch_metadata(record, patch_limit.into());
             Ok(StatusResponse { run: record.summary.clone(), patch_view, events, next_sequence, has_more })
         })
+    }
+
+    pub fn cancel_with_config(
+        &self,
+        request: CancelRequest,
+        config: &crate::config::Configuration,
+    ) -> Result<CancelResponse> {
+        self.with_secrets(crate::worker::configured_secrets(config))
+            .cancel_run(request)
     }
 
     pub fn cancel_run(&self, request: CancelRequest) -> Result<CancelResponse> {
         self.update(&request.run_id, |tx, record| {
             if !terminal(record.summary.status) && record.summary.status != RunStatus::Cancelling {
                 record.summary.status = RunStatus::Cancelling;
-                record.summary.summary = request.reason;
+                record.summary.summary = crate::redaction::text(request.reason, &self.secrets);
                 append_lifecycle(tx, record)?;
             }
             Ok(CancelResponse {
@@ -457,6 +570,10 @@ impl RunManager {
                 cleanup: record.summary.cleanup.clone(),
             })
         })
+    }
+
+    pub(crate) fn run_status(&self, run_id: &str) -> Result<RunStatus> {
+        self.read(run_id, |_, record| Ok(record.summary.status))
     }
 
     /// Worker only: record a terminal after execution has stopped, with an honest
@@ -495,6 +612,18 @@ impl RunManager {
             } else {
                 result
             };
+            let result = result.map(|mut result| {
+                crate::redaction::result_fields(&mut result, &self.secrets);
+                if result
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.artifact_id == "selection.json")
+                {
+                    result.answer.clear();
+                    result.limitations.clear();
+                }
+                result
+            });
             record.summary.status = status;
             record.summary.cleanup = cleanup;
             record.summary.summary = result
@@ -505,7 +634,7 @@ impl RunManager {
         })
     }
 
-    fn patch(&self, record: &Record, limit: u64) -> (PatchView, Option<String>) {
+    fn patch(&self, record: &Record, limit: Option<u64>) -> (PatchView, Option<String>) {
         export::selected_patch(
             &self.root.join(&record.summary.run_id),
             record.result.as_ref(),
@@ -513,23 +642,65 @@ impl RunManager {
         )
     }
 
+    fn patch_metadata(&self, record: &Record, limit: Option<u64>) -> PatchView {
+        export::selected_patch_metadata(
+            &self.root.join(&record.summary.run_id),
+            record.result.as_ref(),
+            limit,
+        )
+    }
+
+    fn result_payload(&self, record: &Record) -> Result<Option<RunResult>> {
+        let result = record.result.clone();
+        let Some(mut result) = result else {
+            return Ok(None);
+        };
+        if result
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.artifact_id == "selection.json")
+        {
+            let path = self
+                .root
+                .join(&record.summary.run_id)
+                .join("selection.json");
+            if let Some(selection) = export::read_optional_json(&path)? {
+                if result.answer.is_empty() {
+                    result.answer = selection["answer"].as_str().unwrap_or_default().into();
+                }
+                if result.limitations.is_empty() {
+                    result.limitations = serde_json::from_value(selection["limitations"].clone())
+                        .unwrap_or_default();
+                }
+                crate::redaction::result_fields(&mut result, &self.secrets);
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn result_run(&self, request: ResultRequest) -> Result<ResultResponse> {
-        self.result_with_patch(request, export::DEFAULT_PATCH_LIMIT)
-            .map(|(result, _)| result)
+        self.read(&request.run_id, |_, record| {
+            Ok(ResultResponse {
+                run: record.summary.clone(),
+                patch_view: self.patch_metadata(record, None),
+                result: self.result_payload(record)?,
+                failure: record.failure.clone(),
+            })
+        })
     }
 
     pub fn result_with_patch(
         &self,
         request: ResultRequest,
-        limit: u64,
+        limit: impl Into<Option<u64>>,
     ) -> Result<(ResultResponse, Option<String>)> {
         self.read(&request.run_id, |_, record| {
-            let (patch_view, patch) = self.patch(record, limit);
+            let (patch_view, patch) = self.patch(record, limit.into());
             Ok((
                 ResultResponse {
                     run: record.summary.clone(),
                     patch_view,
-                    result: record.result.clone(),
+                    result: self.result_payload(record)?,
                     failure: record.failure.clone(),
                 },
                 patch,
@@ -543,29 +714,65 @@ impl RunManager {
         })?;
         if vanished {
             self.update(run_id, |_, _| Ok(()))?;
+        } else {
+            self.project(run_id)?;
         }
         Ok(())
     }
 
+    pub(crate) fn worker_exited(&self, run_id: &str) -> Result<()> {
+        self.update(run_id, |tx, record| {
+            // A redundant worker can exit while the claimant is still alive.
+            if !terminal(record.summary.status)
+                && record.owner.as_ref().is_none_or(|owner| !owner.alive())
+            {
+                mark_interrupted(record);
+                append_lifecycle(tx, record)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn public_request(&self, record: &Record) -> Result<serde_json::Value> {
+        let directory = self.root.join(&record.summary.run_id);
+        let mut request = export::read_optional_json(&directory.join("config.json"))?
+            .ok_or("run request projection unavailable")?;
+        // The optional state file only identifies legacy projections. Export
+        // still works with a missing or damaged state file.
+        let current = export::read_optional_json(&directory.join("state.json"))
+            .ok()
+            .flatten()
+            .is_some_and(|state| state["record"].get("request").is_none());
+        if !current {
+            crate::redaction::value(&mut request, &self.secrets);
+        }
+        Ok(request)
+    }
+
     /// Export the portable record for an active or terminal run.
-    pub fn export_run(&self, run_id: &str, output: &Path, max_patch_bytes: u64) -> Result<()> {
-        let record = self.read(run_id, |tx, record| {
+    pub fn export_run(
+        &self,
+        run_id: &str,
+        output: &Path,
+        max_patch_bytes: impl Into<Option<u64>>,
+    ) -> Result<()> {
+        let mut record = self.read(run_id, |tx, record| {
             let directory = self.root.join(&record.summary.run_id);
             let mut query =
                 tx.prepare("SELECT event FROM events WHERE run_id=?1 ORDER BY sequence")?;
             let events = query
                 .query_map([run_id], |row| row.get::<_, String>(0))?
-                .map(|row| Ok(serde_json::from_str::<serde_json::Value>(&row?)?))
+                .map(|row| crate::redaction::stored_event(&row?, &self.secrets))
                 .collect::<Result<Vec<_>>>()?;
-            let (patch_view, patch) = self.patch(record, max_patch_bytes);
+            let (patch_view, patch) = self.patch(record, max_patch_bytes.into());
             let omitted = export::omissions(&directory, &patch_view)?;
             Ok(serde_json::json!({
                 "format": "urn:xgovernor:run-record:1",
                 "exported_at": utc_timestamp(tx)?,
                 "run": record.summary,
-                "request": record.request,
+                "request": self.public_request(record)?,
                 "usage": record.projected_usage(),
-                "result": record.result,
+                "result": self.result_payload(record)?,
                 "failure": record.failure,
                 "events": events,
                 "selection": export::read_optional_json(&directory.join("selection.json"))?,
@@ -575,6 +782,9 @@ impl RunManager {
                 "omitted": omitted,
             }))
         })?;
+        for field in ["selection", "cleanup"] {
+            crate::redaction::value(&mut record[field], &self.secrets);
+        }
         export::write(output, &record)
     }
 
@@ -646,9 +856,43 @@ impl RunManager {
         if source.source == "run-manager" || matches!(event, EventPayload::Lifecycle { .. }) {
             return Err("lifecycle events are reserved for run management".into());
         }
+        self.record_worker_event(run_id, source, event, false)
+    }
+
+    pub(crate) fn record_algorithm_stderr(
+        &self,
+        run_id: &str,
+        source_sequence: u64,
+        data: crate::worker::StderrDiagnostic,
+    ) -> Result<()> {
+        self.record_worker_event(
+            run_id,
+            EventSource {
+                source: "executor".into(),
+                source_sequence,
+            },
+            EventPayload::Extension {
+                namespace: "run-manager".into(),
+                version: "1".into(),
+                schema: "urn:xgovernor:run-manager:diagnostic:1".into(),
+                name: "algorithm_stderr".into(),
+                data: serde_json::to_value(data)?,
+            },
+            true,
+        )
+    }
+
+    fn record_worker_event(
+        &self,
+        run_id: &str,
+        source: EventSource,
+        event: EventPayload,
+        after_terminal: bool,
+    ) -> Result<()> {
+        let event = crate::redaction::payload(event, &self.secrets)?;
         self.update(run_id, |tx, record| {
             require_owner(record)?;
-            if terminal(record.summary.status) {
+            if terminal(record.summary.status) && !after_terminal {
                 return Err("run has terminated".into());
             }
             append_event(tx, run_id, source, event)
@@ -659,6 +903,25 @@ impl RunManager {
     /// notifications. In-flight tail usage remains recorded even beyond a limit.
     /// False means do not admit more work; the algorithm may still select/export.
     pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<bool> {
+        let available = |record: &Record| {
+            let budget = &record.request.config.budget;
+            record.summary.status == RunStatus::Running
+                && budget.max_tokens.is_none_or(|limit| {
+                    !record.usage.token_usage_incomplete && record.usage.tokens < limit
+                })
+                && budget.max_time_ms.is_none_or(|limit| {
+                    now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms)) < limit
+                })
+                && budget
+                    .max_cost_microunits
+                    .is_none_or(|limit| record.usage.cost_microunits < limit)
+        };
+        if let Some(allowed) = self.read(run_id, |_, record| {
+            require_owner(record)?;
+            Ok((record.usage == usage).then(|| available(record)))
+        })? {
+            return Ok(allowed);
+        }
         self.update(run_id, |_, record| {
             require_owner(record)?;
             if usage.tokens < record.usage.tokens
@@ -668,18 +931,7 @@ impl RunManager {
                 return Err("usage cannot decrease".into());
             }
             record.usage = usage;
-            let budget = &record.request.config.budget;
-            Ok(record.summary.status == RunStatus::Running
-                && !record.usage.token_usage_incomplete
-                && budget
-                    .max_tokens
-                    .is_none_or(|limit| record.usage.tokens < limit)
-                && budget.max_time_ms.is_none_or(|limit| {
-                    now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms)) < limit
-                })
-                && budget
-                    .max_cost_microunits
-                    .is_none_or(|limit| record.usage.cost_microunits < limit))
+            Ok(available(record))
         })
     }
 
@@ -804,6 +1056,7 @@ impl RunManager {
             }
             record.summary.status = RunStatus::Failed;
             record.summary.cleanup = CleanupStatus::Complete;
+            let message = crate::redaction::text(message, &self.secrets);
             record.summary.summary = message.clone();
             record.failure = Some(orchestration_contract::execution::Failure {
                 code: code.into(),
@@ -818,7 +1071,7 @@ impl RunManager {
             require_owner(record)?;
             record.failure = Some(orchestration_contract::execution::Failure {
                 code: "execution_failed".into(),
-                message,
+                message: crate::redaction::text(message, &self.secrets),
             });
             Ok(())
         })
@@ -852,46 +1105,106 @@ impl RunManager {
     }
 
     fn project(&self, id: &str) -> Result<()> {
-        // Hold the writer lock while reloading and projecting the latest durable
-        // record, so a slower entry process cannot overwrite a newer projection.
-        let mut connection = self.connection()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let record: Record = serde_json::from_str(&tx.query_row(
+        let directory = self.root.join(id);
+        fs::create_dir_all(&directory)?;
+        let mut events = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(directory.join("events.jsonl"))?;
+        // Serialize publishers on the existing per-run event file. Load the
+        // snapshot after acquiring it so projections cannot move backwards.
+        loop {
+            if unsafe { libc::flock(events.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        let mut connection = self.reader_connection()?;
+        let tx = connection.transaction()?;
+        let mut record: Record = serde_json::from_str(&tx.query_row(
             "SELECT record FROM runs WHERE id=?1",
             [id],
             |r| r.get::<_, String>(0),
         )?)?;
-        let directory = self.root.join(&record.summary.run_id);
-        fs::create_dir_all(&directory)?;
-        atomic_json(&directory.join("config.json"), &record.request)?;
-        atomic_json(&directory.join("usage.json"), &record.projected_usage())?;
-        atomic_json(&directory.join("result.json"), &record.result)?;
-        atomic_json(&directory.join("failure.json"), &record.failure)?;
-        let mut query =
-            tx.prepare("SELECT sequence,event FROM events WHERE run_id=?1 ORDER BY sequence")?;
-        let mut events = Vec::new();
-        let mut last_sequence = 0_u64;
-        for row in query.query_map([&record.summary.run_id], |row| {
-            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (sequence, json) = row?;
-            last_sequence = sequence;
-            events.extend_from_slice(json.as_bytes());
-            events.push(b'\n');
+        record.redact_diagnostics(&self.secrets);
+        let state_path = directory.join("state.json");
+        let previous = export::read_optional_json(&state_path)?.unwrap_or_default();
+        let projection = &previous["record"];
+        let config_path = directory.join("config.json");
+        if !config_path.is_file() {
+            let mut request = serde_json::to_value(&record.request)?;
+            crate::redaction::value(&mut request, &self.secrets);
+            atomic_json(&config_path, &request)?;
+        } else if projection.get("request").is_some() && !self.secrets.is_empty() {
+            // Older state files carried a second copy of the request.
+            let request = self.public_request(&record)?;
+            atomic_json(&config_path, &request)?;
         }
-        atomic_write(&directory.join("events.jsonl"), &events)?;
-        drop(query);
+        let usage = serde_json::to_value(record.projected_usage())?;
+        let result = serde_json::to_value(&record.result)?;
+        let failure = serde_json::to_value(&record.failure)?;
+        for (key, file, value) in [
+            ("usage", "usage.json", &usage),
+            ("result", "result.json", &result),
+            ("failure", "failure.json", &failure),
+        ] {
+            let path = directory.join(file);
+            if projection.get(key) != Some(value) || !path.is_file() {
+                atomic_json(&path, value)?;
+            }
+        }
+        let confirmed = projection["last_sequence"].as_u64().unwrap_or(0);
+        let last_sequence = project_events(&tx, &mut events, id, confirmed, &self.secrets)?;
+        let interval = CHECKPOINT_INTERVAL;
+        let boundary = last_sequence - last_sequence % interval;
+        if boundary != 0 {
+            let path = directory.join(format!("follow-{boundary}.json"));
+            if !path.exists() {
+                let previous = boundary - interval;
+                let checkpoint =
+                    export::read_optional_json(&directory.join(format!("follow-{previous}.json")))?;
+                let (mut state, offset) = match checkpoint {
+                    Some(value) => (serde_json::from_value::<Follow>(value)?, previous),
+                    None => (Follow::default(), 0),
+                };
+                let mut recent = tx.prepare(
+                    "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence",
+                )?;
+                for row in recent
+                    .query_map(params![id, offset, boundary], |row| row.get::<_, String>(0))?
+                {
+                    let event = record.observer_event(&row?, &self.secrets)?;
+                    let sequence = event.sequence;
+                    state.consume(event);
+                    if sequence % interval == 0 {
+                        atomic_json(&directory.join(format!("follow-{sequence}.json")), &state)?;
+                    }
+                }
+            }
+        }
         let mut state = serde_json::to_value(&record.summary)?;
-        state["patch_view"] =
-            serde_json::to_value(self.patch(&record, export::DEFAULT_PATCH_LIMIT).0)?;
+        state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
         state["record"] = serde_json::json!({
-            "request": record.request,
             "usage": record.projected_usage(),
             "result": record.result,
             "failure": record.failure,
             "last_sequence": last_sequence,
         });
-        atomic_json(&directory.join("state.json"), &state)?;
+        if let Some(legacy) = projection
+            .get("request")
+            .filter(|_| self.secrets.is_empty())
+        {
+            state["record"]["request"] = legacy.clone();
+        }
+        if state != previous {
+            atomic_json(&state_path, &state)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -920,14 +1233,18 @@ fn worker_vanished(record: &Record) -> bool {
 
 fn observe_interruption(record: &mut Record) -> bool {
     if !terminal(record.summary.status) && worker_vanished(record) {
-        record.summary.status = RunStatus::Interrupted;
-        record.summary.cleanup = CleanupStatus::Unknown;
-        record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
-        record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
+        mark_interrupted(record);
         true
     } else {
         false
     }
+}
+
+fn mark_interrupted(record: &mut Record) {
+    record.summary.status = RunStatus::Interrupted;
+    record.summary.cleanup = CleanupStatus::Unknown;
+    record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
+    record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
 }
 
 fn require_owner(record: &Record) -> Result<()> {
@@ -977,7 +1294,7 @@ fn utc_timestamp(tx: &Transaction<'_>) -> rusqlite::Result<String> {
 
 fn append_lifecycle(tx: &Transaction<'_>, record: &Record) -> Result<()> {
     let sequence: u64 = tx.query_row(
-        "SELECT COUNT(*) FROM events WHERE run_id=?1",
+        "SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
         [&record.summary.run_id],
         |r| r.get(0),
     )?;
@@ -1037,6 +1354,74 @@ fn append_event(
         ],
     )?;
     Ok(())
+}
+
+// SQLite commits first. Respect the last complete JSONL row when a writer
+// exits before publishing state.json, and discard a torn trailing row.
+fn project_events(
+    tx: &Transaction<'_>,
+    file: &mut File,
+    id: &str,
+    confirmed: u64,
+    secrets: &[String],
+) -> Result<u64> {
+    let length = file.metadata()?.len();
+    let mut end = length;
+    let projected = if length == 0 {
+        0
+    } else {
+        let mut block = [0; 8192];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut block[..1])?;
+        if block[0] != b'\n' {
+            end = preceding_newline(file, length, &mut block)?;
+            file.set_len(end)?;
+        }
+        if end == 0 {
+            0
+        } else {
+            let start = preceding_newline(file, end - 1, &mut block)?;
+            file.seek(SeekFrom::Start(start))?;
+            let line = BufReader::new(&*file)
+                .split(b'\n')
+                .next()
+                .transpose()?
+                .unwrap_or_default();
+            let event: RunEvent = serde_json::from_slice(&line)?;
+            event.sequence
+        }
+    };
+    file.seek(SeekFrom::Start(end))?;
+    let mut last = projected;
+    let mut query =
+        tx.prepare("SELECT event FROM events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence")?;
+    let mut output = BufWriter::new(&mut *file);
+    for row in query.query_map(params![id, projected], |row| row.get::<_, String>(0))? {
+        let event = crate::redaction::stored_event(&row?, secrets)?;
+        last = event.sequence;
+        serde_json::to_writer(&mut output, &event)?;
+        output.write_all(b"\n")?;
+    }
+    output.flush()?;
+    drop(output);
+    if last != confirmed || length != end {
+        file.sync_data()?;
+    }
+    Ok(last)
+}
+
+fn preceding_newline(file: &mut File, mut end: u64, block: &mut [u8]) -> std::io::Result<u64> {
+    while end != 0 {
+        let start = end.saturating_sub(block.len() as u64);
+        let chunk = &mut block[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(offset) = chunk.iter().rposition(|&value| value == b'\n') {
+            return Ok(start + offset as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {

@@ -89,7 +89,7 @@ class SwePreparedRootTest(unittest.TestCase):
             self.assertEqual(task.runner, str(host.home / ".swe-bench/run_in_instance.sh"))
             (host.repository / "testcases.py").write_text("assert True\n")
             self.assertEqual(interface.evaluate(task, host, "candidate", None, wait_job=host.wait),
-                             (1.0, "====== 1 passed in 0.01s ======\n"))
+                             (1.0, "====== 1 passed in 0.01s ======\n", True))
             passed, patch = interface.official_evaluate(
                 task, "selected", Path(work) / "official", host=host, branch_id="candidate", wait_job=host.wait,
             )

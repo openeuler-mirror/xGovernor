@@ -13,13 +13,13 @@ use orchestration_contract::run::RunStatus;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 pub(crate) struct RecordingBackend {
     inner: Arc<dyn ExecutionBackend>,
     run_id: String,
+    secrets: Arc<Vec<String>>,
     order: AtomicU64,
     writer: Mutex<TapeWriter>,
+    max_bytes: Option<u64>,
 }
 
 struct TapeWriter {
@@ -35,6 +35,8 @@ impl RecordingBackend {
         inner: Arc<dyn ExecutionBackend>,
         run_id: &str,
         directory: &Path,
+        max_bytes: Option<u64>,
+        secrets: Arc<Vec<String>>,
     ) -> crate::Result<Self> {
         let clock = rusqlite::Connection::open_in_memory()?;
         let file = OpenOptions::new()
@@ -44,8 +46,10 @@ impl RecordingBackend {
             .open(directory.join("execution-recording.raw.jsonl"))?;
         let recording = Self {
             inner,
+            secrets,
             run_id: run_id.into(),
             order: AtomicU64::new(0),
+            max_bytes,
             writer: Mutex::new(TapeWriter {
                 file,
                 clock,
@@ -76,7 +80,8 @@ impl RecordingBackend {
         Ok(())
     }
 
-    fn write(&self, name: &str, data: Value) {
+    fn write(&self, name: &str, mut data: Value) {
+        crate::redaction::value(&mut data, &self.secrets);
         let mut writer = self.writer.lock().unwrap();
         if writer.error.is_some() {
             return;
@@ -107,8 +112,8 @@ impl RecordingBackend {
             let mut bytes = serde_json::to_vec(&line)?;
             bytes.push(b'\n');
             writer.bytes += bytes.len() as u64;
-            if writer.bytes > MAX_BYTES {
-                return Err("execution recording exceeds 16 MiB".into());
+            if self.max_bytes.is_some_and(|limit| writer.bytes > limit) {
+                return Err("execution recording exceeds its configured size limit".into());
             }
             writer.file.write_all(&bytes)?;
             Ok(())

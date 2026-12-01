@@ -136,3 +136,47 @@ test("collects MCTS author rounds and keeps the author out of the search tree", 
   assert.deepEqual(Array.from(positions.keys()).sort(), ["root", "root/c0"]);
   assert.ok(edges.every((edge) => edge.to !== "author" && edge.from !== "author"));
 });
+
+test("details follow the replay cursor through a triggered revision and official grading", () => {
+  sequence = 0;
+  const run = R.normalize({ events: [
+    mcts("author_round", { node_id: "author", round: 1, phase: "started", base_revision: 0, trigger_nodes: ["c0"] }),
+    mcts("retry", { node_id: "c0", attempt: 1, reason: "missing file" }),
+    ev("execution", { method: "snapshot" }),
+    mcts("author_round", { node_id: "author", round: 1, phase: "completed", revision: 1, trigger_nodes: ["c0"] }),
+    mcts("official_evaluation", { node_id: "c0", status: "failed", tests: { FAIL_TO_PASS: { failure: ["test_answer"] } } }),
+  ] });
+  const early = R.project(run, 3);
+  assert.equal(early.currentEvent.sequence, 2);
+  assert.equal(early.official, null);
+  assert.equal(early.authorRounds[0].end, null);
+  assert.match(R.describe(early.nodes.get("c0").details[0]).text, /missing file/);
+  const end = R.project(run);
+  assert.equal(end.authorRounds.length, 1);
+  assert.deepEqual(end.authorRounds[0].triggers, ["c0"]);
+  assert.equal(end.revision, 1);
+  assert.deepEqual(end.official.tests.FAIL_TO_PASS.failure, ["test_answer"]);
+});
+
+test("failed fork retains its parent and historical numeric score version", () => {
+  sequence = 0;
+  const run = R.normalize({ events: [
+    mcts("author_round", {node_id:"author", round:0, phase:"completed", revision:1}),
+    ev("score", {node_id:"root", metrics:{score:0.5}, evaluation_version:"1"}),
+    mcts("node_stage", {node_id:"child", parent_id:"root", stage:"fork_failed", error_class:"TimeoutError"}),
+    mcts("expansion", {node_id:"other", parent_id:"root"}),
+    ev("execution", {method:"release"}),
+  ] });
+  const state = R.project(run);
+  assert.deepEqual(state.nodes.get("child").parents, ["root"]);
+  assert.equal(state.nodes.get("child").failure, "TimeoutError");
+  assert.equal(state.currentEvent.sequence, 4);
+  assert.equal(R.summarize(run, state, true).best.value, 0.5);
+});
+
+test("business event advances through scoring, selection and termination", () => {
+  const run = R.normalize({events: require("./follow-events.json")});
+  assert.equal(R.summarize(run, R.project(run, 5), false).best, null);
+  assert.match(R.describe(R.project(run, 5).currentEvent).text, /—/);
+  assert.deepEqual([1,2,3,4,5,6].map(seq => R.project(run, seq).currentEvent.sequence), [1,2,3,3,5,6]);
+});

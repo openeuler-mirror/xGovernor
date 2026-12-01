@@ -1,5 +1,7 @@
 # 使用指南
 
+作业和模型输出的部署上限可分别配置，缺省值见[限制与上限](configuration.md#限制与上限)。
+
 ## 常用命令
 
 ```sh
@@ -27,11 +29,30 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]... [--
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的任务（如 SWE-bench 实例）。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
-- **预算**默认不限。MCTS 的花费主要取决于搜索轮次 `max_iters` 和分支数 `branching`。需要限制时可单独或同时指定 `--max-tokens N` 和 `--max-minutes M`。省略的选项仍会使用配置中已有的 `defaults.budget`。
+- **预算**默认不限。MCTS 的花费主要取决于搜索轮次 `max_iters` 和分支数 `branching`。需要限制时可单独或同时指定 `--max-tokens N` 和 `--max-minutes M`。省略的选项仍会使用配置中已有的 `defaults.budget`。MCTS 默认预留已配置时间或 token 额度的 10% 用于收尾。触及预留时，停止原因包含 `finish_reserve_ratio` 和实际用量。
 
 命令先显示确认信息：目标、算法、参数、预算和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。运行受理后在后台进行，关闭终端不影响运行。重复执行同一条命令会发起新的运行。
 
 需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。JSON 请求用 `config.budget` 指定上限，用 `approval.budget` 批准相同的额度，缺省或 `null` 的上限表示不限。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
+
+generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、显式 `config.algorithm.parameters.task.arguments.goal`、顶层 `content`。其中非空且互不重复的段落用空行连接，保留段落原文。
+
+## 实时跟随
+
+在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
+OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 和 dsh 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在 Pi、xiaoO 托管会话中，`/xg-go status` 查看最近运行。HTTP 客户端为 `/sessions/turns` 请求设置 `Accept: text/event-stream`，可用 `/xg-go follow RUN_ID --after N` 从序号 N 持续接收进度和终态。普通 JSON 调用返回本次查询的画面。
+
+```sh
+xg-go follow RUN_ID                  # 从当前状态开始
+xg-go follow RUN_ID --from 0          # 从受理开始
+xg-go follow RUN_ID --after-sequence 12
+xg-go follow RUN_ID --from 0 | less  # 在完整记录中翻页、搜索
+```
+
+终端顶部显示阶段、轮次、活跃节点、当前出题版本的最高分、用时和已报告的 token。方向键和 PgUp/PgDn 翻看详情，End 回到最新事件，q、Esc 或 Ctrl-C 脱离观察，并将本次已观察的历史写回终端。`xg-go status RUN_ID` 显示同一画面的快照。`XG_FOLLOW_HEIGHT` 和 `XG_FOLLOW_WIDTH` 分别控制详情区行数（默认 8）与折行宽度（默认 100 列）。只传运行 ID 查询状态可取得当前快照；指定 `after_sequence` 或 `limit` 时，状态返回对应事件及续读游标。Markdown 与文本长内容可按事件序号从 `run_status` 或导出记录读取，查看器可离线打开导出的记录。跟随断开后用最后显示的 `next_sequence` 续接。运行结束后，`xg-go result RUN_ID` 显示候选、资源清理状态和补丁信息。本地运行可在运行目录读取 `selected.patch`。远程查看器通过受控制品接口按需读取已登记的补丁正文。托管会话在源工作区生成可应用的完整补丁，结果会给出补丁路径。
+
+Agent 达到回合步数或模型输出额度时分别记录 `max_turns`、`model_output_limit`。失败前收到的文本保存在 `partial_output`。步数或输出额度触顶的候选须有实际产品差异（不含 Author 的评分制品）且通过独立评估，才能参加终选。终选记录会标明入选候选的停止原因。
+
 
 ## 本机工作区上传
 
@@ -64,7 +85,7 @@ OpenCode 在每次启动时读取这些变量；xiaoO 和 dsh 在安装插件时
 ## 结果、导出与回放
 
 - `xg-go result RUN_ID`：运行结论、选中的候选和交付文件。`stop_reason` 为 `no_candidates` 时没有可交付的补丁，原因见 `limitations`。
-- 交付文件在运行目录 `~/.local/share/xg-go/runs/RUN_ID/` 下，如 `selected.patch`（选中的补丁）、`workspace.tar`、`events.jsonl`，具体视任务而定。
+- 交付文件在运行目录 `~/.local/share/xg-go/runs/RUN_ID/` 下，如 `selected.patch`（选中的补丁）、`workspace.tar`，具体视任务而定。完整事件通过状态页或导出读取。
 - `xg-go export RUN_ID --output run.json`：导出事件、结果、选择依据和补丁，不含 `workspace.tar`。
 - `xg-go view [--port N]`：在前台启动本机回放查看器（默认端口 8765）。打开终端打印的一次性网址，可切换运行、查看补丁、载入导出的 JSON。该网址相当于临时凭据，不要分享。
 
@@ -110,7 +131,8 @@ SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docke
 | --- | --- |
 | `xg_go_command` | `{"command":"…"}`，命令与 CLI 相同，如 `"<目标> --max-tokens 100000"`、`"status RUN_ID"` |
 | `run_start` | JSON 请求（`start_key`、`goal`、`content`、`code_source`、`config`、`approval`），可选 `algorithm` 和 `algorithm_parameters` |
-| `run_status` | `run_id`、`after_sequence`（从 0 开始，之后用返回的 `next_sequence`）、`limit`（1–1000） |
+| `run_follow` | 首次传 `run_id`、`after_sequence: 0`，重连可省略游标取当前快照，续读传返回的 `next_sequence` |
+| `run_status` | `run_id`。指定 `after_sequence` 或 `limit`（1–1000）读取事件页并取得续读游标 |
 | `run_list` | `limit`，可选 `source_session_id`、`cursor` |
 | `run_result` | `run_id` |
 | `run_cancel` | `run_id`、`reason` |
@@ -123,10 +145,9 @@ SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docke
 
 - Pi 只能作为 xg-server 托管会话使用，没有本机插件。OpenCode 与 dsh 只提供本机插件，不能作为托管会话。
 - 以数字开头命名的算法不会生成 dsh 斜杠命令，只能通过 Skill 使用。
-- `status` 与 `result` 不显示累计用量和预算余额，用量从 `xg-go view` 或导出结果中查看。
+- 跟随与状态快照显示算法最近报告的 token 用量。完整计量可从 `xg-go view` 或导出结果中查看。
 - 托管会话中，运行在准备阶段（回执只有 `start_key`）时不能取消，等取得 `run_id` 后再取消。
 - 指定会话后端时，Pi 与 xiaoO 的字段不同，分别为 `ext.runtime_pi.backend_id` 与 `ext.xiaoo.backend_id`。
-- generic 任务在运行期间修改了测试时，记录的测试版本可能与实际评分所用的不一致。
 - 模型服务持续限流时，单个分支启动失败可能使整个运行提前结束。
 - 会话回合进行中宿主重启时，会话可能恢复到回合开始前的状态，而工作区的改动已经发生。
 - 失败的运行经 `xg-go reap` 回收后，`status` 与 `result` 仍可能显示清理状态未知，以 `reap` 的输出为准。

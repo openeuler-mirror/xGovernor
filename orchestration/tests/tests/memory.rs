@@ -11,7 +11,7 @@ macro_rules! case {
                 context: CallContext {
                     plugin_id: "algorithm".into(),
                     run_id: stringify!($name).into(),
-                    timeout_ms: 1000,
+                    timeout_ms: Some(1000),
                 },
                 root_state_id: "root".into(),
                 network_policy: NetworkPolicy::Offline,
@@ -55,7 +55,7 @@ async fn export_workspace() {
         context: CallContext {
             plugin_id: "algorithm".into(),
             run_id: "export".into(),
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
         },
         root_state_id: "root".into(),
         network_policy: NetworkPolicy::Offline,

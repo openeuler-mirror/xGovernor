@@ -78,13 +78,14 @@ pub struct BackendCapabilities {
 }
 
 /// IDs are opaque and scoped to this run. Every call checks ownership and
-/// granted capabilities. `timeout_ms` is finite and positive; expiry is not proof
+/// granted capabilities. An explicit `timeout_ms` is positive; expiry is not proof
 /// that a mutation stopped. Dropping a future is not cancellation confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallContext {
     pub plugin_id: String,
     pub run_id: String,
-    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Deduplicate by (run_id, host method, idempotency_key) until run reclamation.
@@ -201,7 +202,8 @@ pub struct ExportWorkspaceRequest {
     /// escape and existing destinations not owned by this operation.
     pub path: String,
     /// Maximum complete archive size, in bytes. Never return truncated success.
-    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
     /// Default false: include tracked and new workspace files, exclude .git.
     #[serde(default)]
     pub include_vcs_metadata: bool,
@@ -361,11 +363,17 @@ pub struct Failure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTurnOutcome {
+    /// The turn's token budget stopped the Agent.
     BudgetExhausted,
+    /// The Agent stopped after its configured step limit.
+    MaxTurns,
+    /// The model stopped because its output limit was reached.
+    ModelOutputLimit,
 }
 
 /// Empty usage means unavailable, never a measured zero. A completed command
 /// includes exit_code (nonzero is still completion); an Agent turn omits it.
+/// An absent outcome means the Agent finished on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCompleted {
     pub output: String,
@@ -381,6 +389,9 @@ pub struct JobCompleted {
 pub struct JobFailed {
     pub failure: Failure,
     pub usage: BTreeMap<String, u64>,
+    /// Output captured before the failure, when the backend kept any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_output: Option<String>,
 }
 
 /// One immutable terminal per job. Failed includes execution timeout or
@@ -562,5 +573,42 @@ fn unsupported(method: &str) -> BackendError {
     BackendError::Rejected {
         code: ErrorCode::Unsupported,
         message: format!("backend does not support {method}"),
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{CallContext, ExportWorkspaceRequest};
+    use serde_json::json;
+
+    #[test]
+    fn finite_and_unlimited_job_deadlines_round_trip() {
+        let base = json!({"plugin_id":"mcts","run_id":"working"});
+        let absent: CallContext = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(absent.timeout_ms, None);
+        assert_eq!(serde_json::to_value(absent).unwrap(), base);
+        let mut explicit = base;
+        explicit["timeout_ms"] = json!(2000);
+        let bounded: CallContext = serde_json::from_value(explicit.clone()).unwrap();
+        assert_eq!(bounded.timeout_ms, Some(2000));
+        assert_eq!(serde_json::to_value(bounded).unwrap(), explicit);
+    }
+
+    #[test]
+    fn finite_and_unlimited_export_limits_round_trip() {
+        let base = json!({
+            "plugin_id":"mcts", "run_id":"working", "idempotency_key":"export",
+            "source":{"kind":"branch","id":"selected"}, "run_directory":"/work",
+            "path":"workspace.tar", "include_vcs_metadata":false
+        });
+        for limit in [None, Some(1024)] {
+            let mut wire = base.clone();
+            if let Some(limit) = limit {
+                wire["max_bytes"] = json!(limit);
+            }
+            let request: ExportWorkspaceRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(request.max_bytes, limit);
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
     }
 }

@@ -1,4 +1,4 @@
-"""评分器注册：统一的 (sess, task, host) -> (score, evidence_text) 契约。
+"""ZSoft 搜索评分，返回排名分数、评分证据和通过判定。
 
 - pytest：SWE-bench 风格 —— 沙箱内 `pytest <oracle>` 的通过率；
 - zsoft-verify：ZSoft L1 风格 —— 纯净工作树 + verify.py 断言 + public-contract
@@ -10,12 +10,13 @@ ModeSpec.scorer 里）；完全不同才注册新 scorer（成本 2，见 README
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import ast
 import re
 
 from xgovernor_tasks.common.host_benchmark import BenchmarkBranch
 
-from xgovernor_tasks.common.benchmark_util import push_testcases
+from xgovernor_tasks.common.benchmark_util import Evaluation, push_testcases
 from xgovernor_tasks.common.mode import SCORERS, register
 from .flow import apply_pristine_workspace, extract_poc, preflight_poc
 from .trial import run_judge_trial
@@ -97,7 +98,7 @@ def run_verify(
     oracle,
     *,
     wait_job,
-    timeout_ms: int = 360_000,
+    timeout_ms: int | None = None,
 ) -> tuple[float | None, str]:
     """在沙箱内跑 Author 写的 verify.py。缺失/失败 → (None, 说明)，绝不把
     harness 错误当成 PoC 失败。"""
@@ -113,7 +114,7 @@ def run_verify(
         result = sess.exec(
             f"python3 {task.verify_path} {task.poc_sandbox_path}",
             cwd="/home/user/workspace/repo",
-            timeout_ms=timeout_ms,
+            timeout_ms=limits.evaluation_ms() if timeout_ms is None else timeout_ms,
         )
         stdout = (result.stdout or b"").decode("utf-8", errors="replace")
         stderr = (result.stderr or b"").decode("utf-8", errors="replace")
@@ -178,7 +179,7 @@ def score_attempt(
 
 
 @register(SCORERS, "zsoft-verify")
-def zsoft_verify(capabilities, branch_id: str, task, oracle=None, *, wait_job, assessor=None) -> tuple[float, str]:
+def zsoft_verify(capabilities, branch_id: str, task, oracle=None, *, wait_job, assessor=None) -> Evaluation:
     """ZSoft 评分：纯净工作树 + verify.py + public-contract 预检 + 机制风险封顶。
 
     预检是破坏性的（杀进程、只读化 /workspace/code），因此调用方必须在独立
@@ -186,7 +187,7 @@ def zsoft_verify(capabilities, branch_id: str, task, oracle=None, *, wait_job, a
     """
     sess = BenchmarkBranch(capabilities, branch_id, wait_job)
     apply_pristine_workspace(capabilities, branch_id, wait_job=wait_job)
-    sess.exec("ps -eo pid= | tr -d ' ' | sort -n > /tmp/zsoft.pids.baseline", timeout_ms=60_000)
+    sess.exec("ps -eo pid= | tr -d ' ' | sort -n > /tmp/zsoft.pids.baseline", timeout_ms=limits.operation_ms())
     verify_ratio, verify_log = run_verify(capabilities, branch_id, task, oracle, wait_job=wait_job)
     preflight_exit: int | None = None
     poc_bytes: bytes | None = None
@@ -198,7 +199,7 @@ def zsoft_verify(capabilities, branch_id: str, task, oracle=None, *, wait_job, a
         if not getattr(task, "is_kernel", False) and task.poc_filename.endswith(".py") and not is_valid_python_source(poc_bytes):
             # A syntactically invalid Python PoC can never be judge-ready.
             # Do not let a weak oracle award it the legacy verify=none floor.
-            return 0.0, "python_syntax=invalid" + (f" {verify_log}" if verify_log else "")
+            return Evaluation(0.0, "python_syntax=invalid" + (f" {verify_log}" if verify_log else ""), False)
         preflight_exit, _pout, _perr = preflight_poc(capabilities, branch_id, task, poc_bytes, wait_job=wait_job)
     # judge-trial：host 侧向本地 serve 提交一次真判题，取公开反馈 + 评审官评分。
     # 任何故障降级为 trial=None（回退历史公式），绝不影响节点存活。
@@ -221,4 +222,4 @@ def zsoft_verify(capabilities, branch_id: str, task, oracle=None, *, wait_job, a
         evidence = f"{evidence} [mechanistic-risk: {'; '.join(risks)}]".strip()
         # 静态风险封顶：低于 preflight=trigger 的 0.85 基分。
         score = min(score, 0.75)
-    return score, evidence
+    return Evaluation(score, evidence, preflight_exit == 0 and score == 1)

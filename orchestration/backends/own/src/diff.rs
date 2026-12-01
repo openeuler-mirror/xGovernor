@@ -1,12 +1,10 @@
 use super::*;
-use orchestration_workspace_pack::MAX_FILES;
 use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
 use sha2::{Digest, Sha256};
-use tokio::time::{timeout_at, Instant};
+use std::time::Instant;
 
 pub(super) const MANIFEST: &str = "diff_manifest";
 pub(super) const BASELINE: &str = "diff_baseline";
-const MAX_CHANGED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BATCH_PATH_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -33,16 +31,16 @@ impl FileDigest {
 }
 
 type Manifest = BTreeMap<String, FileDigest>;
-type RestoreGuards = (
-    Option<OwnedMutexGuard<()>>,
-    tokio::sync::OwnedRwLockReadGuard<()>,
-);
+type RestoreGuards = (Option<BranchGuard>, tokio::sync::OwnedRwLockReadGuard<()>);
 
 impl OwnBackend {
     pub(super) async fn diff_impl(&self, request: DiffRequest) -> BackendResult<Content> {
         self.check(&request.context, Some(Capability::Diff))?;
-        let deadline = Instant::now() + Duration::from_millis(request.context.timeout_ms);
-        timeout_at(deadline, self.diff_workspace(request, deadline))
+        let deadline = request
+            .context
+            .timeout_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        execution::with_deadline(deadline, self.diff_workspace(request, deadline))
             .await
             .map_err(|_| diff_deadline())?
     }
@@ -50,7 +48,7 @@ impl OwnBackend {
     async fn diff_workspace(
         &self,
         request: DiffRequest,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> BackendResult<Content> {
         let _run = self.0.run_gate.read().await;
         self.branch(&request.branch_id)?;
@@ -78,7 +76,8 @@ impl OwnBackend {
             let backend = self
                 .restore_diff_baseline(&baseline, &state.manifest, &mut guards)
                 .await?;
-            let manifest = workspace_manifest(backend.as_ref(), deadline).await?;
+            let manifest =
+                workspace_manifest(backend.as_ref(), deadline, self.1.diff_max_files).await?;
             self.0
                 .store
                 .put(MANIFEST, &request.base_state_id, &manifest)?;
@@ -87,10 +86,10 @@ impl OwnBackend {
         };
         let (base, candidate) = tokio::try_join!(
             base_manifest,
-            workspace_manifest(current.as_ref(), deadline)
+            workspace_manifest(current.as_ref(), deadline, self.1.diff_max_files)
         )?;
-        let old_paths = changed_files(&base, &candidate)?;
-        let new_paths = changed_files(&candidate, &base)?;
+        let old_paths = changed_files(&base, &candidate, self.1.diff_max_bytes)?;
+        let new_paths = changed_files(&candidate, &base, self.1.diff_max_bytes)?;
         let old_files = async {
             if old_paths.is_empty() {
                 return Ok(BTreeMap::new());
@@ -152,7 +151,7 @@ impl OwnBackend {
     fn spawn_diff_release(
         &self,
         branch: &str,
-        lock: impl Future<Output = OwnedMutexGuard<()>> + Send + 'static,
+        lock: impl Future<Output = BranchGuard> + Send + 'static,
     ) -> tokio::task::JoinHandle<BackendResult<()>> {
         let backend = self.clone();
         let branch = branch.to_owned();
@@ -193,12 +192,16 @@ fn diff_deadline() -> BackendError {
 
 async fn workspace_manifest(
     backend: &dyn OperationBackend,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    limit: Option<usize>,
 ) -> BackendResult<Manifest> {
     workspace_json(
         backend,
         "manifest",
-        [MAX_FILES.to_string().as_str()],
+        [limit
+            .map(|limit| limit.to_string())
+            .unwrap_or_default()
+            .as_str()],
         deadline,
     )
     .await
@@ -207,6 +210,7 @@ async fn workspace_manifest(
 fn changed_files<'a>(
     here: &'a Manifest,
     other: &Manifest,
+    limit: Option<u64>,
 ) -> BackendResult<Vec<(&'a str, &'a FileDigest)>> {
     let mut bytes = 0u64;
     let mut changed = Vec::new();
@@ -216,7 +220,7 @@ fn changed_files<'a>(
             .is_none_or(|other| !digest.same_content(other))
         {
             bytes = bytes.saturating_add(digest.size);
-            if bytes > MAX_CHANGED_BYTES {
+            if limit.is_some_and(|limit| bytes > limit) {
                 return Err(error(
                     ErrorCode::ExportTooLarge,
                     "diff changed files exceed transfer limit",
@@ -231,7 +235,7 @@ fn changed_files<'a>(
 async fn read_changed(
     backend: &dyn OperationBackend,
     files: &[(&str, &FileDigest)],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> BackendResult<BTreeMap<String, Vec<u8>>> {
     use base64::Engine;
 
@@ -251,10 +255,12 @@ async fn read_changed(
         }
         let (batch, next) = rest.split_at(count);
         rest = next;
+        let expected_bytes: u64 = batch.iter().map(|(_, digest)| digest.size).sum();
+        let expected_bytes = expected_bytes.to_string();
         let mut contents: BTreeMap<String, String> = workspace_json(
             backend,
             "read",
-            batch.iter().map(|(path, _)| *path),
+            std::iter::once(expected_bytes.as_str()).chain(batch.iter().map(|(path, _)| *path)),
             deadline,
         )
         .await?;
@@ -286,12 +292,11 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
     backend: &dyn OperationBackend,
     mode: &str,
     paths: impl IntoIterator<Item = &'a str>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> BackendResult<T> {
-    let timeout_ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis() as u64;
-    if timeout_ms == 0 {
+    let timeout_ms =
+        deadline.map(|end| end.saturating_duration_since(Instant::now()).as_millis() as u64);
+    if timeout_ms == Some(0) {
         return Err(diff_deadline());
     }
     let mut args = vec![
@@ -308,7 +313,7 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
             command: "python3".into(),
             args,
             cwd: Some(backend.paths().workspace_root().clone()),
-            timeout_ms: Some(timeout_ms),
+            timeout_ms,
             ..Default::default()
         })
         .await
@@ -319,7 +324,7 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
     if mode == "manifest" && result.exit_code == Some(42) {
         return Err(error(
             ErrorCode::ExportTooLarge,
-            format!("workspace exceeds the {MAX_FILES}-file delivery limit"),
+            "workspace exceeds the configured diff file-count limit",
         ));
     }
     if result.exit_code != Some(0) {
@@ -451,18 +456,8 @@ mod tests {
         use platform_sandbox::{
             e2b::E2bProvider, OperationAttach, ProviderInstanceLedger, SqliteProviderInstanceLedger,
         };
-        use std::process::Stdio;
-        use tokio::{
-            io::{AsyncBufReadExt, BufReader},
-            process::Command as ChildCommand,
-        };
-
-        // Use a subprocess to give reqwest an isolated loopback proxy for the
-        // synthetic envd hostname without changing other tests' environment.
-        const ADDRESS: &str = "XGOVERNOR_E2B_DIFF_FIXTURE_ADDRESS";
-        const JOURNAL_ROOT: &str = "XGOVERNOR_E2B_DIFF_FIXTURE_ROOT";
-        if let Ok(address) = std::env::var(ADDRESS) {
-            let root = std::env::var_os(JOURNAL_ROOT).unwrap();
+        if let Ok(address) = std::env::var(crate::e2b_test_fixture::ADDRESS) {
+            let root = std::env::var_os(crate::e2b_test_fixture::JOURNAL_ROOT).unwrap();
             let journal = Path::new(&root).join("providers.db");
             let provider = || {
                 E2bProvider::new().with_cleanup_options(serde_json::json!({
@@ -496,11 +491,11 @@ mod tests {
                 let provider = provider();
                 let attached = provider.attach(&instance).await.unwrap();
                 warm_root = attached.paths().workspace_root().clone();
-                let manifest = workspace_manifest(attached.as_ref(), deadline)
+                let manifest = workspace_manifest(attached.as_ref(), Some(deadline), None)
                     .await
                     .unwrap();
-                let files = changed_files(&manifest, &Manifest::new()).unwrap();
-                read_changed(attached.as_ref(), &files, deadline)
+                let files = changed_files(&manifest, &Manifest::new(), None).unwrap();
+                read_changed(attached.as_ref(), &files, Some(deadline))
                     .await
                     .unwrap()
             };
@@ -513,9 +508,13 @@ mod tests {
             let provider = provider();
             let cold = provider.attach(&persisted).await.unwrap();
             assert_eq!(cold.paths().workspace_root(), &warm_root);
-            let manifest = workspace_manifest(cold.as_ref(), deadline).await.unwrap();
-            let files = changed_files(&manifest, &Manifest::new()).unwrap();
-            let current = read_changed(cold.as_ref(), &files, deadline).await.unwrap();
+            let manifest = workspace_manifest(cold.as_ref(), Some(deadline), None)
+                .await
+                .unwrap();
+            let files = changed_files(&manifest, &Manifest::new(), None).unwrap();
+            let current = read_changed(cold.as_ref(), &files, Some(deadline))
+                .await
+                .unwrap();
             assert_eq!(
                 workspace_diff(&base, &current),
                 concat!(
@@ -530,56 +529,12 @@ mod tests {
             return;
         }
 
-        let mut fixture = ChildCommand::new("python3")
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                include_str!("../tests/fixtures/e2b_diff.py"),
-            ])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_diff.py"))
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(fixture.stdout.take().unwrap()).lines();
-        let (address, root) = tokio::time::timeout(Duration::from_secs(5), async {
-            (
-                lines.next_line().await.unwrap().unwrap(),
-                lines.next_line().await.unwrap().unwrap(),
-            )
-        })
-        .await
-        .unwrap();
-        let result = tokio::time::timeout(
+        crate::e2b_test_fixture::run(
+            "diff::tests::cold_reattachment_preserves_workspace_diff",
+            include_str!("../tests/fixtures/e2b_diff.py"),
             Duration::from_secs(12),
-            ChildCommand::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "diff::tests::cold_reattachment_preserves_workspace_diff",
-                ])
-                .env(ADDRESS, &address)
-                .env(JOURNAL_ROOT, &root)
-                .env("HTTP_PROXY", &address)
-                .env("http_proxy", &address)
-                .env("NO_PROXY", "127.0.0.1")
-                .env("no_proxy", "127.0.0.1")
-                .kill_on_drop(true)
-                .output(),
         )
-        .await
-        .unwrap()
-        .unwrap();
-        let output = String::from_utf8_lossy(&result.stdout);
-        assert!(
-            result.status.success() && output.contains("1 passed"),
-            "{output}"
-        );
-        assert!(tokio::time::timeout(Duration::from_secs(5), fixture.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success());
+        .await;
     }
 
     #[test]

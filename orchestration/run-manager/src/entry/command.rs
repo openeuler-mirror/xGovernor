@@ -18,6 +18,7 @@ pub enum CommandSource {
 
 pub struct Command {
     pub verb: String,
+    snapshot: bool,
     text: String,
     options: Map<String, Value>,
     parameters: Map<String, Value>,
@@ -46,10 +47,13 @@ impl Command {
         original: Option<&str>,
     ) -> Result<Self> {
         let verb = match words.first().copied() {
-            Some("status" | "result" | "cancel" | "list") if !force_start => words.remove(0),
+            Some("follow" | "status" | "result" | "cancel" | "list") if !force_start => {
+                words.remove(0)
+            }
             _ => "",
         };
         let mut allowed = match verb {
+            "follow" => json!({"after_sequence":null}),
             "status" => json!({"after_sequence":0,"limit":100}),
             "list" => json!({"limit":100,"cursor":null,"source_session_id":null}),
             "cancel" => json!({"reason":"user requested cancellation"}),
@@ -123,9 +127,11 @@ impl Command {
             options.insert(key, value);
         }
         let allowed = allowed.as_object_mut().unwrap();
+        let snapshot = verb == "status" && options.is_empty();
         allowed.append(&mut options);
         Ok(Self {
             verb: verb.into(),
+            snapshot,
             text: goal_text(original, &text),
             options: std::mem::take(allowed),
             parameters,
@@ -133,7 +139,10 @@ impl Command {
     }
 
     pub fn needs_run_id(&self) -> bool {
-        matches!(self.verb.as_str(), "status" | "result" | "cancel") && self.text.is_empty()
+        matches!(
+            self.verb.as_str(),
+            "follow" | "status" | "result" | "cancel"
+        ) && self.text.is_empty()
     }
 
     pub async fn query(mut self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
@@ -164,7 +173,25 @@ impl Command {
             };
         }
         match self.verb.as_str() {
-            "status" => query!(status),
+            "follow" => orchestration_mcp::follow::Follow::default()
+                .read(
+                    client,
+                    args["run_id"].as_str().expect("resolved run ID"),
+                    args["after_sequence"].as_u64(),
+                )
+                .await
+                .map(|page| {
+                    let mut result = json!(page);
+                    result["run_id"] = args["run_id"].clone();
+                    result["after_sequence"] = args["after_sequence"].clone();
+                    result
+                }),
+            "status" if self.snapshot => {
+                orchestration_mcp::follow::snapshot(client, serde_json::from_value(args)?).await
+            }
+            "status" => {
+                orchestration_mcp::follow::status(client, serde_json::from_value(args)?).await
+            }
             "list" => query!(list),
             "cancel" => query!(cancel),
             _ => query!(result_entry),
@@ -221,7 +248,13 @@ impl Command {
             ),
             (time, None) => time,
         };
-        let budget = config.run_budget(options["max_tokens"].as_u64(), time);
+        let mut budget = json!({});
+        if let Some(tokens) = options["max_tokens"].as_u64() {
+            budget["max_tokens"] = json!(tokens);
+        }
+        if let Some(ms) = time {
+            budget["max_time_ms"] = json!(ms);
+        }
         let wire = json!({"start_key":"command", "goal":options["goal"].as_str().unwrap_or(&self.text),
             "content":options["content"].as_str().unwrap_or(""), "code_source":code_source,
             "config":{"budget":budget}, "approval":{"budget":budget}});

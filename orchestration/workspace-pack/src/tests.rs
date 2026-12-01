@@ -22,17 +22,25 @@ fn target() -> BackendTarget {
 }
 
 #[test]
-fn rejects_upload_above_the_delivery_file_limit() -> Result<()> {
+fn upload_file_count_is_optional() -> Result<()> {
     let repo = fixture();
-    for index in 0..=MAX_FILES {
+    let count = 10_001;
+    for index in 0..count {
         fs::write(repo.path().join(format!("file-{index}")), "")?;
     }
-    let error = prepare_scoped(repo.path(), repo.path(), None, target())
+    let pack = prepare_scoped(repo.path(), repo.path(), None, target())?;
+    assert_eq!(pack.manifest().file_count, count);
+    let limits = WorkspaceLimits {
+        max_files: Some(count - 1),
+        ..Default::default()
+    };
+    let error = prepare_with_limits(repo.path(), repo.path(), None, target(), &[], limits)
         .err()
         .expect("oversized workspace must be refused before upload");
-    assert!(error
-        .to_string()
-        .contains(&format!("{MAX_FILES}-file delivery limit")));
+    assert_eq!(
+        error.to_string(),
+        format!("workspace.max_files={}, actual={count}", count - 1)
+    );
     Ok(())
 }
 
@@ -69,7 +77,7 @@ fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
     ] {
         use std::os::unix::fs::PermissionsExt;
         let root = Root::open(allowed.path(), repo, None)?;
-        let mirror = crate::git_index::snapshot(&root)?;
+        let mirror = crate::git_index::snapshot(&root, WorkspaceLimits::default())?;
         assert_eq!(
             mirror.path().metadata()?.permissions().mode() & 0o777,
             0o700
@@ -142,7 +150,8 @@ fn working_tree_policy_and_confirmation() -> Result<()> {
         root.join("large"),
         vec![b'x'; LARGE_FILE_BYTES as usize + 1],
     )?;
-    File::create(root.join("oversize"))?.set_len(MAX_FILE_BYTES + 1)?;
+    let file_limit = 20 * 1024 * 1024;
+    File::create(root.join("oversize"))?.set_len(file_limit + 1)?;
     fs::write(
         root.join("asset"),
         b"version https://git-lfs.github.com/spec/v1\noid sha256:synthetic\nsize 123\n",
@@ -150,7 +159,19 @@ fn working_tree_policy_and_confirmation() -> Result<()> {
     symlink("../outside", root.join("external"))?;
     symlink("/etc/passwd", root.join("absolute"))?;
     symlink("cycle", root.join("cycle"))?;
-    let mut pack = prepare(root, target())?;
+    let unlimited =
+        prepare_with_limits(root, root, None, target(), &[], WorkspaceLimits::default())?;
+    assert!(unlimited
+        .manifest()
+        .files
+        .iter()
+        .any(|file| file.path == "oversize"));
+    drop(unlimited);
+    let limits = WorkspaceLimits {
+        file_max_bytes: Some(file_limit),
+        ..Default::default()
+    };
+    let mut pack = prepare_with_limits(root, root, None, target(), &[], limits)?;
     let exclusions: BTreeMap<_, _> = pack
         .manifest()
         .excluded
@@ -291,13 +312,11 @@ for label, name, kind in [('absolute', '/escaped', 'file'), ('parent', '../escap
         else:
             info.size = 1; archive.addfile(info, io.BytesIO(b'x'))
     data = stream.getvalue(); (root/'bad.tar').write_bytes(data)
-    if label == 'size': m.MAX_CONTENT = 0
-    if label == 'count': m.MAX_FILES = 0
+    limits = {'content_max_bytes': 0} if label == 'size' else {'max_files': 0} if label == 'count' else {}
     try:
-        m.extract(root/'bad.tar', root/'rejected', hashlib.sha256(data).hexdigest())
+        m.extract(root/'bad.tar', root/'rejected', hashlib.sha256(data).hexdigest(), limits)
         raise AssertionError('unsafe archive accepted: '+label)
     except ValueError: pass
-    finally: m.MAX_CONTENT = 200*1024*1024; m.MAX_FILES = 20000
     assert not (root/'rejected').exists()
 assert not list(root.glob('.workspace-pack-*'))
 print('five dangerous input categories rejected; atomic publication and cleanup verified')

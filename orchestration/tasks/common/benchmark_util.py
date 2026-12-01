@@ -1,13 +1,14 @@
 """Pure benchmark helpers and the asynchronous Host adapter shared by scorers."""
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import contextlib
 import contextvars
 import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 REPO_DIR = "/home/user/workspace/repo"
 REPO_TESTCASES = f"{REPO_DIR}/testcases.py"
@@ -65,9 +66,16 @@ def format_pytest_output(result: Any) -> str:
     return completed_output(result)
 
 
-def score_pytest(result: Any) -> tuple[float, str]:
+class Evaluation(NamedTuple):
+    score: float
+    evidence: str
+    passed: bool
+
+
+def score_pytest(result: Any) -> Evaluation:
     text = format_pytest_output(result)
-    return parse_pytest_pass_rate(text), text
+    score = parse_pytest_pass_rate(text)
+    return Evaluation(score, text, completed_exit_code(result) == 0 and score == 1)
 
 
 def harvest_tag(result: Any, tag: str) -> str:
@@ -81,16 +89,20 @@ def harvest_triplet(result: Any) -> dict[str, str]:
 
 
 def pull_testcases(host, branch_id: str, path: Path, *, repo_path: str = REPO_TESTCASES) -> bytes:
-    data = host.file_read(branch_id, repo_path, timeout_ms=120_000)
+    data = host.file_read(branch_id, repo_path, timeout_ms=limits.operation_ms())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return data
 
 
-def push_testcases(host, branch_id: str, path: Path, *, repo_path: str = REPO_TESTCASES) -> None:
-    if path.is_file():
+def push_testcases(host, branch_id: str, path: Path | bytes | None, *, repo_path: str = REPO_TESTCASES) -> None:
+    if isinstance(path, bytes):
+        data = path
+    elif path is not None and path.is_file():
         data = path.read_bytes()
-        host.file_write(branch_id, repo_path, data, timeout_ms=120_000, idempotency_key=operation_key(branch_id, "oracle", repo_path, hashlib.sha256(data).hexdigest()))
+    else:
+        return
+    host.file_write(branch_id, repo_path, data, timeout_ms=limits.operation_ms(), idempotency_key=operation_key(branch_id, "oracle", repo_path, hashlib.sha256(data).hexdigest()))
 
 
 def login_script(script: str) -> list[str]:
@@ -100,13 +112,13 @@ def login_script(script: str) -> list[str]:
 
 
 def ensure_instance(host, branch_id: str, *, wait_job: Callable[[Any], Any]) -> Any:
-    receipt = host.exec(branch_id, ["bash", "-lc", ENSURE_INSTANCE], cwd="/home/user/workspace", timeout_ms=120_000, idempotency_key=operation_key(branch_id, "instance:ensure"))
+    receipt = host.exec(branch_id, ["bash", "-lc", ENSURE_INSTANCE], cwd="/home/user/workspace", timeout_ms=limits.evaluation_ms(swebench=True), idempotency_key=operation_key(branch_id, "instance:ensure"))
     return wait_completed(receipt, wait_job)
 
 
 def run_solver_pytest(host, branch_id: str, *, wait_job: Callable[[Any], Any], oracle: str = "testcases.py") -> Any:
     ensure_instance(host, branch_id, wait_job=wait_job)
-    receipt = host.exec(branch_id, ["bash", "-lc", f"{RUN_IN_INSTANCE} pytest {oracle}"], cwd=REPO_DIR, timeout_ms=600_000, idempotency_key=operation_key(branch_id, "pytest", oracle))
+    receipt = host.exec(branch_id, ["bash", "-lc", f"{RUN_IN_INSTANCE} pytest {oracle}"], cwd=REPO_DIR, timeout_ms=limits.evaluation_ms(swebench=True), idempotency_key=operation_key(branch_id, "pytest", oracle))
     return wait_completed(receipt, wait_job)
 
 

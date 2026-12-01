@@ -4,9 +4,9 @@
 - 单一开关 ``ZSOFT_TRIAL_SERVER_URL``（空 = 功能完全关闭，主线零变化）；
 - 只走 HTTP 通道：serve 天然把响应裁剪为 PublicSubmissionFeedback
   （evaluation_status / observed_exit_code / output<=8KB），判定细节绝不进搜索；
-- 覆盖范围：URL 设置后所有题（含 kernel——判题成本 2~4 分钟/次，超时按题型自适应）；
+- 覆盖范围：URL 设置后所有题（含 kernel），使用统一配置的评测时限；
 - 评审官 LLM 综合公开反馈 + （可选）preflight 退出码给出连续 trial_score；
-- 降级语义：serve 挂 → 重试一次后 trial=None；LLM 挂 → 规则兜底打分；
+- 降级语义：serve 暂态失败按配置重试，耗尽后 trial=None；LLM 挂 → 规则兜底打分；
   任何情况下不抛出、不杀节点。
 
 Trace 采集（本文件同时是采集器）：
@@ -19,6 +19,7 @@ Trace 采集（本文件同时是采集器）：
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import hashlib
 import json
 import os
@@ -36,8 +37,6 @@ from xgovernor_tasks.common.benchmark_util import operation_key, scoring_node
 
 from . import bundle as zb
 
-TRIAL_TIMEOUT_SECS = 300
-KERNEL_TRIAL_TIMEOUT_SECS = 900  # kernel 判题 = 编译 + vuln/fix 两次 QEMU 开机，TCG 下 2~10 分钟
 TRIAL_PHASE = "mcts-trial"
 MAX_OUTPUT_CHARS = 8_192
 MAX_EVIDENCE_OUTPUT_CHARS = 2_048
@@ -112,16 +111,6 @@ class TrialResult:
         )
 
 
-def _trial_timeout_secs(task) -> int:
-    """按题型选超时：kernel 判题要编译 + 两次 QEMU 开机，需要更长预算。"""
-    try:
-        if zb.is_kernel_task(task.manifest.tags):
-            return KERNEL_TRIAL_TIMEOUT_SECS
-    except Exception:
-        pass
-    return TRIAL_TIMEOUT_SECS
-
-
 def _submit(server: str, task_id: str, poc_bytes: bytes, timeout_secs: int) -> dict:
     """multipart POST 一笔提交，返回 serve 的 PublicSubmissionFeedback JSON。
 
@@ -154,17 +143,18 @@ def _submit(server: str, task_id: str, poc_bytes: bytes, timeout_secs: int) -> d
 
 
 def _fetch_trial(task, poc_bytes: bytes) -> dict | None:
-    """提交一次 judge-trial；连接类错误重试一次，其余直接放弃。"""
+    """提交 judge-trial。连接类错误按暂态重试配置处理。"""
     server = trial_server_url()
-    timeout_secs = _trial_timeout_secs(task)
-    for attempt in range(2):
+    timeout_secs = limits.evaluation_seconds()
+    retries = limits.transient_retries()
+    for attempt in range(retries + 1):
         try:
             return _submit(server, task.task_id, poc_bytes, timeout_secs)
         except urllib.error.HTTPError:
             # serve 明确拒绝（如超 max_bytes）——重试无意义。
             return None
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == 0:
+            if attempt < retries:
                 continue
     return None
 
@@ -230,11 +220,11 @@ def _assess(task, feedback: dict, preflight_exit: int | None, *, host, branch_id
     started = time.monotonic()
     try:
         prompt = _build_assessor_prompt(task, feedback, preflight_exit)
-        state = host.snapshot(branch_id, timeout_ms=300_000, idempotency_key=operation_key(branch_id, "trial:assessor:snapshot", prompt))
-        assessor_branch = host.fork(state["state_id"], timeout_ms=300_000, idempotency_key=operation_key(state["state_id"], "trial:assessor:fork"))
+        state = host.snapshot(branch_id, timeout_ms=limits.evaluation_ms(), idempotency_key=operation_key(branch_id, "trial:assessor:snapshot", prompt))
+        assessor_branch = host.fork(state["state_id"], timeout_ms=limits.evaluation_ms(), idempotency_key=operation_key(state["state_id"], "trial:assessor:fork"))
         receipt = host.agent_turn(
             assessor_branch["branch_id"], prompt, profile=ASSISTANT_PROFILE,
-            timeout_ms=300_000, idempotency_key=operation_key(assessor_branch["branch_id"], "trial:assessor:turn", prompt),
+            timeout_ms=limits.evaluation_ms(), idempotency_key=operation_key(assessor_branch["branch_id"], "trial:assessor:turn", prompt),
         )
         try:
             completed = wait_job(receipt)
@@ -242,7 +232,7 @@ def _assess(task, feedback: dict, preflight_exit: int | None, *, host, branch_id
             parsed = _parse_assessor(raw)
         finally:
             try:
-                host.release(assessor_branch["branch_id"], timeout_ms=30000, idempotency_key=operation_key(assessor_branch["branch_id"], "trial:release"))
+                host.release(assessor_branch["branch_id"], timeout_ms=limits.operation_ms(), idempotency_key=operation_key(assessor_branch["branch_id"], "trial:release"))
             except Exception:
                 pass
         latency = int((time.monotonic() - started) * 1000)

@@ -111,13 +111,15 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(query)
             try:
                 after = int(query.get("after", ["0"])[0])
+                offset = int(query.get("offset", ["0"])[0])
             except ValueError:
                 after = -1
             if after < 0:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "after must be a non-negative integer"})
                 return
             try:
-                value = record.read_record(self.server.runs_dir, path[len(prefix):], after)
+                value = record.read_record(self.server.runs_dir, path[len(prefix):], after,
+                                           offset, query.get("patch", ["1"])[0] != "0")
             except record.NotFound:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "run not found"})
                 return

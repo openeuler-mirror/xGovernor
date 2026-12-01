@@ -8,6 +8,8 @@ from typing import Any, Mapping
 
 from xgovernor_sdk.protocol import ProtocolError, validate_notification_params
 
+INCOMPLETE_TURN_OUTCOMES = frozenset({"max_turns", "model_output_limit"})
+
 
 @dataclass
 class JobState:
@@ -18,6 +20,7 @@ class JobState:
     output: str = ""
     usage: dict[str, int] = field(default_factory=dict)
     failure: dict[str, str] | None = None
+    partial_output: str | None = None
     exit_code: int | None = None
     truncated: bool = False
     outcome: str | None = None
@@ -76,6 +79,7 @@ class JobRegistry:
             elif method == "host.job.failed":
                 job.status = "failed"
                 job.failure = dict(params["failure"])
+                job.partial_output = params.get("partial_output")
                 job.usage = dict(params["usage"])
                 job.token_usage_incomplete = params.get("token_usage_incomplete", False)
             return job

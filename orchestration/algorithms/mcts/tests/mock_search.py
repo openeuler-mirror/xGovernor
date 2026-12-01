@@ -91,6 +91,9 @@ class MockExecutor:
         self.events.append(event)
         return event
 
+    def extension(self, name, **data):
+        return self.emit("plugin.progress", {"summary": json.dumps({"name": name, "data": data})})
+
     def wait_job(self, receipt: dict[str, Any]) -> dict[str, Any]:
         self.check()
         job = self.host.jobs.get(receipt["job_id"])

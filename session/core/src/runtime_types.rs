@@ -141,6 +141,9 @@ pub(crate) fn project_runtime_event(
                     wire::SessionTurnOutcome::BudgetExhausted
                 }
                 agent::RuntimeTurnOutcome::Cancelled => wire::SessionTurnOutcome::Cancelled,
+                agent::RuntimeTurnOutcome::ModelOutputLimit => {
+                    wire::SessionTurnOutcome::ModelOutputLimit
+                }
             },
             usage: session_usage(usage),
         },

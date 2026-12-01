@@ -25,5 +25,7 @@ MODES.register(
         oracle_host_name="verify.sh",
         runtime_backend="docker",
         configure_cli=configure_cli,
+        snapshot_scoring_oracle=True,
+        evaluation_checks=scorer.checks,
     )
 )

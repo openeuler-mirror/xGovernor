@@ -1,6 +1,7 @@
 """Task operations over the execution interface."""
 
 from collections.abc import Callable
+from inspect import signature
 from pathlib import Path
 
 from xgovernor_sdk.host_api import HostCapabilities
@@ -70,11 +71,12 @@ def artifact_reader(task, *, files=False):
     return resolve() if resolve is not None else None
 
 
-def export(task, candidate_id: str, *, host: HostCapabilities, branch_id: str, wait_job, files=False):
+def export(task, candidate_id: str, *, host: HostCapabilities, branch_id: str, wait_job, files=False, with_identity=False):
     reader = artifact_reader(task, files=files)
     if reader is None:
         raise RuntimeError("task has no registered artifact reader")
-    return reader(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job)
+    identity = {"with_identity": True} if with_identity and "with_identity" in signature(reader).parameters else {}
+    return reader(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job, **identity)
 
 
 def official_evaluator(task):

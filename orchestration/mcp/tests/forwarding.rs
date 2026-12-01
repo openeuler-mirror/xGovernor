@@ -20,6 +20,7 @@ struct LocalClient {
 enum Reply {
     Start(StartResponse),
     Status(StatusResponse),
+    StatusAfterPolls(StatusResponse),
     Cancel(CancelResponse),
     Result(ResultResponse),
     List(ListResponse),
@@ -59,12 +60,37 @@ impl RunClient for &LocalClient {
         }
     }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((RunAction::Status, json!(request)));
+        let polls = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((RunAction::Status, json!(request)));
+            calls.len()
+        };
         match self.response.clone()? {
-            Reply::Status(response) => Ok(response),
+            Reply::StatusAfterPolls(mut response) if polls <= 2 => {
+                response.run.status = RunStatus::Running;
+                response.events.retain(|row| {
+                    row.sequence > request.after_sequence && row.sequence < response.next_sequence
+                });
+                response.next_sequence = response
+                    .events
+                    .last()
+                    .map_or(request.after_sequence, |event| event.sequence);
+                Ok(response)
+            }
+            Reply::Status(mut response) | Reply::StatusAfterPolls(mut response) => {
+                if !response.events.is_empty() {
+                    response
+                        .events
+                        .retain(|row| row.sequence > request.after_sequence);
+                    response.has_more = response.events.len() > request.limit as usize;
+                    response.events.truncate(request.limit as usize);
+                    response.next_sequence = response
+                        .events
+                        .last()
+                        .map_or(request.after_sequence, |row| row.sequence);
+                }
+                Ok(response)
+            }
             _ => panic!("unexpected action"),
         }
     }
@@ -166,7 +192,8 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
                 "run_status",
                 "run_cancel",
                 "run_result",
-                "run_list"
+                "run_list",
+                "run_follow"
             ]
         );
         let mut conflicting = arguments.clone();
@@ -188,7 +215,18 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         expected_reply
     );
     assert_eq!(response["result"]["isError"], false);
-    assert_eq!(*client.calls.lock().unwrap(), vec![(action, arguments)]);
+    let mut expected_calls = vec![(action, arguments)];
+    if action == RunAction::Status {
+        expected_calls.push((
+            action,
+            json!({"run_id":"run-1","after_sequence":0,"limit":4}),
+        ));
+        assert!(response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("阶段 Running"));
+    }
+    assert_eq!(*client.calls.lock().unwrap(), expected_calls);
 
     if action == RunAction::Start {
         let response = server
@@ -381,4 +419,178 @@ async fn list_preserves_filters_and_pagination() {
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
+    let event = |sequence, kind, payload: Value| {
+        serde_json::from_value(json!({
+            "run_id":"run", "sequence":sequence, "timestamp":"2026-01-01T00:00:00Z",
+            "source":{"source":"worker","source_sequence":sequence},"type":kind,"payload":payload
+        }))
+        .unwrap()
+    };
+    let client = LocalClient {
+        calls: Mutex::new(Vec::new()),
+        request_fixture: None,
+        response: Ok(Reply::Status(StatusResponse {
+            patch_view: PatchView::Delivered { bytes: 17 },
+            run: summary(RunStatus::Completed),
+            events: vec![
+                event(
+                    1,
+                    "node",
+                    json!({"node_id":"left","role":"solver","parents":[],"status":"running"}),
+                ),
+                event(
+                    2,
+                    "score",
+                    json!({"node_id":"left","metrics":{"score":0.75},"evaluation_version":"oracle-v1"}),
+                ),
+                event(
+                    3,
+                    "selection",
+                    json!({"candidate_ids":["left"],"reason":"highest score"}),
+                ),
+            ],
+            next_sequence: 3,
+            has_more: false,
+        })),
+    };
+    let page = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"run_follow","arguments":{"run_id":"run","after_sequence":2}}}))
+        .await
+        .unwrap();
+    let result = &page["result"]["structuredContent"]["result"];
+    let text = result["text"].as_str().unwrap();
+    assert!(!text.contains("#1") && !text.contains("#2"));
+    assert!(text.contains("#3") && text.contains("最高分 0.75 left"));
+    assert!(text.contains("活跃 无") && text.contains("17 字节"));
+    assert_eq!(result["next_sequence"], 3);
+    assert_eq!(result["terminal"], true);
+    assert!(client
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(action, _)| *action == RunAction::Status));
+}
+
+#[tokio::test]
+async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
+    let events =
+        serde_json::from_str(include_str!("../../viewer/tests/follow-events.json")).unwrap();
+    let client = LocalClient {
+        calls: Mutex::new(Vec::new()),
+        request_fixture: None,
+        response: Ok(Reply::Status(StatusResponse {
+            run: summary(RunStatus::Failed),
+            events,
+            next_sequence: 5,
+            has_more: false,
+            patch_view: PatchView::Delivered { bytes: 0 },
+        })),
+    };
+    let page = |cursor| {
+        let client = &client;
+        async move {
+            let mut follow = orchestration_mcp::follow::Follow::default();
+            follow
+                .read_page(&client, "run", Some(cursor), 2)
+                .await
+                .unwrap()
+        }
+    };
+    let first = page(0).await;
+    assert_eq!(first.next_sequence, 2);
+    assert!(first.has_more && !first.terminal && !first.text.contains("#3"));
+    let status = orchestration_mcp::follow::status(
+        &&client,
+        StatusRequest {
+            run_id: "run".into(),
+            after_sequence: 0,
+            limit: 2,
+        },
+    )
+    .await
+    .unwrap();
+    let display = status["display"].as_str().unwrap();
+    assert!(
+        display.contains("next_sequence=2")
+            && display.contains("#2")
+            && !display.contains("Failed")
+    );
+    let next = page(first.next_sequence).await;
+    assert!(next.text.contains("#3") && !next.text.contains("#1"));
+    assert_eq!(next.next_sequence, 4);
+    let end = page(next.next_sequence).await;
+    assert!(end.terminal && end.text.contains("#5 a score=—") && end.text.contains("无可应用改动"));
+    let latest = orchestration_mcp::follow::Follow::default()
+        .read(&&client, "run", None)
+        .await
+        .unwrap();
+    assert!(latest.text.starts_with("历史 #6 Failed"));
+}
+
+#[tokio::test]
+async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
+    let client = LocalClient {
+        calls: Mutex::new(Vec::new()),
+        request_fixture: None,
+        response: Ok(Reply::StatusAfterPolls(StatusResponse {
+            run: summary(RunStatus::Completed),
+            patch_view: PatchView::Unregistered,
+            next_sequence: 8,
+            has_more: false,
+            events: ["running", "completed"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, status)| {
+                    let sequence = 7 + index;
+                    serde_json::from_value(json!({
+                    "run_id":"run","sequence":sequence,"timestamp":"2026-01-01T00:00:00Z",
+                    "source":{"source":"run-manager","source_sequence":sequence},"type":"lifecycle",
+                    "payload":{"status":status,"summary":status,"cleanup":"unknown"}
+                })).unwrap()
+                })
+                .collect(),
+        })),
+    };
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
+        "name":"run_follow", "arguments":{"run_id":"run","after_sequence":7}
+    }});
+    let input = format!(
+        "{}\n{request}\n",
+        "x".repeat(2 * orchestration_mcp::MAX_MESSAGE_BYTES)
+    );
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (entry, caller) = tokio::io::duplex(4096);
+    let (server_input, output) = tokio::io::split(entry);
+    let (caller_input, mut caller_output) = tokio::io::split(caller);
+    let server = McpServer::new(&client);
+    let (served, ()) = tokio::join!(server.serve(BufReader::new(server_input), output), async {
+        caller_output.write_all(input.as_bytes()).await.unwrap();
+        caller_output
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(caller_input).lines();
+        let mut response = async || -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(12), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        assert_eq!(response().await["error"]["code"], -32700);
+        assert_eq!(response().await["id"], 9);
+        let page = response().await;
+        let text = page["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("next_sequence=8 terminal=true\n"));
+        assert!(text.contains("结束"));
+        caller_output.shutdown().await.unwrap();
+    },);
+    served.unwrap();
 }

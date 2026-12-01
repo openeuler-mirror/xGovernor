@@ -333,6 +333,9 @@
           },
           "uniqueItems": true
         },
+        "stop_reason": {
+          "enum": ["max_turns", "model_output_limit"]
+        },
         "confidence": {
           "type": "number",
           "minimum": 0,
@@ -816,7 +819,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "idempotency_key"
       ],
@@ -871,7 +873,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "parent_state_id",
         "idempotency_key"
       ],
@@ -917,7 +918,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "input",
         "idempotency_key"
@@ -965,7 +965,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "view"
       ],
@@ -1023,7 +1022,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "argv",
         "cwd",
@@ -1074,7 +1072,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "path"
       ],
@@ -1120,7 +1117,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "path",
         "content_base64",
@@ -1162,7 +1158,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "base_state_id"
       ],
@@ -1205,7 +1200,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "branch_id",
         "idempotency_key"
       ],
@@ -1484,7 +1478,7 @@
           "type": "boolean"
         },
         "outcome": {
-          "const": "budget_exhausted"
+          "enum": ["budget_exhausted", "max_turns", "model_output_limit"]
         },
         "token_usage_incomplete": {
           "const": true
@@ -1514,6 +1508,9 @@
         },
         "failure": {
           "$ref": "#/$defs/failure"
+        },
+        "partial_output": {
+          "type": "string"
         },
         "usage": {
           "$ref": "#/$defs/usage"
@@ -2229,7 +2226,6 @@
       "required": [
         "plugin_id",
         "run_id",
-        "timeout_ms",
         "idempotency_key",
         "job_id",
         "reason"

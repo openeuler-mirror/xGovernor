@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from xgovernor_tasks import limits
 from .benchmark_util import login_script, operation_key
 
 from xgovernor_sdk.host_api import HostCapabilities
@@ -33,9 +34,9 @@ class BenchmarkBranch:
     def __init__(self, host, branch_id, wait_job):
         self.host, self.branch_id, self.wait_job = host, branch_id, wait_job
 
-    def exec(self, command: str, *, cwd="/home/user/workspace", timeout_ms=300_000):
+    def exec(self, command: str, *, cwd="/home/user/workspace", timeout_ms=None):
         receipt = self.host.exec(self.branch_id, login_script(command), cwd=cwd,
-                                 timeout_ms=timeout_ms, idempotency_key=operation_key(self.branch_id, "benchmark:exec", cwd, command))
+                                 timeout_ms=limits.operation_ms() if timeout_ms is None else timeout_ms, idempotency_key=operation_key(self.branch_id, "benchmark:exec", cwd, command))
         job = self.wait_job(receipt)
         get = job.get if isinstance(job, dict) else lambda key, default=None: getattr(job, key, default)
         if get("status") != "completed":
@@ -49,10 +50,10 @@ class BenchmarkBranch:
         return CommandResult(output, code, output.encode("utf-8"))
 
     def read(self, path):
-        return self.host.file_read(self.branch_id, path, timeout_ms=120_000)
+        return self.host.file_read(self.branch_id, path, timeout_ms=limits.operation_ms())
 
     def write(self, path, data):
-        return self.host.file_write(self.branch_id, path, data, timeout_ms=120_000,
+        return self.host.file_write(self.branch_id, path, data, timeout_ms=limits.operation_ms(),
                                     idempotency_key=operation_key(self.branch_id, "benchmark:write", path, data.hex()))
 
 
@@ -61,14 +62,14 @@ class HostTaskWorkspace:
     branch_id: str
     cwd: str = "/home/user/workspace/repo"
 
-    def read(self, host: HostCapabilities, path: str, *, timeout_ms: int = 30_000) -> bytes:
-        return host.file_read(self.branch_id, path, timeout_ms=timeout_ms)
+    def read(self, host: HostCapabilities, path: str, *, timeout_ms: int | None = None) -> bytes:
+        return host.file_read(self.branch_id, path, timeout_ms=limits.operation_ms() if timeout_ms is None else timeout_ms)
 
-    def write(self, host: HostCapabilities, path: str, data: bytes, *, timeout_ms: int = 30_000, idempotency_key: str = "write") -> int:
-        return host.file_write(self.branch_id, path, data, timeout_ms=timeout_ms, idempotency_key=operation_key(self.branch_id, idempotency_key, path, data.hex()))
+    def write(self, host: HostCapabilities, path: str, data: bytes, *, timeout_ms: int | None = None, idempotency_key: str = "write") -> int:
+        return host.file_write(self.branch_id, path, data, timeout_ms=limits.operation_ms() if timeout_ms is None else timeout_ms, idempotency_key=operation_key(self.branch_id, idempotency_key, path, data.hex()))
 
-    def execute(self, host: HostCapabilities, argv: list[str], *, timeout_ms: int = 300_000, idempotency_key: str = "exec") -> dict[str, Any]:
-        return host.exec(self.branch_id, argv, cwd=self.cwd, timeout_ms=timeout_ms, idempotency_key=operation_key(self.branch_id, idempotency_key, self.cwd, argv))
+    def execute(self, host: HostCapabilities, argv: list[str], *, timeout_ms: int | None = None, idempotency_key: str = "exec") -> dict[str, Any]:
+        return host.exec(self.branch_id, argv, cwd=self.cwd, timeout_ms=limits.operation_ms() if timeout_ms is None else timeout_ms, idempotency_key=operation_key(self.branch_id, idempotency_key, self.cwd, argv))
 
-    def diff(self, host: HostCapabilities, base_state_id: str, *, timeout_ms: int = 30_000) -> str:
-        return host.diff(self.branch_id, base_state_id, timeout_ms=timeout_ms)
+    def diff(self, host: HostCapabilities, base_state_id: str, *, timeout_ms: int | None = None) -> str:
+        return host.diff(self.branch_id, base_state_id, timeout_ms=limits.operation_ms() if timeout_ms is None else timeout_ms)

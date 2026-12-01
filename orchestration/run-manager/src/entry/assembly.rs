@@ -62,28 +62,20 @@ pub(super) async fn assemble(
     let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();
     let store = directory.join("backend.sqlite");
-    let (own, manager) = if let Some(e2b) = &descriptor.e2b {
-        let options = match upload {
-            Some(upload) => upload.provider_options.clone(),
-            None => e2b_provider_options(e2b, resolve_files)?,
-        };
-        let maximum = match std::env::var("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL") {
-            Ok(value) => value
-                .parse::<u32>()
-                .ok()
-                .filter(|limit| *limit > 0)
-                .ok_or("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL must be a positive integer")?
-                as usize,
-            Err(std::env::VarError::NotPresent) => 1024,
-            Err(error) => return Err(error.into()),
-        };
+    let (mut own, manager) = if let Some(e2b) = &descriptor.e2b {
+        let options = e2b_provider_options(
+            e2b,
+            resolve_files,
+            upload.map(|upload| &upload.provider_options),
+        )?;
+        let maximum = platform_deployment::limits::e2b_max_sandboxes()?;
         let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider,
             ledger,
             platform_contracts_sandbox::ProviderKind("e2b".into()),
-            InstanceManagerConfig::new(maximum),
+            InstanceManagerConfig::from_env(maximum)?,
         ));
         let own = OwnBackend::open(
             &store,
@@ -133,7 +125,7 @@ pub(super) async fn assemble(
             provider.clone(),
             ledger,
             platform_contracts_sandbox::ProviderKind("docker".into()),
-            InstanceManagerConfig::new(maximum),
+            InstanceManagerConfig::from_env(maximum)?,
         ));
         let own = OwnBackend::open_docker(
             &store,
@@ -162,6 +154,7 @@ pub(super) async fn assemble(
         }
         (own, manager)
     };
+    own.set_workspace_limits(config.limits.workspace);
     if let Some(upload) = upload {
         own.accept_workspace_upload(upload.expected.clone())?;
     }
@@ -185,14 +178,26 @@ fn deployment_db() -> std::path::PathBuf {
         .join("xgovernor.db")
 }
 
-fn e2b_provider_options(e2b: &E2bDescriptor, resolve_files: bool) -> Result<serde_json::Value> {
-    Ok(json!({
-        "api_base": e2b.api_url,
-        "domain": e2b.domain,
-        "envd_scheme": e2b.envd_scheme,
-        "api_key_env": credential_environment(&e2b.credential_ref, "MCTS_OWN_E2B_KEY", resolve_files)?,
-        "timeout_secs": e2b.timeout_secs,
-    }))
+fn e2b_provider_options(
+    e2b: &E2bDescriptor,
+    resolve_files: bool,
+    upload_options: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    use platform_deployment::limits::{e2b_create_timeout_ms, e2b_snapshot_timeout_ms};
+
+    let mut options = match upload_options {
+        Some(options) => options.clone(),
+        None => json!({
+            "api_base": e2b.api_url,
+            "domain": e2b.domain,
+            "envd_scheme": e2b.envd_scheme,
+            "api_key_env": credential_environment(&e2b.credential_ref, "MCTS_OWN_E2B_KEY", resolve_files)?,
+            "timeout_secs": e2b.timeout_secs,
+        }),
+    };
+    options["create_timeout_ms"] = json!(e2b_create_timeout_ms()?);
+    options["snapshot_timeout_ms"] = json!(e2b_snapshot_timeout_ms()?);
+    Ok(options)
 }
 
 fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
@@ -212,7 +217,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
         .find(|descriptor| descriptor.kind == BackendKind::E2b && descriptor.driver == "own")
         .and_then(|descriptor| descriptor.e2b.as_ref())
         .map(|settings| {
-            let options = e2b_provider_options(settings, true)?;
+            let options = e2b_provider_options(settings, true, None)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 Arc::new(E2bProvider::new().with_cleanup_options(options)),
                 solver::legacy_opencode(&settings.opencode_executable),
@@ -392,6 +397,55 @@ mod tests {
     };
     use platform_sandbox::worktree::{WorktreeConfig, WorktreeProvider};
     use std::{fs, process::Command};
+
+    #[test]
+    fn e2b_assembly_sets_deadlines_for_run_and_upload() -> Result<()> {
+        const CREATE: &str = "XGOVERNOR_E2B_CREATE_TIMEOUT_MS";
+        const SNAPSHOT: &str = "XGOVERNOR_E2B_SNAPSHOT_TIMEOUT_MS";
+        const CHILD: &str = "XG_TEST_E2B_ASSEMBLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .arg("e2b_assembly_sets_deadlines_for_run_and_upload")
+                .env(CHILD, "1")
+                .env(CREATE, "125")
+                .env(SNAPSHOT, "250")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return Ok(());
+        }
+        let descriptor: E2bDescriptor = serde_json::from_value(json!({
+            "api_url": "https://api.example.org", "domain": "example.org", "envd_scheme": "https",
+            "credential_ref": "env:E2B_API_KEY", "timeout_secs": 3600,
+        }))?;
+        let uploaded = json!({"api_key": "example-upload-credential"});
+        for upload in [None, Some(&uploaded)] {
+            let options = e2b_provider_options(&descriptor, false, upload)?;
+            assert_eq!(options["create_timeout_ms"], 125);
+            assert_eq!(options["snapshot_timeout_ms"], 250);
+            let field = if upload.is_some() {
+                "api_key"
+            } else {
+                "api_key_env"
+            };
+            assert!(options[field].is_string());
+        }
+        for value in [Some("0"), None] {
+            for name in [CREATE, SNAPSHOT] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let options = e2b_provider_options(&descriptor, false, None)?;
+            assert!(options["create_timeout_ms"].is_null());
+            assert!(options["snapshot_timeout_ms"].is_null());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reap_removes_expired_worktree_left_with_its_git_link() {

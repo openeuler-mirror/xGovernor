@@ -190,6 +190,25 @@ impl Store {
         key: &str,
         args: Value,
     ) -> BackendResult<Option<Result<MutationResult, BackendError>>> {
+        self.mutation_entry(method, key, args, true)
+    }
+
+    pub fn lookup(
+        &self,
+        method: &str,
+        key: &str,
+        args: Value,
+    ) -> BackendResult<Option<BackendResult<MutationResult>>> {
+        self.mutation_entry(method, key, args, false)
+    }
+
+    fn mutation_entry(
+        &self,
+        method: &str,
+        key: &str,
+        args: Value,
+        reserve: bool,
+    ) -> BackendResult<Option<BackendResult<MutationResult>>> {
         if key.trim().is_empty() || !valid_resource_identifier(key) {
             return Err(error(ErrorCode::InvalidParams, "invalid idempotency key"));
         }
@@ -206,23 +225,37 @@ impl Store {
         // The wait budget may change on retry; the dispatched payload may not.
         args.as_object_mut().unwrap().remove("timeout_ms");
         let args = serde_json::to_string(&args).map_err(internal)?;
-        if let Some((original, result)) = existing {
+        let previous = if let Some((original, result)) = existing {
             if original != args {
                 return Err(error(
                     ErrorCode::IdempotencyConflict,
                     "idempotency arguments changed",
                 ));
             }
-            return result
-                .map(|v| serde_json::from_str(&v).map_err(internal))
-                .transpose()
-                .map(|v| v.or(Some(Err(error(ErrorCode::BranchBusy, "operation pending")))));
+            let receipt = result
+                .as_deref()
+                .map(|v| serde_json::from_str(v).map_err(internal))
+                .transpose()?
+                .unwrap_or_else(|| Err(error(ErrorCode::BranchBusy, "operation pending")));
+            // Older snapshots recorded this rejection before capture started.
+            if !pre_capture_rejection(method, &receipt) {
+                return Ok(Some(receipt));
+            }
+            result
+        } else {
+            None
+        };
+        if reserve {
+            db.query_row(
+                "INSERT INTO own_mutations VALUES (?1,?2,?3,NULL)
+                 ON CONFLICT(method,key) DO UPDATE SET result=NULL
+                 WHERE own_mutations.args=?3 AND own_mutations.result=?4
+                 RETURNING 1",
+                params![method, key, args, previous],
+                |_| Ok(()),
+            )
+            .map_err(internal)?;
         }
-        db.execute(
-            "INSERT INTO own_mutations VALUES (?1,?2,?3,NULL)",
-            params![method, key, args],
-        )
-        .map_err(internal)?;
         Ok(None)
     }
     pub fn finish(
@@ -326,17 +359,28 @@ impl Store {
         Ok(match value {
             None => OperationResolution::NotStarted,
             Some(None) => OperationResolution::Unknown,
-            Some(Some(v)) => match serde_json::from_str::<Result<MutationResult, BackendError>>(&v)
-                .map_err(internal)?
-            {
-                Ok(result) => OperationResolution::Succeeded(result),
-                Err(BackendError::Rejected { code, message }) => {
-                    OperationResolution::Rejected { code, message }
+            Some(Some(v)) => {
+                let result =
+                    serde_json::from_str::<BackendResult<MutationResult>>(&v).map_err(internal)?;
+                if pre_capture_rejection(&op.method, &result) {
+                    return Ok(OperationResolution::NotStarted);
                 }
-                Err(BackendError::OutcomeUnknown { .. }) => OperationResolution::Unknown,
-            },
+                match result {
+                    Ok(result) => OperationResolution::Succeeded(result),
+                    Err(BackendError::Rejected { code, message }) => {
+                        OperationResolution::Rejected { code, message }
+                    }
+                    Err(BackendError::OutcomeUnknown { .. }) => OperationResolution::Unknown,
+                }
+            }
         })
     }
+}
+
+fn pre_capture_rejection(method: &str, result: &BackendResult<MutationResult>) -> bool {
+    method == "host.snapshot"
+        && matches!(result, Err(BackendError::Rejected { code: ErrorCode::BranchBusy, message })
+            if message == "branch has an unresolved job")
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ SCHEMA_PATH = Path(__file__).resolve().parents[1] / "resources" / "run-config-v1
 
 
 def main():
-    request = json.loads(Path("config.json").read_text())
+    runtime = json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())
+    request = runtime["request"]
     algorithm = request["config"]["algorithm"]
     if (algorithm["namespace"] != "mcts" or algorithm["version"] != "1"
             or algorithm["schema"] != "urn:xgovernor:mcts:run-config:1"):
@@ -34,10 +35,13 @@ def main():
     def strategy_factory(params):
         arguments = dict(task_config.get("arguments", {}))
         arguments.setdefault("goal", params["goal"])
+        if spec.id == "generic":
+            arguments["goal"] = "\n\n".join(dict.fromkeys(
+                text for text in (params["goal"], arguments["goal"], params["content"]) if text
+            ))
         arguments.setdefault("task_id", params["run_id"])
         if spec.id == "sweverified":
             arguments.setdefault("testbench", "sweverified")
-            runtime = json.loads(Path("task-runtime.json").read_text())
             arguments["official_python"] = runtime.get("swebench_python")
             arguments["verified_instance"] = runtime["swebench_instance"]
         if spec.id == "deepswe":

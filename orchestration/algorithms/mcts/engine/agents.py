@@ -13,7 +13,7 @@ class AgentTurn:
     usage: dict[str,int] | None = None
     activity: list[dict[str,Any]] | None = None
 
-def host_agent_turn(host: HostCapabilities, branch_id: str, prompt: str = "", *, text: str | None = None, wait_job=None, timeout_ms: int=300_000, profile: str|None=None, idempotency_key: str='agent:turn', jobs=None) -> AgentTurn:
+def host_agent_turn(host: HostCapabilities, branch_id: str, prompt: str = "", *, text: str | None = None, wait_job=None, timeout_ms: int | None = None, profile: str|None=None, idempotency_key: str='agent:turn', jobs=None) -> AgentTurn:
     prompt = text if text is not None else prompt
     receipt=host.agent_turn(branch_id,prompt,timeout_ms=timeout_ms,idempotency_key=operation_key(branch_id, idempotency_key, prompt, profile),profile=profile)
     job_id=receipt['job_id']

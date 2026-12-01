@@ -9,10 +9,12 @@ script exits 0 only when every check passes.
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import re
 from typing import Any, Callable
 
 from xgovernor_tasks.common.benchmark_util import (
+    Evaluation,
     completed_exit_code,
     completed_output,
     operation_key,
@@ -27,6 +29,11 @@ _PASS_RE = re.compile(r"^\s*(?:[^:\n]*:\s*)?PASS\b", re.MULTILINE | re.IGNORECAS
 _FAIL_RE = re.compile(r"^\s*(?:[^:\n]*:\s*)?FAIL\b", re.MULTILINE | re.IGNORECASE)
 
 
+def checks(output: str) -> list[dict]:
+    return [{"result": verdict, "line": line.strip()} for line in output.splitlines()
+            for verdict, pattern in (("pass", _PASS_RE), ("fail", _FAIL_RE)) if pattern.match(line)]
+
+
 @register(SCORERS, "generic_test")
 def generic_test(
     host: Any,
@@ -35,17 +42,16 @@ def generic_test(
     oracle: Any = None,
     *,
     wait_job: Callable[[Any], Any],
-) -> tuple[float, str]:
+) -> Evaluation:
     """Run the Author's verification script in the branch."""
     paths = paths_for(task)
     script = task.spec.oracle_rel_path
-    if oracle is not None and getattr(oracle, "is_file", lambda: False)():
-        push_testcases(host, branch_id, oracle, repo_path=paths.repo_file(script))
+    push_testcases(host, branch_id, oracle, repo_path=paths.repo_file(script))
     receipt = host.exec(
         branch_id,
         ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "--", script],
         cwd=paths.repository,
-        timeout_ms=900_000,
+        timeout_ms=limits.evaluation_ms(),
         idempotency_key=operation_key(branch_id, "generic-test", script),
     )
     job = wait_completed(receipt, wait_job)
@@ -62,4 +68,4 @@ def generic_test(
     else:
         # No PASS/FAIL markers at all violates the output contract.
         score = 0.0
-    return score, output
+    return Evaluation(score, output, exit_code == 0 and passes > 0 and fails == 0)

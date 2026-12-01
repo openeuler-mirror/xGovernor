@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import secrets
@@ -10,10 +11,6 @@ import shutil
 import stat
 import tarfile
 
-MAX_ARCHIVE = 100 * 1024 * 1024
-MAX_CONTENT = 200 * 1024 * 1024
-MAX_FILE = 20 * 1024 * 1024
-MAX_FILES = 20000
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -44,14 +41,20 @@ def publish(parent, stage, name):
         raise OSError(code, os.strerror(code))
 
 
-def extract(archive_path, destination, expected_sha256):
+def extract(archive_path, destination, expected_sha256, limits=None):
+    limits = limits or {}
+    archive_limit = limits.get('archive_max_bytes')
+    content_limit = limits.get('content_max_bytes')
+    file_limit = limits.get('file_max_bytes')
+    count_limit = limits.get('max_files')
     fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as source:
         metadata = os.fstat(source.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_ARCHIVE:
+        if not stat.S_ISREG(metadata.st_mode) or (archive_limit is not None and metadata.st_size > archive_limit):
             raise ValueError('archive type or byte cap')
-        payload = source.read(MAX_ARCHIVE + 1)
-    if len(payload) > MAX_ARCHIVE or hashlib.sha256(payload).hexdigest() != expected_sha256:
+        payload = source.read() if archive_limit is None else source.read(archive_limit + 1)
+    if ((archive_limit is not None and len(payload) > archive_limit)
+        or hashlib.sha256(payload).hexdigest() != expected_sha256):
         raise ValueError('archive digest or byte cap mismatch')
     destination = Path(destination)
     if destination.name in {'', '.', '..'}:
@@ -70,7 +73,9 @@ def extract(archive_path, destination, expected_sha256):
                     member.name in names or member.size < 0):
                     raise ValueError('unsafe archive member')
                 total += member.size
-                if total > MAX_CONTENT or member.size > MAX_FILE or len(members) >= MAX_FILES:
+                if ((content_limit is not None and total > content_limit)
+                    or (file_limit is not None and member.size > file_limit)
+                    or (count_limit is not None and len(members) >= count_limit)):
                     raise ValueError('expanded-byte or file-count cap')
                 members.append(member)
                 names.add(member.name)
@@ -127,5 +132,6 @@ if __name__ == '__main__':
     parser.add_argument('archive')
     parser.add_argument('destination')
     parser.add_argument('sha256')
+    parser.add_argument('limits', nargs='?', type=json.loads)
     args = parser.parse_args()
-    print(extract(args.archive, args.destination, args.sha256))
+    print(extract(args.archive, args.destination, args.sha256, args.limits))

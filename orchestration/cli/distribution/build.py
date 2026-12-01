@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build both native xGovernor tarballs from a Git commit."""
+"""Build both xGovernor installation tarballs from a Git commit."""
 import argparse
 from contextlib import contextmanager
 import gzip
@@ -19,6 +19,10 @@ import tomllib
 DISTRIBUTION = Path('orchestration/cli/distribution')
 BOOTSTRAP = Path('platform/sandbox/src/docker/image')
 PI_EXTENSION = Path('platform/agents/pi/extension')
+TARGETS = {
+    'aarch64-unknown-linux-gnu': ('aarch64', 'arm64'),
+    'x86_64-unknown-linux-gnu': ('x86_64', 'x64'),
+}
 
 
 def contained(destination, name):
@@ -69,7 +73,7 @@ def snapshot(root, commit, source):
         shutil.rmtree(source)
 
 
-def cargo_build(source, profile, env):
+def cargo_build(source, profile, env, target):
     cargo = ['cargo', 'build', '--locked', '--profile', profile,
              '-p', 'orchestration-cli', '-p', 'session-server', '-p', 'platform-agent-pi',
              '--bin', 'xg-go', '--bin', 'xg-server', '--bin', 'pi-worker']
@@ -80,18 +84,23 @@ def cargo_build(source, profile, env):
         flags, f'--remap-path-prefix={source}=/xgovernor',
         f'--remap-path-prefix={env["CARGO_TARGET_DIR"]}=/xgovernor-target',
     ]))
+    target_dir = Path(env['CARGO_TARGET_DIR'])
+    if target:
+        cargo.extend(('--target', target))
+        target_dir /= target
     subprocess.run(cargo, check=True, cwd=source, env=env)
-    return Path(env['CARGO_TARGET_DIR']) / ('debug' if profile == 'dev' else 'release')
+    return target_dir / ('debug' if profile == 'dev' else 'release')
 
 
-def python_wheels(source, wheelhouse, work, env):
+def python_wheels(source, wheelhouse, work, env, wheel_platform):
     distribution = source / DISTRIBUTION
     wheelhouse.mkdir()
     build_wheels = work / 'build-wheels'
     pip = [sys.executable, '-m', 'pip', '--disable-pip-version-check']
     for lock, destination in [('python-build.lock', build_wheels), ('python-runtime.lock', wheelhouse)]:
+        platform = ['--platform', wheel_platform] if wheel_platform and lock == 'python-runtime.lock' else []
         subprocess.run([*pip, 'download', '--only-binary=:all:', '--no-deps', '--require-hashes',
-                        '-r', str(distribution / lock), '--dest', str(destination)], check=True, env=env)
+                        *platform, '-r', str(distribution / lock), '--dest', str(destination)], check=True, env=env)
     venv = work / 'build-python'
     subprocess.run([sys.executable, '-m', 'venv', str(venv)], check=True, env=env)
     pip = [str(venv / 'bin/python'), '-m', 'pip', '--disable-pip-version-check']
@@ -103,7 +112,7 @@ def python_wheels(source, wheelhouse, work, env):
                    check=True, env=env)
 
 
-def stage_package(package, source, target, work, env):
+def stage_package(package, source, target, work, env, wheel_platform):
     package.mkdir()
     shutil.copy2(source / DISTRIBUTION / 'install.py', package)
     bin_dir = package / 'bin'
@@ -127,7 +136,7 @@ def stage_package(package, source, target, work, env):
             shutil.copytree(source / 'orchestration' / directory, package / directory)
         for name in ('install_support.py', 'remote.py'):
             shutil.copy2(source / 'orchestration/plugins' / name, package / 'plugins')
-        python_wheels(source, package / 'wheelhouse', work, env)
+        python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
 
 
 def package_inventory(source, package):
@@ -160,6 +169,7 @@ def main():
     parser.add_argument('--commit', default='HEAD', help='Git commit to archive (default: HEAD)')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--source-dir', type=Path, help='unused path for the temporary Git snapshot')
+    parser.add_argument('--target', choices=TARGETS, help='Rust target with a configured toolchain and linker')
     parser.add_argument('--profile', choices=['dev', 'release'], default='release')
     args = parser.parse_args()
     if sys.platform != 'linux' or os.uname().machine not in ('aarch64', 'x86_64'):
@@ -174,7 +184,10 @@ def main():
     commit = git('rev-parse', '--verify', '--end-of-options', f'{args.commit}^{{commit}}')
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    metadata = {'commit': commit, 'machine': os.uname().machine, 'python': list(sys.version_info[:2])}
+    host_machine = os.uname().machine
+    machine, npm_cpu = TARGETS[args.target] if args.target else (host_machine, None)
+    wheel_platform = f'manylinux2014_{machine}' if machine != host_machine else None
+    metadata = {'commit': commit, 'machine': machine, 'python': list(sys.version_info[:2])}
     with tempfile.TemporaryDirectory(prefix='.xgovernor-build-', dir=output) as temporary:
         work = Path(temporary)
         source = args.source_dir.resolve() if args.source_dir else work / 'source'
@@ -194,10 +207,12 @@ def main():
             template = (source / DISTRIBUTION / 'install.sh').read_text(encoding='utf-8')
             launcher.write_text(template.replace('@XG_VERSION@', version), encoding='utf-8')
             launcher.chmod(0o755)
-            target = cargo_build(source, args.profile, env)
+            if wheel_platform:
+                env.update(npm_config_cpu=npm_cpu, npm_config_os='linux')
+            target = cargo_build(source, args.profile, env, args.target)
             for name, archive in zip(names, archives):
                 package = work / name
-                stage_package(package, source, target, work, env)
+                stage_package(package, source, target, work, env, wheel_platform)
                 distribution = dict(metadata, name=name, version=version, files=package_inventory(source, package))
                 (package / 'distribution.json').write_text(
                     json.dumps(distribution, sort_keys=True, indent=2) + '\n', encoding='utf-8')

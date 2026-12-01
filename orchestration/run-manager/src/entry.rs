@@ -28,11 +28,22 @@ use std::{path::Path, sync::Arc};
 
 /// Render a stable rejection without exposing internal storage diagnostics.
 pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
-    error
+    let mut public = error
         .downcast_ref::<RunError>()
         .cloned()
-        .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run operation unavailable"))
-        .json()
+        .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run operation unavailable"));
+    public.message = crate::redaction::text(public.message, &[]);
+    public.json()
+}
+
+/// Prepare the human confirmation prompt without exposing the approval proof.
+pub fn confirmation_view(preview: &Value, config: &Configuration) -> Value {
+    let mut view = preview.clone();
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("confirm_token");
+    }
+    crate::redaction::value(&mut view, &crate::worker::configured_secrets(config));
+    view
 }
 
 /// Probe actual configured capabilities before accepting a run or offering upload consent.
@@ -79,7 +90,7 @@ pub async fn admitted_service(
         CallContext {
             plugin_id: "admission".into(),
             run_id: "admission".into(),
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
         },
         request.config.network_policy,
         false,
@@ -94,6 +105,7 @@ pub async fn admitted_service(
             capabilities: backend.capabilities(),
         }],
     )?
+    .with_configuration(config)
     .with_admitted_solver(descriptor.kind, identity);
     Ok(Service {
         manager,
@@ -116,6 +128,7 @@ pub async fn start(
     consent: WorkspaceConsent<'_>,
 ) -> Result<Value> {
     validate_start_request(&request)?;
+    config.limits.validate_run_input(&request)?;
     if request.start_key.starts_with("hosted-") {
         return Err(RunError::new(
             RunErrorCode::InvalidRequest,
@@ -191,13 +204,13 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         .run
         .backend;
     let directory = manager.run_directory(run_id)?;
+    let Some(request) = crate::worker::claim(manager, run_id).await? else {
+        return Ok(());
+    };
     let _lock = if selected == Some(BackendKind::E2b) {
         Some(lock_backend(&directory)?)
     } else {
         None
-    };
-    let Some(request) = crate::worker::claim(manager, run_id).await? else {
-        return Ok(());
     };
     let initialized = async {
         let upload = workspace::worker_upload(config, &request)?;
@@ -229,7 +242,6 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
                 "execution_failed"
             };
             let message = crate::worker::redact_diagnostic(error.to_string(), config);
-            let message: String = message.chars().take(2048).collect();
             // Approval and assembly run before this worker opens any environment.
             let (manager, run_id) = (manager.clone(), run_id.to_owned());
             tokio::task::spawn_blocking(move || {
@@ -321,7 +333,7 @@ async fn open_run_backend(
         CallContext {
             plugin_id: request.config.algorithm.namespace.clone(),
             run_id: run_id.into(),
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
         },
         request.config.network_policy,
         execute,

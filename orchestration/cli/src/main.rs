@@ -1,4 +1,6 @@
+mod follow;
 mod start;
+use std::io::IsTerminal;
 
 use clap::{Parser, Subcommand};
 use orchestration_contract::run::RunError;
@@ -44,6 +46,15 @@ enum Action {
         #[arg(long, requires = "request")]
         confirm_workspace: Option<String>,
     },
+    /// Print live run progress. Ctrl-C detaches the observer.
+    Follow {
+        run_id: String,
+        #[arg(long, alias = "from")]
+        after_sequence: Option<u64>,
+        /// Emit one JSON progress view per update for plugin hosts.
+        #[arg(long)]
+        frames: bool,
+    },
     Status(Query),
     Cancel(Query),
     Result(Query),
@@ -78,6 +89,8 @@ enum Action {
     },
     #[command(hide = true)]
     Worker {
+        #[arg(long, hide = true)]
+        supervise: bool,
         run_id: String,
     },
 }
@@ -167,11 +180,9 @@ async fn run() -> Result<()> {
         return Err(command.exec().into());
     }
     if let Action::Export { run_id, output } = args.action {
-        RunManager::open_read_only(&config.runs_dir)?.export_run(
-            &run_id,
-            &output,
-            config.export_max_bytes,
-        )?;
+        RunManager::open_read_only(&config.runs_dir)?
+            .with_configuration(&config)
+            .export_run(&run_id, &output, config.export_max_bytes)?;
         return Ok(());
     }
     if matches!(args.action, Action::Reap) {
@@ -188,12 +199,13 @@ async fn run() -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status(_) | Action::Result(_) | Action::List(_)
+        Action::Status(_) | Action::Result(_) | Action::List(_) | Action::Follow { .. }
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
         RunManager::open(&config.runs_dir, Vec::new())?
-    };
+    }
+    .with_configuration(&config);
     let service = Service {
         manager,
         configuration: config_path,
@@ -244,6 +256,14 @@ async fn run() -> Result<()> {
                 .query(&start::McpEntry { service, config }, None)
                 .await?
         }
+        Action::Follow {
+            run_id,
+            after_sequence,
+            frames,
+        } => {
+            let client = start::McpEntry { service, config };
+            return follow::run(&client, &run_id, after_sequence, frames).await;
+        }
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
@@ -253,9 +273,13 @@ async fn run() -> Result<()> {
                 .await?;
             return Ok(());
         }
-        Action::Worker { run_id } => {
-            orchestration_run_manager::entry::run_worker(&service.manager, &config, &run_id)
-                .await?;
+        Action::Worker { run_id, supervise } => {
+            if supervise {
+                service.supervise_worker(&run_id).await?;
+            } else {
+                orchestration_run_manager::entry::run_worker(&service.manager, &config, &run_id)
+                    .await?;
+            }
             return Ok(());
         }
         Action::ReconcileUsage { run_id } => serde_json::to_value(
@@ -270,6 +294,12 @@ async fn run() -> Result<()> {
             unreachable!()
         }
     };
+    if std::io::stdout().is_terminal() && query_verb == "status" {
+        if let Some(display) = value["display"].as_str() {
+            println!("{display}");
+            return Ok(());
+        }
+    }
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }

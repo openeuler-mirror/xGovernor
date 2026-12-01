@@ -351,6 +351,7 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
     let configuration: Configuration = serde_json::from_value(json!({
         "runs_dir": runs, "algorithms_dir": algorithms, "models": {}, "python_executable": python,
         "record_execution": scenario == "normal" && !changed, "job_timeout_ms": 200000,
+        "limits":{"host_operation_timeout_ms":120000}, "export_max_bytes":268435456,
         "backends":[{"kind":"e2b","driver":"own","e2b":{"api_url":"https://invalid.invalid",
             "domain":"invalid.invalid","envd_scheme":"https","credential_ref":"env:unused","timeout_secs":600}}]
     })).unwrap();

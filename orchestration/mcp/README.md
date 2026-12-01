@@ -1,7 +1,7 @@
 # Run MCP adapter
 
-`orchestration-mcp` exposes `run_start`, `run_status`, `run_cancel`, `run_result`
-and `run_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
+`orchestration-mcp` exposes `run_start`, `run_status`, `run_cancel`, `run_result`,
+`run_follow`, `xg_go_command` and `run_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
 The CLI's `xg-go mcp` entry constructs `McpServer::new(client)` and calls
 `serve` with buffered stdin and stdout. Diagnostic output belongs on stderr.
 
@@ -10,8 +10,8 @@ as the CLI. Requests and responses use `orchestration_contract::run` directly:
 `StartRequest`/`StartResponse`, `StatusRequest`/`StatusResponse`,
 `CancelRequest`/`CancelResponse`, `ResultRequest`/`ResultResponse`, and
 `ListRequest`/`ListResponse`. MCP arguments are decoded into these types before
-forwarding. Status uses `after_sequence` and `limit`; the returned
-`next_sequence` is the cursor for the next query. The MCP result includes JSON
+forwarding. Pass `after_sequence` or `limit` for a status event page. Use the returned
+`next_sequence` as the cursor for the next query. The MCP result includes JSON
 text and `structuredContent.result`; application failures set `isError: true`.
 
 The application must enforce budget confirmations and admission, deduplicate
@@ -24,8 +24,23 @@ client records calls and returns receipts without executing a task.
 User-facing tools, algorithm selection and approval workflows are described
 in the [MCP guide](../../docs/usage.md#mcp-工具).
 
-Stdio messages are newline delimited and capped at 1 MiB. Initialization
+Stdio messages are newline delimited. Initialization
 echoes a supported requested revision or offers 2025-11-25. Stdio supports
 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. Streamable HTTP supports the
 last three revisions for both initialization and the MCP protocol header.
-Status and list require an explicit limit from 1 to 1000.
+Status without a cursor or limit returns a current snapshot. Event pages and lists accept limits from 1 to 1000.
+
+`run_follow` reads the same authorized status stream as the CLI. Omit
+`after_sequence` for a snapshot, or pass the returned `next_sequence` to
+receive new lines. Start a newly accepted run at `after_sequence: 0`.
+Each tool call returns at most one new page. When a cursor has caught up, the
+call waits until visible events arrive, the run ends, or the caller ends the
+request. Continue immediately on `has_more`. The hosted session turn endpoint
+streams follow updates over SSE when requested.
+Progress clients can repaint `frame`, while append-only clients can show
+`text`. The text response includes the cursor and terminal flag even when
+there are no new visible events. Stop calling when `terminal` is true or to detach.
+
+Use `run_result` for patch metadata and artifact references. Obtain the full
+patch from the local run directory, the remote viewer’s authorized artifact
+endpoint, or the source workspace path returned by a hosted session.

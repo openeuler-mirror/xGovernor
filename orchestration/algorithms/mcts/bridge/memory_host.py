@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from xgovernor_mcts import limits
+
 import threading
 from typing import Any, Callable
 from xgovernor_tasks.common.benchmark_util import operation_key
@@ -24,14 +26,14 @@ class HostMergeClient:
         run_id: str,
         author_state_id: Callable[[], str | None],
         profile: str = "memory-merge",
-        timeout_ms: Callable[[], int] | None = None,
+        timeout_ms: Callable[[], int | None] | None = None,
     ) -> None:
         self.host = host
         self.wait_job = wait_job
         self.run_id = run_id
         self.author_state_id = author_state_id
         self.profile = profile
-        self.timeout_ms = timeout_ms or (lambda: 300_000)
+        self.timeout_ms = timeout_ms or limits.host_operation_ms
 
     def complete(self, messages: list[dict[str, str]]) -> str:
         state_id = self.author_state_id()

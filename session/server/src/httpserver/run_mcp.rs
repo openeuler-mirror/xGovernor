@@ -240,7 +240,7 @@ mod tests {
         let config = files.path().join("runs.json");
         std::fs::write(
             &config,
-            r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+            r#"{"runs_dir":"runs","algorithms_dir":"algorithms","limits":{"goal_max_bytes": 16384}, "models":{}}"#,
         )
         .unwrap();
         let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());

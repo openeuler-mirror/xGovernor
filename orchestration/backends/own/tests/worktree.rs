@@ -34,6 +34,7 @@ use platform_sandbox::{
 struct TestAgent {
     start_gate: Mutex<Option<Arc<StartGate>>>,
     stop_gate: Option<Arc<StopGate>>,
+    cleanup_pending: bool,
 }
 
 #[derive(Default)]
@@ -118,11 +119,28 @@ impl AgentRuntime for TestAgent {
             delta: "ready".into(),
         })
         .unwrap();
-        tx.try_send(RuntimeEvent::Completed {
-            outcome: RuntimeTurnOutcome::Complete,
-            usage: Default::default(),
-        })
-        .unwrap();
+        let outcome = RuntimeTurnOutcome::Complete;
+        let terminal = if self.cleanup_pending {
+            RuntimeEvent::Failed {
+                error: RuntimeFailure {
+                    code: "operation_result_unknown".into(),
+                    message: "cleanup is unconfirmed".into(),
+                    retryable: false,
+                    details: serde_json::json!({"observed_outcome": outcome}),
+                },
+                usage: RuntimeUsage {
+                    input_tokens: 12,
+                    output_tokens: 2,
+                    total_tokens: 14,
+                },
+            }
+        } else {
+            RuntimeEvent::Completed {
+                outcome,
+                usage: Default::default(),
+            }
+        };
+        tx.try_send(terminal).unwrap();
         Ok(rx)
     }
 
@@ -238,7 +256,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
         let context = CallContext {
             plugin_id: "compat".into(),
             run_id: case.into(),
-            timeout_ms: 20_000,
+            timeout_ms: Some(20_000),
         };
         let stop_gate = (case == "renew_run_lease").then(|| Arc::new(StopGate::default()));
         let agent = Arc::new(TestAgent {
@@ -321,7 +339,47 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             "agent_turn" => compat::agent_turn(&fixture).await,
             "cancel_job" => compat::cancel_job(&fixture).await,
             "inspect" => compat::inspect(&fixture).await,
-            "exec" => compat::exec(&fixture).await,
+            "exec" => {
+                compat::exec(&fixture).await;
+                let branch = backend
+                    .fork(ForkRequest {
+                        context: mutation("signal-branch"),
+                        parent_state_id: state.state_id.clone(),
+                        network_policy,
+                        inherit_history: false,
+                    })
+                    .await
+                    .unwrap();
+                let command = backend
+                    .exec(ExecRequest {
+                        context: mutation("signal-exec"),
+                        branch_id: branch.branch_id,
+                        argv: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            "printf before-signal; kill -TERM $$".into(),
+                        ],
+                        cwd: fixture.cwd.clone(),
+                    })
+                    .await
+                    .unwrap();
+                match backend
+                    .wait_job(context.clone(), &command.job_id)
+                    .await
+                    .unwrap()
+                {
+                    JobState::Completed(result) => {
+                        assert_eq!(result.exit_code, Some(143));
+                        assert_eq!(result.output, "before-signal");
+                    }
+                    JobState::Failed(result) => {
+                        assert_eq!(result.failure.code, "execution_failed");
+                        assert!(result.failure.message.contains("exit code"));
+                        assert!(result.partial_output.unwrap().contains("before-signal"));
+                    }
+                    outcome => panic!("command did not settle: {outcome:?}"),
+                }
+            }
             "file_read" => compat::file_read(&fixture).await,
             "file_write" => compat::file_write(&fixture).await,
             "diff" => compat::diff(&fixture).await,
@@ -331,7 +389,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                 *agent.start_gate.lock().unwrap() = Some(gate.clone());
                 let fixture = compat::Fixture {
                     context: CallContext {
-                        timeout_ms: 1000,
+                        timeout_ms: Some(1000),
                         ..context.clone()
                     },
                     ..fixture
@@ -366,7 +424,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                     Err(BackendError::OutcomeUnknown { .. })
                 ));
                 let mut context = mutation("reclaim-missing-fork");
-                context.call.timeout_ms = 1_000;
+                context.call.timeout_ms = Some(1_000);
                 let reclaimed = backend
                     .reclaim_run(ReclaimRunRequest { context })
                     .await
@@ -593,7 +651,7 @@ async fn diff_fixture(
     let call = CallContext {
         plugin_id: "fixture".into(),
         run_id: "diff".into(),
-        timeout_ms: 10_000,
+        timeout_ms: Some(10_000),
     };
     let network_policy = NetworkPolicy::AllowInternet;
     let (backend, provider) = assemble(
@@ -655,6 +713,50 @@ fn diff_mutation(call: &CallContext, key: &str) -> MutationContext {
     }
 }
 
+#[tokio::test]
+async fn solver_result_can_be_snapshotted_while_cleanup_is_pending() {
+    let root = TestDirectory::new();
+    let agent = Arc::new(TestAgent {
+        cleanup_pending: true,
+        ..Default::default()
+    });
+    let (backend, _, request) = diff_fixture(&root.0, agent, false).await;
+    let job = backend
+        .agent_turn(AgentTurnRequest {
+            context: diff_mutation(&request.context, "solve"),
+            branch_id: request.branch_id.clone(),
+            input: "Prepare the candidate".into(),
+            profile: None,
+            token_budget: None,
+        })
+        .await
+        .unwrap();
+    let state = backend
+        .wait_job(request.context.clone(), &job.job_id)
+        .await
+        .unwrap();
+    assert!(matches!(&state, JobState::Completed(result)
+        if result.output == "ready" && result.usage["total_tokens"] == 14));
+
+    let capture = SnapshotRequest {
+        context: diff_mutation(&request.context, "candidate"),
+        branch_id: request.branch_id,
+    };
+    let checkpoint = backend.snapshot(capture.clone()).await.unwrap();
+    assert_eq!(
+        backend.snapshot(capture).await.unwrap().state_id,
+        checkpoint.state_id
+    );
+    assert_eq!(
+        backend
+            .wait_job(request.context, &job.job_id)
+            .await
+            .unwrap(),
+        state
+    );
+    backend.cleanup().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
     let root = TestDirectory::new();
@@ -698,7 +800,7 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
             source: WorkspaceRef::Branch(request.branch_id),
             run_directory: state_dir.to_string_lossy().into(),
             path: "workspace.tar".into(),
-            max_bytes: 32 * 1024 * 1024,
+            max_bytes: Some(32 * 1024 * 1024),
             include_vcs_metadata: false,
         })
         .await
@@ -824,7 +926,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         })
         .await
         .unwrap();
-    request.context.timeout_ms = 3_000;
+    request.context.timeout_ms = Some(3_000);
     gate.active.store(true, Ordering::SeqCst);
     let call = request.context.clone();
     let task = tokio::spawn({
@@ -845,7 +947,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         .reclaim_run(ReclaimRunRequest {
             context: diff_mutation(
                 &CallContext {
-                    timeout_ms: 800,
+                    timeout_ms: Some(800),
                     ..call.clone()
                 },
                 "partial",
@@ -872,7 +974,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         .reclaim_run(ReclaimRunRequest {
             context: diff_mutation(
                 &CallContext {
-                    timeout_ms: 6_000,
+                    timeout_ms: Some(6_000),
                     ..call
                 },
                 "resume",
@@ -905,7 +1007,13 @@ fn workspace_diff_reader_rejects_invalid_paths_and_symlinks() {
     ] {
         let output = Command::new("python3")
             .current_dir(&workspace)
-            .args(["-c", include_str!("../src/workspace_diff.py"), "read", path])
+            .args([
+                "-c",
+                include_str!("../src/workspace_diff.py"),
+                "read",
+                "64",
+                path,
+            ])
             .output()
             .unwrap();
         assert!(!output.status.success(), "read accepted {path:?}");
@@ -932,7 +1040,7 @@ async fn admission_rejects_open_host_for_container_task() {
     let context = CallContext {
         plugin_id: "mcts".into(),
         run_id: "admission".into(),
-        timeout_ms: 1000,
+        timeout_ms: Some(1000),
     };
     let (backend, provider) = assemble(
         &state,
@@ -1056,7 +1164,7 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
         CallContext {
             run_id: run_id.clone(),
             plugin_id: "fixture".into(),
-            timeout_ms: 5000,
+            timeout_ms: Some(5000),
         },
         agent,
         None,
@@ -1161,7 +1269,7 @@ async fn swe_search_on_worktree() {
     let context = |run_id: String| CallContext {
         plugin_id: request.config.algorithm.namespace.clone(),
         run_id,
-        timeout_ms: 30_000,
+        timeout_ms: Some(30_000),
     };
     let network = request.config.network_policy;
     let source = input("WORKTREE_SWE_SOURCE");

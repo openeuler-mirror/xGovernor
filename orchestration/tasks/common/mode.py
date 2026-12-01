@@ -71,6 +71,9 @@ class ModeSpec:
     configure_cli: Callable[[Any], None] | None = None
     opencode_adapter: Callable[..., Any] | None = None
 
+    snapshot_scoring_oracle: bool = False
+    evaluation_checks: Callable[[str], list[dict]] | None = None
+
     def loader(self) -> Loader:
         return LOADERS[self.load_task]
 

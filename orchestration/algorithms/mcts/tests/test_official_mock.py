@@ -103,21 +103,27 @@ class OfficialMockTests(unittest.TestCase):
         task.official_python = "/configured/python"
 
         def run(command, **kwargs):
-            if "swebench.harness.run_evaluation" in command:
+            if "--predictions_path" in command:
+                inner_timeout = int(command[command.index("--timeout") + 1])
+                self.assertEqual(inner_timeout, 92)
+                self.assertEqual(kwargs["timeout"], 152)
                 prediction = Path(command[command.index("--predictions_path") + 1])
                 self.assertEqual(json.loads(prediction.read_text())["model_patch"],
                                  "diff --git a/app.py b/app.py")
                 (kwargs["cwd"] / "verdict.json").write_text(
-                    json.dumps({task.instance_id: {"resolved": False}}),
+                    json.dumps({task.instance_id: {"resolved": False, "tests_status": {
+                        "FAIL_TO_PASS": {"failure": ["test_answer"]}}}}),
                 )
             return CompletedProcess(command, 0)
 
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("shutil.which", return_value="/usr/bin/docker"), \
+             mock.patch.dict("os.environ", {"XGOVERNOR_EVALUATION_TIMEOUT_SECS": "92"}), \
              mock.patch("subprocess.run", side_effect=run):
             passed, artifact = swe_evaluate("root/c0", task, Path(tmp), host=host,
                                             branch_id="branch-root", wait_job=host.wait)
             self.assertFalse(passed)
+            self.assertEqual(task.official_tests["FAIL_TO_PASS"]["failure"], ["test_answer"])
             self.assertEqual(artifact.read_text(), "diff --git a/app.py b/app.py")
             self.assertEqual(json.loads((Path(tmp) / "official_result.json").read_text())["status"], "failed")
             self.assertEqual(len([call for call in host.calls if call[0] == "exec"]), 2)

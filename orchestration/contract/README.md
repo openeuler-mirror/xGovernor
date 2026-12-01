@@ -170,16 +170,29 @@ estimation error.
 A confirmed budget cutoff is `JobCompleted` with
 `outcome: "budget_exhausted"`, preserved output and actual usage. The
 host offers `mcts.rpc.v1.1` alongside `mcts.rpc.v1` at initialization when the
-backend supports token admission. Only a plugin that selects `mcts.rpc.v1.1`
-receives the optional `outcome` in `host.job.completed`. It should use this
-signal to stop exploration even when the measured total is below the limit.
-Plugins selecting `mcts.rpc.v1` receive the original notification shape. In
-either version, run management prevents new model work and allows selection,
+backend supports token admission. A plugin should use this signal to stop exploration even when the measured
+total is below the limit. Run management prevents new model work and allows selection,
 export and resource reclamation. User cancellation, failure to confirm cleanup,
 and unknown usage retain their distinct terminal and accounting semantics.
+Both RPC versions carry optional `outcome` on completed jobs. A missing
+outcome means natural completion. `max_turns` means that the adapter denied
+another model step. `model_output_limit` means the final response reached the
+model output limit and carries `truncated: true`. Both preserve `output` and
+`usage`. An incomplete turn can contribute an immutable workspace deliverable
+that passes independent scoring. Final selection records the stop reason.
+A failed job keeps the failure and usage and may include `partial_output`
+with text received before failure.
+
 An Agent turn refused because usage is incomplete carries
 `data.code: "token_usage_incomplete"` in the budget RPC error. A search stopped
 for this reason must not report an exact remaining balance.
 Version 1.1 job terminals also carry `token_usage_incomplete: true` when the
 host cannot settle the turn's token usage, including when there is no observed
 token total.
+
+Host requests can omit `timeout_ms` when no workload deadline is required.
+An explicit value is a positive number of milliseconds. The manager can
+supply or shorten it when the run has a time budget. Timeout and uncertain
+mutation handling do not replace explicit cancellation confirmation.
+`ExportWorkspaceRequest.max_bytes` is optional. A configured limit rejects
+oversized archives without publishing partial output.

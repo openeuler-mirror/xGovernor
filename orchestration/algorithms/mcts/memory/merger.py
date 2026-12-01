@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from xgovernor_mcts import limits
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import frexp, isfinite, ldexp
@@ -121,13 +122,15 @@ class SemanticMerger:
         self,
         complete: Callable[[list[dict[str, str]]], str],
         *,
-        max_attempts: int = 3,
+        max_attempts: int | None = None,
         backoff_secs: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
         attempt_recorder: MergeAttemptRecorder | None = None,
     ) -> None:
-        if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
-            raise ValueError("max_attempts must be a native integer from 1 through 3")
+        if max_attempts is None:
+            max_attempts = limits.transient_retries() + 1
+        if type(max_attempts) is not int or max_attempts < 1:
+            raise ValueError("max_attempts must be a positive native integer")
         if isinstance(backoff_secs, bool) or not isinstance(backoff_secs, Real):
             raise ValueError("backoff_secs must be a finite non-negative real number")
         try:

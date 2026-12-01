@@ -80,10 +80,10 @@ def run_case(case):
                            idempotency_key="extra-turn")
         assert denied["error"]["code"] == -32010
 
-    written = request("host.file_write", branch_id=branch, path="answer.txt",
+    written = request("host.file_write", branch_id=branch, path="answer.txt", timeout_ms=30_000,
                       idempotency_key="solution-write", content_base64="NDIK")
     assert written["written_bytes"] == 3
-    result = request("host.file_read", branch_id=branch, path="answer.txt")
+    result = request("host.file_read", branch_id=branch, path="answer.txt", timeout_ms=30_000)
     assert base64.b64decode(result["content_base64"]) == b"42\n"
     notify("plugin.completed", result={
         "summary": "Workspace updated",

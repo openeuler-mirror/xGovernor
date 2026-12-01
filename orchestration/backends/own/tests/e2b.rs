@@ -97,7 +97,7 @@ async fn execution_interface_on_e2b() {
         let context = CallContext {
             plugin_id: "compat".into(),
             run_id: case.into(),
-            timeout_ms: 90_000,
+            timeout_ms: Some(90_000),
         };
         let options = if case == "workspace_package" {
             json!({
@@ -650,7 +650,7 @@ impl ExecutionBackend for BoundedFork<'_> {
         self.0.capabilities()
     }
     async fn fork(&self, mut request: ForkRequest) -> BackendResult<Branch> {
-        request.context.call.timeout_ms = 1;
+        request.context.call.timeout_ms = Some(1);
         self.0.fork(request).await
     }
     async fn snapshot(&self, request: SnapshotRequest) -> BackendResult<Snapshot> {

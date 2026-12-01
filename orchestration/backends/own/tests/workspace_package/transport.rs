@@ -223,7 +223,7 @@ async fn workspace_bytes_reach_only_the_authorized_destination() {
     let context = CallContext {
         plugin_id: "fixture".into(),
         run_id: "run".into(),
-        timeout_ms: 2000,
+        timeout_ms: Some(2000),
     };
     let mutation = |key: &str| MutationContext {
         call: context.clone(),
@@ -246,7 +246,7 @@ async fn workspace_bytes_reach_only_the_authorized_destination() {
     let gate = Arc::new(StartGate::default());
     let agent = Arc::new(TestAgent {
         start_gate: Mutex::new(Some(gate.clone())),
-        stop_gate: None,
+        ..Default::default()
     });
     let backend = |domain: &str, target: Arc<Provider>| {
         let manager = Arc::new(InstanceManager::new(
