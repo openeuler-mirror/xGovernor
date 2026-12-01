@@ -13,18 +13,24 @@ use platform_agent_support::{
 };
 use platform_contracts_agent::*;
 use platform_contracts_operation::OperationError;
+use platform_deployment::{
+    limits::{min_limit, AgentLimits},
+    model::validate_capabilities,
+};
 use platform_execution::{compare_versions, VersionRequirement};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
     error::Error,
+    io::SeekFrom,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
     process::Command,
     sync::{mpsc, watch, Mutex, RwLock},
 };
@@ -41,22 +47,6 @@ fn unsupported_version() -> RuntimeError {
     ))
 }
 
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-struct TurnLimits {
-    steps: u32,
-    output_tokens: u32,
-    turn_timeout_s: u32,
-}
-impl Default for TurnLimits {
-    fn default() -> Self {
-        Self {
-            steps: 30,
-            output_tokens: 2048,
-            turn_timeout_s: 1800,
-        }
-    }
-}
 const ACTIVE_PLUGINS: &[&str] = &[
     "opencode.provider.opencode",
     "opencode.config.policy",
@@ -101,6 +91,7 @@ const PLUGIN: &str = include_str!("../plugin/bridge.js");
 #[derive(Clone)]
 pub struct OpenCodeRuntime {
     executable: PathBuf,
+    limits: AgentLimits,
     run_directory: Option<PathBuf>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
 }
@@ -111,13 +102,13 @@ struct Session {
     root: tempfile::TempDir,
     api: Api,
     bridge: Arc<Bridge>,
-    gate: Arc<Mutex<()>>,
+    gate: Arc<Mutex<LogOffsets>>,
     cancel: watch::Sender<bool>,
     model: Value,
     version: String,
     poisoned: std::sync::atomic::AtomicBool,
     cancellation: Mutex<()>,
-    turn_timeout: Duration,
+    turn_timeout: Option<Duration>,
 }
 struct Background(Vec<tokio::task::JoinHandle<()>>);
 impl Drop for Background {
@@ -127,39 +118,73 @@ impl Drop for Background {
         }
     }
 }
-fn capture_output<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    reader: R,
+type LogOffsets = HashMap<PathBuf, (u64, u64, u64)>;
+
+fn capture_output<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
     secrets: Vec<String>,
     leaked: Arc<std::sync::atomic::AtomicBool>,
     announcement: mpsc::Sender<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut reader = BufReader::new(reader);
-        loop {
-            let mut line = Vec::new();
-            // Bound individual lines without retaining raw process output.
-            use tokio::io::AsyncReadExt;
-            match (&mut reader)
-                .take(65_537)
-                .read_until(b'\n', &mut line)
-                .await
-            {
-                Ok(0) => break,
-                Ok(_) if line.len() <= 65_536 => {}
-                _ => {
-                    leaked.store(true, Ordering::Release);
-                    break;
-                }
+        const ANNOUNCEMENT: &str = "server listening on ";
+        let mut prefix = Vec::new();
+        let mut skip_line = false;
+        let mut chunk = [0; 8192];
+        let mut window = Vec::new();
+        let secrets = secrets.iter().map(String::as_str).collect::<Vec<_>>();
+        while let Ok(size) = reader.read(&mut chunk).await {
+            if size == 0 {
+                break;
             }
-            let line = String::from_utf8_lossy(&line);
-            if secrets.iter().any(|s| !s.is_empty() && line.contains(s)) {
+            if scan_credentials(&mut window, &chunk[..size], &secrets) {
                 leaked.store(true, Ordering::Release);
             }
-            if let Some(url) = line.trim().strip_prefix("server listening on ") {
-                let _ = announcement.try_send(url.to_owned());
+            if announcement.is_closed() {
+                continue;
+            }
+            for bytes in chunk[..size].split_inclusive(|byte| *byte == b'\n') {
+                if !skip_line {
+                    // A valid announcement is a loopback address plus its port.
+                    if prefix.len() + bytes.len()
+                        <= ANNOUNCEMENT.len() + "http://127.0.0.1:65535/\r\n".len()
+                    {
+                        prefix.extend_from_slice(bytes);
+                    } else {
+                        skip_line = true;
+                    }
+                }
+                if bytes.ends_with(b"\n") {
+                    if !skip_line {
+                        let line = String::from_utf8_lossy(&prefix);
+                        if let Some(url) = line.trim().strip_prefix(ANNOUNCEMENT) {
+                            let _ = announcement.try_send(url.to_owned());
+                        }
+                    }
+                    prefix.clear();
+                    skip_line = false;
+                }
             }
         }
     })
+}
+
+fn scan_credentials(window: &mut Vec<u8>, chunk: &[u8], secrets: &[&str]) -> bool {
+    window.extend_from_slice(chunk);
+    let found = secrets.iter().any(|secret| {
+        !secret.is_empty()
+            && window
+                .windows(secret.len())
+                .any(|bytes| bytes == secret.as_bytes())
+    });
+    let overlap = secrets
+        .iter()
+        .map(|secret| secret.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    window.drain(..window.len().saturating_sub(overlap));
+    found
 }
 
 fn plugins_ready(value: &Value) -> Result<bool, RuntimeError> {
@@ -198,7 +223,10 @@ struct Api {
 fn opencode_control_client() -> Result<reqwest::Client, reqwest::Error> {
     // OpenCode closes idle HTTP connections. Reusing one from the pool can
     // race that close and lose the response headers, including for event streams.
-    reqwest::Client::builder().pool_max_idle_per_host(0).build()
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(0)
+        .build()
 }
 
 const RUNTIME_DIRECTORY_PREFIX: &str = "opencode-";
@@ -434,12 +462,10 @@ impl Api {
         let mut r = self
             .client
             .request(method.clone(), format!("{}{path}", self.url))
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(Duration::from_secs(if path.ends_with("/export") {
-                60
-            } else {
-                15
-            }));
+            .basic_auth("opencode", Some(&self.password));
+        if !path.ends_with("/export") {
+            r = r.timeout(Duration::from_secs(15));
+        }
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -486,10 +512,16 @@ impl OpenCodeRuntime {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            limits: AgentLimits::default(),
             run_directory: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn with_run_directory(mut self, directory: &Path) -> Self {
         self.run_directory = Some(directory.to_path_buf());
         self
@@ -541,6 +573,7 @@ impl OpenCodeRuntime {
     ) -> Result<Arc<Session>, RuntimeError> {
         let OpenCodeStart {
             mut limits,
+            context_window,
             model,
             model_state,
             key,
@@ -548,8 +581,9 @@ impl OpenCodeRuntime {
             ..
         } = prepared;
         if probe_deadline.is_some() {
-            limits.steps = 1;
-            limits.output_tokens = 16;
+            limits.steps = Some(1);
+            limits.output_tokens = Some(16);
+            limits.model_timeout_s = None;
         }
         let control_client = opencode_control_client()
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
@@ -572,11 +606,7 @@ impl OpenCodeRuntime {
             .as_str()
             .expect("prepared model endpoint")
             .into();
-        let bridge = match backend {
-            Some(backend) => Bridge::new(backend, key, base, password.clone()),
-            None => Bridge::with_backend(None, key, base, password.clone()),
-        };
-        bridge.max_requests.store(limits.steps, Ordering::Release);
+        let bridge = Bridge::with_limits(backend, key, base, password.clone(), limits);
         let (bridge_url, bridge_task) = bridge
             .listen()
             .await
@@ -587,8 +617,10 @@ impl OpenCodeRuntime {
             &bridge_url,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
             limits,
+            context_window,
         );
         if probe_deadline.is_some() {
+            config["agents"]["build"]["steps"] = json!(limits.steps);
             config["providers"]["xgovernor"]["models"][&model]["capabilities"]["tools"] =
                 json!(false);
             config["permissions"]
@@ -675,11 +707,13 @@ impl OpenCodeRuntime {
                 password,
             },
             bridge,
-            gate: Arc::new(Mutex::new(())),
+            gate: Arc::new(Mutex::new(LogOffsets::new())),
             cancel,
             poisoned: std::sync::atomic::AtomicBool::new(false),
             cancellation: Mutex::new(()),
-            turn_timeout: Duration::from_secs(limits.turn_timeout_s.into()),
+            turn_timeout: limits
+                .turn_timeout_s
+                .map(|seconds| Duration::from_secs(seconds.into())),
             model: model_state,
             version: String::new(),
         };
@@ -695,11 +729,7 @@ impl OpenCodeRuntime {
             if unauthenticated.status() != reqwest::StatusCode::UNAUTHORIZED {
                 return Err(invalid("OpenCode control plane requires authentication"));
             }
-            session.check_logs().await?;
-            let agent = session.api.get("/api/agent/build").await?;
-            if agent["data"]["steps"].as_u64() != Some(limits.steps as u64) {
-                return Err(invalid("OpenCode agent step limit did not take effect"));
-            }
+            session.check_logs(&mut *session.gate.lock().await).await?;
             let created=session.api.post("/api/session",json!({"location":{"directory":session.root.path().join("workspace")},"model":{"providerID":"xgovernor","id":session.model["model"]},"title":"Workspace session"})).await?;
             let id = created["data"]["id"]
                 .as_str()
@@ -754,8 +784,9 @@ pub struct Continuation {
 }
 
 struct OpenCodeStart {
+    context_window: Option<u32>,
     runtime_id: String,
-    limits: TurnLimits,
+    limits: AgentLimits,
     model: String,
     model_state: Value,
     key: String,
@@ -795,8 +826,9 @@ impl OpenCodeStart {
     fn prepare(
         request: &RuntimeStartRequest,
         snapshot: Option<Value>,
+        deployment: AgentLimits,
     ) -> Result<Self, RuntimeError> {
-        let limits: TurnLimits = serde_json::from_value(
+        let requested: AgentLimits = serde_json::from_value(
             request
                 .ext
                 .get("opencode")
@@ -804,20 +836,31 @@ impl OpenCodeStart {
                 .unwrap_or_else(|| json!({})),
         )
         .map_err(|_| invalid("Invalid OpenCode turn limits"))?;
-        if limits.steps == 0 || limits.output_tokens == 0 || limits.turn_timeout_s == 0 {
-            return Err(invalid("OpenCode turn limits must be positive"));
-        }
+        let mut limits = deployment
+            .validate()
+            .map_err(invalid)?
+            .tightened_by(requested.validate().map_err(invalid)?)
+            .with_tool_environment(|name| std::env::var_os(name))
+            .and_then(AgentLimits::with_retry_environment)
+            .map_err(|error| invalid(&error))?;
         let selected = request
             .model
             .as_ref()
             .ok_or_else(|| invalid("Explicit model configuration is required"))?;
-        if selected.api != LlmApi::OpenaiCompletions
-            || selected.capabilities.is_some()
-            || selected.model.is_empty()
-        {
-            return Err(invalid(
-                "Unsupported OpenCode model protocol, capabilities or model",
-            ));
+        if selected.api != LlmApi::OpenaiCompletions || selected.model.is_empty() {
+            return Err(invalid("Unsupported OpenCode model protocol or model"));
+        }
+        if let Some(caps) = &selected.capabilities {
+            validate_capabilities(caps).map_err(invalid)?;
+            if caps.reasoning == Some(true)
+                || caps
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input != &[LlmInput::Text])
+            {
+                return Err(invalid("Unsupported OpenCode model capabilities"));
+            }
+            limits.output_tokens = min_limit(limits.output_tokens, caps.max_tokens);
         }
         let provider = selected.provider.clone();
         let model = selected.model.clone();
@@ -848,6 +891,10 @@ impl OpenCodeStart {
         Ok(Self {
             runtime_id: request.runtime_id.clone(),
             limits,
+            context_window: selected
+                .capabilities
+                .as_ref()
+                .and_then(|caps| caps.context_window),
             model_state: json!({"provider":provider,"model":model,"api_base":base}),
             model,
             key,
@@ -856,17 +903,31 @@ impl OpenCodeStart {
     }
 }
 
-fn controlled_config(model: &str, bridge: &str, plugin: &str, limits: TurnLimits) -> Value {
+fn controlled_config(
+    model: &str,
+    bridge: &str,
+    plugin: &str,
+    limits: AgentLimits,
+    context_window: Option<u32>,
+) -> Value {
     let mut permissions = vec![json!({"action":"*","resource":"*","effect":"deny"})];
     for t in TOOLS {
         permissions.push(json!({"action":t,"resource":"*","effect":"allow"}));
     }
+    let mut limit = json!({});
+    if let Some(context) = context_window {
+        limit["context"] = json!(context);
+    }
+    if let Some(output) = limits.output_tokens {
+        limit["output"] = json!(output);
+    }
+    let agent = json!({"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."});
     json!({"update":"disable","share":"disabled","snapshots":false,"lsp":false,"formatter":false,"warming":false,
         "permissions":permissions,"model":format!("xgovernor/{model}"),
         "plugins":std::iter::once("-*".to_owned()).chain(DISABLED_PLUGINS.iter().map(|id|format!("-{id}"))).chain(ACTIVE_PLUGINS.iter().map(|id|id.to_string())).collect::<Vec<_>>(),
         "policies":[{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":plugin,"effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":"xgovernor","effect":"allow"},{"action":"websearch.use","resource":"*","effect":"deny"}],
-        "default_agent":"build","agents":{"build":{"steps":limits.steps,"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."}},
-        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":"local-proxy"},"models":{model:{"name":model,"limit":{"context":65536,"output":limits.output_tokens},"capabilities":{"tools":true}}}}}})
+        "default_agent":"build","agents":{"build":agent},
+        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":"local-proxy"},"models":{model:{"name":model,"limit":limit,"capabilities":{"tools":true}}}}}})
 }
 impl Session {
     async fn wait_ready(&self) -> Result<String, RuntimeError> {
@@ -921,7 +982,7 @@ impl Session {
         }
         Ok(version.into())
     }
-    async fn check_logs(&self) -> Result<(), RuntimeError> {
+    async fn check_logs(&self, offsets: &mut LogOffsets) -> Result<(), RuntimeError> {
         if self.output_leaked.load(Ordering::Acquire) {
             return Err(failure(
                 "OpenCode process output failed credential boundary",
@@ -929,10 +990,17 @@ impl Session {
         }
         let mut pending = vec![self.root.path().join("data")];
         let secrets = [
-            &self.api.password,
-            &self.bridge.token,
-            &self.bridge.model_key,
+            self.api.password.as_str(),
+            self.bridge.token.as_str(),
+            self.bridge.model_key.as_str(),
         ];
+        let overlap = secrets
+            .iter()
+            .map(|secret| secret.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1) as u64;
+        let mut seen = BTreeSet::new();
         while let Some(path) = pending.pop() {
             let mut entries = tokio::fs::read_dir(path)
                 .await
@@ -952,27 +1020,43 @@ impl Session {
                 if kind.is_dir() {
                     pending.push(entry.path());
                 } else if entry.path().extension().is_some_and(|e| e == "log") {
-                    if entry
-                        .metadata()
-                        .await
-                        .map_err(|_| failure("Cannot inspect OpenCode logs"))?
-                        .len()
-                        > 8 * 1024 * 1024
-                    {
-                        return Err(failure("OpenCode log exceeded inspection limit"));
+                    let path = entry.path();
+                    seen.insert(path.clone());
+                    let map_error = |_| failure("Cannot inspect OpenCode logs");
+                    let mut file = tokio::fs::File::open(&path).await.map_err(map_error)?;
+                    let metadata = file.metadata().await.map_err(map_error)?;
+                    let (dev, inode) = (metadata.dev(), metadata.ino());
+                    let previous = offsets
+                        .get(&path)
+                        .filter(|&&(old_dev, old_inode, pos)| {
+                            old_dev == dev && old_inode == inode && pos <= metadata.len()
+                        })
+                        .map_or(0, |&(_, _, pos)| pos);
+                    if previous == metadata.len() {
+                        continue;
                     }
-                    let bytes = tokio::fs::read(entry.path())
+                    let mut offset = previous.saturating_sub(overlap);
+                    file.seek(SeekFrom::Start(offset))
                         .await
-                        .map_err(|_| failure("Cannot inspect OpenCode logs"))?;
-                    if secrets
-                        .iter()
-                        .any(|s| !s.is_empty() && bytes.windows(s.len()).any(|w| w == s.as_bytes()))
-                    {
-                        return Err(failure("OpenCode log failed credential boundary"));
+                        .map_err(map_error)?;
+                    let mut window = Vec::new();
+                    let mut chunk = [0; 8192];
+                    while offset < metadata.len() {
+                        let amount = chunk.len().min((metadata.len() - offset) as usize);
+                        let size = file.read(&mut chunk[..amount]).await.map_err(map_error)?;
+                        if size == 0 {
+                            break;
+                        }
+                        offset += size as u64;
+                        if scan_credentials(&mut window, &chunk[..size], &secrets) {
+                            return Err(failure("OpenCode log failed credential boundary"));
+                        }
                     }
+                    offsets.insert(path, (dev, inode, offset));
                 }
             }
         }
+        offsets.retain(|path, _| seen.contains(path));
         Ok(())
     }
 
@@ -1174,7 +1258,7 @@ impl AgentDriver for OpenCodeDriver<'_> {
                     .map_err(|_| invalid("Foreign OpenCode restore state"))
             })
             .transpose()?;
-        let material = OpenCodeStart::prepare(request.start, snapshot)?;
+        let material = OpenCodeStart::prepare(request.start, snapshot, self.0.limits)?;
         let probe_key = request.start.model.as_ref().and_then(|model| {
             platform_execution::model_probe_key(
                 &request.start.binding,
@@ -1209,6 +1293,7 @@ impl AgentDriver for OpenCodeDriver<'_> {
                 OpenCodeStart {
                     runtime_id: prepared.runtime_id.clone(),
                     limits: prepared.limits,
+                    context_window: prepared.context_window,
                     model: prepared.model.clone(),
                     model_state: prepared.model_state.clone(),
                     key: prepared.key.clone(),
@@ -1312,7 +1397,7 @@ impl AgentRuntime for OpenCodeRuntime {
             .as_ref()
             .map(|state| verify_snapshot(&request, state))
             .transpose()?;
-        let prepared = OpenCodeStart::prepare(&request, snapshot)?;
+        let prepared = OpenCodeStart::prepare(&request, snapshot, self.limits)?;
         platform_agent_support::start_prepared_compat(
             &OpenCodeDriver(self),
             &request.runtime_id,
@@ -1393,13 +1478,17 @@ impl AgentRuntime for OpenCodeRuntime {
         s.bridge.token_cutoff.store(false, Ordering::Release);
         s.bridge.usage_complete.store(true, Ordering::Release);
         s.bridge.model_requests.store(0, Ordering::Release);
-        s.bridge.limit_reached.store(false, Ordering::Release);
-        *s.bridge.turn.write().await = Some(request.turn_id.clone());
+        s.bridge.model_stop.store(0, Ordering::Release);
+        *s.bridge.turn.write().await = Some(request.turn_id.clone().into());
         s.cancel.send_replace(false);
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let _gate = gate;
-            let driven = tokio::time::timeout(s.turn_timeout, drive_turn(&s, &request, &tx)).await;
+            let mut gate = gate;
+            let turn = drive_turn(&s, &request, &tx, &mut gate);
+            let driven = match s.turn_timeout {
+                Some(limit) => tokio::time::timeout(limit, turn).await,
+                None => Ok(turn.await),
+            };
             let timed_out = driven.is_err();
             let mut result = driven.unwrap_or_else(|_| Err(failure("OpenCode turn timed out")));
             let _cancel = s.cancellation.lock().await;
@@ -1435,7 +1524,7 @@ impl AgentRuntime for OpenCodeRuntime {
                 }
             }
             // Fence new calls before draining existing backend work and publishing a terminal event.
-            *s.bridge.turn.write().await = None;
+            let completed_turn = s.bridge.turn.write().await.take();
             let cleanup = s
                 .bridge
                 .backend
@@ -1451,42 +1540,66 @@ impl AgentRuntime for OpenCodeRuntime {
             let metering =
                 tokio::time::timeout(Duration::from_secs(180), s.bridge.model_activity.write())
                     .await;
-            let usage = *s.bridge.usage.lock().await;
-            let result = if metering.is_err() || !s.bridge.usage_complete.load(Ordering::Acquire) {
-                s.poisoned.store(true, Ordering::Release);
-                Err(failure(&format!(
-                    "{:?}; provider usage is incomplete",
-                    result.err()
-                )))
-            } else {
-                result
+            let metering_timed_out = metering.is_err();
+            drop(completed_turn);
+            // If waiting expired, retire this turn's provider streams before
+            // the next turn can reset the shared counters.
+            let metering = match metering {
+                Ok(guard) => guard,
+                Err(_) => s.bridge.model_activity.write().await,
             };
+            let usage = *s.bridge.usage.lock().await;
+            let usage_complete =
+                !metering_timed_out && s.bridge.usage_complete.load(Ordering::Acquire);
             let event = match (result, cleanup) {
                 (Ok(outcome), Ok(())) => RuntimeEvent::Completed { outcome, usage },
-                (result, cleanup) => RuntimeEvent::Failed {
-                    error: RuntimeFailure {
-                        code: if timed_out {
-                            "deadline_exceeded".into()
-                        } else {
-                            "opencode_turn_failed".into()
-                        },
-                        message: match cleanup {
+                (result, cleanup) => {
+                    let mut details = json!({"usage_complete": usage_complete});
+                    let code = if let (Ok(outcome), Err(_)) = (&result, &cleanup) {
+                        details["observed_outcome"] = json!(outcome);
+                        if !usage_complete {
+                            details["observed_usage"] = json!(usage);
+                        }
+                        "operation_result_unknown"
+                    } else if timed_out {
+                        "deadline_exceeded"
+                    } else {
+                        "opencode_turn_failed"
+                    };
+                    let message = match cleanup {
                             Err(error) => cleanup_failure_message(
                                 &error,
                                 result.as_ref().err(),
                                 &[&s.bridge.model_key, &s.bridge.token, &s.api.password],
                             ),
                             Ok(()) => format!("{:?}", result.expect_err("failed turn")),
+                    };
+                    RuntimeEvent::Failed {
+                        error: RuntimeFailure {
+                            code: code.into(),
+                            message,
+                            retryable: false,
+                            details,
                         },
-                        retryable: false,
-                        details: json!({"usage_complete": metering.is_ok() && s.bridge.usage_complete.load(Ordering::Acquire)}),
-                    },
-                    usage,
-                },
+                        usage,
+                    }
+                }
             };
             drop(metering);
             drop(_activity);
-            drop(_gate);
+            drop(gate);
+            if !usage_complete && matches!(event, RuntimeEvent::Completed { .. }) {
+                let _ = tx
+                    .send(RuntimeEvent::Extension {
+                        namespace: "opencode".into(),
+                        payload: json!({
+                            "kind": "usage_observation",
+                            "status": "incomplete",
+                            "observed_usage": usage,
+                        }),
+                    })
+                    .await;
+            }
             let _ = tx.send(event).await;
         });
         Ok(rx)
@@ -1500,7 +1613,10 @@ impl AgentRuntime for OpenCodeRuntime {
         let s = self.session(&request.runtime_id).await?;
         let _cancel = s.cancellation.lock().await;
         let mut turn = s.bridge.turn.write().await;
-        let Some(active) = turn.clone() else {
+        let Some(active) = turn.as_ref().map(|turn| turn.id.clone()) else {
+            if request.turn_id.is_none() {
+                s.cancel.send_replace(true);
+            }
             return Ok(());
         };
         if request.turn_id.as_ref().is_some_and(|id| id != &active) {
@@ -1536,8 +1652,14 @@ impl AgentRuntime for OpenCodeRuntime {
     async fn export_state(&self, id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
         let s = self.session(id).await?;
         let _gate = s.gate.try_lock().map_err(|_| busy())?;
-        let _activity = s.bridge.activity.write().await;
-        s.snapshot().await
+        let mut cancel = s.cancel.subscribe();
+        tokio::select! {
+            _ = cancel.changed() => Err(failure("OpenCode state export cancelled")),
+            snapshot = async {
+                let _activity = s.bridge.activity.write().await;
+                s.snapshot().await
+            } => snapshot,
+        }
     }
 }
 
@@ -1545,6 +1667,7 @@ async fn drive_turn(
     s: &Session,
     r: &RuntimeTurnRequest,
     tx: &mpsc::Sender<RuntimeEvent>,
+    offsets: &mut LogOffsets,
 ) -> Result<RuntimeTurnOutcome, RuntimeError> {
     let id = s.bridge.session.read().await.clone();
     let response = s
@@ -1580,7 +1703,7 @@ async fn drive_turn(
             chunk = stream.next() => chunk,
             _ = s.bridge.limit_notify.notified(), if !limit_interrupted => {
                 if s.bridge.token_cutoff.load(Ordering::Acquire)
-                    || s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
+                    || s.bridge.step_limit_exceeded() {
                     limit_interrupted = true;
                     s.api.post(&format!("/api/session/{id}/interrupt"), json!({})).await?;
                 }
@@ -1593,11 +1716,11 @@ async fn drive_turn(
         }
         .ok_or_else(|| failure("OpenCode event stream ended before terminal"))?
         .map_err(|error| event_stream_failure("read failed", error))?;
+        let mut scan_from = buffer.len().saturating_sub(1);
         buffer.extend_from_slice(&chunk);
-        if buffer.len() > 8 * 1024 * 1024 {
-            return Err(failure("OpenCode event exceeded size limit"));
-        }
-        while let Some(end) = buffer.windows(2).position(|w| w == b"\n\n") {
+        while let Some(end) = buffer[scan_from..].windows(2).position(|w| w == b"\n\n") {
+            let end = scan_from + end;
+            scan_from = 0;
             let frame: Vec<u8> = buffer.drain(..end + 2).collect();
             let text =
                 std::str::from_utf8(&frame).map_err(|_| failure("Invalid OpenCode event"))?;
@@ -1677,14 +1800,14 @@ async fn drive_turn(
                     "session.execution.failed" if s.bridge.token_cutoff.load(Ordering::Acquire) => {
                         break 'events RuntimeTurnOutcome::BudgetExhausted;
                     }
-                    "session.execution.failed"
-                        if s.bridge.model_requests.load(Ordering::Acquire)
-                            > s.bridge.max_requests.load(Ordering::Acquire) =>
-                    {
+                    "session.execution.failed" if s.bridge.step_limit_exceeded() => {
                         break 'events RuntimeTurnOutcome::MaxTurns;
                     }
                     "session.execution.failed" => {
                         let mut error = data["error"].clone();
+                        if s.bridge.model_output_limited() {
+                            break 'events RuntimeTurnOutcome::ModelOutputLimit;
+                        }
                         sanitize(
                             &mut error,
                             &[&s.bridge.model_key, &s.bridge.token, &s.api.password],
@@ -1711,19 +1834,18 @@ async fn drive_turn(
         return Ok(RuntimeTurnOutcome::Cancelled);
     }
     if s.bridge.token_cutoff.load(Ordering::Acquire) {
-        s.check_logs().await?;
+        s.check_logs(offsets).await?;
         return Ok(RuntimeTurnOutcome::BudgetExhausted);
     }
-    let outcome = if limit_interrupted
-        || (outcome == RuntimeTurnOutcome::Complete
-            && s.bridge.limit_reached.load(Ordering::Acquire))
-    {
+    let outcome = if s.bridge.step_limit_exceeded() {
         RuntimeTurnOutcome::MaxTurns
+    } else if outcome == RuntimeTurnOutcome::Complete && s.bridge.model_output_limited() {
+        RuntimeTurnOutcome::ModelOutputLimit
     } else {
         outcome
     };
     if outcome != RuntimeTurnOutcome::Cancelled {
-        s.check_logs().await?;
+        s.check_logs(offsets).await?;
     }
     Ok(outcome)
 }

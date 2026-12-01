@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::StreamExt;
-use platform_agent_support::with_operation_context;
+use platform_agent_support::{tool_output, with_operation_context};
 use platform_contracts_agent::{ModelProbeResult, ProbeRejection, ProbeTransient, RuntimeUsage};
 use platform_contracts_operation::{
     capability::{
@@ -16,16 +16,37 @@ use platform_contracts_operation::{
         path::{ResolveBase, ResolvePathRequest},
         search::{GlobRequest, GrepMode, GrepRequest},
     },
-    BackendPath, OperationBackend, OperationContext, PathKind,
+    BackendPath, OperationBackend, OperationContext, OperationError, PathKind,
 };
+use platform_deployment::limits::{min_limit, AgentLimits};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc,
 };
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 pub(crate) const TOOLS: &[&str] = &["shell", "read", "write", "edit", "glob", "grep"];
+
+pub(crate) struct BridgeTurn {
+    pub id: String,
+    cancelled: tokio_util::sync::CancellationToken,
+}
+
+impl<T: Into<String>> From<T> for BridgeTurn {
+    fn from(id: T) -> Self {
+        Self {
+            id: id.into(),
+            cancelled: Default::default(),
+        }
+    }
+}
+
+impl Drop for BridgeTurn {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
 
 pub(crate) struct Bridge {
     pub backend: Option<Arc<dyn OperationBackend>>,
@@ -33,7 +54,7 @@ pub(crate) struct Bridge {
     probe_ready: Notify,
     pub token: String,
     pub session: RwLock<String>,
-    pub turn: RwLock<Option<String>>,
+    pub turn: RwLock<Option<BridgeTurn>>,
     pub activity: RwLock<()>,
     pub model_activity: Arc<RwLock<()>>,
     pub usage: Mutex<RuntimeUsage>,
@@ -46,9 +67,11 @@ pub(crate) struct Bridge {
     control_password: String,
     #[cfg(test)]
     pub model_tools: Mutex<Vec<String>>,
-    pub max_requests: AtomicU32,
+    #[cfg(test)]
+    pub rate_limit_backoff: Notify,
+    limits: AgentLimits,
     pub model_requests: AtomicU32,
-    pub limit_reached: AtomicBool,
+    pub model_stop: AtomicU64,
     pub limit_notify: tokio::sync::Notify,
     pub model_base: String,
     pub client: reqwest::Client,
@@ -65,6 +88,7 @@ fn model_http_client() -> reqwest::Client {
 }
 
 impl Bridge {
+    #[cfg(test)]
     pub fn new(
         backend: Arc<dyn OperationBackend>,
         key: String,
@@ -73,11 +97,26 @@ impl Bridge {
     ) -> Arc<Self> {
         Self::with_backend(Some(backend), key, base, control_password)
     }
+    #[cfg(test)]
     pub(super) fn with_backend(
         backend: Option<Arc<dyn OperationBackend>>,
         key: String,
         base: String,
         control_password: String,
+    ) -> Arc<Self> {
+        let limits = AgentLimits {
+            output_tokens: backend.is_none().then_some(16),
+            ..Default::default()
+        };
+        Self::with_limits(backend, key, base, control_password, limits)
+    }
+
+    pub(super) fn with_limits(
+        backend: Option<Arc<dyn OperationBackend>>,
+        key: String,
+        base: String,
+        control_password: String,
+        limits: AgentLimits,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
@@ -98,14 +137,22 @@ impl Bridge {
             control_password,
             #[cfg(test)]
             model_tools: Mutex::new(Vec::new()),
-            max_requests: AtomicU32::new(30),
+            #[cfg(test)]
+            rate_limit_backoff: Notify::new(),
+            limits,
             model_requests: AtomicU32::new(0),
-            limit_reached: AtomicBool::new(false),
+            model_stop: AtomicU64::new(0),
             limit_notify: tokio::sync::Notify::new(),
             model_base: base,
             client: model_http_client(),
         })
     }
+    pub fn step_limit_exceeded(&self) -> bool {
+        self.limits
+            .steps
+            .is_some_and(|limit| self.model_requests.load(Ordering::Acquire) > limit)
+    }
+
     async fn report_probe(&self, result: ModelProbeResult) {
         *self.probe_result.lock().await = Some(result);
         self.probe_ready.notify_one();
@@ -126,13 +173,36 @@ impl Bridge {
             .route("/tool", post(tool))
             .route("/ready", post(ready))
             .route("/model/chat/completions", post(model))
-            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(self.clone());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok((url, task))
     }
+    pub fn model_output_limited(&self) -> bool {
+        let count = u64::from(self.model_requests.load(Ordering::Acquire));
+        self.model_stop.load(Ordering::Acquire) == (count << 1 | 1)
+    }
+
+    fn record_model_stop(&self, request: u32, value: &Value) {
+        let last_reason = value["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find_map(|choice| choice["finish_reason"].as_str());
+        if let Some(reason) = last_reason {
+            let request = u64::from(request);
+            let _ = self
+                .model_stop
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+                    (previous >> 1 <= request)
+                        .then_some(request << 1 | u64::from(reason == "length"))
+                });
+        }
+    }
+
     pub fn authorized(&self, headers: &HeaderMap) -> bool {
         headers
             .get(header::AUTHORIZATION)
@@ -144,7 +214,8 @@ impl Bridge {
                 .turn
                 .read()
                 .await
-                .as_deref()
+                .as_ref()
+                .map(|active| active.id.as_str())
                 .is_some_and(|t| turn.is_none() || turn == Some(t))
     }
     async fn path(&self, raw: &str) -> Result<BackendPath, String> {
@@ -157,8 +228,35 @@ impl Bridge {
                 base: ResolveBase::WorkspaceRoot,
             })
             .await
-            .map_err(|_| "Sandbox path could not be resolved".into())
+            .map_err(|error| self.operation_error(error))
     }
+    fn safe_tool_output(&self, mut output: String, terminal: bool) -> String {
+        for secret in [&self.model_key, &self.token, &self.control_password] {
+            if !secret.is_empty() {
+                output = output.replace(secret, "[redacted]");
+            }
+        }
+        let (name, limit) = if terminal {
+            self.limits.terminal_output_limit()
+        } else {
+            ("tool_output_bytes", self.limits.tool_output_bytes)
+        };
+        tool_output::bytes(output, limit, name, false).0
+    }
+
+    fn operation_error(&self, error: OperationError) -> String {
+        let mut output = error.to_string();
+        let terminal = matches!(error, OperationError::ExecutionInterrupted { .. });
+        if let OperationError::ExecutionInterrupted { stdout, stderr, .. } = error {
+            for (label, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+                if !bytes.is_empty() {
+                    output.push_str(&format!("\n{label}:\n{}", String::from_utf8_lossy(&bytes)));
+                }
+            }
+        }
+        self.safe_tool_output(output, terminal)
+    }
+
     async fn execute(&self, name: &str, args: &Value) -> Result<String, String> {
         let backend = self.backend.as_ref().ok_or("Tool is disabled")?;
         let text = |k: &str| {
@@ -168,6 +266,23 @@ impl Bridge {
                 .ok_or_else(|| format!("Missing {k}"))
         };
         let path = args["path"].as_str().unwrap_or(".");
+        let offset_base = usize::from(name == "read");
+        let number = |name: &str| args[name].as_u64().and_then(|v| usize::try_from(v).ok());
+        let offset = number("offset")
+            .unwrap_or(offset_base)
+            .saturating_sub(offset_base);
+        let requested = number("limit").filter(|v| *v > 0);
+        let search_page = |entries: &[String]| {
+            tool_output::page(
+                entries,
+                offset,
+                requested,
+                "search_entries",
+                self.limits.search_entries,
+                offset_base,
+                String::clone,
+            )
+        };
         let result: Result<String, platform_contracts_operation::OperationError> = match name {
             "shell" => {
                 if args["background"].as_bool() == Some(true) {
@@ -180,9 +295,7 @@ impl Bridge {
                         command: text("command")?,
                         shell: Some("/bin/bash".into()),
                         cwd: Some(cwd),
-                        timeout_ms: Some(
-                            args["timeout"].as_u64().unwrap_or(60_000).clamp(1, 120_000),
-                        ),
+                        timeout_ms: self.limits.command_timeout_ms(args["timeout"].as_u64()),
                         ..Default::default()
                     })
                     .await
@@ -202,7 +315,7 @@ impl Bridge {
                     .files()
                     .stat(&path)
                     .await
-                    .map_err(|_| "Sandbox stat failed")?
+                    .map_err(|error| self.operation_error(error))?
                     .kind
                     == Some(PathKind::Directory)
                 {
@@ -211,10 +324,10 @@ impl Bridge {
                         .glob(GlobRequest {
                             pattern: "*".into(),
                             base_dir: Some(path),
-                            limit: Some(200),
+                            limit: None,
                         })
                         .await
-                        .map(|p| p.into_iter().map(|p| p.0).collect::<Vec<_>>().join("\n"))
+                        .map(|p| search_page(&p.into_iter().map(|p| p.0).collect::<Vec<_>>()))
                 } else {
                     backend
                         .files()
@@ -222,16 +335,16 @@ impl Bridge {
                         .await
                         .map(|b| {
                             let content = String::from_utf8_lossy(&b);
-                            content
-                                .lines()
-                                .enumerate()
-                                .skip(
-                                    args["offset"].as_u64().unwrap_or(1).saturating_sub(1) as usize
-                                )
-                                .take(args["limit"].as_u64().unwrap_or(2000).min(2000) as usize)
-                                .map(|(i, l)| format!("{}: {l}", i + 1))
-                                .collect::<Vec<_>>()
-                                .join("\n")
+                            let lines: Vec<_> = content.lines().enumerate().collect();
+                            tool_output::page(
+                                &lines,
+                                offset,
+                                requested,
+                                "read_lines",
+                                self.limits.read_lines,
+                                offset_base,
+                                |(i, line)| format!("{}: {line}", i + 1),
+                            )
                         })
                 }
             }
@@ -245,7 +358,7 @@ impl Bridge {
                         .files()
                         .read_bytes(ReadBytesRequest { path: path.clone() })
                         .await
-                        .map_err(|_| "Sandbox read failed")?;
+                        .map_err(|error| self.operation_error(error))?;
                     let source = String::from_utf8(bytes).map_err(|_| "Edit requires UTF-8")?;
                     let old = text("oldString")?;
                     let new = text("newString")?;
@@ -282,10 +395,10 @@ impl Bridge {
                 .glob(GlobRequest {
                     pattern: text("pattern")?,
                     base_dir: Some(self.path(path).await?),
-                    limit: Some(args["limit"].as_u64().unwrap_or(200).min(200) as usize),
+                    limit: None,
                 })
                 .await
-                .map(|v| v.into_iter().map(|p| p.0).collect::<Vec<_>>().join("\n")),
+                .map(|v| search_page(&v.into_iter().map(|p| p.0).collect::<Vec<_>>())),
             "grep" => backend
                 .search()
                 .grep(GrepRequest {
@@ -293,24 +406,19 @@ impl Bridge {
                     base_dir: self.path(path).await?,
                     include: args["include"].as_str().map(str::to_owned),
                     mode: GrepMode::Content,
-                    head_limit: Some(args["limit"].as_u64().unwrap_or(200).min(200) as usize),
+                    head_limit: None,
                 })
                 .await
-                .map(|v| v.entries.join("\n")),
+                .map(|v| {
+                    let mut entries = v.entries;
+                    entries.sort();
+                    search_page(&entries)
+                }),
             _ => return Err("Tool is disabled".into()),
         };
-        let output = result.map_err(|e| {
-            format!(
-                "Sandbox operation failed ({})",
-                match e {
-                    platform_contracts_operation::OperationError::NotFound { .. } => "not_found",
-                    platform_contracts_operation::OperationError::Unsupported { .. } =>
-                        "unsupported",
-                    _ => "backend_error",
-                }
-            )
-        })?;
-        Ok(output.chars().take(32_000).collect())
+        result
+            .map(|output| self.safe_tool_output(output, name == "shell"))
+            .map_err(|error| self.operation_error(error))
     }
 }
 
@@ -336,7 +444,8 @@ async fn binding(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value
     if !b.authorized(&h) || !b.validate(v["session"].as_str().unwrap_or(""), None).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(json!({"turn":b.turn.read().await.clone()})).into_response()
+    Json(json!({"turn":b.turn.read().await.as_ref().map(|active| active.id.clone())}))
+        .into_response()
 }
 async fn tool(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value>) -> Response {
     let _activity = b.activity.read().await;
@@ -396,9 +505,18 @@ impl Drop for ModelMetering {
 
 pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Response {
     let activity = b.model_activity.clone().read_owned().await;
-    if !b.authorized(&h) || b.turn.read().await.is_none() {
+    if !b.authorized(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Some(cancel) = b
+        .turn
+        .read()
+        .await
+        .as_ref()
+        .map(|turn| turn.cancelled.clone())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     let Ok(mut value) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -436,11 +554,12 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
     }
     // Keep the turn's allowance until the provider stream has been metered.
     let budget = b.token_budget.clone().lock_owned().await;
+    if cancel.is_cancelled() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let mut budget = budget.is_some().then_some(budget);
+    let mut output_limit = b.limits.output_tokens.map(u64::from);
     if let Some(remaining) = budget.as_deref_mut() {
-        if b.turn.read().await.is_none() {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
         if !b.usage_complete.load(Ordering::Acquire) {
             return (StatusCode::CONFLICT, "Turn model usage is incomplete").into_response();
         }
@@ -453,21 +572,14 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
             b.limit_notify.notify_one();
             return (StatusCode::CONFLICT, "Turn token budget exhausted").into_response();
         }
-        let requested = value["max_tokens"]
-            .as_u64()
-            .into_iter()
-            .chain(value["max_completion_tokens"].as_u64())
-            .min()
-            .unwrap_or(output);
-        if requested == 0 {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        value["max_tokens"] = json!(requested.min(output));
+        output_limit = min_limit(output_limit, Some(output));
         value["n"] = json!(1);
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("max_completion_tokens");
+    }
+    let payload = value.as_object_mut().expect("model request is an object");
+    payload.remove("max_tokens");
+    payload.remove("max_completion_tokens");
+    if let Some(limit) = output_limit {
+        payload.insert("max_tokens".into(), json!(limit));
     }
     // Count logical requests, not rate-limit retries. The native final step may
     // request continuations after truncated output; those must not extend a turn.
@@ -482,19 +594,19 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
     } else {
         b.model_requests.fetch_add(1, Ordering::AcqRel) + 1
     };
-    let max = b.max_requests.load(Ordering::Acquire);
-    if count >= max {
-        b.limit_reached.store(true, Ordering::Release);
-    }
-    if count > max {
+    if let Some(max) = b.limits.steps.filter(|max| count > *max) {
         b.limit_notify.notify_one();
-        return (StatusCode::CONFLICT, "Turn model step limit reached").into_response();
+        return (
+            StatusCode::CONFLICT,
+            format!("Turn step limit reached: steps={max}; attempted={count}"),
+        )
+            .into_response();
     }
     if value["stream"] == true {
         value["stream_options"] = json!({"include_usage":true});
     }
     let body = serde_json::to_vec(&value).unwrap();
-    let metering = ModelMetering {
+    let mut metering = ModelMetering {
         bridge: b.clone(),
         budget,
         _activity: activity,
@@ -502,7 +614,7 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
     };
     let mut attempt = 0;
     let response = loop {
-        let result = b
+        let request = b
             .client
             .post(format!(
                 "{}/chat/completions",
@@ -510,12 +622,18 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
             ))
             .bearer_auth(&b.model_key)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(body.clone())
-            .timeout(std::time::Duration::from_secs(180))
-            .send()
-            .await;
+            .body(body.clone());
+        let request = match b.limits.model_timeout() {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return StatusCode::UNAUTHORIZED.into_response(),
+            result = request.send() => result,
+        };
         if let Ok(r) = &result {
-            if !probe && r.status() == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
+            if !probe && r.status() == StatusCode::TOO_MANY_REQUESTS && attempt < b.limits.retries()
+            {
                 let delay = r
                     .headers()
                     .get(header::RETRY_AFTER)
@@ -523,9 +641,15 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(60)
                     .max(1);
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                if b.turn.read().await.is_none() {
-                    return StatusCode::UNAUTHORIZED.into_response();
+                #[cfg(test)]
+                b.rate_limit_backoff.notify_one();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        metering.metered = true;
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
                 }
                 attempt += 1;
                 continue;
@@ -576,7 +700,10 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                 let mut pending = Vec::new();
                 let mut reported = None;
                 let mut forwarding = Some(tx);
-                while let Some(chunk) = stream.next().await {
+                while let Some(chunk) = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    chunk = stream.next() => chunk,
+                } {
                     if probe {
                         if let Err(error) = &chunk {
                             b.report_probe(probe_transport_error(error)).await;
@@ -584,10 +711,12 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                         }
                     }
                     if let Ok(bytes) = &chunk {
-                        pending.extend_from_slice(bytes);
-                        while let Some(end) = pending.iter().position(|c| *c == b'\n') {
-                            let line: Vec<u8> = pending.drain(..=end).collect();
-                            let data = line.strip_prefix(b"data:").unwrap_or(&line);
+                        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                            pending.extend_from_slice(line);
+                            if !line.ends_with(b"\n") {
+                                continue;
+                            }
+                            let data = pending.strip_prefix(b"data:").unwrap_or(&pending);
                             if let Ok(v) = serde_json::from_slice::<Value>(data) {
                                 if probe {
                                     if let Some(result) = probe_frame(&v) {
@@ -595,27 +724,24 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                                         return;
                                     }
                                 }
+                                b.record_model_stop(count, &v);
                                 if let Some(u) = provider_usage(&v) {
                                     reported = Some(u);
                                 }
                             }
-                        }
-                        if pending.len() > 8 * 1024 * 1024 {
                             pending.clear();
                         }
                     }
-                    // Keep draining after the consumer disconnects, including a final usage frame.
-                    // Bounded backpressure must not strand metering behind a stopped consumer.
+                    // A slow downstream applies backpressure. A dropped downstream
+                    // no longer needs bytes, but the provider may still report usage.
                     if let Some(sender) = &forwarding {
-                        if !matches!(
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                sender.send(chunk)
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
-                            forwarding = None;
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            sent = sender.send(chunk) => {
+                                if sent.is_err() {
+                                    forwarding = None;
+                                }
+                            }
                         }
                     }
                 }
@@ -629,7 +755,10 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                     b.report_probe(result).await;
                     return;
                 }
-                if let Ok(v) = serde_json::from_slice::<Value>(&pending) {
+                if let Ok(v) = serde_json::from_slice::<Value>(
+                    pending.strip_prefix(b"data:").unwrap_or(&pending),
+                ) {
+                    b.record_model_stop(count, &v);
                     if let Some(u) = provider_usage(&v) {
                         reported = Some(u);
                     }
