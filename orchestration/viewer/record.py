@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FORMAT = "urn:xgovernor:run-record:1"
-_MAX_PATCH_BYTES = 8 * 1024 * 1024
 TERMINAL = {"completed", "cancelled", "failed", "interrupted"}
 _RUN_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -47,23 +46,40 @@ def _json(path):
         return None
 
 
-def _events(path, after):
-    raw = _read(path)
-    if raw is None:
-        return []
-    events = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            # Projections are replaced atomically; a torn line is only possible
-            # for files copied by other means, and is read again next time.
-            break
-        if isinstance(event, dict) and int(event.get("sequence", 0)) > after:
-            events.append(event)
-    return events
+def _events(path, after, last, offset):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return [], 0
+    with os.fdopen(descriptor, "rb") as handle:
+        status = os.fstat(handle.fileno())
+        if not stat.S_ISREG(status.st_mode):
+            return [], 0
+        if 0 < offset <= status.st_size:
+            handle.seek(offset)
+            first = handle.readline()
+            try:
+                aligned = not first or json.loads(first).get("sequence") == after + 1
+            except (ValueError, AttributeError):
+                aligned = False
+            handle.seek(offset if aligned else 0)
+        events = []
+        while True:
+            position = handle.tell()
+            line = handle.readline()
+            if not line.endswith(b"\n"):
+                return events, position
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                return events, position
+            sequence = event.get("sequence", 0) if isinstance(event, dict) else 0
+            if isinstance(last, int) and sequence > last:
+                return events, position
+            if sequence > after:
+                events.append(event)
 
 
 def run_directory(runs_dir, run_id):
@@ -105,7 +121,7 @@ def list_runs(runs_dir):
         if not isinstance(state, dict):
             continue
         record = state.get("record") or {}
-        request = record.get("request") if "request" in record else _json(Path(entry.path) / "config.json")
+        request = _json(Path(entry.path) / "config.json") or record.get("request")
         modified = max(
             os.lstat(Path(entry.path) / name).st_mtime
             for name in ("state.json", "events.jsonl")
@@ -124,7 +140,7 @@ def list_runs(runs_dir):
     return runs
 
 
-def read_record(runs_dir, run_id, after=0):
+def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
     """Return the run record; with ``after`` only events with a larger sequence."""
     directory = run_directory(runs_dir, run_id)
     omitted = []
@@ -135,9 +151,9 @@ def read_record(runs_dir, run_id, after=0):
     if not isinstance(patch_view, dict):
         patch_view = {"status": "unregistered"}
     status, size = patch_view.get("status"), patch_view.get("bytes")
-    if status == "delivered":
+    if status == "delivered" and include_patch:
         try:
-            if isinstance(size, int) and 0 <= size <= _MAX_PATCH_BYTES:
+            if isinstance(size, int) and 0 <= size:
                 raw = _read(directory / "selected.patch", size + 1)
                 if raw is not None and len(raw) == size:
                     patch = raw.decode("utf-8-sig")
@@ -156,18 +172,17 @@ def read_record(runs_dir, run_id, after=0):
     def projected(field, name):
         return projection[field] if field in projection else _json(directory / name)
 
-    events = _events(directory / "events.jsonl", after)
-    if isinstance(last_sequence := projection.get("last_sequence"), int):
-        events = [event for event in events if event["sequence"] <= last_sequence]
+    events, event_offset = _events(directory / "events.jsonl", after, projection.get("last_sequence"), offset)
     return {
         "format": FORMAT,
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "run": state,
-        "request": projected("request", "config.json"),
+        "request": _json(directory / "config.json"),
         "usage": projected("usage", "usage.json"),
         "result": projected("result", "result.json"),
         "failure": projected("failure", "failure.json"),
         "events": events,
+        "event_offset": event_offset,
         "selection": _json(directory / "selection.json"),
         "patch": patch,
         "patch_view": patch_view,

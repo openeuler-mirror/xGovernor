@@ -9,7 +9,6 @@
   const CARD_H = 58;
   const STEP_X = 196;
   const STEP_Y = 112;
-  const DETAIL_LIMIT = 20000;
   const POLL_MS = 2000;
   const LANE_GAP = 72;
   const LANE_STEP = CARD_H + 18;
@@ -56,8 +55,7 @@
     return el("pre", { class: "block" + (className ? " " + className : ""), text: String(text) });
   }
   function jsonText(data) {
-    const text = JSON.stringify(data, null, 2);
-    return text.length > DETAIL_LIMIT ? text.slice(0, DETAIL_LIMIT) + `\n… 已截断（共 ${text.length} 字符）` : text;
+    return JSON.stringify(data, null, 2);
   }
   function collapsible(title, content, open) {
     const details = el("details", open ? { open: true } : {}, el("summary", { text: title }));
@@ -113,7 +111,7 @@
     $("follow-label").hidden = !live;
     document.title = "运行回放 · " + (R.codeSourceText(record.request && record.request.code_source) || (record.run && record.run.run_id) || "");
     if (!keepPosition) ui.follow = true;
-    buildEvents();
+    buildEvents(keepPosition);
     render();
   }
 
@@ -162,7 +160,7 @@
     const texts = {};
     for (const [name, file] of Object.entries(entry)) {
       if (name === "selected.patch") {
-        if (file.size <= R.PATCH_LIMIT) texts[name] = await file.arrayBuffer();
+        texts[name] = await file.arrayBuffer();
       } else {
         texts[name] = await file.text();
       }
@@ -208,7 +206,7 @@
     params.set("run", runId);
     history.replaceState(null, "", "#" + params.toString());
     try {
-      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId))));
+      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId) + "?patch=0")));
       applyHash();
     } catch (error) {
       showError(error.message || String(error));
@@ -229,7 +227,7 @@
   async function poll() {
     const runId = ui.serverRun;
     try {
-      const update = await fetchJson(`api/runs/${encodeURIComponent(runId)}?after=${R.lastSequence(ui.record)}`);
+      const update = await fetchJson(`api/runs/${encodeURIComponent(runId)}?after=${R.lastSequence(ui.record)}&offset=${ui.record.event_offset || 0}&patch=0`);
       if (runId !== ui.serverRun) return;
       setRecord(R.merge(ui.record, update), true);
     } catch (_) { /* retry on the next tick */ }
@@ -271,6 +269,8 @@
       stat("状态", s.statusText, { tone }),
       stat("后端", s.backend),
       stat("节点", String(s.nodes), { small: s.scored ? `已评分 ${s.scored}` : null }),
+      stat("选父轮次", s.round),
+      stat("出题版本", s.revision == null ? null : "v" + s.revision),
       stat("最高分", s.best ? R.formatNumber(s.best.value) : null, { small: s.best ? s.best.version || "评分版本无数据" : null, title: s.best ? `${s.best.node} · ${s.best.name} · ${s.best.version || "评分版本无数据"}` : null }),
       stat("用时", s.duration),
       stat("选中", s.selected.length ? s.selected.join("、") : null),
@@ -285,7 +285,7 @@
     // The latest status decides; a failed turn that was retried stays a marker only.
     const status = String(node.status || "").toLowerCase();
     if (/fail|error/.test(status)) return "failed";
-    if (/running|pending|started|scoring|retry/.test(status)) return "running";
+    if (/running|pending|started|scoring|forking|retry/.test(status)) return "running";
     if (!status && node.failure !== null) return "failed";
     return "done";
   }
@@ -323,7 +323,7 @@
       const classes = ["node", "lane-card", tone];
       if (ui.node === round.node) classes.push("focus");
       if (fresh && round.sequences.includes(current)) classes.push("fresh");
-      const head = `第 ${index + 1} 版` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
+      const head = `第 ${index + 1} 轮` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
       const body = round.failed ? "未产出" : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成");
       const span = [round.start, round.end].filter(Boolean).map(timeText).join("–");
       const card = svg("g", { class: classes.join(" "), transform: `translate(${left},${index * LANE_STEP - CARD_H / 2})`, "data-node": round.node, tabindex: "0", role: "button" });
@@ -381,6 +381,8 @@
       group.append(svg("text", { x: 12, y: 22, text: truncate(id, score ? 13 : 19) }));
       group.append(svg("text", { class: "sub", x: 12, y: 40, text: truncate(`${roleText(node.role)} · ${nodeStatusText(node.status)}`, 22) }));
       const marks = [];
+      const retry = node.details.filter((e) => e.payload.name === "retry").at(-1);
+      if (retry) marks.push("重试 " + retry.payload.data.attempt);
       if (node.oracleRevision !== null && node.oracleRevision !== undefined) marks.push(`评分脚本 v${node.oracleRevision}`);
       if (node.failure !== null) marks.push("回合失败");
       if (marks.length) group.append(svg("text", { class: "marker", x: 12, y: 53, text: marks.join(" · ") }));
@@ -395,6 +397,14 @@
       nodes.append(group);
     }
     const laneLeft = -CARD_W / 2 - LANE_GAP - CARD_W;
+    state.authorRounds.forEach((round, index) => {
+      for (const id of round.triggers || []) {
+        if (!layout.positions.has(id)) continue;
+        const source = position(id);
+        edges.append(svg("path", { class: "edge extra", d: `M${source.x - CARD_W / 2},${source.y} L${laneLeft + CARD_W},${index * LANE_STEP}` },
+          svg("title", { text: `${id} 触发第 ${index + 1} 轮修订` })));
+      }
+    });
     if (lane) root.replaceChildren(renderAuthorLane(state, laneLeft, fresh), edges, nodes);
     else root.replaceChildren(edges, nodes);
     $("graph-empty").hidden = state.order.length > 0;
@@ -405,21 +415,32 @@
       maxY: Math.max(layout.depth * STEP_Y + CARD_H / 2, laneRows * LANE_STEP - CARD_H / 2 + 6),
     };
     const drawn = state.order.length + state.authorRounds.length;
-    if (ui.autoFit && drawn !== ui.nodeCount) fit();
+    if (ui.autoFit) {
+      const event = state.currentEvent;
+      const target = event && R.describe(event).node;
+      const round = target === "author" ? state.authorRounds.at(-1) : null;
+      const terminal = R.TERMINAL.has(state.status);
+      if ((fresh || (ui.serverRun && $("follow").checked)) && !terminal && (layout.positions.has(target) || round)) {
+        const points = round ? [{ x: laneLeft + CARD_W / 2, y: state.authorRounds.indexOf(round) * LANE_STEP },
+          ...(round.triggers || []).filter((id) => layout.positions.has(id)).map(position)] : [position(target)];
+        fit({ minX: Math.min(...points.map((p) => p.x)) - CARD_W / 2, maxX: Math.max(...points.map((p) => p.x)) + CARD_W / 2,
+          minY: Math.min(...points.map((p) => p.y)) - CARD_H / 2, maxY: Math.max(...points.map((p) => p.y)) + CARD_H / 2 });
+      } else if (terminal || drawn !== ui.nodeCount) fit();
+    }
     ui.nodeCount = drawn;
     applyView();
   }
 
-  function fit() {
+  function fit(bounds = ui.bounds) {
     const box = $("graph").getBoundingClientRect();
-    if (!box.width || !box.height || !ui.bounds) return;
+    if (!box.width || !box.height || !bounds) return;
     const pad = 56;
-    const width = ui.bounds.maxX - ui.bounds.minX;
-    const height = ui.bounds.maxY - ui.bounds.minY;
+    const width = bounds.maxX - bounds.minX;
+    const height = bounds.maxY - bounds.minY;
     const k = Math.min((box.width - pad * 2) / width, (box.height - pad * 2 - 30) / height, 1.4);
     ui.view.k = Math.max(0.15, k);
-    ui.view.x = (box.width - width * ui.view.k) / 2 - ui.bounds.minX * ui.view.k;
-    ui.view.y = pad + 30 + ((box.height - pad * 2 - 30) - height * ui.view.k) / 2 - ui.bounds.minY * ui.view.k;
+    ui.view.x = (box.width - width * ui.view.k) / 2 - bounds.minX * ui.view.k;
+    ui.view.y = pad + 30 + ((box.height - pad * 2 - 30) - height * ui.view.k) / 2 - bounds.minY * ui.view.k;
   }
   function applyView() {
     $("graph-root").setAttribute("transform", `translate(${ui.view.x},${ui.view.y}) scale(${ui.view.k})`);
@@ -437,16 +458,19 @@
   }
 
   function renderCaption(state) {
-    const event = state.lastEvent;
+    const event = state.currentEvent || state.lastEvent;
     if (!event) { $("caption").textContent = "回放开头：还没有事件"; return; }
     const line = R.describe(event);
-    $("caption").textContent = `#${event.sequence} ${timeText(event.timestamp)} ${line.label}：${line.text}`;
+    $("caption").textContent = `当前事件 #${event.sequence} ${timeText(event.timestamp)} ${line.label}：${line.text}`;
   }
 
   // ---------- event list ----------
-  function buildEvents() {
+  function buildEvents(append) {
     const list = $("events");
-    const rows = ui.record.events.map((event, index) => {
+    if (!append) list.replaceChildren();
+    const first = list.children.length;
+    const rows = ui.record.events.slice(first).map((event, offset) => {
+      const index = first + offset;
       const line = R.describe(event);
       const item = el("li", { "data-index": String(index + 1), "data-kind": event.type === "execution" ? "execution" : event.type === "artifact" ? "artifact" : line.kind });
       item.append(el("button", { type: "button", class: "event-row", title: line.text, onclick: () => onEventClick(index + 1, line.node) },
@@ -457,7 +481,7 @@
       if (ui.openDetail === index + 1) item.append(eventDetail(event));
       return item;
     });
-    list.replaceChildren(...rows);
+    for (const row of rows) list.append(row);
   }
   function eventDetail(event) {
     return el("div", { class: "event-detail" }, block(jsonText(event)));
@@ -500,7 +524,7 @@
 
   function renderTab(state, atEnd) {
     if (ui.tab === "node") renderNode(state);
-    else if (ui.tab === "result") renderResult(atEnd);
+    else if (ui.tab === "result") renderResult(state, atEnd);
     else if (ui.tab === "run") renderRun();
   }
 
@@ -551,10 +575,19 @@
           el("td", { text: Object.entries(entry.metrics).map(([name, number]) => `${name}=${R.formatNumber(number)}`).join(", ") || "—" }),
           el("td", {}, value(entry.version))))));
     }
-    const candidate = candidateOf(node.id);
+    if (node.details.length) {
+      parts.push(el("h2", { text: "节点详情" }));
+      for (const event of node.details) {
+        const detail = R.describe(event);
+        const current = state.currentEvent?.sequence === event.sequence;
+        parts.push(collapsible(`${current ? "当前" : "历史"} #${event.sequence} · ${detail.label}`, detail.text, current));
+      }
+    }
+    const candidate = ui.index === ui.record.events.length ? candidateOf(node.id) : null;
     if (candidate) {
       parts.push(el("h2", { text: "候选" }), fields([
         ["状态 ID", value(candidate.state_id)],
+        ["停止原因", value(candidate.stop_reason)],
         ["分数", typeof candidate.score === "number" ? R.formatNumber(candidate.score) : "—"],
       ]));
       if (candidate.summary) parts.push(collapsible("候选摘要", String(candidate.summary)));
@@ -585,7 +618,7 @@
     return pre;
   }
 
-  function renderResult(atEnd) {
+  function renderResult(state, atEnd) {
     const record = ui.record;
     const body = $("tab-result");
     const parts = [];
@@ -602,6 +635,21 @@
     if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: String(record.failure.message ?? "") })]]));
     const official = R.officialEvaluation(record);
     if (official) parts.push(el("h2", { text: "官方评测" }), fields([["结论", el("span", { class: "pill " + (official.status === "passed" ? "ok" : official.status === "failed" ? "bad" : ""), text: official.text })], ["候选", value(official.candidate)]]));
+    if (state.official) {
+      parts.push(el("h2", { text: "逐项官测" }));
+      const report = state.official;
+      parts.push(fields([["评测器", report.status], ["候选", report.node_id]]));
+      if (report.tests == null) parts.push(none("未采集逐项结果"));
+      else {
+        const table = el("table", { class: "list" }, el("tr", {}, ...["分组", "结果", "测试"].map((text) => el("th", { text }))));
+        for (const [group, outcomes] of Object.entries(report.tests)) {
+          for (const [status, tests] of Object.entries(outcomes)) {
+            for (const test of tests) table.append(el("tr", {}, ...[group, status, test].map((text) => el("td", { text }))));
+          }
+        }
+        parts.push(table);
+      }
+    }
     if (result && result.answer) parts.push(el("h2", { text: "回答" }), el("div", { class: "prose", text: result.answer }));
     const selection = record.selection;
     const candidates = selection && Array.isArray(selection.candidates) ? selection.candidates : [];
@@ -621,7 +669,15 @@
     }
     parts.push(el("h2", { text: "补丁" }));
     if (record.patch) parts.push(diffBlock(record.patch));
-    else parts.push(none(record.omitted.some((item) => item.artifact_id === "selected.patch") ? "补丁过大，未放入记录" : "无补丁"));
+    else if (ui.serverRun && record.patch_view?.status === "delivered") {
+      parts.push(el("button", { type: "button", onclick: async () => {
+        const id = ui.serverRun;
+        try {
+          const update = await fetchJson(`api/runs/${encodeURIComponent(id)}?after=${R.lastSequence(ui.record)}&offset=${ui.record.event_offset || 0}`);
+          if (ui.serverRun === id) setRecord(R.merge(ui.record, update), true);
+        } catch (error) { showError(error.message || String(error)); }
+      } }, "读取完整补丁"));
+    } else parts.push(none(record.omitted.some((item) => item.artifact_id === "selected.patch") ? "补丁过大，未放入记录" : "无补丁"));
     const artifacts = result && Array.isArray(result.artifacts) ? result.artifacts : [];
     if (artifacts.length || record.omitted.length) {
       parts.push(el("h2", { text: "产物" }), el("table", { class: "list" },
