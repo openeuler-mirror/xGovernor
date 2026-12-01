@@ -13,9 +13,14 @@ async fn start_with_timeout(argv: &[&str], timeout_ms: u64) -> (Child, BufReader
         .args([
             "-u",
             "-c",
-            include_str!("process_guard.py"),
+            super::exec::PROCESS_GUARD,
             &prefix,
             &timeout_ms.to_string(),
+            &crate::process_group::TERMINATION_GRACE
+                .as_millis()
+                .to_string(),
+            "",
+            "0",
         ])
         .args(argv)
         .stdin(Stdio::null())
@@ -44,29 +49,49 @@ async fn pid(path: &std::path::Path) -> u32 {
     }
     panic!("owned child did not start");
 }
-async fn stop(child: &mut Child) -> std::process::ExitStatus {
+async fn stop(child: &mut Child, output: &mut BufReader<ChildStdout>) {
+    let mut stdout = Vec::new();
     let result = unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
     assert_eq!(result, 0);
-    tokio::time::timeout(Duration::from_secs(8), child.wait())
-        .await
-        .unwrap()
-        .unwrap()
+    let (status, read) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child.wait(), output.read_to_end(&mut stdout))
+    })
+    .await
+    .unwrap();
+    assert!(status.unwrap().success());
+    read.unwrap();
+    assert_eq!(
+        take_receipt(&mut stdout),
+        (Some(-libc::SIGTERM), false, 0, 0, true)
+    );
 }
+fn take_receipt(bytes: &mut Vec<u8>) -> (Option<i32>, bool, usize, usize, bool) {
+    let mut prefix = PREFIX.to_vec();
+    prefix[0] = 1;
+    let pos = bytes
+        .windows(prefix.len())
+        .rposition(|window| window == prefix)
+        .unwrap();
+    let receipt = serde_json::from_slice(&bytes[pos + prefix.len()..bytes.len() - 1]).unwrap();
+    bytes.truncate(pos);
+    receipt
+}
+
 #[tokio::test]
 async fn cancellation_reaps_child_and_detached_grandchild_without_touching_sibling() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pid");
     let detached = dir.path().join("detached");
     let script = format!("sleep 8 & echo $! > {}; setsid sh -c 'trap \"\" TERM; sleep 8 & echo $! > {}; wait' & wait", path.display(), detached.display());
-    let (mut sibling, _) = start(&["sleep", "8"]).await;
-    let (mut child, _) = start(&["/bin/sh", "-c", &script]).await;
+    let (mut sibling, mut sibling_output) = start(&["sleep", "8"]).await;
+    let (mut child, mut output) = start(&["/bin/sh", "-c", &script]).await;
     let owned = pid(&path).await;
     let escaped = pid(&detached).await;
-    assert_eq!(stop(&mut child).await.code(), Some(143));
+    stop(&mut child, &mut output).await;
     assert!(!std::path::Path::new(&format!("/proc/{owned}")).exists());
     assert!(!std::path::Path::new(&format!("/proc/{escaped}")).exists());
     assert!(sibling.try_wait().unwrap().is_none());
-    assert_eq!(stop(&mut sibling).await.code(), Some(143));
+    stop(&mut sibling, &mut sibling_output).await;
 }
 #[tokio::test]
 async fn completed_command_keeps_binary_output_stderr_and_exit_code() {
@@ -83,26 +108,29 @@ async fn completed_command_keeps_binary_output_stderr_and_exit_code() {
         .read_to_end(&mut stderr)
         .await
         .unwrap();
-    assert_eq!(child.wait().await.unwrap().code(), Some(7));
+    assert!(child.wait().await.unwrap().success());
+    let receipt = take_receipt(&mut stdout);
+    assert_eq!(receipt, (Some(7), false, 256, 10, false));
     assert_eq!(stdout, (0..=255).collect::<Vec<u8>>());
     assert_eq!(stderr, b"diagnostic");
 }
 #[tokio::test]
-async fn normal_exit_also_reaps_background_children() {
+async fn normal_exit_does_not_wait_for_or_stop_background_children() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pid");
     let script = format!("sleep 8 & echo $! > {}; exit 0", path.display());
-    let (mut child, _) = start(&["/bin/sh", "-c", &script]).await;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(8), child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .code(),
-        Some(0)
-    );
+    let (mut child, mut output) = start(&["/bin/sh", "-c", &script]).await;
+    let mut stdout = Vec::new();
+    let (status, read) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(child.wait(), output.read_to_end(&mut stdout))
+    })
+    .await
+    .unwrap();
+    assert!(status.unwrap().success());
+    read.unwrap();
+    assert_eq!(take_receipt(&mut stdout), (Some(0), false, 0, 0, false));
     let owned = pid(&path).await;
-    assert!(!std::path::Path::new(&format!("/proc/{owned}")).exists());
+    assert_eq!(unsafe { libc::kill(owned as i32, libc::SIGTERM) }, 0);
 }
 #[tokio::test]
 async fn hard_timeout_reaps_term_ignoring_child_and_keeps_timeout_status() {
@@ -112,12 +140,31 @@ async fn hard_timeout_reaps_term_ignoring_child_and_keeps_timeout_status() {
         "sh -c 'trap \"\" TERM; sleep 8' & echo $! > {}; wait",
         path.display()
     );
-    let (mut child, _) = start_with_timeout(&["/bin/sh", "-c", &script], 200).await;
+    let (mut child, mut output) = start_with_timeout(&["/bin/sh", "-c", &script], 200).await;
     let owned = pid(&path).await;
     let status = tokio::time::timeout(Duration::from_secs(8), child.wait())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.code(), Some(124));
+    assert!(status.success());
+    let mut stdout = Vec::new();
+    output.read_to_end(&mut stdout).await.unwrap();
+    assert!(take_receipt(&mut stdout).1);
     assert!(!std::path::Path::new(&format!("/proc/{owned}")).exists());
+}
+
+#[tokio::test]
+async fn deadline_allows_an_owned_command_to_handle_term() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("terminated");
+    let script = format!(
+        "trap 'touch {}; exit 0' TERM; while :; do sleep 1; done",
+        marker.display()
+    );
+    let (mut child, mut output) = start_with_timeout(&["sh", "-c", &script], 200).await;
+    let mut stdout = Vec::new();
+    output.read_to_end(&mut stdout).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(take_receipt(&mut stdout).0, Some(0));
+    assert!(marker.exists());
 }

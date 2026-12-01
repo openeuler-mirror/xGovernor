@@ -285,7 +285,7 @@ mod tests {
     async fn interrupted_root_creation_reclaims_only_after_provider_confirmation() {
         let root = Scratch(std::env::temp_dir().join(id()));
         fs::create_dir(&root.0).unwrap();
-        for scenario in ["created", "absent", "query_failed"] {
+        for scenario in ["created", "found_on_reclaim", "absent", "query_failed"] {
             let run_root = root.0.join(scenario);
             let config: Configuration = serde_json::from_value(json!({
                 "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
@@ -384,9 +384,9 @@ mod tests {
                 .unwrap();
             let backend = Arc::new(backend);
 
-            let counts = Arc::new(Mutex::new([0; 3]));
+            let counts = Arc::new(Mutex::new([0; 5]));
             let observed = counts.clone();
-            let server = tokio::spawn(async move {
+            let mut server = tokio::spawn(async move {
                 let mut inventory = json!([]);
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
@@ -421,7 +421,7 @@ mod tests {
                             .strip_prefix("create:")
                             .unwrap();
                         assert!(Uuid::parse_str(branch).is_ok());
-                        if scenario == "created" {
+                        if matches!(scenario, "created" | "found_on_reclaim") {
                             inventory = json!([{
                                 "sandboxID":"fixture-sandbox", "templateID":"base",
                                 "state":"running", "metadata":metadata,
@@ -431,11 +431,26 @@ mod tests {
                     } else if request.starts_with("GET /v2/sandboxes?") {
                         let mut counts = observed.lock().unwrap();
                         counts[1] += 1;
-                        if scenario == "query_failed" || (scenario == "absent" && counts[1] == 1) {
-                            ("503 Service Unavailable", "{}".to_owned())
-                        } else {
-                            ("200 OK", inventory.to_string())
+                        match (scenario, counts[1]) {
+                            ("found_on_reclaim" | "absent" | "query_failed", 1) => {
+                                ("200 OK", "[]".to_owned())
+                            }
+                            ("absent", 2) | ("query_failed", _) => {
+                                ("503 Service Unavailable", "{}".to_owned())
+                            }
+                            _ => ("200 OK", inventory.to_string()),
                         }
+                    } else if request.starts_with("GET /sandboxes/fixture-sandbox ") {
+                        assert_eq!(scenario, "created");
+                        observed.lock().unwrap()[3] += 1;
+                        ("200 OK", json!({"state":"running"}).to_string())
+                    } else if request.starts_with("POST /sandboxes/fixture-sandbox/timeout ") {
+                        assert_eq!(scenario, "created");
+                        observed.lock().unwrap()[4] += 1;
+                        (
+                            "400 Bad Request",
+                            json!({"message":"fixture lease rejected"}).to_string(),
+                        )
                     } else {
                         assert!(request.starts_with("DELETE /sandboxes/fixture-sandbox "));
                         observed.lock().unwrap()[2] += 1;
@@ -450,13 +465,17 @@ mod tests {
             });
 
             let lock = lock_run(&dir).unwrap().unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                worker::execute(&runs, &config, backend.clone(), &run),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            tokio::select! {
+                result = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    worker::execute(&runs, &config, backend.clone(), &run),
+                ) => {
+                    result.unwrap_or_else(|error| {
+                        panic!("{scenario}: request counts {:?}: {error}", counts.lock().unwrap())
+                    }).unwrap();
+                }
+                failed = &mut server => panic!("{scenario}: provider fixture terminated: {failed:?}"),
+            }
             drop(lock);
             let result = runs
                 .result_run(ResultRequest {
@@ -465,8 +484,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result.run.status, RunStatus::Failed);
             let failure = result.failure.unwrap().message;
-            let connection_failure = "connection closed before message completed";
-            assert!(failure.contains(connection_failure), "{failure}");
+            let expected_failure = if scenario == "created" {
+                "cannot set configured E2B sandbox lease"
+            } else {
+                "connection closed before message completed"
+            };
+            assert!(failure.contains(expected_failure), "{failure}");
             let original: String = rusqlite::Connection::open(&store_path)
                 .unwrap()
                 .query_row(
@@ -475,7 +498,7 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert!(original.contains(connection_failure), "{original}");
+            assert!(original.contains(expected_failure), "{original}");
             assert!(!failure.contains(&api_base) && !original.contains(&api_base));
             assert!(!failure.contains("fixture-api-key") && !original.contains("fixture-api-key"));
 
@@ -555,14 +578,14 @@ mod tests {
                     .iter()
                     .any(|item| item.kind == "operation"));
                 assert_eq!(reservations.len(), 1);
-                assert_eq!(counts, [1, 2, 0]);
+                assert_eq!(counts, [1, 3, 0, 0, 0]);
             } else {
                 assert_eq!(
                     result.run.cleanup,
-                    if scenario == "created" {
-                        CleanupStatus::Complete
-                    } else {
+                    if scenario == "absent" {
                         CleanupStatus::Unknown
+                    } else {
+                        CleanupStatus::Complete
                     }
                 );
                 assert_eq!(cleanup.status, ReclaimStatus::Complete);
@@ -570,10 +593,10 @@ mod tests {
                 assert!(reservations.is_empty());
                 assert_eq!(
                     counts,
-                    if scenario == "created" {
-                        [1, 1, 1]
-                    } else {
-                        [1, 3, 0]
+                    match scenario {
+                        "created" => [1, 1, 1, 1, 1],
+                        "found_on_reclaim" => [1, 2, 1, 0, 0],
+                        _ => [1, 4, 0, 0, 0],
                     }
                 );
             }

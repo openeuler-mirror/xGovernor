@@ -219,7 +219,9 @@ HTTP MCP 与会话均可分别省略 token 或时间上限。回执的 `budget` 
 
 ### 可选：Docker 会话
 
-Docker 是[实验后端](#实验后端)。为部署账户准备 Docker daemon 和已配置好的工具镜像，在启动服务前运行下面的命令，它把离线的 `coding-offline` 模板写入配置：
+Docker 是[实验后端](#实验后端)。旧工具镜像需要用当前版本的 [Docker 工具镜像源码](../platform/sandbox/src/docker/README.md)重建，以安装共享的命令监督模块。启用 `bootstrap: true` 时，服务从安装包挂载 `bootstrap.py`、`helper.py` 和 `command_tree.py`。
+
+工具命令在前台进程退出时结清，收回退出前已写入的输出。后台后代沿用环境的生命周期。需要持续接收后台输出时，让前台显式等待，或把输出重定向到文件再读取。为部署账户准备 Docker daemon 和已配置好的工具镜像，在启动服务前运行下面的命令，它把离线的 `coding-offline` 模板写入配置：
 
 ```sh
 read -r -p 'Docker 工具镜像（本地名称或 ID）：' DOCKER_IMAGE &&

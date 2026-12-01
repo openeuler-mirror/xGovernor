@@ -21,6 +21,17 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) const TERMINATION_GRACE: Duration = Duration::from_millis(300);
+
+/// Translate a POSIX signal termination into the shell's status convention.
+pub(crate) fn shell_exit_code(code: i32) -> i32 {
+    if code < 0 {
+        128 - code
+    } else {
+        code
+    }
+}
+
 #[cfg(unix)]
 use std::sync::LazyLock;
 
@@ -104,6 +115,18 @@ pub fn process_group_exists(_pgid: i32) -> bool {
     false
 }
 
+#[cfg(unix)]
+pub(crate) fn signal_owned_group(pgid: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(error)
+}
+
 /// Terminate a specific process group (synchronous version).
 ///
 /// Sends SIGTERM, waits 300ms, then sends SIGKILL to ensure all processes
@@ -136,7 +159,7 @@ pub fn terminate_process_group(pgid: i32) -> Result<(), String> {
     }
 
     // Wait for graceful termination
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(TERMINATION_GRACE);
 
     // Send SIGKILL to any remaining processes
     let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };

@@ -38,7 +38,7 @@ pub async fn start_prepared_compat(
             material,
             DriverExecutionContext {
                 operation_backend: context.operation_backend,
-                startup_deadline: deadline,
+                startup_deadline: Some(deadline),
                 generation: reservation.generation(),
                 credential: reservation.credential().map_err(conflict)?,
             },

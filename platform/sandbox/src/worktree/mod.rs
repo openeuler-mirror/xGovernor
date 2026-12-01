@@ -18,7 +18,10 @@ use serde_json::{json, Value};
 
 use self::git::Repository;
 use self::ledger::{Ledger, Phase, Record, Resource};
-use crate::{local::local_backend_with_isolation, OperationAttach};
+use crate::{
+    local::{build_local_backend, LocalOperationBackend},
+    OperationAttach,
+};
 
 type Result<T> = std::result::Result<T, ProviderControlError>;
 type Id = uuid::Uuid;
@@ -221,7 +224,7 @@ impl WorktreeProvider {
         Ok(options)
     }
 
-    fn local(&self, id: Id) -> Result<Arc<dyn OperationBackend>> {
+    fn local(&self, id: Id) -> Result<Arc<LocalOperationBackend>> {
         let scratch = self.scratch(id);
         let policy = self.config.path_isolation.as_ref().map(|options| {
             let mut options = options.clone();
@@ -246,9 +249,9 @@ impl WorktreeProvider {
         &self,
         id: Id,
         policy: Option<Value>,
-    ) -> Result<Arc<dyn OperationBackend>> {
+    ) -> Result<Arc<LocalOperationBackend>> {
         let scratch = self.scratch(id);
-        local_backend_with_isolation(
+        build_local_backend(
             self.workspace(id),
             Some(scratch.join("home")),
             Some(scratch.join("tmp")),

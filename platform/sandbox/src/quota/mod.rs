@@ -41,7 +41,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: 3,
+            max_attempts: platform_deployment::limits::DEFAULT_TRANSIENT_RETRIES + 1,
             base_delay: Duration::from_millis(200),
             max_delay: Duration::from_secs(2),
         }
@@ -56,6 +56,12 @@ pub struct InstanceManagerConfig {
 }
 
 impl InstanceManagerConfig {
+    pub fn from_env(max_sandboxes_global: usize) -> Result<Self, String> {
+        let mut config = Self::new(max_sandboxes_global);
+        config.retry.max_attempts = platform_deployment::limits::retry_count()?.saturating_add(1);
+        Ok(config)
+    }
+
     /// The backend global cap is required; admission concurrency and retry policy get defaults,
     /// overridable via the struct's public fields.
     pub fn new(max_sandboxes_global: usize) -> Self {

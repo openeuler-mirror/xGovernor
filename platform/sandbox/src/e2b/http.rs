@@ -16,6 +16,8 @@ fn http_client_builder() -> ClientBuilder {
 }
 
 pub(super) fn new_e2b_http_client() -> Result<Client, ProviderControlError> {
+    platform_deployment::limits::retry_count()
+        .map_err(|message| ProviderControlError::InvalidRequest { message })?;
     http_client_builder()
         .build()
         .map_err(|error| ProviderControlError::Transport {
@@ -27,35 +29,57 @@ pub(super) fn new_e2b_http_client() -> Result<Client, ProviderControlError> {
 pub(super) async fn send_replayable(
     request: RequestBuilder,
     operation: &'static str,
+    context: &str,
+) -> Result<Response, E2bFailure> {
+    let retries = platform_deployment::limits::retry_count().map_err(E2bFailure::protocol)?;
+    send_with_retries(request, operation, retries)
+        .await
+        .map_err(|error| E2bFailure::from_reqwest(context, error))
+}
+
+async fn send_with_retries(
+    request: RequestBuilder,
+    operation: &'static str,
+    retries: u32,
 ) -> Result<Response, reqwest::Error> {
     let (client, request) = request.build_split();
     let request = request?;
-    let replay = request.try_clone();
     let started = Instant::now();
-    let error = match client.execute(request).await {
-        Ok(response) => return Ok(response),
-        Err(error) => error,
+    let timeout = request.timeout().copied();
+    let Some(mut current) = request.try_clone() else {
+        return client.execute(request).await;
     };
-    let Some(mut replay) = replay else {
-        return Err(error);
-    };
-    if error.url() != Some(replay.url()) || !closed_before_response(&error) {
-        return Err(error);
-    }
-    if let Some(timeout) = replay.timeout() {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(error);
-        }
-        *replay.timeout_mut() = Some(remaining);
+    let mut attempt = 0;
+    let mut result = client.execute(request).await;
+    if result.is_ok() || retries == 0 {
+        return result;
     }
     let fresh = http_client_builder().pool_max_idle_per_host(0).build()?;
-    tracing::warn!(
-        operation,
-        attempt = 2,
-        "E2B connection closed before a complete response; replaying request"
-    );
-    fresh.execute(replay).await
+    while let Err(error) = result {
+        if attempt >= retries
+            || error.url() != Some(current.url())
+            || !closed_before_response(&error)
+        {
+            return Err(error);
+        }
+        if let Some(timeout) = timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            *current.timeout_mut() = Some(remaining);
+        }
+        attempt += 1;
+        tracing::warn!(
+            operation,
+            attempt = u64::from(attempt) + 1,
+            "E2B connection closed before a complete response; replaying request"
+        );
+        result = fresh
+            .execute(current.try_clone().expect("replayable request"))
+            .await;
+    }
+    result
 }
 
 fn closed_before_response(error: &reqwest::Error) -> bool {
@@ -97,6 +121,7 @@ fn closed_before_response(error: &reqwest::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use platform_deployment::limits::DEFAULT_TRANSIENT_RETRIES;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -156,12 +181,13 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let envd_response = send_replayable(
+        let envd_response = send_with_retries(
             client
                 .get(format!("{origin_url}/files"))
                 .header("X-Access-Token", "test-envd-token")
                 .timeout(Duration::from_secs(2)),
             "read_file",
+            DEFAULT_TRANSIENT_RETRIES,
         )
         .await
         .unwrap();
@@ -228,8 +254,8 @@ mod tests {
                     .is_err()
             );
 
-            // Close both TLS setups. No HTTP request has started on either socket.
-            for _ in 0..2 {
+            // Close the initial connection and every permitted replay before the HTTP request.
+            for _ in 0..=DEFAULT_TRANSIENT_RETRIES {
                 let (mut connection, _) = listener.accept().await.unwrap();
                 assert_eq!(connection.read_u8().await.unwrap(), 22);
             }
@@ -247,27 +273,35 @@ mod tests {
                 .get(format!("http://{addr}/{path}"))
                 .timeout(deadline)
         };
-        assert!(send_replayable(get("warm"), "test_warm")
-            .await
-            .unwrap()
-            .status()
-            .is_success());
+        assert!(
+            send_with_retries(get("warm"), "test_warm", DEFAULT_TRANSIENT_RETRIES)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
         closed.await.unwrap();
-        assert!(send_replayable(get("read"), "test_read")
-            .await
-            .unwrap()
-            .status()
-            .is_success());
-        assert!(send_replayable(get("partial"), "test_partial")
-            .await
-            .unwrap()
-            .status()
-            .is_success());
-        assert!(send_replayable(get("empty"), "test_empty")
-            .await
-            .unwrap()
-            .status()
-            .is_success());
+        assert!(
+            send_with_retries(get("read"), "test_read", DEFAULT_TRANSIENT_RETRIES)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            send_with_retries(get("partial"), "test_partial", DEFAULT_TRANSIENT_RETRIES)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            send_with_retries(get("empty"), "test_empty", DEFAULT_TRANSIENT_RETRIES)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
         let upload_error = client
             .post(format!("http://{addr}/files"))
             .timeout(deadline)
@@ -280,7 +314,9 @@ mod tests {
         // Wait for the server's no-replay window for the POST before starting TLS.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let tls = client.get(format!("https://{addr}/read")).timeout(deadline);
-        let error = send_replayable(tls, "test_setup").await.unwrap_err();
+        let error = send_with_retries(tls, "test_setup", DEFAULT_TRANSIENT_RETRIES)
+            .await
+            .unwrap_err();
         assert!(
             error.is_connect() && closed_before_response(&error),
             "{error:?}"

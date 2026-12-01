@@ -2,6 +2,10 @@
 
 runtime 直接实现 `platform_contracts_agent::AgentRuntime`。
 
+在部署设定整体启动期限时，执行层通过
+`DriverExecutionContext.startup_deadline` 提供该期限。字段缺省时没有整体截止，
+可执行文件与模型探测继续使用各自的超时。
+
 ## 必须实现的边界
 
 ```rust

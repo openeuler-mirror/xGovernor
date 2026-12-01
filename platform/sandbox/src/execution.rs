@@ -4,6 +4,26 @@ use platform_contracts_operation::{OperationBackend, OperationContext, Operation
 
 tokio::task_local! { pub static OPERATION_CONTEXT: OperationContext; }
 
+/// Scratch storage removed when the last handle closes.
+pub fn temporary_file() -> std::io::Result<std::fs::File> {
+    tempfile::tempfile()
+}
+
+/// Keep one command owner alive until it has settled the process, even if
+/// the awaiting HTTP, tool or startup future disappears. Closing the sender
+/// requests cancellation of this operation alone.
+pub async fn supervise<T, F, Fut>(run: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(tokio::sync::oneshot::Receiver<()>) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let (owner, stopped) = tokio::sync::oneshot::channel();
+    let result = tokio::spawn(run(stopped)).await;
+    drop(owner);
+    result
+}
+
 /// Runtime adapter convenience. Backends without execution control retain
 /// their existing behavior; no lifecycle methods are required of them.
 #[async_trait]
@@ -40,10 +60,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn backend_without_control_keeps_noop_lifecycle() {
+    async fn local_backend_supports_turn_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let backend = crate::local::local_backend(dir.path().into(), None, None, None).unwrap();
-        assert!(backend.execution_control().is_none());
+        assert!(backend.execution_control().is_some());
         backend.begin_turn("turn").await.unwrap();
         backend.block_turn("turn").unwrap();
         backend.cancel_turn("turn").await.unwrap();

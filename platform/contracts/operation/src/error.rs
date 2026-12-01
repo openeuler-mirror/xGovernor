@@ -43,6 +43,10 @@ pub enum OperationError {
     #[error("unsupported operation: {message}")]
     Unsupported { message: String },
 
+    /// A search exceeded an explicit output or entry limit.
+    #[error("{message}")]
+    SearchTruncated { message: String },
+
     #[error("execution failed: {message}")]
     ExecutionFailed { message: String },
 
@@ -52,6 +56,10 @@ pub enum OperationError {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
         state: ExecutionState,
+        /// Command exit code when the supervisor obtained a receipt.
+        exit_code: Option<i32>,
+        /// Whether the command hit its configured deadline, if known.
+        timed_out: Option<bool>,
     },
 
     #[error("transport error: {message}")]

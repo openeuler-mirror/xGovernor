@@ -411,7 +411,10 @@ async fn caller_deadline_stops_the_native_turn() {
     gate.time_turn(
         "session",
         "wait",
-        (Duration::from_secs(299), Duration::from_secs(1800)),
+        (
+            Some(Duration::from_secs(299)),
+            Some(Duration::from_secs(1800)),
+        ),
     );
     let (sender, events) = tokio::sync::mpsc::channel(8);
     tokio::spawn(platform_execution::forward_turn(

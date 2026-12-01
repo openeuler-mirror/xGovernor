@@ -577,6 +577,9 @@ else:
         .unwrap();
         let backend =
             platform_sandbox::local::local_backend(dir.path().into(), None, None, None).unwrap();
+        platform_execution::OperationExecutionExt::begin_turn(backend.as_ref(), "turn")
+            .await
+            .unwrap();
         let cancel = CancellationToken::new();
         let operations = Arc::new(TurnOperations::new(
             backend,

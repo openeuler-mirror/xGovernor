@@ -1,5 +1,6 @@
 use crate::RuntimeHostError;
 use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
+use platform_deployment::limits::git_clone_timeout_ms;
 
 pub use platform_execution::validate_git_workspace;
 
@@ -23,16 +24,25 @@ pub async fn materialize_git_workspace(
     let failure = || RuntimeHostError::Unavailable {
         message: "Git workspace clone failed or timed out".into(),
     };
+    let timeout_ms =
+        git_clone_timeout_ms().map_err(|message| RuntimeHostError::Unavailable { message })?;
     let result = backend
         .exec()
         .exec(ExecRequest {
             command: "git".into(),
             args,
-            timeout_ms: Some(120_000),
+            timeout_ms,
             ..Default::default()
         })
         .await
-        .map_err(|_| failure())?;
+        .map_err(|error| match error {
+            platform_contracts_operation::OperationError::ExecutionInterrupted { .. } => {
+                RuntimeHostError::Unavailable {
+                    message: "Git workspace clone interrupted; command cleanup unconfirmed".into(),
+                }
+            }
+            _ => failure(),
+        })?;
     if result.exit_code != Some(0) || result.timed_out {
         return Err(failure());
     }

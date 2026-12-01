@@ -10,6 +10,7 @@ axum.workspace = true
 base64.workspace = true
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-operation = { path = "../../contracts/operation" }
+platform-deployment = { path = "../../deployment" }
 platform-execution = { path = "../../execution" }
 serde.workspace = true
 serde_json.workspace = true

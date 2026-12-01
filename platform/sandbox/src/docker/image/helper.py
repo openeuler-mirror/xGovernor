@@ -4,24 +4,39 @@ import base64
 import glob
 import json
 import os
-import selectors
-import signal
 import stat
-import subprocess
 import sys
 import tempfile
-import time
 
-MAX_BYTES = 4 * 1024 * 1024
-PROTOCOL = 2
-MAX_REQUEST = 128 * 1024 * 1024 + 1024 * 1024
+from pathlib import Path
+import shutil
 
-def limit(q, key, default):
-    value = q.get('limits', {}).get(key, default)
-    if not isinstance(value, int) or value < 1:
-        raise ValueError('invalid limit: ' + key)
-    return value
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from command_tree import adopt_descendants, run_command
 
+PROTOCOL = 4
+
+
+def search_result(q, entries):
+    requested = q.get('limit')
+    configured = q.get('limits', {}).get('search_entries')
+    if requested is not None and (not isinstance(requested, int) or requested < 0):
+        raise ValueError('invalid search limit')
+    limits = [(count, name) for count, name in (
+        (configured, 'XGOVERNOR_DOCKER_SEARCH_ENTRIES'), (requested, 'limit'),
+    ) if count is not None]
+    if not limits:
+        return dict(entries=list(entries), truncated=False)
+    count, name = min(limits, key=lambda item: item[0])
+    kept = []
+    actual = 0
+    for entry in entries:
+        if actual < count:
+            kept.append(entry)
+        actual += 1
+    truncated = actual > count
+    return dict(entries=kept, truncated=truncated,
+                message=f'Docker search truncated: {name}={count}, actual={actual}' if truncated else None)
 
 
 def b64(data):
@@ -29,9 +44,13 @@ def b64(data):
 
 
 def execute(q):
-    timeout = q.get('timeout_ms', limit(q, 'timeout_ms', 60000))
-    if not 1 <= timeout <= limit(q, 'max_timeout_ms', 3600000):
-        raise ValueError('timeout_ms must be between 1 and 3600000')
+    config = q.get('limits', {})
+    timeout = q.get('timeout_ms', config.get('timeout_ms'))
+    maximum = config.get('max_timeout_ms')
+    if timeout is None:
+        timeout = maximum
+    if timeout is not None and (timeout < 1 or (maximum is not None and timeout > maximum)):
+        raise ValueError('timeout_ms is outside the configured bounds')
     if q.get('shell'):
         if q.get('args'):
             raise ValueError('shell mode does not accept args')
@@ -40,51 +59,35 @@ def execute(q):
         argv = [q['command'], *q.get('args', [])]
     env = os.environ.copy()
     env.update(q.get('env') or {})
-    p = subprocess.Popen(argv, cwd=q.get('cwd') or os.getcwd(), env=env,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, start_new_session=True)
-    chunks = {'stdout': bytearray(), 'stderr': bytearray()}
-    sel = selectors.DefaultSelector()
-    sel.register(p.stdout, selectors.EVENT_READ, 'stdout')
-    sel.register(p.stderr, selectors.EVENT_READ, 'stderr')
-    deadline = time.monotonic() + timeout / 1000
-    timed_out = False
-    overflow = False
+    adopt_descendants()
+    chunks = {"stdout": bytearray(), "stderr": bytearray()}
+    capacity = config.get("output_bytes")
+    size = 0
+
+    def output(name, data):
+        nonlocal size
+        if capacity is None:
+            chunks[name].extend(data)
+        elif size < capacity:
+            chunks[name].extend(data[:capacity - size])
+        size += len(data)
+
+    cleanup_error = None
     try:
-        while sel.get_map():
-            if time.monotonic() >= deadline:
-                timed_out = True
-                break
-            for key, _ in sel.select(min(0.1, max(0, deadline - time.monotonic()))):
-                data = os.read(key.fileobj.fileno(), 65536)
-                if not data:
-                    sel.unregister(key.fileobj)
-                    continue
-                chunks[key.data].extend(data)
-                if sum(map(len, chunks.values())) > limit(q, 'output_bytes', MAX_BYTES):
-                    overflow = True
-                    break
-            if overflow:
-                break
-        if not timed_out and not overflow:
-            try:
-                p.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-    finally:
-        # Also retire ordinary descendants left behind by a command that exited.
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        p.wait()
-        sel.close()
-        p.stdout.close()
-        p.stderr.close()
-    if overflow:
-        raise ValueError('combined command output exceeds configured limit')
-    return dict(stdout=b64(chunks['stdout']), stderr=b64(chunks['stderr']),
-                exit_code=p.returncode, timed_out=timed_out)
+        code, timed_out = run_command(
+            argv, q.get("cwd") or None, env, timeout, q["termination_grace_ms"],
+            lambda: False, output, sys.stdin,
+        )
+    except Exception as error:
+        code, timed_out = None, False
+        cleanup_error = f"Docker command cleanup unconfirmed ({type(error).__name__})"
+    truncated = capacity is not None and size > capacity
+    if truncated:
+        chunks["stderr"].extend(
+            f"\n[command output truncated: XGOVERNOR_DOCKER_OUTPUT_BYTES={capacity}, actual={size} bytes]\n".encode()
+        )
+    return dict(stdout=b64(chunks["stdout"]), stderr=b64(chunks["stderr"]),
+                exit_code=code, timed_out=timed_out, cleanup_error=cleanup_error, truncated=truncated)
 
 
 def handle(q):
@@ -92,7 +95,7 @@ def handle(q):
         raise ValueError('incompatible helper protocol')
     op = q['op']
     if op == 'hello':
-        return dict(protocol=PROTOCOL, uid=os.getuid())
+        return dict(protocol=PROTOCOL, uid=os.getuid(), exec_stdin=True)
     path = q.get('path', '')
     if op == 'exec':
         return execute(q)
@@ -107,15 +110,20 @@ def handle(q):
                 else 'file' if stat.S_ISREG(s.st_mode) else 'other')
         return dict(exists=True, kind=kind, size=s.st_size)
     if op == 'read':
-        with open(path, 'rb') as f:
-            data = f.read(limit(q, 'file_bytes', MAX_BYTES) + 1)
-        if len(data) > limit(q, 'file_bytes', MAX_BYTES):
-            raise ValueError('file exceeds configured limit')
+        cap = q.get("limits", {}).get("file_bytes")
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if cap is not None and size > cap:
+                raise ValueError(f"XGOVERNOR_DOCKER_TOOL_FILE_BYTES={cap}, actual={size} bytes")
+            data = f.read() if cap is None else f.read(cap + 1)
+        if cap is not None and len(data) > cap:
+            raise ValueError(f"XGOVERNOR_DOCKER_TOOL_FILE_BYTES={cap}, actual at least {len(data)} bytes")
         return b64(data)
-    if op == 'write':
-        data = base64.b64decode(q['content'], validate=True)
-        if len(data) > limit(q, 'file_bytes', MAX_BYTES):
-            raise ValueError('file exceeds configured limit')
+    if op == "write":
+        data = base64.b64decode(q["content"], validate=True)
+        cap = q.get("limits", {}).get("file_bytes")
+        if cap is not None and len(data) > cap:
+            raise ValueError(f"XGOVERNOR_DOCKER_TOOL_FILE_BYTES={cap}, actual={len(data)} bytes")
         exists = os.path.lexists(path)
         if q['mode'] == 'atomic':
             name = None
@@ -146,38 +154,41 @@ def handle(q):
         os.close(fd)
         return name
     if op == 'glob':
-        import itertools
-        count = q.get('limit')
-        ceiling = limit(q, 'search_entries', 1000)
-        if count is None: count = ceiling
-        if not isinstance(count, int) or not 0 <= count <= ceiling:
-            raise ValueError('search limit outside configured bounds')
         pattern = os.path.join(q['base'], q['pattern'])
-        return list(itertools.islice(glob.iglob(pattern, recursive=True, include_hidden=True), count))
+        return search_result(q, glob.iglob(pattern, recursive=True, include_hidden=True))
     if op == 'grep':
-        count = q.get('limit')
-        ceiling = limit(q, 'search_entries', 1000)
-        if count is None: count = ceiling
-        if not isinstance(count, int) or not 0 <= count <= ceiling:
-            raise ValueError('search limit outside configured bounds')
         argv = ['rg', '--no-heading', '--color', 'never', '--hidden']
         argv += {'files': ['-l'], 'count': ['-c'], 'content': ['-n']}[q['mode']]
         if q.get('include'):
             argv += ['--glob', q['include']]
         argv += ['--', q['query'], q['base']]
-        result = execute(dict(command=argv[0], args=argv[1:], timeout_ms=min(30000, limit(q, 'max_timeout_ms', 3600000)), limits=q.get('limits', {})))
+        result = execute(dict(command=argv[0], args=argv[1:], limits=q.get('limits', {}),
+                              termination_grace_ms=q['termination_grace_ms']))
+        if result["cleanup_error"]:
+            return result
         if result['timed_out'] or result['exit_code'] not in (0, 1):
             raise ValueError('grep failed: ' + base64.b64decode(result['stderr']).decode(errors='replace'))
-        return base64.b64decode(result['stdout']).decode(errors='replace').splitlines()[:count]
+        if result["truncated"]:
+            return dict(entries=[], truncated=True,
+                        message=base64.b64decode(result["stderr"]).decode(errors="replace").strip())
+        return search_result(q, base64.b64decode(result['stdout']).decode(errors='replace').splitlines())
     raise ValueError('unsupported operation: ' + op)
 
 
 def main():
     try:
-        raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
-        if len(raw) > MAX_REQUEST:
-            raise ValueError('request too large')
-        result = dict(ok=True, value=handle(json.loads(raw)))
+        request = json.loads(sys.stdin.buffer.readline())
+        if request.get("op") == "export":
+            try:
+                if request.get("protocol") != PROTOCOL:
+                    raise ValueError("incompatible helper protocol")
+                with open(request["path"], "rb") as source:
+                    shutil.copyfileobj(source, sys.stdout.buffer)
+            except Exception as error:
+                print(type(error).__name__, file=sys.stderr)
+                sys.exit(1)
+            return
+        result = dict(ok=True, value=handle(request))
     except Exception as e:
         code = {FileNotFoundError: 'not_found', PermissionError: 'permission_denied',
                 FileExistsError: 'already_exists', NotADirectoryError: 'not_directory',

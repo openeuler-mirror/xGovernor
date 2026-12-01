@@ -1,6 +1,6 @@
 //! Durable, deployment-scoped execution intent. A dirty record is never treated
-//! as evidence of success: reattachment first retires the entire container.
-use super::{args, transport, DockerConfig};
+//! as evidence of success or permission to restart the container.
+use super::{transport, DockerConfig};
 use platform_contracts_sandbox::ProviderControlError;
 use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -224,26 +224,20 @@ impl Journal {
 }
 
 pub(super) struct Control {
-    pub config: Arc<DockerConfig>,
     pub journal: Arc<Journal>,
     pub id: String,
-    pub gate: AsyncMutex<()>,
+    pub gate: Arc<AsyncMutex<()>>,
     pub generation: AtomicU64,
     pub changed: Notify,
     pub turn: Mutex<Option<(String, bool)>>,
 }
 impl Control {
-    pub fn new(
-        config: Arc<DockerConfig>,
-        journal: Arc<Journal>,
-        id: String,
-    ) -> Result<Self, ProviderControlError> {
+    pub fn new(journal: Arc<Journal>, id: String) -> Result<Self, ProviderControlError> {
         let generation = AtomicU64::new(journal.generation(&id)?);
         Ok(Self {
-            config,
             journal,
             id,
-            gate: AsyncMutex::new(()),
+            gate: Arc::new(AsyncMutex::new(())),
             generation,
             changed: Notify::new(),
             turn: Mutex::new(None),
@@ -281,69 +275,24 @@ impl Control {
             params![self.id,state,self.generation.load(Ordering::SeqCst),super::now_ms()]).map_err(transport)?;
         Ok(())
     }
+    pub fn watch_generation(
+        &self,
+        epoch: u64,
+    ) -> Result<tokio::sync::futures::Notified<'_>, ProviderControlError> {
+        // notify_waiters reaches every Notified created before invalidation,
+        // including a future that has not been polled yet.
+        let changed = self.changed.notified();
+        if epoch != self.generation.load(Ordering::SeqCst) {
+            return Err(transport(
+                "operation belongs to a retired execution generation",
+            ));
+        }
+        Ok(changed)
+    }
+
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
-    }
-    /// Caller holds gate. Closing/resource guards win over every restart path.
-    pub async fn recover(&self) -> Result<(), ProviderControlError> {
-        let state = self.state()?;
-        if matches!(
-            state.as_str(),
-            "closing" | "closed" | "resource_stopped" | "paused" | "snapshotting"
-        ) {
-            return Err(transport(format!("container is {state}")));
-        }
-        self.set("cleanup")?;
-        self.config
-            .checked(args(&["stop", "--time", "0", &self.id]))
-            .await?;
-        if self.state()? != "cleanup" {
-            return Err(transport(
-                "restart superseded by close or resource protection",
-            ));
-        }
-        self.config.checked(args(&["start", &self.id])).await?;
-        self.set("ready")
-    }
-    pub async fn cancel(&self, turn: Option<&str>) -> Result<(), ProviderControlError> {
-        if let Some(turn) = turn {
-            let mut current = self.turn.lock().unwrap();
-            match current.as_mut() {
-                Some((id, cancelled)) if id == turn => *cancelled = true,
-                _ => return Ok(()),
-            }
-        }
-        self.invalidate();
-        let _guard = self.gate.lock().await;
-        if matches!(self.state()?.as_str(), "executing" | "cleanup") {
-            self.recover().await?;
-        }
-        Ok(())
-    }
-}
-/// Dropping a request never drops its responsibility to retire a remote exec.
-/// Dirty state survives even if the service dies before this task runs.
-pub(super) struct InFlight {
-    pub control: Arc<Control>,
-    pub finished: bool,
-}
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.control.invalidate();
-            let control = self.control.clone();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _guard = control.gate.lock().await;
-                    if matches!(control.state().as_deref(), Ok("executing" | "cleanup")) {
-                        if let Err(error) = control.recover().await {
-                            tracing::warn!(%error,container=%control.id,"Docker cleanup pending");
-                        }
-                    }
-                });
-            }
-        }
     }
 }
 #[cfg(test)]
@@ -361,7 +310,7 @@ mod tests {
             state_dir: dir.path().into(),
         });
         let j = Arc::new(Journal::open(&c).unwrap());
-        let control = Control::new(c, j, "id".into()).unwrap();
+        let control = Control::new(j, "id".into()).unwrap();
         control.set("executing").unwrap();
         control.set("closing").unwrap();
         assert!(control.set("resource_stopped").is_err());

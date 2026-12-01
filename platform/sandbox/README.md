@@ -24,3 +24,9 @@ cargo test --locked -p platform-sandbox
 The instance manager is internal to xGovernor. Use it through the session
 service or the own backend, which store the operation intents needed for
 recovery.
+
+E2B provider options `create_timeout_ms` and `snapshot_timeout_ms` optionally
+set the duration of the corresponding control-plane request. Omission and
+zero leave the request duration unlimited. Connection failure detection still
+applies. If the response is lost, the provider checks the original request
+identity before returning its outcome.

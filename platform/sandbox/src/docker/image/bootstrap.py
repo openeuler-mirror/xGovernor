@@ -21,16 +21,17 @@ workspace.mkdir(parents=True, exist_ok=True)
 if not workspace.is_dir():
     raise ValueError('workspace is not a directory')
 
-helper = Path('/usr/local/lib/xgovernor/helper.py')
-helper.parent.mkdir(parents=True, exist_ok=True)
-fd, temporary_helper = tempfile.mkstemp(prefix='.helper.py.', dir=helper.parent)
-try:
-    with os.fdopen(fd, 'wb') as stream, Path('/opt/xgovernor-bootstrap/helper.py').open('rb') as source:
-        shutil.copyfileobj(source, stream)
-    os.chmod(temporary_helper, 0o555)
-    os.replace(temporary_helper, helper)
-finally:
-    Path(temporary_helper).unlink(missing_ok=True)
+for name in ('helper.py', 'command_tree.py'):
+    helper = Path('/usr/local/lib/xgovernor') / name
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_helper = tempfile.mkstemp(prefix=f'.{name}.', dir=helper.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream, (Path('/opt/xgovernor-bootstrap') / name).open('rb') as source:
+            shutil.copyfileobj(source, stream)
+        os.chmod(temporary_helper, 0o555)
+        os.replace(temporary_helper, helper)
+    finally:
+        Path(temporary_helper).unlink(missing_ok=True)
 python = Path('/usr/local/bin/python3')
 python.parent.mkdir(parents=True, exist_ok=True)
 if os.path.realpath(python) != os.path.realpath(sys.executable):

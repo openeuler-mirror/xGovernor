@@ -31,7 +31,8 @@ pub struct StartupTarget {
     pub purpose: AdmissionPurpose,
     pub snapshot: bool,
     pub required: BTreeSet<RuntimeCapability>,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    overall_deadline: Option<Instant>,
 }
 
 impl StartupTarget {
@@ -39,7 +40,7 @@ impl StartupTarget {
         backend: BackendId,
         options: Value,
         purpose: AdmissionPurpose,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
     ) -> Self {
         Self {
             backend,
@@ -48,8 +49,15 @@ impl StartupTarget {
             source: None,
             snapshot: false,
             required: BTreeSet::new(),
-            deadline,
+            deadline: deadline.into(),
+            overall_deadline: None,
         }
+    }
+
+    /// Include provider acquisition and legacy runtime startup in the deadline.
+    pub fn with_overall_deadline(mut self) -> Self {
+        self.overall_deadline = self.deadline;
+        self
     }
 
     async fn admit<'a>(
@@ -77,7 +85,9 @@ impl StartupTarget {
             capabilities.operation_plane.network = backend == "e2b";
         }
         // Short requests still leave time to launch after admission.
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let remaining = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         admit_instance(
             driver,
             InstanceAdmission {
@@ -98,7 +108,9 @@ impl StartupTarget {
                 },
                 restore_source: self.source.clone(),
                 expected_installation: None::<&platform_contracts_agent::ExecutableIdentity>,
-                startup_reserve: (remaining / 4).min(Duration::from_secs(30)),
+                startup_reserve: remaining.map_or(Duration::ZERO, |remaining| {
+                    (remaining / 4).min(Duration::from_secs(30))
+                }),
                 deadline: self.deadline,
             },
         )
@@ -124,23 +136,49 @@ pub async fn start_instance<E>(
     };
     before_provider().await?;
     let id = request.runtime_id.clone();
-    let acquired = match match target.source {
-        Some(snapshot) => {
-            manager
-                .load_acquired_instance(id, target.backend, owner, snapshot, target.options)
-                .await
+    let timeout_ms = target.overall_deadline.map(|deadline| {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    });
+    let acquire = async {
+        match target.source {
+            Some(snapshot) => {
+                manager
+                    .load_acquired_instance(id, target.backend, owner, snapshot, target.options)
+                    .await
+            }
+            None => {
+                manager
+                    .start_acquired_instance(id, target.backend, owner, target.options)
+                    .await
+            }
         }
-        None => {
-            manager
-                .start_acquired_instance(id, target.backend, owner, target.options)
-                .await
+    };
+    let acquired = match crate::with_deadline(target.overall_deadline, acquire).await {
+        Ok(Ok(acquired)) => acquired,
+        Ok(Err(error)) => return Ok(Err(StartInstanceError::Provider(error))),
+        Err(_) => {
+            return Ok(Err(StartInstanceError::Provider(
+                ProviderControlError::Timeout {
+                    operation: "Agent environment startup".into(),
+                    timeout_ms: timeout_ms.expect("timeout requires a startup deadline"),
+                },
+            )));
         }
-    } {
-        Ok(acquired) => acquired,
-        Err(error) => return Ok(Err(StartInstanceError::Provider(error))),
     };
     Ok(
-        match bind_start(runtime, request, acquired.backend(), admitted).await {
+        match bind_start(
+            runtime,
+            request,
+            acquired.backend(),
+            admitted,
+            target.overall_deadline,
+        )
+        .await
+        {
             Ok(capabilities) => Ok((acquired, capabilities)),
             Err(error) => {
                 let released = manager.stop_acquired(&acquired).await.is_ok();
@@ -179,18 +217,25 @@ async fn bind_start(
     request: RuntimeStartRequest,
     backend: Arc<dyn OperationBackend>,
     admitted: Option<AdmittedStart<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<Option<RuntimeCapabilities>, RuntimeError> {
     match admitted {
         Some(start) => start.start(backend).await.map(Some).map_err(runtime_error),
-        None => runtime
-            .start(
+        None => crate::with_deadline(
+            deadline,
+            runtime.start(
                 request,
                 RuntimeExecutionContext {
                     operation_backend: backend,
                 },
-            )
-            .await
-            .map(|()| None),
+            ),
+        )
+        .await
+        .map_err(|_| RuntimeError::OperationResultUnknown {
+            code: "operation_result_unknown".into(),
+            message: "Agent startup did not confirm its result by the deadline".into(),
+        })?
+        .map(|()| None),
     }
 }
 
@@ -200,7 +245,7 @@ pub async fn start_runtime(
     request: RuntimeStartRequest,
     backend: Arc<dyn OperationBackend>,
     options: Value,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<(), RuntimeError> {
     let target = StartupTarget::new(
         BackendId(backend.backend_id().into()),
@@ -210,7 +255,7 @@ pub async fn start_runtime(
     );
     let driver = runtime.agent_driver();
     let admitted = prepare_start(runtime, &driver, &target, &request).await?;
-    bind_start(runtime, request, backend, admitted)
+    bind_start(runtime, request, backend, admitted, target.deadline)
         .await
         .map(|_| ())
 }

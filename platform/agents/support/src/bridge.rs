@@ -237,6 +237,7 @@ fn error_kind(error: &OperationError) -> &'static str {
         OperationError::PermissionDenied { .. } => "permission_denied",
         OperationError::SandboxPolicyDenied { .. } => "sandbox_policy_denied",
         OperationError::Unsupported { .. } => "unsupported",
+        OperationError::SearchTruncated { .. } => "search_truncated",
         OperationError::ExecutionFailed { .. } => "execution_failed",
         OperationError::ExecutionInterrupted { .. } => "execution_interrupted",
         OperationError::Transport { .. } => "transport",
@@ -250,7 +251,9 @@ fn status_for_kind(kind: &str) -> StatusCode {
         "invalid_path" | "not_directory" | "not_file" => StatusCode::BAD_REQUEST,
         "permission_denied" | "sandbox_policy_denied" => StatusCode::FORBIDDEN,
         "unsupported" => StatusCode::NOT_IMPLEMENTED,
-        "execution_failed" | "execution_interrupted" => StatusCode::INTERNAL_SERVER_ERROR,
+        "search_truncated" | "execution_failed" | "execution_interrupted" => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
         "transport" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -262,12 +265,24 @@ fn status_for_kind(kind: &str) -> StatusCode {
 fn operation_error_response(error: OperationError) -> Response {
     let kind = error_kind(&error);
     let status = status_for_kind(kind);
-    let message = error.to_string();
-    (
-        status,
-        Json(json!({ "error": { "kind": kind, "message": message } })),
-    )
-        .into_response()
+    let mut body = json!({ "error": { "kind": kind, "message": error.to_string() } });
+    match error {
+        OperationError::SearchTruncated { .. } => body["error"]["truncated"] = true.into(),
+        OperationError::ExecutionInterrupted {
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+            ..
+        } => {
+            body["error"]["stdout_base64"] = B64.encode(stdout).into();
+            body["error"]["stderr_base64"] = B64.encode(stderr).into();
+            body["error"]["exit_code"] = json!(exit_code);
+            body["error"]["timed_out"] = json!(timed_out);
+        }
+        _ => {}
+    }
+    (status, Json(body)).into_response()
 }
 
 // ---- POST /v1/workspace-root ----

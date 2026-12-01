@@ -1,60 +1,13 @@
 use super::{args, invalid, transport};
 use platform_contracts_sandbox::ProviderControlError;
-use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct DockerLimits {
-    pub snapshot_enabled: bool,
-    pub snapshot_max_count: usize,
-    pub snapshot_max_bytes: u64,
-    pub snapshot_timeout_ms: u64,
-    pub cpus: u32,
-    pub memory_mb: u64,
-    pub pids: u32,
-    pub max_containers: usize,
-    pub timeout_ms: u64,
-    pub max_timeout_ms: u64,
-    pub file_bytes: usize,
-    pub output_bytes: usize,
-    pub search_entries: usize,
-    pub disk_bytes: u64,
-    pub reserve_bytes: u64,
-    pub monitor_ms: u64,
-    pub resource_ttl_secs: u64,
-    pub snapshot_ttl_secs: u64,
-    pub cgroup_parent: Option<String>,
-}
-impl Default for DockerLimits {
-    fn default() -> Self {
-        Self {
-            snapshot_enabled: false,
-            snapshot_max_count: 16,
-            snapshot_max_bytes: 8 * 1024 * 1024 * 1024,
-            snapshot_timeout_ms: 300_000,
-            cpus: 1,
-            memory_mb: 1024,
-            pids: 128,
-            max_containers: 2,
-            timeout_ms: 60_000,
-            max_timeout_ms: 3_600_000,
-            file_bytes: 4 * 1024 * 1024,
-            output_bytes: 4 * 1024 * 1024,
-            search_entries: 1000,
-            disk_bytes: 2 * 1024 * 1024 * 1024,
-            reserve_bytes: 5 * 1024 * 1024 * 1024,
-            monitor_ms: 5000,
-            resource_ttl_secs: 86_400,
-            snapshot_ttl_secs: 86_400,
-            cgroup_parent: None,
-        }
-    }
-}
+pub use platform_deployment::limits::DockerLimits;
+
 #[derive(Clone, Debug)]
 pub struct DockerConfig {
     pub executable: String,
@@ -66,15 +19,6 @@ pub struct DockerConfig {
 }
 fn env(name: &str, default: &str) -> String {
     std::env::var(format!("XGOVERNOR_DOCKER_{name}")).unwrap_or_else(|_| default.into())
-}
-fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ProviderControlError> {
-    match std::env::var(format!("XGOVERNOR_DOCKER_{name}")) {
-        Ok(v) => v
-            .parse()
-            .map_err(|_| invalid(format!("invalid XGOVERNOR_DOCKER_{name}"))),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(_) => Err(invalid(format!("invalid XGOVERNOR_DOCKER_{name}"))),
-    }
 }
 fn is_provider_setting(name: &std::ffi::OsStr) -> bool {
     let Some(suffix) = name
@@ -120,20 +64,7 @@ impl DockerConfig {
     }
 
     pub fn from_env() -> Result<Self, ProviderControlError> {
-        let mut limits = DockerLimits::default();
-        macro_rules! load { ($($field:ident => $name:literal),*) => {$ (limits.$field = number($name, limits.$field)?;)*}; }
-        load!(cpus=>"CPUS", memory_mb=>"MEMORY_MB", pids=>"PIDS", max_containers=>"MAX_CONTAINERS",
-            timeout_ms=>"TIMEOUT_MS", max_timeout_ms=>"MAX_TIMEOUT_MS", file_bytes=>"TOOL_FILE_BYTES",
-            output_bytes=>"OUTPUT_BYTES", search_entries=>"SEARCH_ENTRIES", disk_bytes=>"DISK_BYTES",
-            reserve_bytes=>"RESERVE_BYTES", monitor_ms=>"MONITOR_MS",
-            resource_ttl_secs=>"RESOURCE_TTL_SECS", snapshot_ttl_secs=>"SNAPSHOT_TTL_SECS");
-        limits.cgroup_parent = std::env::var("XGOVERNOR_DOCKER_CGROUP_PARENT").ok();
-        limits.snapshot_enabled = match env("SNAPSHOT_ENABLED", "0").as_str() {
-            "0" => false,
-            "1" => true,
-            _ => return Err(invalid("SNAPSHOT_ENABLED must be 0 or 1")),
-        };
-        load!(snapshot_max_count=>"SNAPSHOT_MAX_COUNT", snapshot_max_bytes=>"SNAPSHOT_MAX_BYTES", snapshot_timeout_ms=>"SNAPSHOT_TIMEOUT_MS");
+        let limits = DockerLimits::from_env().map_err(invalid)?;
         let fallback = std::env::var("XGOVERNOR_DB_PATH")
             .ok()
             .map(PathBuf::from)
@@ -169,43 +100,18 @@ impl DockerConfig {
                 "Docker requires a local socket, executable, image and safe deployment identifier",
             ));
         }
-        if l.snapshot_max_count == 0
-            || l.snapshot_max_count > 100_000
-            || l.snapshot_max_bytes == 0
-            || !(1000..=3_600_000).contains(&l.snapshot_timeout_ms)
-            || l.cpus == 0
-            || l.cpus > 1024
-            || l.memory_mb < 16
-            || l.memory_mb > 1_048_576
-            || l.pids < 8
-            || l.max_containers == 0
-            || l.max_containers > 1000
-            || l.timeout_ms == 0
-            || l.timeout_ms > l.max_timeout_ms
-            || l.max_timeout_ms > 86_400_000
-            || l.file_bytes == 0
-            || l.file_bytes > 64 * 1024 * 1024
-            || l.output_bytes == 0
-            || l.output_bytes > 64 * 1024 * 1024
-            || l.search_entries == 0
-            || l.search_entries > 100_000
-            || l.disk_bytes == 0
-            || l.reserve_bytes == 0
-            || !(100..=60_000).contains(&l.monitor_ms)
-            || !(1..=604_800).contains(&l.resource_ttl_secs)
-            || !(1..=604_800).contains(&l.snapshot_ttl_secs)
-            || l.cgroup_parent.as_deref().is_some_and(str::is_empty)
-        {
-            return Err(invalid("invalid Docker resource or operation limits"));
-        }
+        l.validate().map_err(invalid)?;
         Ok(())
     }
-    pub(crate) async fn run(
-        &self,
-        args: &[String],
-        input: Option<Vec<u8>>,
-        timeout_ms: u64,
-    ) -> Result<std::process::Output, ProviderControlError> {
+    pub(super) fn file_limit(&self) -> Option<usize> {
+        self.limits.file_bytes
+    }
+
+    pub(super) fn output_limit(&self) -> Option<usize> {
+        self.limits.output_bytes
+    }
+
+    pub(super) fn command(&self, args: &[String]) -> Command {
         let mut command = Command::new(&self.executable);
         command
             .arg("--host")
@@ -220,44 +126,102 @@ impl DockerConfig {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        command
+    }
+
+    pub(crate) async fn run(
+        &self,
+        args: &[String],
+        input: Option<Vec<u8>>,
+        timeout_ms: impl Into<Option<u64>>,
+    ) -> Result<std::process::Output, ProviderControlError> {
+        self.run_with_stop(
+            args,
+            input,
+            timeout_ms.into(),
+            false,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    pub(super) async fn run_with_stop(
+        &self,
+        args: &[String],
+        input: Option<Vec<u8>>,
+        timeout_ms: Option<u64>,
+        framed: bool,
+        stopped: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<std::process::Output, ProviderControlError> {
+        let tool = args
+            .last()
+            .is_some_and(|arg| arg == "/usr/local/lib/xgovernor/helper.py");
+        let mut command = self.command(args);
         let mut child = command.spawn().map_err(transport)?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        // JSON/base64 framing overhead is bounded separately from raw tool output.
-        let cap = self
-            .limits
-            .file_bytes
-            .max(self.limits.output_bytes)
-            .saturating_mul(2)
-            + 1024 * 1024;
-        let result = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-            let write = async move {
-                if let Some(input) = input {
-                    stdin.write_all(&input).await.map_err(transport)?;
+        let run = async {
+            let stop_input = async move {
+                let write = async move {
+                    if let Some(input) = input {
+                        stdin.write_all(&input).await.map_err(transport)?;
+                        if framed {
+                            stdin.write_all(b"\n").await.map_err(transport)?;
+                            // EOF tells the helper to stop its command.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    Ok::<(), ProviderControlError>(())
+                };
+                tokio::pin!(stopped);
+                tokio::select! {
+                    result = write => { result?; stopped.await; }
+                    _ = &mut stopped => {}
                 }
-                drop(stdin);
-                Ok::<_, ProviderControlError>(())
+                Ok::<(), ProviderControlError>(())
             };
-            let (_, stdout, stderr, status) = tokio::try_join!(
-                write,
-                bounded(stdout, cap),
-                bounded(stderr, 1024 * 1024),
-                async { child.wait().await.map_err(transport) }
-            )?;
+            let collect = async {
+                let stdout = async {
+                    if tool {
+                        let mut stdout = stdout;
+                        let mut bytes = Vec::new();
+                        stdout.read_to_end(&mut bytes).await.map_err(transport)?;
+                        Ok(bytes)
+                    } else {
+                        bounded(stdout, 1024 * 1024).await
+                    }
+                };
+                tokio::try_join!(stdout, bounded(stderr, 1024 * 1024), async {
+                    child.wait().await.map_err(transport)
+                })
+            };
+            tokio::pin!(collect);
+            let (stdout, stderr, status) = tokio::select! {
+                result = &mut collect => result?,
+                result = stop_input => {
+                    result?;
+                    tokio::time::timeout(crate::exec_control::CLEANUP_WAIT, collect).await
+                        .map_err(|_| transport("Docker helper cleanup unconfirmed"))??
+                }
+            };
             Ok(std::process::Output {
                 status,
                 stdout,
                 stderr,
             })
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(ProviderControlError::Timeout {
-                operation: "docker CLI".into(),
-                timeout_ms,
-            })
-        });
+        };
+        let result = match timeout_ms {
+            Some(timeout_ms) => tokio::time::timeout(Duration::from_millis(timeout_ms), run)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ProviderControlError::Timeout {
+                        operation: "docker CLI".into(),
+                        timeout_ms,
+                    })
+                }),
+            None => run.await,
+        };
         if result.is_err() {
             let _ = child.kill().await;
         }
@@ -295,6 +259,7 @@ impl DockerConfig {
         }
     }
 }
+// The previous deployment settings stored a concrete value even when unset.
 async fn bounded(
     reader: impl AsyncRead + Unpin,
     limit: usize,
@@ -338,13 +303,70 @@ mod tests {
             state_dir: "/tmp/test".into(),
         };
         assert!(c.validate().is_ok());
-        c.limits.timeout_ms = c.limits.max_timeout_ms + 1;
-        assert!(c.validate().is_err());
-        c.limits = Default::default();
-        c.limits.file_bytes = usize::MAX;
+        c.limits.max_timeout_ms = Some(10_000);
+        c.limits.timeout_ms = Some(10_001);
         assert!(c.validate().is_err());
         c.limits = Default::default();
         c.limits.max_containers = 0;
         assert!(c.validate().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn helper_cleans_the_command_group_when_its_input_closes() {
+        use std::{process::Stdio, time::Duration};
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut helper = tokio::process::Command::new("python3")
+            .args([
+                "-I",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/docker/image/helper.py"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let script = r#"import os, signal, sys
+from pathlib import Path
+def finish(*_):
+    Path('ended').touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, finish)
+Path('leader').write_text(str(os.getpid()))
+signal.pause()"#;
+        let request = serde_json::json!({"op":"exec", "command":"python3","args":["-c",script],
+            "cwd":dir.path(), "termination_grace_ms":crate::process_group::TERMINATION_GRACE.as_millis() as u64});
+        let mut input = helper.stdin.take().unwrap();
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let leader = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(dir.path().join("leader"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(input);
+        let output = tokio::time::timeout(Duration::from_secs(5), helper.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(dir.path().join("ended").exists());
+        assert_eq!(unsafe { libc::kill(-leader, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }
