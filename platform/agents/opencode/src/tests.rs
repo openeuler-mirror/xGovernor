@@ -4,6 +4,7 @@ use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
 use platform_contracts_operation::capability::filesystem::ReadBytesRequest;
 use platform_contracts_sandbox::*;
 use platform_sandbox::{e2b::E2bProvider, OperationAttach};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -617,7 +618,7 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
-    checked(s.check_logs().await)?;
+    checked(s.check_logs(&mut LogOffsets::new()).await)?;
     println!("authenticated loopback info: {info}; unauthenticated=401; private data/tmp and startup logs checked");
     checked(runtime.stop("boundary").await)?;
     Ok(())
@@ -746,14 +747,29 @@ async fn unbudgeted_turn_timeout_reports_deadline_failure() -> TestResult {
             password: "control".into(),
         },
         bridge,
-        gate: Arc::new(Mutex::new(())),
+        gate: Arc::new(Mutex::new(LogOffsets::new())),
         cancel: watch::channel(false).0,
         model: Value::Null,
         poisoned: false.into(),
         cancellation: Mutex::new(()),
-        turn_timeout: Duration::from_millis(100),
+        turn_timeout: Some(Duration::from_millis(100)),
         version: MIN_OPENCODE_VERSION.into(),
     };
+    let log = session.root.path().join("data/large.log");
+    std::fs::write(&log, vec![b'x'; 9 * 1024 * 1024])?;
+    let mut offsets = LogOffsets::new();
+    checked(session.check_logs(&mut offsets).await)?;
+    assert_eq!(offsets[&log].2, 9 * 1024 * 1024);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)?
+        .write_all(b"ordinary appended text")?;
+    checked(session.check_logs(&mut offsets).await)?;
+    assert_eq!(
+        offsets[&log].2,
+        9 * 1024 * 1024 + b"ordinary appended text".len() as u64
+    );
     assert!(
         matches!(session.restore(json!({"opencode_version":"2.4.0"})).await,
             Err(RuntimeError::InvalidRequest { message, .. }) if message.contains("newer installed version")
@@ -784,6 +800,206 @@ async fn unbudgeted_turn_timeout_reports_deadline_failure() -> TestResult {
         terminal,
         Some(RuntimeEvent::Failed { error, .. }) if error.code == "deadline_exceeded"
     ));
+    checked(runtime.stop("test").await)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_turn_keeps_its_outcome_without_usage_and_a_cancelled_export_releases_the_gate(
+) -> TestResult {
+    complete_turn_with_model_output_limit(false).await
+}
+
+#[tokio::test]
+async fn observed_opencode_outcome_survives_sandbox_cleanup_failure() -> TestResult {
+    complete_turn_with_model_output_limit(true).await
+}
+
+async fn complete_turn_with_model_output_limit(fail_cleanup: bool) -> TestResult {
+    use platform_contracts_operation::capability::{
+        OperationExec, OperationExport, OperationFileSystem, OperationPathResolver, OperationSearch,
+    };
+    use platform_contracts_operation::{
+        OperationBackend, OperationBackendCapabilities, OperationExecutionControl,
+    };
+
+    struct UnconfirmedCleanup(Arc<dyn OperationBackend>);
+    #[async_trait::async_trait]
+    impl OperationExecutionControl for UnconfirmedCleanup {
+        async fn begin_turn(&self, id: &str) -> Result<(), OperationError> {
+            self.0.begin_turn(id).await
+        }
+        fn block_turn(&self, id: &str) -> Result<(), OperationError> {
+            self.0.block_turn(id)
+        }
+        async fn cancel_turn(&self, id: &str) -> Result<(), OperationError> {
+            self.0.cancel_turn(id).await
+        }
+        async fn finish_turn(&self, _: &str) -> Result<(), OperationError> {
+            Err(OperationError::Transport {
+                message: "exit receipt pending: control".into(),
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl OperationBackend for UnconfirmedCleanup {
+        fn backend_id(&self) -> &str {
+            self.0.backend_id()
+        }
+        fn capabilities(&self) -> OperationBackendCapabilities {
+            self.0.capabilities()
+        }
+        fn paths(&self) -> &dyn OperationPathResolver {
+            self.0.paths()
+        }
+        fn files(&self) -> &dyn OperationFileSystem {
+            self.0.files()
+        }
+        fn search(&self) -> &dyn OperationSearch {
+            self.0.search()
+        }
+        fn exec(&self) -> &dyn OperationExec {
+            self.0.exec()
+        }
+        fn export(&self) -> &dyn OperationExport {
+            self.0.export()
+        }
+        fn execution_control(&self) -> Option<&dyn OperationExecutionControl> {
+            Some(self)
+        }
+        async fn shutdown(&self) -> Result<(), OperationError> {
+            self.0.shutdown().await
+        }
+    }
+
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
+    let root = checked(private_runtime_directory(None).await)?;
+    let backend = platform_sandbox::local::local_backend(root.path().into(), None, None, None)?;
+    let backend = if fail_cleanup {
+        Arc::new(UnconfirmedCleanup(backend))
+    } else {
+        backend
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let bridge = Bridge::new(backend, "secret".into(), url.clone(), "control".into());
+    *bridge.session.write().await = "native".into();
+    let export_started = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new()
+        .route("/api/event", get(|| async {
+            concat!("data: ", r#"{"type":"session.execution.failed","data":{"sessionID":"native","error":"text generation ended"}}"#, "\n\n")
+        }))
+        .route("/api/session/native/prompt", post({
+            let bridge = bridge.clone();
+            move || async move {
+                bridge.usage_complete.store(false, Ordering::Release);
+                bridge.model_requests.store(1, Ordering::Release);
+                bridge.model_stop.store(3, Ordering::Release);
+                axum::Json(json!({}))
+            }
+        }))
+        .route("/api/experimental/session/native/export", get({
+            let export_started = export_started.clone();
+            move || async move {
+                export_started.notify_one();
+                std::future::pending::<String>().await
+            }
+        }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut command = private_opencode_command(Path::new("/usr/bin/sleep"), root.path());
+    let runtime = OpenCodeRuntime::new("/unused");
+    let session = Arc::new(Session {
+        child: Mutex::new(ControlledChild::spawn(
+            command.arg("60"),
+            ProcessGroup::Own,
+        )?),
+        _background: Background(vec![server]),
+        output_leaked: Arc::new(false.into()),
+        root,
+        api: Api {
+            client: opencode_control_client()?,
+            url,
+            password: "control".into(),
+        },
+        bridge,
+        gate: Arc::new(Mutex::new(LogOffsets::new())),
+        cancel: watch::channel(false).0,
+        model: Value::Null,
+        poisoned: false.into(),
+        cancellation: Mutex::new(()),
+        turn_timeout: None,
+        version: MIN_OPENCODE_VERSION.into(),
+    });
+    runtime
+        .sessions
+        .write()
+        .await
+        .insert("test".into(), session.clone());
+    let mut events = checked(
+        runtime
+            .submit_turn(RuntimeTurnRequest {
+                runtime_id: "test".into(),
+                turn_id: "turn".into(),
+                text: "test".into(),
+                entry: Default::default(),
+                model: None,
+                binding: Default::default(),
+                reasoning_effort: None,
+                ext: Default::default(),
+            })
+            .await,
+    )?;
+    if fail_cleanup {
+        let Some(RuntimeEvent::Failed { error, .. }) = events.recv().await else {
+            panic!("expected an unresolved cleanup receipt");
+        };
+        assert_eq!(error.code, "operation_result_unknown");
+        assert_eq!(
+            error.details["observed_outcome"],
+            json!(RuntimeTurnOutcome::ModelOutputLimit)
+        );
+        assert_eq!(error.details["usage_complete"], false);
+        assert!(error.message.contains("exit receipt pending: [redacted]"));
+        checked(runtime.stop("test").await)?;
+        return Ok(());
+    }
+
+    let observation = events.recv().await;
+    assert!(
+        matches!(&observation, Some(RuntimeEvent::Extension { payload, .. })
+        if payload["status"] == "incomplete"),
+        "{observation:?}"
+    );
+    assert!(matches!(
+        events.recv().await,
+        Some(RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::ModelOutputLimit,
+            ..
+        })
+    ));
+    assert!(!session.poisoned.load(Ordering::Acquire));
+
+    let export = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.export_state("test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), export_started.notified()).await?;
+    checked(
+        runtime
+            .cancel(RuntimeCancelRequest {
+                runtime_id: "test".into(),
+                turn_id: None,
+            })
+            .await,
+    )?;
+    assert!(export.await?.is_err());
+    assert!(session.gate.try_lock().is_ok());
+    assert!(session.bridge.activity.try_write().is_ok());
     checked(runtime.stop("test").await)?;
     Ok(())
 }
@@ -858,7 +1074,11 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     let request = request("restored", Some(snapshot));
     let snapshot =
         verify_snapshot(&request, request.state.as_ref().unwrap()).map_err(|e| format!("{e:?}"))?;
-    let prepared = checked(OpenCodeStart::prepare(&request, Some(snapshot)))?;
+    let prepared = checked(OpenCodeStart::prepare(
+        &request,
+        Some(snapshot),
+        AgentLimits::default(),
+    ))?;
     let restored = checked(
         runtime
             .launch_prepared(prepared, Some(backend), &delayed, None)
@@ -949,6 +1169,48 @@ async fn model_token_allowance_blocks_the_next_provider_request() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     proxy.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_interrupts_provider_rate_limit_backoff() -> TestResult {
+    use axum::{http::StatusCode, routing::post, Router};
+    let provider = Router::new().route(
+        "/chat/completions",
+        post(|| async { (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")]) }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", upstream.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir()?;
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    let bridge = Bridge::with_limits(
+        Some(backend),
+        "test-key".into(),
+        base,
+        "test-password".into(),
+        AgentLimits {
+            transient_retries: Some(1),
+            ..Default::default()
+        },
+    );
+    *bridge.turn.write().await = Some("active".into());
+    let (url, proxy) = bridge.listen().await?;
+    let request = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{url}/model/chat/completions"))
+            .bearer_auth(&bridge.token)
+            .json(&json!({}))
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), bridge.rate_limit_backoff.notified()).await?;
+    *bridge.turn.write().await = None;
+    let response = tokio::time::timeout(Duration::from_secs(5), request).await???;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(bridge.usage_complete.load(Ordering::Acquire));
+    proxy.abort();
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]
@@ -1086,5 +1348,271 @@ fn reads_the_opencode_schema_one_checkpoint() -> TestResult {
     checked(snapshot.validate("opencode", 1))?;
     assert_eq!(snapshot.state["model"]["model"], "solver");
     assert_eq!(snapshot.state["export"]["messages"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn native_context_window_follows_the_model_profile() {
+    for configured in [None, Some(128_000)] {
+        let config = controlled_config("solver", "", "", AgentLimits::default(), configured);
+        assert_eq!(
+            config["providers"]["xgovernor"]["models"]["solver"]["limit"]["context"].as_u64(),
+            configured.map(u64::from)
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestResult {
+    use axum::{routing::post, Json, Router};
+    let (received, mut requests) = mpsc::unbounded_channel();
+    let provider = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let received = received.clone();
+            async move {
+                received.send(body).unwrap();
+                Json(json!({"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+            }
+        }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", upstream.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir()?;
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    let client = reqwest::Client::new();
+    let input = json!({"max_tokens": 2048, "max_completion_tokens": 4096});
+    let small_budget = 256 + serde_json::to_vec(&input)?.len() as u64 + 32;
+    for (limits, budget, calls, expected) in [
+        (AgentLimits::default(), None, 105, None),
+        (
+            AgentLimits {
+                output_tokens: Some(128),
+                steps: Some(1),
+                ..Default::default()
+            },
+            None,
+            1,
+            Some(128),
+        ),
+        (
+            AgentLimits {
+                output_tokens: Some(128),
+                ..Default::default()
+            },
+            Some(small_budget),
+            1,
+            Some(32),
+        ),
+    ] {
+        let bridge = Bridge::with_limits(
+            Some(backend.clone()),
+            "test-key".into(),
+            base.clone(),
+            "test-password".into(),
+            limits,
+        );
+        *bridge.turn.write().await = Some("active".into());
+        *bridge.token_budget.lock().await = budget;
+        let (url, proxy) = bridge.listen().await?;
+        let send = || {
+            client
+                .post(format!("{url}/model/chat/completions"))
+                .bearer_auth(&bridge.token)
+                .json(&input)
+                .send()
+        };
+        for _ in 0..calls {
+            send().await?.error_for_status()?.bytes().await?;
+            let request = requests.recv().await.expect("provider request");
+            assert_eq!(request["max_tokens"].as_u64(), expected);
+            assert!(request.get("max_completion_tokens").is_none());
+        }
+        if limits.steps.is_some() {
+            assert!(!bridge.step_limit_exceeded());
+            assert_eq!(send().await?.status(), reqwest::StatusCode::CONFLICT);
+            assert!(bridge.step_limit_exceeded());
+        }
+        proxy.abort();
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tools_return_complete_output_by_default_and_mark_explicit_pages() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let content = "first line\n".repeat(2_200) + "last line";
+    std::fs::write(directory.path().join("input"), &content)?;
+    std::fs::create_dir(directory.path().join("entries"))?;
+    for entry in 0..1_020 {
+        std::fs::write(
+            directory.path().join(format!("entries/item-{entry:04}")),
+            "match-all",
+        )?;
+    }
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    for limits in [
+        AgentLimits::default(),
+        AgentLimits {
+            read_lines: Some(2_000),
+            search_entries: Some(1_000),
+            tool_output_bytes: Some(128 * 1024),
+            ..Default::default()
+        },
+    ] {
+        let bridge = Bridge::with_limits(
+            Some(backend.clone()),
+            "test-key".into(),
+            "http://127.0.0.1".into(),
+            "test-password".into(),
+            limits,
+        );
+        *bridge.session.write().await = "branch".into();
+        *bridge.turn.write().await = Some("active".into());
+        backend.begin_turn("active").await?;
+        let (url, task) = bridge.listen().await?;
+        let client = reqwest::Client::new();
+        let tool = |name, args| {
+            client.post(format!("{url}/tool"))
+            .bearer_auth(&bridge.token)
+            .json(&json!({"session":"branch","turn":"active","operation":uuid::Uuid::new_v4(),"tool":name,"args":args}))
+            .send()
+        };
+        let read: Value = tool("read", json!({"path":"input"})).await?.json().await?;
+        let search: Value = tool("grep", json!({"pattern":"match-all", "path":"entries"}))
+            .await?
+            .json()
+            .await?;
+        let directory: Value = tool("read", json!({"path":"entries"}))
+            .await?
+            .json()
+            .await?;
+        let emit = r#"python3 -c 'print("x"*1100000); print("last-output")'"#;
+        let command =
+            if limits.read_lines.is_none() && std::env::var_os("XG_VALIDATE_LONG_TOOL").is_some() {
+                format!("sleep 125; {emit}")
+            } else {
+                emit.to_owned()
+            };
+        let shell: Value = tool("shell", json!({"command":command,"timeout":0}))
+            .await?
+            .json()
+            .await?;
+        if limits.read_lines.is_none() {
+            assert!(read["output"]
+                .as_str()
+                .unwrap()
+                .ends_with("2201: last line"));
+            assert!(search["output"].as_str().unwrap().contains("item-1019"));
+            assert!(directory["output"].as_str().unwrap().contains("item-1019"));
+            assert!(shell["output"].as_str().unwrap().ends_with("last-output\n"));
+        } else {
+            assert!(read["output"]
+                .as_str()
+                .unwrap()
+                .contains("read_lines=2000; actual=2201"));
+            assert!(search["output"]
+                .as_str()
+                .unwrap()
+                .contains("search_entries=1000; actual=1020"));
+            let next: Value = tool("read", json!({"path":"input", "offset":2001}))
+                .await?
+                .json()
+                .await?;
+            assert!(next["output"]
+                .as_str()
+                .unwrap()
+                .ends_with("2201: last line"));
+            assert!(shell["output"]
+                .as_str()
+                .unwrap()
+                .contains("tool_output_bytes=131072; actual=1100040; retained=[0,131072)"));
+        }
+        backend.finish_turn("active").await?;
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn consumes_long_process_lines_without_treating_length_as_a_leak() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, reader) = tokio::io::duplex(8192);
+    let (send, mut receive) = mpsc::channel(1);
+    let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task = capture_output(reader, vec!["fixture-secret".into()], leaked.clone(), send);
+    writer.write_all(&vec![b'x'; 96 * 1024]).await?;
+    writer
+        .write_all(b"\nserver listening on http://127.0.0.1:12345\n")
+        .await?;
+    assert_eq!(
+        receive.recv().await.as_deref(),
+        Some("http://127.0.0.1:12345")
+    );
+    assert!(!leaked.load(Ordering::Acquire));
+    writer.write_all(b"fixture-").await?;
+    writer.write_all(b"secret\n").await?;
+    writer.shutdown().await?;
+    task.await?;
+    assert!(leaked.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_model_consumer_receives_the_rest_of_the_response() -> TestResult {
+    use axum::{
+        body::{to_bytes, Body, Bytes},
+        extract::State,
+        http::HeaderMap,
+        routing::post,
+        Router,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let router = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            let final_frame = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "padding": "y".repeat(9 * 1024 * 1024),
+                    "choices": [{"finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+                })
+            );
+            let blocks = (0..40)
+                .map(|_| format!("data: {{\"padding\":\"{}\"}}\n\n", "x".repeat(128 * 1024)))
+                .chain(std::iter::once(final_frame));
+            Body::from_stream(futures_util::stream::iter(
+                blocks.map(Ok::<_, std::io::Error>),
+            ))
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(listener, router).await });
+    let directory = tempfile::tempdir()?;
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    let bridge = Bridge::new(backend, "test-key".into(), url, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {}", bridge.token).parse()?);
+    let response = crate::bridge::model(
+        State(bridge.clone()),
+        headers,
+        Bytes::from_static(br#"{"stream":true}"#),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    assert!(body.ends_with(b"data: [DONE]\n\n"));
+    assert!(body.len() > 40 * 128 * 1024 + 9 * 1024 * 1024);
+    assert!(bridge.model_output_limited());
+    assert_eq!(bridge.usage.lock().await.total_tokens, 5);
+    provider.abort();
     Ok(())
 }

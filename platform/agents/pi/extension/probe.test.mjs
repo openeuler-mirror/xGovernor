@@ -39,13 +39,22 @@ export function respond(res,api){
     res.end();
 }
 
+const customModel = {
+    provider: "test-provider",
+    model: "test-model",
+    capabilities: { context_window: 8000 },
+};
+
 async function runProbe(config){
     const dir=mkdtempSync(join(tmpdir(),"xgov-probe-test-"));
     mkdirSync(join(dir,"agent"));
     writeFileSync(join(dir,"config.json"),JSON.stringify(config));
     // The startup catalogue needs to know custom model IDs before session_start.
     writeFileSync(join(dir,"agent","models.json"),JSON.stringify({providers:config.apiBase ? {[config.provider]:{
-        baseUrl:config.apiBase,api:config.api??"openai-completions",apiKey:"${XGOVERNOR_PI_MODEL_API_KEY}",models:[{id:config.model}],
+        baseUrl: config.apiBase,
+        api: config.api ?? "openai-completions",
+        apiKey: "${XGOVERNOR_PI_MODEL_API_KEY}",
+        models: [{ id: config.model, contextWindow: config.capabilities?.context_window }],
     }} : {}}));
     const child=spawn(process.env.PI_TEST_EXECUTABLE??"pi",["--mode","rpc","--no-session","--no-tools","--no-extensions","--no-skills","--no-context-files","--no-themes","--no-prompt-templates",
         "-e",fileURLToPath(new URL("probe.ts",import.meta.url))],
@@ -77,7 +86,7 @@ for(const api of ["openai-completions","openai-responses","anthropic-messages"])
         await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
         const apiBase=`http://127.0.0.1:${server.address().port}${api==="anthropic-messages"?"":"/v1"}`;
         try{
-            const result=await runProbe({provider:"test-provider",model:"test-model",api,apiBase});
+            const result=await runProbe({...customModel,api,apiBase});
             assert.equal(result.success,true,JSON.stringify(result));
             assert.equal(received.body.model,"test-model");
             assert.equal(received.body.stream,true);
@@ -105,7 +114,7 @@ for(const fixture of probeCases){
         await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
         try{
             const result=await runProbe({
-                provider:"test-provider",model:"test-model",capabilities:{reasoning:true},
+                ...customModel,capabilities:{...customModel.capabilities,reasoning:true},
                 apiBase:`http://127.0.0.1:${server.address().port}/v1`,
             });
             assert.equal(result.success,fixture.status===200,JSON.stringify(result));
@@ -128,7 +137,7 @@ test("probe errors preserve HTTP status without using response text",async()=>{
         for(const [code,expected] of [[401,"llm_auth"],[403,"llm_auth"],[404,"llm_model"],[429,"llm_rate_limit"],[500,"llm_unavailable"]]){
             status=code;
             const before=requests;
-            const result=await runProbe({provider:"test-provider",model:"test-model",apiBase:`http://127.0.0.1:${server.address().port}/v1`});
+            const result=await runProbe({...customModel,apiBase:`http://127.0.0.1:${server.address().port}/v1`});
             assert.equal(result.success,false);assert.equal(result.code,expected,JSON.stringify(result));
             assert.equal(requests,before+1);
             assert.ok(!JSON.stringify(result).includes("test-secret"));
@@ -146,9 +155,9 @@ test("stalled endpoint times out and connection failures are classified",{timeou
     await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
     const apiBase=`http://127.0.0.1:${server.address().port}/v1`;
     try{
-        const result=await runProbe({provider:"test-provider",model:"test-model",apiBase});
+        const result=await runProbe({...customModel,apiBase});
         assert.equal(result.code,"llm_timeout",JSON.stringify(result));
     }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
-    const result=await runProbe({provider:"test-provider",model:"test-model",apiBase});
+    const result=await runProbe({...customModel,apiBase});
     assert.equal(result.code,"llm_connection",JSON.stringify(result));
 });

@@ -47,10 +47,10 @@ def read_text(directory, name, limit):
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            raise ValueError("expected bounded regular file")
-        data = source.read(limit + 1)
-    if len(data) > limit:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected regular file")
+        data = source.read() if limit is None else source.read(limit + 1)
+    if limit is not None and len(data) > limit:
         raise ValueError("file exceeds limit")
     data.decode("utf-8")
     sys.stdout.buffer.write(f"{len(data)}\n".encode("ascii"))
@@ -59,7 +59,7 @@ def read_text(directory, name, limit):
 
 def write_text(directory, name, content, limit):
     data = content.encode("utf-8")
-    if len(data) > limit:
+    if limit is not None and len(data) > limit:
         raise ValueError("file exceeds limit")
     mode = 0o600
     try:
@@ -91,7 +91,7 @@ def print_stat(info):
 
 def main():
     root, action, relative, file_limit, *args = sys.argv[1:]
-    file_limit = int(file_limit)
+    file_limit = int(file_limit) if file_limit else None
     parts = components(relative.split("/")) if relative else []
     system = os.open("/", DIR)
     try:

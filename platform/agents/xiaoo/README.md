@@ -4,11 +4,11 @@ Install the host executable as `xiaoo` in an absolute directory on the service a
 set `XGOVERNOR_XIAOO_ACP` to its absolute path. The adapter admits
 `xiaoo` version `0.1.0-acp.preview`, ACP v1, and the xiaoO controlled
 profile with portable conversation state v1. The preview build also requires
-commit `a7b3053379a13444e71f75084463ca489beaa6c4`. Prepare a build from that
+commit `9218f67e6bf83ddb30c49a2b5a88cb5f564c6969`. Prepare a build from that
 checkout before installing the binary. The adapter runs `xiaoo acp --config <file>`.
 
 ```bash
-test "$(git rev-parse HEAD)" = a7b3053379a13444e71f75084463ca489beaa6c4 &&
+test "$(git rev-parse HEAD)" = 9218f67e6bf83ddb30c49a2b5a88cb5f564c6969 &&
 XIAOO_RELEASE_VERSION=0.1.0-acp.preview \
 XIAOO_BUILD_COMMIT="$(git rev-parse HEAD)" \
 cargo build --locked -p xiaoo-endside --bin xiaoo
@@ -24,8 +24,9 @@ model slot per process. Workspace operations run in the branch.
 | Setting | Support |
 | --- | --- |
 | Workspace tools | E2B and Docker with supervised branch operations and a writable workspace. File callbacks support full UTF-8 text up to 1 MiB, subject to the provider file limit. The branch needs Python 3 for descriptor-scoped file operations and terminal cwd selection. Symbolic links in callback paths are denied. Terminal output is combined and bounded. |
-| Models | Use `openai-completions` with `openai`, `openai-compatible`, or `deepseek`, or `anthropic-messages` with `anthropic`. The model entry can declare text input and a context window of at least 4,096 tokens. The adapter rejects explicit model `max_tokens` and `reasoning` capabilities and hard request-level token budgets. A turn can set an allowed `reasoning_effort`. |
-| Role policy | Set `ext.xiaoo.system_prompt`, `max_turns`, and `tool_policy.allow` or `tool_policy.deny` when opening the session. Per-message policies can narrow the session tool set. A turn with `tools_enabled=false` runs without tools. Discovery remains disabled. |
+| Models | Use `openai-completions` with `openai`, `openai-compatible`, or `deepseek`, or `anthropic-messages` with `anthropic`. The model entry can declare text input and a context window of at least 4,096 tokens. Set the model entry’s `capabilities.max_tokens` to limit each request. OpenAI-compatible requests omit the field by default. Anthropic Messages requires a value and xiaoO uses 16,384 by default. Hard run-level token enforcement and the model `reasoning` capability are unavailable. A turn can set an allowed `reasoning_effort`. |
+| Role policy | Set `ext.xiaoo.system_prompt`, `max_turns`, and `tool_policy.allow` or `tool_policy.deny` when opening the session. The model turn count defaults to unlimited. xg-go’s `limits.agent_turn_requests` can further reduce it. Per-message policies can narrow the session tool set. A turn with `tools_enabled=false` runs without tools. Discovery remains disabled. |
+| Solver limits | xg-go maps `limits.model_request_timeout_s` to each non-streaming model attempt, `limits.command_timeout_s` to the sandbox terminal deadline, and `limits.transient_retries` to ACP retries. Omitted deadlines are unlimited. ACP defaults to three retries. |
 | Interaction | Set `ext.xiaoo.allow_interaction=true` for a coding session. Use the session lease to answer a `form` interaction with a `data` object keyed by the fields in `ext.xiaoo.form`, or decline it with `cancelled`. Unattended sessions end a turn that requires an answer with `interaction_required`. |
 | State | Joint checkpoints save ACP portable state and the provider snapshot. Both are captured under the caller's session or branch guard. Restore imports a fresh Agent identity and requires the original logical workspace root. A coding checkpoint conflicts with an explicit text-only restore request. Pre-ACP xiaoO runtime state uses an unsupported schema. |
 

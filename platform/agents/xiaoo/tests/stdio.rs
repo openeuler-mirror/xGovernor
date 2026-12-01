@@ -79,6 +79,7 @@ for line in sys.stdin:
             model = p["modelProfile"]
             reasoning = config["models"][model].get("default_reasoning", "default")
             interactive = False
+        workspace = p["cwd"]
         result = {"sessionId": session}
     else:
         assert p["sessionId"] == session
@@ -139,6 +140,15 @@ for line in sys.stdin:
                 answer = json.loads(sys.stdin.readline())
                 assert answer == {"id":"form-1","jsonrpc":"2.0","result":{"action":"accept","content":{"question_1":True}}}
                 update("agent_message_chunk", "Answer received.")
+            elif text == "large callback":
+                send(id="large", method="fs/read_text_file", params={
+                    "sessionId":session, "path":os.path.join(workspace, "large.txt")})
+                for _ in range(96):
+                    update("agent_message_chunk", "x" * 8192)
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == "large" and reply["result"]["content"] == "z" * 1000000
+                update("agent_message_chunk", "callback received")
+                history.append({"role":"user","blocks":[{"type":"text","text":text}]})
             elif text == "fragmented reply":
                 update("agent_message_chunk", "answer fixture-model-")
                 update("agent_thought_chunk", "thought fixture-model-")
@@ -557,7 +567,7 @@ async fn terminal_output(mut events: RuntimeEventReceiver) -> (String, RuntimeEv
     .unwrap()
 }
 
-// Exercise ACP coding negotiation without running tools on the test host.
+// Exercise ACP coding negotiation against a local test workspace.
 struct CodingFixture(Arc<dyn OperationBackend>);
 
 #[async_trait::async_trait]
@@ -572,38 +582,22 @@ impl OperationBackend for CodingFixture {
         self.0.paths()
     }
     fn files(&self) -> &dyn OperationFileSystem {
-        panic!("scripted ACP did not request filesystem access")
+        self.0.files()
     }
     fn search(&self) -> &dyn OperationSearch {
         panic!("scripted ACP did not request workspace search")
     }
     fn exec(&self) -> &dyn OperationExec {
-        panic!("scripted ACP did not request execution")
+        self.0.exec()
     }
     fn export(&self) -> &dyn OperationExport {
         self.0.export()
     }
     fn execution_control(&self) -> Option<&dyn OperationExecutionControl> {
-        Some(self)
+        self.0.execution_control()
     }
     async fn shutdown(&self) -> Result<(), OperationError> {
         self.0.shutdown().await
-    }
-}
-
-#[async_trait::async_trait]
-impl OperationExecutionControl for CodingFixture {
-    async fn begin_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
-    }
-    fn block_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
-    }
-    async fn cancel_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
-    }
-    async fn finish_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
     }
 }
 
@@ -613,6 +607,60 @@ fn coding_fixture(root: &Path) -> RuntimeExecutionContext {
             platform_sandbox::local::local_backend(root.into(), None, None, None).unwrap(),
         )),
     }
+}
+
+#[tokio::test]
+async fn large_callback_survives_backpressure_and_subscription_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("xiaoo");
+    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fs::write(dir.path().join("large.txt"), "z".repeat(1_000_000)).unwrap();
+    let runtime = XiaooRuntime::with_executable(binary);
+    let mut spec = start("backpressure", None);
+    spec.ext
+        .insert("xiaoo".into(), json!({"tools_enabled":true}));
+    runtime
+        .start(spec, coding_fixture(dir.path()))
+        .await
+        .unwrap();
+
+    let events = runtime
+        .submit_turn(request("backpressure", "large callback"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (output, terminal) = terminal_output(events).await;
+    assert!(output.ends_with("callback received"), "{terminal:?}");
+    assert!(matches!(
+        terminal,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            ..
+        }
+    ));
+
+    let mut events = runtime
+        .submit_turn(request("backpressure", "large callback"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(RuntimeEvent::OutputDelta { .. })
+    ));
+    drop(events);
+    let state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(state) = runtime.export_state("backpressure").await {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let messages = state.state["conversation"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    runtime.stop("backpressure").await.unwrap();
 }
 
 #[tokio::test]

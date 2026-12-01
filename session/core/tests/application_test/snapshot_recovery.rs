@@ -1011,7 +1011,11 @@ impl platform_contracts_operation::OperationBackend for FencedBackend {
         self.0.search()
     }
     fn exec(&self) -> &dyn platform_contracts_operation::capability::OperationExec {
-        self.0.exec()
+        if self.1.held_exec.is_some() {
+            self
+        } else {
+            self.0.exec()
+        }
     }
     fn export(&self) -> &dyn platform_contracts_operation::capability::OperationExport {
         self.0.export()
@@ -1023,6 +1027,27 @@ impl platform_contracts_operation::OperationBackend for FencedBackend {
     }
     async fn shutdown(&self) -> Result<(), platform_contracts_operation::OperationError> {
         self.0.shutdown().await
+    }
+}
+
+#[async_trait]
+impl platform_contracts_operation::capability::OperationExec for FencedBackend {
+    async fn exec(
+        &self,
+        _: platform_contracts_operation::capability::exec::ExecRequest,
+    ) -> Result<
+        platform_contracts_operation::capability::exec::ExecResult,
+        platform_contracts_operation::OperationError,
+    > {
+        let (started, receipt) = self.1.held_exec.as_ref().unwrap();
+        started.notify_one();
+        receipt.notified().await;
+        Ok(platform_contracts_operation::capability::exec::ExecResult {
+            exit_code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+        })
     }
 }
 
@@ -1705,4 +1730,74 @@ async fn corrupt_intents_leave_their_reservation_and_allow_independent_reconcili
             .as_deref(),
         Some("reserved")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_exec_owns_session_until_late_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    let faults = Arc::new(IntentFaults {
+        held_exec: Some(Default::default()),
+        ..Default::default()
+    });
+    let providers = intent_fault_managers(faults.clone());
+    let mut record = test_record();
+    record.isolation.metadata = serde_json::json!({"backend_id":"e2b"});
+    record
+        .capabilities
+        .sandbox
+        .extend([SandboxCapability::Exec, SandboxCapability::FileWrite]);
+    providers["e2b"]
+        .start_instance(
+            record.runtime_id.clone(),
+            platform_contracts_sandbox::BackendId("e2b".into()),
+            "test".into(),
+            serde_json::json!({"workspace_root":directory.path()}),
+        )
+        .await
+        .unwrap();
+    records.save(record.clone()).await.unwrap();
+    let app = recovery_application(
+        records,
+        Arc::new(RecoveryRuntime::default()),
+        providers,
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    let ctx = service_ctx();
+    let mut running = Box::pin(app.exec(
+        &ctx,
+        SessionExecRequest {
+            runtime_id: record.runtime_id.clone(),
+            command: vec!["tool".into()],
+            cwd: Some(".".into()),
+            env: Default::default(),
+            timeout_ms: None,
+            lease: Default::default(),
+        },
+    ));
+    let (started, receipt) = faults.held_exec.as_ref().unwrap();
+    tokio::select! {
+        _ = started.notified() => {},
+        result = &mut running => panic!("exec returned before receipt: {result:?}"),
+    }
+    drop(running);
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert!(faults.checkpoint_fenced.load(Ordering::SeqCst));
+    let write = SessionFileWriteRequest {
+        runtime_id: record.runtime_id,
+        path: "after".into(),
+        content_base64: "eA==".into(),
+        create_parents: false,
+        lease: Default::default(),
+    };
+    assert!(matches!(
+        app.write_file(&ctx, write.clone()).await,
+        Err(SessionDomainError::Conflict { .. })
+    ));
+    assert!(!directory.path().join("after").exists());
+    receipt.notify_one();
+    tokio::task::yield_now().await;
+    app.write_file(&ctx, write).await.unwrap();
+    assert_eq!(std::fs::read(directory.path().join("after")).unwrap(), b"x");
 }

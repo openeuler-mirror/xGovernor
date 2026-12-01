@@ -47,6 +47,8 @@ const NO_DISCOVERY_FLAGS: [&str; 5] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PiWorkerConfig {
     pub runtime_id: String,
+    #[serde(default)]
+    pub limits: Option<platform_deployment::limits::AgentLimits>,
     pub executable: PathBuf,
     pub extension_dir: PathBuf,
     pub node_bin: Option<PathBuf>,
@@ -71,6 +73,7 @@ impl PiWorkerConfig {
 struct ActiveTurn {
     turn_id: String,
     aborted: bool,
+    max_turns: bool,
     pending_interactions: HashMap<String, String>,
     output_sequence: u64,
     output: [StreamingRedactor; 2],
@@ -78,6 +81,7 @@ struct ActiveTurn {
     usage_observed: bool,
     usage_incomplete: bool,
     model_error: Option<String>,
+    model_output_limited: bool,
 }
 
 impl ActiveTurn {
@@ -215,6 +219,7 @@ async fn worker_accepts_short_credentials_and_rejects_marker_substrings() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut config = PiWorkerConfig {
+        limits: Default::default(),
         runtime_id: String::new(),
         executable: PathBuf::new(),
         extension_dir: PathBuf::new(),
@@ -583,9 +588,15 @@ async fn spawn_native_pi(
     if let Some(session_file) = &config.resume_session_file {
         command.arg("--session").arg(session_file);
     }
-    configure_pi_launch(&mut command, &config.session_dir, config.llm.as_ref(), true)
-        .await
-        .map_err(|error| error.to_string())?;
+    configure_pi_launch(
+        &mut command,
+        &config.session_dir,
+        config.llm.as_ref(),
+        true,
+        config.limits,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let mut child =
         ControlledChild::spawn(&mut command, ProcessGroup::Inherited).map_err(|error| {
             format!(
@@ -723,6 +734,7 @@ async fn handle_worker_request(
                 *active = Some(ActiveTurn {
                     turn_id: request.turn_id.clone(),
                     aborted: false,
+                    max_turns: false,
                     pending_interactions: HashMap::new(),
                     output_sequence: 0,
                     output: [native.credentials.redactor(), native.credentials.redactor()],
@@ -730,6 +742,7 @@ async fn handle_worker_request(
                     usage_observed: false,
                     usage_incomplete: false,
                     model_error: None,
+                    model_output_limited: false,
                 });
                 drop(active);
                 write_native(
@@ -1027,7 +1040,12 @@ async fn handle_message_end(native: &NativePi, event: &Value) {
     }
     let mut active = native.active_turn.lock().await;
     let Some(turn) = active.as_mut() else { return };
-    turn.model_error = if message.get("stopReason").and_then(Value::as_str) == Some("error") {
+    if turn.max_turns {
+        return;
+    }
+    let reason = message.get("stopReason").and_then(Value::as_str);
+    turn.model_output_limited = reason == Some("length");
+    turn.model_error = if reason == Some("error") {
         Some(
             message
                 .get("errorMessage")
@@ -1123,6 +1141,21 @@ async fn handle_tool_end(native: &NativePi, message: &Value) {
 }
 
 async fn handle_interaction(native: &NativePi, message: &Value) {
+    if message["method"] == "notify" {
+        if let Some(notice) = message["message"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            if notice["type"] == "xgovernor_max_turns" {
+                if let Some(turn) = native.active_turn.lock().await.as_mut() {
+                    if notice["turn_id"].as_str() == Some(&turn.turn_id) {
+                        turn.max_turns = true;
+                    }
+                }
+                return;
+            }
+        }
+    }
     let Some(id) = message.get("id").and_then(Value::as_str) else {
         return;
     };
@@ -1210,7 +1243,7 @@ async fn handle_settled(native: &NativePi, message: &Value) {
         .filter(|value| !value.is_null())
         .cloned()
         .or(model_error)
-        .filter(|_| !turn.aborted);
+        .filter(|_| !turn.aborted && !turn.max_turns);
     let complete = turn.usage_observed && !turn.usage_incomplete;
     if error.is_some() || !complete {
         let (code, reason) = match (turn.aborted, error.as_ref()) {
@@ -1255,6 +1288,10 @@ async fn handle_settled(native: &NativePi, message: &Value) {
             RuntimeEvent::Completed {
                 outcome: if turn.aborted {
                     RuntimeTurnOutcome::Cancelled
+                } else if turn.max_turns {
+                    RuntimeTurnOutcome::MaxTurns
+                } else if turn.model_output_limited {
+                    RuntimeTurnOutcome::ModelOutputLimit
                 } else {
                     RuntimeTurnOutcome::Complete
                 },
@@ -1288,7 +1325,7 @@ pub(crate) async fn probe_llm(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    configure_pi_launch(&mut command, dir.path(), Some(config), false)
+    configure_pi_launch(&mut command, dir.path(), Some(config), false, None)
         .await
         .map_err(super::RuntimeError::from)?;
     let mut input = config.clone();

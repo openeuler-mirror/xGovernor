@@ -125,7 +125,10 @@ pub fn project_session_error(error: SessionDomainError) -> SessionWireError {
             operation,
             timeout_ms,
         },
-        SessionDomainError::Unavailable { message } => SessionWireError::Unavailable { message },
+        SessionDomainError::Unavailable { message }
+        | SessionDomainError::ExecInterrupted { message, .. } => {
+            SessionWireError::Unavailable { message }
+        }
         SessionDomainError::QuotaExceeded { scope, limit } => {
             SessionWireError::QuotaExceeded { scope, limit }
         }

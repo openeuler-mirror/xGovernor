@@ -1,14 +1,6 @@
-use std::time::Duration;
-
 use platform_contracts_agent::RecentTurnText;
 use serde::Deserialize;
 use session_core::{SecurityContext, SessionApplication};
-
-/// How many prior turns are used to summarize the task. The current
-/// `/xg-go` message is intercepted before `submit_turn`, so it never reaches
-/// the runtime transcript and must be appended separately.
-const HISTORY_LIMIT: usize = 20;
-const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A hosted entry authorizes the existing workspace only. The model may
 /// summarize the task but cannot select paths, Git URLs or materialization.
@@ -18,38 +10,20 @@ pub(crate) async fn extract_hosted_goal(
     runtime_id: &str,
     goal: &str,
 ) -> String {
-    const MAX_HISTORY_BYTES: usize = 24 * 1024;
-    const MAX_GOAL_BYTES: usize = 16 * 1024;
     let Ok(Some(config)) = LlmConfig::from_env() else {
         return goal.into();
     };
     let history = app
-        .conversation_context(ctx, runtime_id, HISTORY_LIMIT)
+        .conversation_context(ctx, runtime_id, usize::MAX)
         .await
         .unwrap_or_default();
-    let mut remaining = MAX_HISTORY_BYTES;
-    let mut bounded = Vec::new();
-    for mut turn in history.into_iter().rev() {
-        if remaining == 0 {
-            break;
-        }
-        turn.text.truncate(utf8_prefix(&turn.text, remaining).len());
-        remaining -= turn.text.len();
-        bounded.push(turn);
-    }
-    bounded.reverse();
-    match run_extraction(&config, &build_consolidation_context(&bounded, goal)).await {
-        Ok(summary) if summary.len() <= MAX_GOAL_BYTES => summary,
-        _ => goal.into(),
-    }
+    summarize_goal(&config, &history, goal).await
 }
 
-pub(crate) fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    let mut end = text.len().min(max_bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+async fn summarize_goal(config: &LlmConfig, history: &[RecentTurnText], goal: &str) -> String {
+    run_extraction(config, &build_consolidation_context(history, goal))
+        .await
+        .unwrap_or_else(|_| goal.into())
 }
 
 fn build_consolidation_context(history: &[RecentTurnText], current: &str) -> String {
@@ -64,10 +38,11 @@ fn build_consolidation_context(history: &[RecentTurnText], current: &str) -> Str
 }
 
 async fn run_extraction(config: &LlmConfig, context: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(EXTRACT_TIMEOUT)
-        .build()
-        .map_err(|error| error.to_string())?;
+    let mut client = reqwest::Client::builder();
+    if let Some(timeout) = crate::limits::SessionLimits::from_env()?.model {
+        client = client.timeout(timeout);
+    }
+    let client = client.build().map_err(|error| error.to_string())?;
 
     let payload = serde_json::json!({
         "model": config.model,
@@ -196,6 +171,47 @@ const SYSTEM_PROMPT: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hosted_goal_keeps_constraints_from_long_history_and_accepts_a_full_summary() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::{json, Value};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let summary = "Detailed requirement. ".repeat(1_000);
+        let returned = summary.clone();
+        let routes = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let returned = returned.clone();
+            async move {
+                let input = body["messages"][1]["content"].as_str().unwrap();
+                assert!(input.contains("Preserve the input file"));
+                assert!(input.contains("Finish with the requested export"));
+                assert!(input.len() > 24 * 1024);
+                Json(json!({"choices":[{"message":{"content": json!({"goal": returned}).to_string()}}]}))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let config = LlmConfig {
+            api_base,
+            model: "test-model".into(),
+            api_key: None,
+        };
+        let history = std::iter::once(RecentTurnText {
+            role: "user".into(),
+            text: "Preserve the input file".into(),
+        })
+        .chain((0..30).map(|_| RecentTurnText {
+            role: "assistant".into(),
+            text: "intermediate work; ".repeat(100),
+        }))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            summarize_goal(&config, &history, "Finish with the requested export").await,
+            summary
+        );
+        server.abort();
+    }
 
     #[test]
     fn parses_fenced_goal() {

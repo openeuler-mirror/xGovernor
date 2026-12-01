@@ -217,13 +217,13 @@
 - 单轮选择模型使用 `"llm":{"profile":"solver"}`。模型切换需 ModelOverride，`reasoning_effort` 需 ReasoningControl，超出有效能力时返回 422。
 - 响应 202：`{ "runtime_id", "turn_id", "accepted_kind": "turn" }`。`turn_id` **由服务端签发**，该 turn 的每条 SSE 事件携带同一值——这是回执与事件流之间唯一的相关性合同。
 - **单活跃 turn**：同一会话同一时刻最多一个活跃 turn。前一个 turn 未到终态时再次提交返回 409 `conflict`（消息中携带活跃 turn 的 id）；收到终态事件后即可重新提交。
-- **幂等重试**：`client_request_id` 为客户端自选的幂等键（会话内唯一）。网络超时后带同一键重试，服务端**重放原回执**（同一 `turn_id`）而不会启动第二个 turn；重放响应不产生新的事件流。省略该字段即每次提交都是新 turn。服务端只比对键本身，同键换正文属客户端错误。每会话保留最近 64 个键，daemon 重启后窗口清空。
+- **幂等重试**：`client_request_id` 为客户端自选的幂等键（会话内唯一）。网络超时后带同一键重试，服务端**重放原回执**（同一 `turn_id`）而不会启动第二个 turn；重放响应不产生新的事件流。省略该字段即每次提交都是新 turn。服务端只比对键本身，同键换正文属客户端错误。服务在会话存续期间保留请求键，daemon 重启后清空。
 
 
 
 ### 订阅事件流
 
-`GET /api/v1/sessions/{runtime_id}/turns/{turn_id}/events`，SSE 格式，每条事件的 event 名等于 JSON 的 `kind`。**流是一次性领取的**：同一 turn 的流被取走后再次 GET 返回 404。
+`GET /api/v1/sessions/{runtime_id}/turns/{turn_id}/events`，SSE 格式，每条事件的 event 名等于 JSON 的 `kind`。完整事件流可领取一次。断线后，回合继续运行并结清。再次 GET 可读取仍待答的 `interaction_requested` 事件，问题、选项和 `interaction_id` 沿用原值。没有待答问题时，该次 GET 返回 404。需要停止活动回合时调用取消接口。托管运行的跟随游标见下文。
 
 ### 应答交互（能力门控：Interaction）
 
@@ -248,12 +248,12 @@
 | `output_delta`          | `stream_id`、`sequence`、`delta`                                                                  | 增量文本输出                                                   |
 | `tool_activity`         | `activity_id`、`phase`（begin/end）、`name`、`status`（running/succeeded/failed/cancelled）、`summary?` | 归一化工具活动                                                  |
 | `interaction_requested` | `interaction_id`、`interaction_kind`、`prompt`、`options[]`、`ext`                                  | runtime 请求用户交互；用 §4 的 interactions 路由应答                  |
-| `turn_completed`        | `outcome`（complete/max_turns/budget_exhausted/cancelled）、`usage`                                | 软终态                                                      |
+| `turn_completed`        | `outcome`（complete/max_turns/model_output_limit/budget_exhausted/cancelled）、`usage`                                | 软终态                                                      |
 | `turn_failed`           | `error{code,message,retryable,details}`、`usage`                                                 | 硬终态。含服务端合成的 `event_stream_closed`（runtime 事件流未发终态即关闭时兜底） |
 | `extension`             | `namespace`、`payload`                                                                           | runtime 专有事件的命名空间透传，客户端按 `runtime_kind` 决定是否解释           |
 
 
-**终态保证**：每个被接受的 turn 的事件流必然以 `turn_completed` 或 `turn_failed` 收尾。
+每个被接受的 turn 的完整事件流以 `turn_completed` 或 `turn_failed` 收尾。服务在发送终态前保存会话状态。
 
 ## 6. 错误模型
 
@@ -292,7 +292,11 @@
 | `/api/v1/sessions/files/read` | `runtime_id`, `path`, `lease` | `path`, `content_base64`, `media_type` |
 | `/api/v1/sessions/files/write` | `runtime_id`, `path`, `content_base64`, `create_parents`, `lease` | `path`, `bytes_written` |
 
-文件内容用 base64 保持二进制完整；exec 输出按 UTF-8 解码，非法序列用替代字符表示。需要精确二进制输出时写入文件后调用 files/read。相对路径按 provider workspace 解析；shell 语法应显式用 `command: ["bash", "-lc", "..."]`。exec 的 `timeout_ms` 默认 30000，允许 1–3600000；HTTP 超时为该值加 30 秒。open/load/checkpoint/fork 的 HTTP 超时为 900 秒，其他请求仍为 30 秒。请求体上限为 2 MiB；大文件可用 1 MiB 二进制分块（base64 后约 1.34 MiB）。
+文件内容用 base64 保持二进制完整。exec 输出按 UTF-8 解码，非法序列用替代字符表示。需要精确二进制输出时写入文件后调用 files/read。相对路径按 provider workspace 解析。shell 语法可用 `command: ["bash", "-lc", "..."]`。exec 的 `timeout_ms` 省略或为 `0` 时采用部署期限，部署期限也省略则不限。
+
+前台进程退出时命令结清，返回当时已写入的输出和实际退出码。后台后代随环境管理，需要后台持续输出时显式等待或重定向到文件。命令中断时错误响应包含已捕获的 `stdout`、`stderr`，已知时同时返回 `exit_code`、`timed_out`。E2B 断流按原命令 tag 重连。无法确认退出时返回清理未定，原命令未结清期间保留会话执行围栏。
+
+部署可用 `XGOVERNOR_SESSION_HTTP_TIMEOUT_SECS` 限制 HTTP 等待，并用 `XGOVERNOR_SESSION_STARTUP_TIMEOUT_SECS` 限制启动与恢复。会话 HTTP 与 HTTP MCP 默认接受完整请求体，可通过 `XGOVERNOR_SESSION_HTTP_REQUEST_BODY_BYTES` 设置字节额度，触顶返回 413。并发请求可用 `XGOVERNOR_SESSION_HTTP_MAX_CONCURRENT_REQUESTS` 限制，默认不限。stdio MCP 以换行分隔消息。
 
 ## 会话部署
 
@@ -314,7 +318,7 @@ XGOVERNOR_E2B_TIMEOUT_SECS=3600
 
 由部署方在服务环境配置 `XGOVERNOR_BEARER_TOKEN` 和 `E2B_API_KEY`。E2B 要求显式 HTTPS 控制面地址和模板列表。列表按逗号分隔，首项为默认模板。名称匹配 `[a-z0-9][a-z0-9_-]{0,63}`。Docker 会话通过模板配置镜像、网络和工作目录。部署方可通过 `XGOVERNOR_DOCKER_SOCKET` 及其他 `XGOVERNOR_DOCKER_*` 配置控制容器服务。xiaoO 使用部署方配置的 `XGOVERNOR_XIAOO_ACP`。[运行和会话的 E2B 配置对应关系](../../docs/configuration.md#e2b-运行与会话)
 
-以下是权限为 `0600`、由服务账户持有的 Pi 模型清单示例。清单路径须为绝对路径。省略 `revision` 时使用 1。修改连接描述时提升修订号。xiaoO 接受示例的文本输入和上下文配置，使用 xiaoO 时须去掉 `capabilities.max_tokens`。
+以下是权限为 `0600`、由服务账户持有的 模型清单示例。清单路径须为绝对路径。省略 `revision` 时使用 1。修改连接描述时提升修订号。Pi 和 xiaoO 都读取 `capabilities.max_tokens`。[Agent 限制的部署配置](../../docs/configuration.md#限制与上限)。
 
 ```json
 {
@@ -426,12 +430,13 @@ ORDER BY stored.source, stored.row_id, field_name;
 
 - `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。用户确认本机上传预览后，将包含服务签发的 `manifest_ref` 的整个 `workspace_approval` 原样传回 `approval.workspace`，并复用启动键。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
 - `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。启动时使用 `"code_source": {"kind":"snapshot","state_id":"session_workspace"}`，由服务准备快照。无需传入 provider ID 或上传审批。
-- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `xg_go_command`（接收与 `/xg-go` 相同的命令原文）、`run_start`、`run_status`、`run_cancel`、`run_result` 和 `run_list`。用 `next_sequence` 增量读取事件。
+- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `xg_go_command`（接收与 `/xg-go` 相同的命令原文）、`run_start`、`run_status`、`run_follow`、`run_cancel`、`run_result` 和 `run_list`。
 - 命令可用 `--max-tokens`、`--max-minutes` 分别设置上限。结构化请求可在 `config.budget` 和 `approval.budget` 提交一致的额度，省略或设为 `null` 的字段表示不限。确认、准备及受理回执的 `budget` 用 `null` 表示不限。
 - `run_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度。已有受理的重查回执包含 `run_id` 和账本当前的 `status`，可能是 `accepted`、`running`、`cancelling` 或终态。凭该 ID 通过绑定端点读取状态、结果和回写。不同请求不能复用同一启动键。准备确定失败时返回 `rejected`、`code` 和原因，重查返回已记录的拒绝码。
 - `POST /api/v1/sessions/turns` 的 `/xg-go <目标> [选项]` 返回 HTTP 200 和 `confirmation_required`，用户批准后在原命令追加 `--confirm TOKEN`（取自 `confirm_token`）。也可提交 `ext.xg_go.config`，此时文字只写目标，预算核对后提交等额的 `ext.xg_go.approval.budget`。结构化批准必须带 `client_request_id`，它作为启动键，缺失时返回 `invalid_request`。批准后返回 HTTP 202 及准备或运行回执。用相同键和参数重查时，运行回执同样给出已有运行的 `run_id` 和账本当前状态。同键异参返回 409，确定拒绝返回 422，预算不符使用 `budget_approval_mismatch`。普通回合仍使用原回合回执和 SSE。
+- 在 `POST /api/v1/sessions/turns` 中单独指定 `Accept: text/event-stream`，已取得运行 ID 的启动回执以 SSE 事件 `receipt` 返回，随后每个 `progress` 事件携带 `state`、`frame`、`next_sequence` 与 `terminal`。确认和待准备阶段仍返回 JSON。断开观察后，向同一端点发送 `/xg-go follow RUN_ID --after N`，用相同的 Accept 头从已显示的序号继续接收进度直至终态。普通 JSON 请求返回当前查询的画面。也可用绑定 MCP 的 `run_follow` 沿游标续读。
 - `/xg-go` 和绑定 MCP 启动固定使用会话工作区，写者租约控制启动、取消和回写，当前代际限定查询范围。`/xg-go status`、`/xg-go result`、`/xg-go cancel` 与 `/xg-go list` 在会话内查询或取消，省略运行 ID 时指本会话当前代际最近一次已受理的运行；也可用绑定 MCP 查询或取消。会话关闭、代际变化或失去租约后，普通入口仍可查询运行记录。
-- MCP 的 `run_status` 和 `run_list` 显式要求 `limit`，让调用者控制交给模型的读取量。`run_cancel` 显式要求 `reason`，以记录取消意图。CLI 可以使用默认分页和取消原因。
+- MCP 的 `run_status` 仅传 `run_id` 即可返回状态快照。`run_list` 显式要求 `limit`。`run_follow` 返回渲染后的进度，`text` 和 `rows` 携带渲染后的进度明细，`frame` 为当前画面。`details` 是 CLI 渲染器的内部字段。继续跟随时将 `next_sequence` 传为下一次调用的 `after_sequence`。需要完整公开事件时，调用 `run_status` 并传入 `after_sequence`（从 0 开始）和 `limit`。从响应的 `events` 读取本页事件，并在 `has_more` 为真时将 `next_sequence` 传为下一页的 `after_sequence`。完成、失败、取消或中断后可用 `run_result` 查询回写状态，`delivered` 表示已写入源会话工作区，`undelivered` 表示交付未完成并附原因。回写使用已登记的完整补丁正文，结果给出源会话工作区中的补丁路径。远程读取通过受控制品接口取回。`run_cancel` 显式要求 `reason`，以记录取消意图。CLI 可以使用默认分页和取消原因。
 - `export`、`view`、`reap`、`reconcile-usage` 仅由宿主 CLI 提供。这些操作分别写宿主文件、启动本地回放服务、清理部署资源以及在运行锁下核对中断用量，权限留在部署账户。
 - MCP 的运行查询读取最后一次已提交的状态。进程消失时反复轮询可能仍看到活跃状态。宿主可通过 `xg-go reap` 或 `xg-go reconcile-usage RUN_ID` 触发中断核对，随后查询已落账的 `interrupted` 状态。[运行管理](../../orchestration/run-manager/README.md)
 
@@ -453,8 +458,8 @@ CLI 业务错误输出到 stderr 并退出 1。三个 MCP 入口共用 JSON-RPC 
 
 | 入口 | `patch_view` | 取得制品 |
 | --- | --- | --- |
-| CLI `status`、`result` | 按 8 MiB 评估选中补丁 | 在运行主机的 `<runs_dir>/<run_id>/` 读取已交付的 `selected.patch` 或 `workspace.tar`。可用 `xg-go view` 审阅补丁，或用 `xg-go export RUN_ID --output run.json` 导出。导出按 `export_max_bytes` 附带补丁文本，二进制工作区归档列在 `omitted`。 |
+| CLI `status`、`result` | 读取选中补丁 | 在运行主机的 `<runs_dir>/<run_id>/` 读取已交付的 `selected.patch` 或 `workspace.tar`。可用 `xg-go view` 审阅补丁，或用 `xg-go export RUN_ID --output run.json` 导出。导出按 `export_max_bytes` 附带补丁文本，二进制工作区归档列在 `omitted`。 |
 | stdio MCP、普通 HTTP MCP | 与普通 CLI 查询相同 | `run_result` 提供制品引用。补丁和工作区文件在运行主机取用，工具响应不包含文件正文。 |
-| 绑定会话 MCP、会话 `/xg-go` | 绑定 `run_status` 和 `run_result` 按会话的 256 KiB 阈值评估补丁 | 通过绑定 `run_result` 看回写结果，在源工作区的 `.xg-go/runs/<run_id>/` 读取已回写的 `summary.txt` 和 `selected.patch`。超限补丁和 `workspace.tar` 可向运行主机取得。 |
+| 绑定会话 MCP、会话 `/xg-go` | 绑定 `run_result` 返回已登记补丁的完整视图 | 通过绑定 `run_result` 看回写结果，在源工作区的 `.xg-go/runs/<run_id>/` 读取已回写的 `summary.txt` 和 `selected.patch`。`workspace.tar` 可向运行主机取得。 |
 
-`patch_view.status` 中的 `delivered` 表示已登记的补丁文件在该入口的大小限额内可读取，`omitted` 表示超过该入口的限额。例如 300 KiB 的补丁在普通入口可显示 `delivered`，在绑定入口显示 `omitted`。实际回写由绑定结果中的 `writeback.delivery` 和 `writeback.patch_delivery` 报告。256 KiB 限额控制会话内传输的补丁大小，补丁超限时仍可递送摘要。摘要回合使用稳定请求 ID，结果不明时报告待核对。
+实际回写由绑定结果中的 `writeback.delivery` 和 `writeback.patch_delivery` 报告。摘要回合使用稳定请求 ID，结果不明时报告待核对。

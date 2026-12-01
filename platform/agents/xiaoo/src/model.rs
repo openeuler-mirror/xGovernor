@@ -3,6 +3,7 @@ use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{
     LlmApi, LlmCapabilities, LlmInput, ModelCredential, ResolvedLlmDescriptor, ResolvedModel,
 };
+use platform_deployment::limits::{min_limit, AgentLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ pub(crate) struct Model {
     model: String,
     api_base: String,
     context_window: Option<u32>,
+    max_tokens: Option<u32>,
     credential: ModelCredential,
 }
 
@@ -28,8 +30,7 @@ impl Model {
         platform_deployment::model::model_endpoint(&config.api_base).map_err(invalid)?;
         if let Some(caps) = &config.capabilities {
             platform_deployment::model::validate_capabilities(caps).map_err(invalid)?;
-            if caps.max_tokens.is_some()
-                || caps.reasoning.is_some()
+            if caps.reasoning.is_some()
                 || caps
                     .input
                     .as_ref()
@@ -49,6 +50,10 @@ impl Model {
                 .capabilities
                 .as_ref()
                 .and_then(|caps| caps.context_window),
+            max_tokens: config
+                .capabilities
+                .as_ref()
+                .and_then(|caps| caps.max_tokens),
             credential: config.credential.clone(),
         };
         if model.api() != Some(config.api) {
@@ -75,6 +80,7 @@ impl Model {
             capabilities: Some(LlmCapabilities {
                 input: Some(vec![LlmInput::Text]),
                 context_window: self.context_window,
+                max_tokens: self.max_tokens,
                 ..Default::default()
             }),
             credential_source: "deployment".into(),
@@ -142,6 +148,7 @@ pub(crate) fn launch_config(
     role: Option<&Role>,
     coding: bool,
     interactive: bool,
+    limits: AgentLimits,
 ) -> Result<(String, Credentials), RuntimeHostError> {
     #[derive(Serialize)]
     struct Profile<'a> {
@@ -150,6 +157,7 @@ pub(crate) fn launch_config(
         api_base: Option<&'a str>,
         api_key_env: String,
         context_window: Option<u32>,
+        max_tokens: Option<u32>,
         #[serde(flatten)]
         reasoning: &'a ModelOptions,
     }
@@ -160,12 +168,18 @@ pub(crate) fn launch_config(
         allow_interaction: bool,
     }
     #[derive(Serialize)]
+    struct Limits {
+        llm_attempt_timeout_ms: Option<u64>,
+        retry_count: Option<u32>,
+    }
+    #[derive(Serialize)]
     struct Config<'a> {
         default_model: &'static str,
         default_role: Option<&'static str>,
         models: BTreeMap<&'a str, Profile<'a>>,
         roles: BTreeMap<&'static str, &'a Role>,
         delegation: Delegation,
+        limits: Option<Limits>,
     }
     let credentials = Credentials::from([(MODEL_KEY.into(), model.credential()?.to_owned())]);
     let profile = Profile {
@@ -174,8 +188,15 @@ pub(crate) fn launch_config(
         api_base: Some(&model.api_base),
         api_key_env: MODEL_KEY.into(),
         context_window: model.context_window,
+        max_tokens: model.max_tokens,
         reasoning,
     };
+    let mut role = role.cloned();
+    if let Some(steps) = limits.steps {
+        let role = role.get_or_insert_with(Role::default);
+        role.max_turns = min_limit(role.max_turns, Some(steps));
+    }
+    let role = role.as_ref();
     let text = toml::to_string(&Config {
         default_model: ACTIVE,
         default_role: role.map(|_| "session"),
@@ -186,6 +207,14 @@ pub(crate) fn launch_config(
             exclusive_writer: coding,
             allow_interaction: interactive,
         },
+        limits: (limits.model_timeout_s.is_some() || limits.transient_retries.is_some()).then_some(
+            Limits {
+                llm_attempt_timeout_ms: limits
+                    .model_timeout_s
+                    .map(|seconds| u64::from(seconds) * 1000),
+                retry_count: limits.transient_retries,
+            },
+        ),
     })
     .map_err(|_| invalid("could not encode xiaoO launcher configuration"))?;
     if credentials.values().any(|key| text.contains(key)) {

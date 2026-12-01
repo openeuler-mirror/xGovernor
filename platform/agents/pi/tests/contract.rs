@@ -1042,14 +1042,15 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
         .await
         .expect("answer_interaction must be accepted");
 
-    let mut saw_confirmed_output = false;
+    let mut confirmation = String::new();
     let mut saw_completed = false;
     while let Some(event) = events.recv().await {
         match event {
-            RuntimeEvent::OutputDelta { delta, .. } => {
-                if delta.contains("confirmed: true") {
-                    saw_confirmed_output = true;
-                }
+            RuntimeEvent::OutputDelta {
+                stream_id, delta, ..
+            } => {
+                assert_eq!(stream_id, "assistant");
+                confirmation.push_str(&delta);
             }
             RuntimeEvent::Completed { outcome, .. } => {
                 assert_eq!(outcome, RuntimeTurnOutcome::Complete);
@@ -1060,9 +1061,9 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
             _ => {}
         }
     }
-    assert!(
-        saw_confirmed_output,
-        "expected the fake pi process to echo back our answer through OutputDelta"
+    assert_eq!(
+        confirmation, "confirmed: true",
+        "the OutputDelta stream must contain the complete confirmation"
     );
     assert!(saw_completed);
     runtime.stop("runtime-1").await.ok();
@@ -1594,4 +1595,36 @@ async fn bridge_requires_turn_and_operation_before_writing_workspace_files() {
         .unwrap();
     assert!(valid.status().is_success());
     assert_eq!(std::fs::read(file).unwrap(), b"ok");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn abandoning_workspace_clone_closes_the_git_transport() {
+    use tokio::io::AsyncReadExt;
+    let workspace = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let backend = platform_sandbox::local::local_backend(
+        workspace.path().into(),
+        None,
+        Some(scratch.path().into()),
+        None,
+    )
+    .unwrap();
+    // Keep the TLS handshake pending so the real git clone has no exit
+    // path until the backend stops it or the server disconnects.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/repository", server.local_addr().unwrap());
+    let mut cloning = Box::pin(platform_agent_support::git::materialize_git_workspace(
+        &*backend, &url, None, None,
+    ));
+    let mut transport = tokio::select! {
+        result = &mut cloning => panic!("clone returned before disconnect: {result:?}"),
+        accepted = tokio::time::timeout(Duration::from_secs(5), server.accept()) => accepted.unwrap().unwrap().0,
+    };
+    drop(cloning);
+    let result = tokio::time::timeout(Duration::from_secs(5), transport.read_to_end(&mut vec![]))
+        .await
+        .unwrap();
+    assert!(result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+    backend.shutdown().await.unwrap();
 }

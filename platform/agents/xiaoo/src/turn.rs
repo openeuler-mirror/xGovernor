@@ -21,11 +21,13 @@ pub(crate) async fn run(
     form: Form,
     tools: Option<BTreeSet<String>>,
     configured: Result<(), RuntimeError>,
+    time_limit: Option<Duration>,
 ) -> (RuntimeEvent, bool) {
     let mut callbacks = Callbacks::new(operations.clone());
+    let mut timed_out = false;
     let response = match configured {
         Ok(()) => {
-            drive(
+            let prompt = drive(
                 wire,
                 session,
                 request,
@@ -36,8 +38,23 @@ pub(crate) async fn run(
                 events,
                 &form,
                 tools,
-            )
-            .await
+            );
+            tokio::pin!(prompt);
+            tokio::select! {
+                biased;
+                response = &mut prompt => response,
+                _ = cancel.cancelled() => finish_cancelled_prompt(prompt).await,
+                _ = async {
+                    match time_limit {
+                        Some(limit) => tokio::time::sleep(limit).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    timed_out = true;
+                    cancel.cancel();
+                    finish_cancelled_prompt(prompt).await
+                }
+            }
         }
         Err(error) => Err(error),
     };
@@ -47,28 +64,36 @@ pub(crate) async fn run(
     let cancellation_started = operations.stopping.load(Ordering::Acquire);
     let usage = Usage::from_response(response.as_ref().ok());
     if !usage.complete {
-        let _ = publish(events, &cancel, RuntimeEvent::Extension {
+        publish(events, &cancel, RuntimeEvent::Extension {
             namespace: EXT_NAMESPACE.into(),
             payload: json!({"kind":"usage_observation","status":usage.status,"observed_usage":usage.observed()}),
         }).await;
     }
-    let cleanup = timeout(CLEANUP_TIMEOUT, async {
-        let cancelled = if broken || cancel.is_cancelled() {
-            operations.cancel().await
-        } else {
-            Ok(())
-        };
-        let callbacks = callbacks.settle(!broken).await;
-        let backend = operations
-            .backend
-            .finish_turn(&request.turn_id)
-            .await
-            .map_err(|_| CallbackError::Unknown);
-        cancelled.and(callbacks).and(backend)
-    })
-    .await;
-    if !matches!(cleanup, Ok(Ok(()))) || operations.uncertain.load(Ordering::Acquire) {
+    if broken || cancel.is_cancelled() {
+        if !matches!(
+            timeout(CLEANUP_TIMEOUT, operations.cancel()).await,
+            Ok(Ok(()))
+        ) {
+            return (failed("operation_result_unknown", usage), true);
+        }
+    }
+    let callbacks = callbacks.settle(!broken).await;
+    let backend = operations.backend.finish_turn(&request.turn_id).await;
+    if callbacks.is_err() || operations.uncertain.load(Ordering::Acquire) {
         return (failed("operation_result_unknown", usage), true);
+    }
+    if backend.is_err() {
+        let outcome = (!timed_out && !operations.terminal_interrupted.load(Ordering::Acquire))
+            .then(|| response.as_ref().ok().and_then(prompt_outcome))
+            .flatten();
+        let mut event = failed("operation_result_unknown", usage);
+        if let RuntimeEvent::Failed { error: failure, .. } = &mut event {
+            failure.message = "ACP sandbox turn cleanup could not be confirmed".into();
+            if let Some(outcome) = outcome {
+                failure.details["observed_outcome"] = json!(outcome);
+            }
+        }
+        return (event, outcome.is_none());
     }
     let Ok(response) = response else {
         let code = if cancellation_started {
@@ -87,16 +112,17 @@ pub(crate) async fn run(
         return (failed(code, usage), code == "operation_result_unknown");
     }
 
+    if timed_out {
+        return (failed("deadline_exceeded", usage), false);
+    }
     if operations.terminal_interrupted.load(Ordering::Acquire) {
         return (failed("terminal_interrupted", usage), false);
     }
-    let outcome = match response["result"]["stopReason"].as_str() {
-        Some("end_turn") => RuntimeTurnOutcome::Complete,
-        Some("max_turn_requests") => RuntimeTurnOutcome::MaxTurns,
-        Some("max_tokens") => RuntimeTurnOutcome::BudgetExhausted,
-        Some("cancelled") => RuntimeTurnOutcome::Cancelled,
-        Some("refusal") => return (failed("model_refusal", usage), false),
-        _ => return (failed("unexpected_acp_stop_reason", usage), true),
+    let Some(outcome) = prompt_outcome(&response) else {
+        if response["result"]["stopReason"] == "refusal" {
+            return (failed("model_refusal", usage), false);
+        }
+        return (failed("unexpected_acp_stop_reason", usage), true);
     };
     if !usage.complete {
         let code = if outcome == RuntimeTurnOutcome::Cancelled {
@@ -113,6 +139,24 @@ pub(crate) async fn run(
         },
         false,
     )
+}
+
+async fn finish_cancelled_prompt(
+    prompt: impl std::future::Future<Output = Result<Value, RuntimeError>>,
+) -> Result<Value, RuntimeError> {
+    timeout(CLEANUP_TIMEOUT, prompt)
+        .await
+        .map_err(|_| unavailable("ACP cancellation timed out"))?
+}
+
+fn prompt_outcome(response: &Value) -> Option<RuntimeTurnOutcome> {
+    Some(match response["result"]["stopReason"].as_str()? {
+        "end_turn" => RuntimeTurnOutcome::Complete,
+        "max_turn_requests" => RuntimeTurnOutcome::MaxTurns,
+        "max_tokens" => RuntimeTurnOutcome::ModelOutputLimit,
+        "cancelled" => RuntimeTurnOutcome::Cancelled,
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,12 +178,7 @@ async fn drive(
     if let Some(allowed) = allowed_tools {
         prompt["_meta"][PROFILE]["allowedTools"] = json!(allowed);
     }
-    let id = timeout(
-        Duration::from_secs(10),
-        wire.request("session/prompt", prompt),
-    )
-    .await
-    .map_err(|_| unavailable("ACP prompt write timed out"))??;
+    let id = wire.request("session/prompt", prompt).await?;
     let mut text = TextStreams::default();
     let mut tools = HashMap::new();
     let mut cancel_deadline = None;
@@ -158,7 +197,7 @@ async fn drive(
                     .map_err(|_| unavailable("could not block branch operations"))?;
                 let deadline = Instant::now() + CLEANUP_TIMEOUT;
                 cancel_deadline = Some(deadline);
-                timeout(Duration::from_secs(5), wire.notify("session/cancel", json!({"sessionId": session})))
+                timeout_at(deadline, wire.notify("session/cancel", json!({"sessionId": session})))
                     .await.map_err(|_| unavailable("ACP cancellation write timed out"))??;
                 timeout_at(deadline, operations.cancel())
                     .await.map_err(|_| unavailable("branch operation cancellation timed out"))?
@@ -192,7 +231,7 @@ async fn drive(
                         return Err(unavailable("ACP prompt completed with pending callbacks"));
                     }
                     for event in text.finish(request, credentials) {
-                        publish(events, cancel, event).await?;
+                        publish(events, cancel, event).await;
                     }
                     return Ok(incoming);
                 };
@@ -223,7 +262,7 @@ async fn drive(
                         }
                     };
                     if let Some(event) = event {
-                        publish(events, cancel, event).await?;
+                        publish(events, cancel, event).await;
                     }
                     continue;
                 }
@@ -237,7 +276,7 @@ async fn drive(
                     if cancel_deadline.is_none() && pending_form.is_none() {
                         if let Some((event, receiver)) = form.issue(form_sequence, request, params) {
                             pending_form = Some((callback_id, receiver));
-                            publish(events, cancel, event).await?;
+                            publish(events, cancel, event).await;
                             continue;
                         }
                     }
@@ -260,26 +299,22 @@ async fn respond(
         Ok(result) if !model::protected(&result, credentials) => {
             json!({"result":result,"id":id,"jsonrpc":"2.0"})
         }
-        Ok(_) => json!({"error":CallbackError::Denied.response(),"id":id,"jsonrpc":"2.0"}),
-        Err(error) => json!({"error":error.response(),"id":id,"jsonrpc":"2.0"}),
+        Ok(_) => {
+            json!({"error":CallbackError::Denied.response(credentials),"id":id,"jsonrpc":"2.0"})
+        }
+        Err(error) => json!({"error":error.response(credentials),"id":id,"jsonrpc":"2.0"}),
     };
-    timeout(Duration::from_secs(5), wire.write(&response))
-        .await
-        .map_err(|_| unavailable("ACP callback write timed out"))?
+    wire.write(&response).await
 }
 
 async fn publish(
     events: &mpsc::Sender<RuntimeEvent>,
     cancel: &CancellationToken,
     event: RuntimeEvent,
-) -> Result<(), RuntimeError> {
-    match timeout(Duration::from_secs(5), events.send(event)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => {
-            cancel.cancel();
-            Ok(())
-        }
-        Err(_) => Err(unavailable("ACP event delivery timed out")),
+) {
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = events.send(event) => {},
     }
 }
 
@@ -492,6 +527,7 @@ fn failed(code: &str, usage: Usage) -> RuntimeEvent {
                 "operation_result_unknown" => "Cannot confirm branch operation cleanup",
                 "interaction_required" => "The model requested an unsupported interaction",
                 "cancelled" => "Agent turn cancelled",
+                "deadline_exceeded" => "Agent turn timed out",
                 "terminal_interrupted" => "A branch terminal was interrupted",
                 "provider_usage_incomplete" => "xiaoO could not report complete provider usage",
                 _ => "xiaoo acp could not complete the prompt",
@@ -509,7 +545,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    const TERMINAL_AGENT: &str = r#"#!/usr/bin/python3
+    const INIT_AGENT: &str = r#"#!/usr/bin/python3
 import json, os, sys
 
 def read():
@@ -530,7 +566,8 @@ send(id=init["id"], result={
         "state":{"format":"xiaoo-acp-conversation","version":1,"readVersions":[1]}
     }}}
 })
-prompt = read()
+"#;
+    const TERMINAL_AGENT: &str = r#"prompt = read()
 callback(100, "terminal/create", cwd=os.getcwd(), command="sleep", args=["1"])
 terminal = read()["result"]["terminalId"]
 callback(101, "terminal/kill", terminalId=terminal)
@@ -553,15 +590,15 @@ else:
     send(id=prompt["id"], error={"code":-32000,"message":"cancel notification missing"})
 "#;
 
-    #[tokio::test]
-    async fn active_terminal_kill_notifies_the_acp_prompt() {
+    async fn run_fixture(script: &str, time_limit: Option<Duration>) -> RuntimeEvent {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("agent");
         std::fs::write(
             &binary,
-            TERMINAL_AGENT
+            INIT_AGENT
                 .replace("@VERSION@", SUPPORTED_VERSION)
-                .replace("@COMMIT@", SUPPORTED_BUILD_COMMIT),
+                .replace("@COMMIT@", SUPPORTED_BUILD_COMMIT)
+                + script,
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -585,6 +622,7 @@ else:
             backend,
             "turn".into(),
             true,
+            Default::default(),
             cancel.clone(),
         ));
         let request = serde_json::from_value(json!({
@@ -605,12 +643,36 @@ else:
                 Form::new(false),
                 None,
                 Ok(()),
+                time_limit,
             ),
         )
         .await
         .unwrap();
         assert!(!poisoned);
+        terminal
+    }
+
+    #[tokio::test]
+    async fn active_terminal_kill_notifies_the_acp_prompt() {
+        let terminal = run_fixture(TERMINAL_AGENT, None).await;
         assert!(matches!(terminal, RuntimeEvent::Failed { error, .. }
             if error.code == "terminal_interrupted"));
+    }
+
+    #[tokio::test]
+    async fn agent_turn_deadline_cancels_acp_and_reports_observed_usage() {
+        let terminal = run_fixture(
+            r#"prompt = read()
+cancel = read()
+assert cancel["method"] == "session/cancel"
+send(id=prompt["id"], result={"stopReason":"cancelled","_meta":{"org.openeuler.xiaoo/usage":{
+    "version":1,"status":"complete","inputTokens":1,"outputTokens":1
+}}})
+"#,
+            Some(Duration::from_millis(30)),
+        )
+        .await;
+        assert!(matches!(terminal, RuntimeEvent::Failed { error, usage }
+            if error.code == "deadline_exceeded" && usage.total_tokens == 2));
     }
 }

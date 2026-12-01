@@ -183,11 +183,13 @@ The deployment model catalogue declares `api_base` and one `api` from
 Use the exact model ID. OpenAI base URLs usually include `/v1`. The
 Anthropic SDK appends `/v1/messages`.
 
-The catalogue's `capabilities` optionally overrides `reasoning`, `input` (`text`/`image`),
-`context_window`, and `max_tokens`, field by field. Built-in capabilities are
-inherited; uncatalogued custom models default to text-only, no reasoning,
-128000 context, 32000 output and zero cost. These are compatibility assumptions.
-Merged limits must be positive and output cannot exceed context.
+The catalogue's `capabilities` optionally overrides `reasoning`, `input`
+(`text`/`image`), `context_window`, and `max_tokens`. Without an explicit
+`max_tokens`, the extension omits generation limits on OpenAI requests.
+Anthropic requires a limit. Pi uses the built-in model value when available
+and fits the request within the context window. For uncatalogued models Pi
+uses text input, no reasoning, 128,000 context tokens and zero cost unless
+configured. Output limits must fit within the context window.
 
 `model-config.ts` resolves against a clean built-in catalogue and is shared by
 extension startup, the worker's authenticated loopback model channel, and

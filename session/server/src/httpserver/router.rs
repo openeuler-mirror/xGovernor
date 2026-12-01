@@ -1,128 +1,120 @@
 use super::auth::{security_layer, ServiceToken};
 use super::session::{session_router, SessionHttpState};
-use axum::{http::StatusCode, routing::get, Json, Router};
+use crate::limits::{SessionLimits, HTTP_BODY_VAR, HTTP_CONCURRENCY_VAR, HTTP_TIMEOUT_VAR};
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use futures_util::StreamExt;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use tower::{limit::ConcurrencyLimit, Layer};
-use tower_http::limit::RequestBodyLimitLayer;
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
 }
 
-/// Request body size ceiling for every non-SSE route (item 3 of the
-/// transport-layer defenses, alongside the streams-table TTL/cap). `/health` and every `session_router` route today
-/// includes base64 file transfers: 2 MiB accommodates a 1 MiB binary chunk.
-const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
-
-fn request_body_limit() -> usize {
-    std::env::var("XGOVERNOR_DOCKER_FILE_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|bytes| bytes.min(64 * 1024 * 1024) * 2 + 1024 * 1024)
-        .unwrap_or(MAX_REQUEST_BODY_BYTES)
+async fn concurrency_limit(
+    State((semaphore, maximum)): State<(Arc<Semaphore>, usize)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = semaphore.try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("{HTTP_CONCURRENCY_VAR}={maximum}; actual={}", maximum + 1),
+        )
+            .into_response();
+    };
+    next.run(request).await
 }
 
-/// Per-request timeout for every non-SSE route. The SSE event-stream route
-/// is composed *outside* this layer entirely — see
-/// [`session::sse_session_router`]'s doc comment for why.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// In-flight request ceiling for every non-SSE route — bounds concurrent
-/// open/submit_turn/close/etc. calls, not concurrent SSE connections (which
-/// never pass through this layer).
-const MAX_CONCURRENT_REQUESTS: usize = 512;
-
-/// [`tower::limit::ConcurrencyLimitLayer`] constructs a brand-new
-/// `Arc<Semaphore>` *every time* its `Layer::layer` method runs — and axum's
-/// `Router::layer` invokes that method far more than once per router (each
-/// clone triggers additional invocations; confirmed empirically: 10 calls
-/// for a single route across 6 concurrent clones in a standalone repro).
-/// Using `ConcurrencyLimitLayer` directly therefore silently hands out an
-/// independent semaphore per invocation, so the ceiling is never actually
-/// shared and never actually enforced. This wrapper builds the `Semaphore`
-/// exactly once (in [`SharedConcurrencyLimitLayer::new`]) and hands every
-/// subsequent `.layer()` invocation a clone of the same `Arc`, via
-/// `ConcurrencyLimit::with_semaphore`, so the ceiling is genuinely global
-/// across every `Router` clone.
-#[derive(Clone)]
-struct SharedConcurrencyLimitLayer {
-    semaphore: Arc<Semaphore>,
-}
-
-impl SharedConcurrencyLimitLayer {
-    fn new(max: usize) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(max)),
+async fn request_body_limit(
+    State(maximum): State<usize>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    let mut actual = 0usize;
+    while let Some(piece) = stream.next().await {
+        let Ok(piece) = piece else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        actual = actual.saturating_add(piece.len());
+        if actual <= maximum {
+            bytes.extend_from_slice(&piece);
         }
     }
-}
-
-impl<S> Layer<S> for SharedConcurrencyLimitLayer {
-    type Service = ConcurrencyLimit<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        ConcurrencyLimit::with_semaphore(inner, self.semaphore.clone())
+    if actual > maximum {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{HTTP_BODY_VAR}={maximum}; actual={actual}"),
+        )
+            .into_response();
     }
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 async fn operation_timeout(
-    mut request: axum::extract::Request,
+    axum::extract::State(limit): axum::extract::State<Duration>,
+    request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let budget = match request.uri().path() {
-        "/api/v1/sessions/exec" => {
-            let (parts, body) = request.into_parts();
-            let bytes = match axum::body::to_bytes(body, request_body_limit()).await {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "exec request body exceeds configured limit",
-                    )
-                        .into_response()
-                }
-            };
-            let requested = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("timeout_ms").and_then(serde_json::Value::as_u64))
-                .unwrap_or(60_000);
-            request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
-            Duration::from_millis(requested.min(3_600_000).saturating_add(30_000))
-        }
-        "/api/v1/sessions/open"
-        | "/api/v1/sessions/load"
-        | "/api/v1/sessions/checkpoint"
-        | "/api/v1/sessions/fork" => Duration::from_secs(900),
-        _ => REQUEST_TIMEOUT,
-    };
-    let deadline = tokio::time::Instant::now() + budget;
+    let deadline = tokio::time::Instant::now() + limit;
     let response =
         session_core::application::with_request_deadline(deadline.into_std(), next.run(request));
     match tokio::time::timeout_at(deadline, response).await {
         Ok(response) => response,
         Err(_) => (
             StatusCode::REQUEST_TIMEOUT,
-            format!("request did not complete within {}s", budget.as_secs()),
+            format!(
+                "{HTTP_TIMEOUT_VAR}={}; elapsed_ms={}",
+                limit.as_secs(),
+                limit.as_millis()
+            ),
         )
             .into_response(),
     }
 }
 
-fn apply_transport_defenses(router: Router) -> Router {
+fn apply_transport_limits(mut router: Router, limits: SessionLimits) -> Router {
+    router = router.layer(DefaultBodyLimit::disable());
+    if let Some(maximum) = limits.http_body_bytes {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            maximum,
+            request_body_limit,
+        ));
+    }
+    if let Some(maximum) = limits.http_concurrency {
+        let state = (Arc::new(Semaphore::new(maximum)), maximum);
+        router = router.layer(axum::middleware::from_fn_with_state(
+            state,
+            concurrency_limit,
+        ));
+    }
+    if let Some(limit) = limits.http {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            limit,
+            operation_timeout,
+        ));
+    }
     router
-        .layer(SharedConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
-        .layer(RequestBodyLimitLayer::new(request_body_limit()))
-        .layer(axum::middleware::from_fn(operation_timeout))
 }
 
 /// Compose the daemon HTTP surface. Feature routers are merged here; handlers
 /// do not know about one another or about authentication middleware.
 pub fn create_router(session_state: SessionHttpState, token: ServiceToken) -> Router {
+    let limits = session_state.limits();
     let mcp = super::run_mcp::router(
         session_state.hosted_runs.clone(),
         session_state.mcp_origin.clone(),
@@ -132,7 +124,7 @@ pub fn create_router(session_state: SessionHttpState, token: ServiceToken) -> Ro
         .route("/api/v1/health", get(health))
         .merge(session_router(Arc::new(session_state)))
         .merge(mcp);
-    security_layer(apply_transport_defenses(router), token)
+    security_layer(apply_transport_limits(router, limits), token)
 }
 
 async fn health() -> Json<HealthResponse> {

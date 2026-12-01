@@ -2,6 +2,14 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ModelRuntime, type ProviderConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+export function turnLimits() {
+    const number = (name: string) => process.env[name] === undefined ? undefined : Number(process.env[name]);
+    return {
+        stepLimit: number("XGOVERNOR_PI_MAX_TURNS"),
+        commandTimeoutMs: number("XGOVERNOR_PI_COMMAND_TIMEOUT_MS"),
+    };
+}
+
 export interface ModelConfig {
     provider: string;
     model: string;
@@ -49,6 +57,10 @@ export async function resolveModelConfig(config: ModelConfig) {
         throw new Error("Protocol conflicts with built-in model; supply api_base for a custom endpoint");
     }
     const caps = config.capabilities;
+    const contextWindow = caps?.context_window ?? builtin?.contextWindow;
+    if (contextWindow === undefined) {
+        throw new Error("Set context_window for models outside the Pi catalogue");
+    }
     const model = {
         ...builtin,
         id: config.model,
@@ -58,8 +70,8 @@ export async function resolveModelConfig(config: ModelConfig) {
         reasoning: caps?.reasoning ?? builtin?.reasoning ?? false,
         input: caps?.input ?? builtin?.input ?? ["text" as const],
         cost: builtin?.cost ?? {input:0,output:0,cacheRead:0,cacheWrite:0},
-        contextWindow: caps?.context_window ?? builtin?.contextWindow ?? 128_000,
-        maxTokens: caps?.max_tokens ?? builtin?.maxTokens ?? 32_000,
+        contextWindow,
+        maxTokens: caps?.max_tokens ?? Math.min(builtin?.maxTokens ?? contextWindow, contextWindow),
     };
     if (!Array.isArray(model.input) || !model.input.length || model.input.some(input => input !== "text" && input !== "image")) {
         throw new Error("Model input must contain text or image");
@@ -84,6 +96,23 @@ export async function registerModel(pi: ExtensionAPI, config: ModelConfig, persi
             JSON.stringify({providers:{[config.provider]:provider}}), {mode:0o600});
     }
     return resolved.model;
+}
+
+export function applyOutputLimit(payload: unknown, api: string, limit: number | null | undefined) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return payload;
+    if (api === "anthropic-messages") {
+        return limit == null ? payload : { ...payload, max_tokens: limit };
+    }
+    if (api !== "openai-completions" && api !== "openai-responses") return payload;
+    const request = { ...payload } as Record<string, unknown>;
+    for (const field of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
+        if (limit == null) {
+            delete request[field];
+        } else if (typeof request[field] === "number") {
+            request[field] = limit;
+        }
+    }
+    return request;
 }
 
 const modelErrorMessages = {

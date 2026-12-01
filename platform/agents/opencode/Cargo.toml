@@ -9,6 +9,7 @@ license.workspace = true
 platform-agent-support = { path = "../support" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-operation = { path = "../../contracts/operation" }
+platform-deployment = { path = "../../deployment" }
 platform-execution = { path = "../../execution" }
 async-trait.workspace = true
 axum.workspace = true
@@ -18,6 +19,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "fs", "io-util", "net", "sync", "time", "macros", "rt-multi-thread"] }
+tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

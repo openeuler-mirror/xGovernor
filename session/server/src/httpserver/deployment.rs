@@ -1,6 +1,8 @@
 use super::json::UniqueJson;
+use crate::limits::SessionLimits;
 use platform_contracts_agent::{DeploymentBinding, ModelCredential, ResolvedModel};
 use platform_deployment::credential::read_private_file;
+use platform_deployment::limits::{e2b_create_timeout_ms, e2b_snapshot_timeout_ms};
 use platform_deployment::model::{
     deployment_binding, resolve_model, validate_model_entry, ModelEntry,
 };
@@ -19,34 +21,13 @@ use std::time::Duration;
 const MODELS_VAR: &str = "XGOVERNOR_SESSION_MODELS";
 const TEMPLATES_VAR: &str = "XGOVERNOR_E2B_TEMPLATES";
 const DOCKER_TEMPLATES_VAR: &str = "XGOVERNOR_DOCKER_TEMPLATES";
-const TURN_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_TURN_TIMEOUT_SECS";
-const INTERACTION_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS";
-const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
-const DEFAULT_INTERACTION_TIMEOUT: Duration = Duration::from_secs(1800);
 const CATALOG_LIMIT: u64 = 1024 * 1024;
 
 pub struct SessionDeployment {
     models: Result<ModelCatalog, String>,
-    turn_timeouts: (Duration, Duration),
+    limits: SessionLimits,
     templates: Result<Vec<String>, &'static str>,
     docker_templates: Result<Option<DockerTemplateCatalog>, &'static str>,
-}
-
-fn timeout_from_env(
-    name: &str,
-    value: Option<OsString>,
-    default: Duration,
-) -> Result<Duration, String> {
-    let Some(value) = value else {
-        return Ok(default);
-    };
-    value
-        .to_str()
-        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .ok_or_else(|| format!("{name} must be a positive integer"))
 }
 
 impl SessionDeployment {
@@ -55,18 +36,7 @@ impl SessionDeployment {
     }
 
     fn from_environment(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
-        let turn_timeouts = (
-            timeout_from_env(
-                TURN_TIMEOUT_VAR,
-                get(TURN_TIMEOUT_VAR),
-                DEFAULT_TURN_TIMEOUT,
-            )?,
-            timeout_from_env(
-                INTERACTION_TIMEOUT_VAR,
-                get(INTERACTION_TIMEOUT_VAR),
-                DEFAULT_INTERACTION_TIMEOUT,
-            )?,
-        );
+        let limits = SessionLimits::from_environment(&get)?;
         let model_path = get(MODELS_VAR);
         let models = Self::load_models(model_path.as_deref().map(Path::new));
         let templates = match get(TEMPLATES_VAR) {
@@ -81,14 +51,18 @@ impl SessionDeployment {
             .transpose();
         Ok(Self {
             models,
-            turn_timeouts,
+            limits,
             templates,
             docker_templates,
         })
     }
 
-    pub fn turn_timeouts(&self) -> (Duration, Duration) {
-        self.turn_timeouts
+    pub fn turn_timeouts(&self) -> (Option<Duration>, Option<Duration>) {
+        (self.limits.turn, self.limits.interaction)
+    }
+
+    pub fn limits(&self) -> SessionLimits {
+        self.limits
     }
 
     fn load_models(path: Option<&Path>) -> Result<ModelCatalog, String> {
@@ -182,12 +156,17 @@ impl SessionDeployment {
                 {
                     return Err(unavailable("Configure a valid E2B data-plane endpoint."));
                 }
+                let create_timeout_ms =
+                    e2b_create_timeout_ms().map_err(|error| unavailable(&error))?;
+                let snapshot_timeout_ms =
+                    e2b_snapshot_timeout_ms().map_err(|error| unavailable(&error))?;
                 Ok((
                     template.into(),
                     json!({"kind":backend,"api_url":api_url,"domain":domain,
                            "envd_scheme":scheme,"template_id":template}),
                     json!({"api_base":api_url,"domain":domain,"envd_scheme":scheme,
-                           "template_id":template,"allow_internet_access":true}),
+                           "template_id":template,"allow_internet_access":true,
+                           "create_timeout_ms":create_timeout_ms,"snapshot_timeout_ms":snapshot_timeout_ms}),
                 ))
             }
             "docker" => {
@@ -265,7 +244,7 @@ impl SessionDeployment {
     #[cfg(test)]
     pub(super) fn for_test() -> Self {
         Self {
-            turn_timeouts: (DEFAULT_TURN_TIMEOUT, DEFAULT_INTERACTION_TIMEOUT),
+            limits: SessionLimits::default(),
             models: Ok(ModelCatalog {
                 models: BTreeMap::new(),
             }),
@@ -592,16 +571,14 @@ impl ModelCatalog {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::limits::{INTERACTION_TIMEOUT_VAR, TURN_TIMEOUT_VAR};
     use platform_contracts_agent::LlmApi;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
     fn session_timeout_defaults_and_invalid_deployment_values() {
         let deployment = SessionDeployment::from_environment(|_| None).unwrap();
-        assert_eq!(
-            deployment.turn_timeouts(),
-            (Duration::from_secs(600), Duration::from_secs(1800)),
-        );
+        assert_eq!(deployment.turn_timeouts(), (None, None),);
 
         for (variable, invalid) in [(TURN_TIMEOUT_VAR, "0"), (INTERACTION_TIMEOUT_VAR, "abc")] {
             let result = SessionDeployment::from_environment(|name| {
@@ -1071,6 +1048,35 @@ mod tests {
             write_private(&path, invalid);
             assert!(DockerTemplateCatalog::load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn e2b_session_deployment_pairs_create_and_snapshot_deadlines() {
+        const FIXTURE: &str = "XG_TEST_SESSION_E2B_DEADLINES";
+        if std::env::var_os(FIXTURE).is_some() {
+            let (_, _, options) = SessionDeployment::for_test()
+                .backend("e2b", Some("greeting"))
+                .unwrap();
+            assert_eq!(options["create_timeout_ms"], 1234);
+            assert_eq!(options["snapshot_timeout_ms"], 5678);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "httpserver::deployment::tests::e2b_session_deployment_pairs_create_and_snapshot_deadlines",
+            ])
+            .env(FIXTURE, "1")
+            .env("E2B_API_URL", "https://api.example.invalid")
+            .env("XGOVERNOR_E2B_CREATE_TIMEOUT_MS", "1234")
+            .env("XGOVERNOR_E2B_SNAPSHOT_TIMEOUT_MS", "5678")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
     }
 
     #[test]

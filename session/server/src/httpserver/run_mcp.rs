@@ -156,8 +156,8 @@ async fn handle(
         )
             .into_response();
     };
-    let Ok(body) = to_bytes(request.into_body(), 1024 * 1024).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let Ok(body) = to_bytes(request.into_body(), usize::MAX).await else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(UniqueJson(message)) = serde_json::from_slice(&body) else {
         return (
@@ -292,6 +292,71 @@ mod tests {
                 serde_json::from_slice::<Value>(&bytes).unwrap()
             }
         };
+        let manager = {
+            use orchestration_contract::{execution::*, run::BackendKind};
+            use orchestration_run_manager::{config::BackendRegistration, RunManager};
+            RunManager::open(
+                files.path().join("runs"),
+                vec![BackendRegistration {
+                    kind: BackendKind::E2b,
+                    capabilities: BackendCapabilities {
+                        capabilities: Default::default(),
+                        network_policies: [NetworkPolicy::Offline].into(),
+                        isolation: Isolation::Sandbox,
+                        joint_snapshots: true,
+                        independent_branches: true,
+                        can_reset_history: true,
+                    },
+                }],
+            )
+            .unwrap()
+        };
+        let started = manager
+            .start_run(
+                serde_json::from_value(json!({
+                    "start_key":"follow-progress", "goal":"repair", "content":"",
+                    "code_source":{"kind":"task","task":"generic","reference":"fixture"},
+                    "config":{
+                        "network_policy":"offline",
+                        "backend":{"selection":"explicit","backend":"e2b"},
+                        "requirements":{"capabilities":[],"isolation":"sandbox",
+                            "joint_snapshots":true,"independent_branches":true},
+                        "algorithm":{"namespace":"mcts","version":"1","schema":"1","parameters":{}}
+                    },
+                    "approval":{}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        manager.claim(&started.run_id).unwrap();
+        let read = |name, after_sequence| {
+            post("/api/v1/mcp", json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name,"arguments":{"run_id":started.run_id,"after_sequence":after_sequence,"limit":1}}
+        }).to_string())
+        };
+        let follow = read("run_follow", 0).await;
+        let follow = &follow["result"]["structuredContent"]["result"];
+        assert!(
+            follow["text"].is_string() && follow["frame"].is_string(),
+            "{follow}"
+        );
+        assert!(follow["rows"].is_array() && follow.get("details").is_none());
+        assert!(follow.get("events").is_none());
+        let first = read("run_status", 0).await;
+        let first = &first["result"]["structuredContent"]["result"];
+        assert_eq!(first["has_more"], true, "{first}");
+        assert_eq!(first["next_sequence"], follow["next_sequence"]);
+        let second = read("run_status", first["next_sequence"].as_u64().unwrap()).await;
+        let second = &second["result"]["structuredContent"]["result"];
+        assert_eq!(second["has_more"], false, "{second}");
+        for (page, status) in [(first, "accepted"), (second, "running")] {
+            let event = &page["events"][0];
+            assert_eq!(event["sequence"], page["next_sequence"]);
+            assert_eq!(event["type"], "lifecycle");
+            assert_eq!(event["payload"]["status"], status);
+        }
+
         let budget = json!({"max_tokens":1,"max_time_ms":1000});
         for (goal, approval, code, unknown) in [
             (

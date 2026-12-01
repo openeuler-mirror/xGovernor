@@ -58,6 +58,7 @@ pub(super) async fn assemble(
     let runtime = solver::runtime(
         identity,
         (resolve_files && descriptor.kind == BackendKind::E2b).then_some(directory),
+        &config.limits,
     );
     let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();
@@ -303,7 +304,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     OWN_BACKEND_OWNER,
                     descriptor,
                     provider.clone(),
-                    solver::runtime(&identity, None),
+                    solver::runtime(&identity, None, &config.limits),
                 )
                 .await
                 {

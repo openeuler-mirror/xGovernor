@@ -140,7 +140,7 @@ python3 orchestration/cli/distribution/build.py --commit "$commit" --output-dir 
 xiaoO 解题和 xiaoO 托管会话需要 xiaoO 的 ACP 预览构建。在检出到下面提交的 xiaoO 源码目录中执行：
 
 ```sh
-XIAOO_PREVIEW_COMMIT=a7b3053379a13444e71f75084463ca489beaa6c4
+XIAOO_PREVIEW_COMMIT=9218f67e6bf83ddb30c49a2b5a88cb5f564c6969
 test "$(git rev-parse HEAD)" = "$XIAOO_PREVIEW_COMMIT" &&
 XIAOO_RELEASE_VERSION=0.1.0-acp.preview XIAOO_BUILD_COMMIT="$XIAOO_PREVIEW_COMMIT" \
     cargo build --locked -p xiaoo-endside --bin xiaoo &&
