@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use platform_contracts_agent::{
     AgentRuntime, RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeEventReceiver,
     RuntimeExecutionContext, RuntimeInteractionRequest as RuntimeInteractionInput,
-    RuntimeStartRequest, RuntimeTurnRequest as RuntimeTurnInput,
+    RuntimeStartRequest, RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput, RuntimeUsage,
 };
 use platform_sandbox::quota::InstanceManager;
 use session_core::*;
@@ -19,6 +19,7 @@ struct IntentFaults {
     lose_create: std::sync::atomic::AtomicBool,
     fail_instance_delete: std::sync::atomic::AtomicBool,
     reject_checkpoint: std::sync::atomic::AtomicBool,
+    checkpoint_fenced: std::sync::atomic::AtomicBool,
     fail_query: std::sync::atomic::AtomicBool,
     query_started: tokio::sync::Notify,
     query_release: tokio::sync::Notify,
@@ -111,6 +112,11 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
         platform_contracts_sandbox::ProviderSnapshot,
         platform_contracts_sandbox::ProviderControlError,
     > {
+        if let Some(faults) = &self.faults {
+            assert!(faults
+                .checkpoint_fenced
+                .load(std::sync::atomic::Ordering::SeqCst));
+        }
         if self.faults.as_ref().is_some_and(|f| {
             f.reject_checkpoint
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -554,7 +560,7 @@ impl SessionRepository for MemoryRepository {
 
 #[derive(Default)]
 struct CompletingRuntime {
-    usage: SessionUsage,
+    usage: RuntimeUsage,
     started: Mutex<Option<RuntimeStartRequest>>,
     submitted: Mutex<Option<RuntimeTurnInput>>,
     stopped: Mutex<bool>,
@@ -603,7 +609,7 @@ impl AgentRuntime for CompletingRuntime {
         *self.submitted.lock().await = Some(input);
         let (tx, rx) = mpsc::channel(2);
         tx.send(RuntimeEvent::Completed {
-            outcome: ::session_contract::SessionTurnOutcome::Complete,
+            outcome: RuntimeTurnOutcome::Complete,
             usage: self.usage,
         })
         .await
@@ -1680,8 +1686,8 @@ async fn second_submit_while_a_turn_is_active_is_rejected_with_conflict() {
     let sender = runtime.turn_sender.lock().await.take().unwrap();
     sender
         .send(RuntimeEvent::Completed {
-            outcome: ::session_contract::SessionTurnOutcome::Complete,
-            usage: SessionUsage::default(),
+            outcome: RuntimeTurnOutcome::Complete,
+            usage: RuntimeUsage::default(),
         })
         .await
         .unwrap();
@@ -1754,8 +1760,8 @@ impl AgentRuntime for CountingRuntime {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(2);
         tx.send(RuntimeEvent::Completed {
-            outcome: ::session_contract::SessionTurnOutcome::Complete,
-            usage: SessionUsage::default(),
+            outcome: RuntimeTurnOutcome::Complete,
+            usage: RuntimeUsage::default(),
         })
         .await
         .unwrap();
@@ -1952,7 +1958,11 @@ async fn accepted_turn_reports_failed_terminal_when_disk_full_prevents_state_per
     };
     let application = SessionApplication::new(
         Arc::new(CompletingRuntime {
-            usage,
+            usage: RuntimeUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+            },
             ..Default::default()
         }),
         test_provider_managers(),

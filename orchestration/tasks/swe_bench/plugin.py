@@ -13,14 +13,13 @@ def configure_cli(parser) -> None:
 
 
 @register(OFFICIALS, "swe_official")
-def submit(node, task, output_root, *, host, branch_id, wait_job):
-    return evaluate(node, task, output_root, host=host, branch_id=branch_id, wait_job=wait_job)
+def submit(candidate_id, task, output_root, *, host, branch_id, wait_job):
+    return evaluate(candidate_id, task, output_root, host=host, branch_id=branch_id, wait_job=wait_job)
 
 MODES.register(
     ModeSpec(
         id="sweverified",
         name="SWE-bench Verified",
-        prompts_dir="swe_bench/prompts",
         load_task="swe_task",
         scorer="pytest",
         materialize="swe-instance",
@@ -28,6 +27,7 @@ MODES.register(
         official_eval="swe_official",
         oracle_rel_path="testcases.py",
         oracle_host_name="testcases.py",
+        exclude_oracle_from_patch=True,
         env={"E2B_TEMPLATE_NAME": "swepro-docker"},
         configure_cli=configure_cli,
     )

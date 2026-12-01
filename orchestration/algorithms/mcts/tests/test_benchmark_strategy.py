@@ -5,8 +5,9 @@ import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
-from xgovernor_mcts.engine.host_api import RunContext
+from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
@@ -105,6 +106,43 @@ class ExecutorStub:
 
 
 class BenchmarkStrategyTests(unittest.TestCase):
+    def test_last_repair_files_written_before_cutoff_are_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oracle = Path(tmp) / "testcases.py"
+            task = Task(oracle)
+            task.poc_sandbox_path = "/home/user/workspace/repo/answer.py"
+            product = b"answer = 42\n"
+            host = ScriptedHost()
+            executor = ExecutorStub(host)
+            wait_job = executor.wait_job
+
+            def complete(receipt):
+                kind, branch_id, prompt, profile = host.job_data[receipt["job_id"]]
+                if kind != "agent":
+                    return wait_job(receipt)
+                if not prompt.startswith("HARD FAILURE"):
+                    return {"output": "need a repair turn"}
+                target = ("/home/user/workspace/repo/testcases.py"
+                          if profile == "author-init" else task.poc_sandbox_path)
+                host.files[branch_id, target] = (b"def test_answer(): assert True\n"
+                                                 if profile == "author-init" else product)
+                return {"output": "written", "outcome": "budget_exhausted"}
+
+            executor.wait_job = complete
+            strategy = BenchmarkStrategy(task, lambda *a, **kw: (1.0, "checked"), oracle=oracle)
+            with patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=1), \
+                 patch("xgovernor_mcts.engine.executor.solver_materialize_attempts", return_value=1):
+                strategy.initialize(executor)
+                root = Node("root", state_id=strategy.search_root_state_id)
+                branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="child")
+                child = Node("root/c0", branch_id=branch["branch_id"], parent=root)
+                candidate = strategy.expand(executor, root, child, host)
+
+            self.assertIn(b"def test_answer()", oracle.read_bytes())
+            self.assertEqual(candidate.score, 1.0)
+            self.assertEqual(host.snapshots[candidate.state_id][task.poc_sandbox_path], product)
+            self.assertEqual(sum(method == "agent_turn" for method, _ in host.calls), 4)
+
     def test_author_solver_and_pytest_scoring_use_isolated_branches(self):
         with tempfile.TemporaryDirectory() as tmp:
             oracle = Path(tmp) / "testcases.py"

@@ -1,9 +1,12 @@
 //! Run-owned stdio algorithm process and execution dispatch.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU64;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orchestration_contract::event::{EventPayload, EventSource};
@@ -12,16 +15,114 @@ use orchestration_contract::rpc::*;
 use orchestration_contract::run::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::Configuration;
+use crate::recording::RecordingBackend;
 use crate::store::{atomic_json, atomic_write};
 use crate::{Result, RunManager, Usage};
 
 const CALL_MS: u64 = 1000;
 const MAX_LINE: u64 = 1024 * 1024;
+const STDERR_CAPTURE_BYTES: usize = 4096;
+const STDERR_TAIL_BYTES: usize = 2048;
+const STDERR_TAIL_LINES: usize = 8;
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        let discard = (self.bytes.len() + chunk.len()).saturating_sub(STDERR_CAPTURE_BYTES);
+        self.bytes.drain(..discard);
+        self.bytes.extend(chunk);
+        self.truncated |= discard != 0;
+    }
+
+    fn diagnostic(&self, config: &Configuration) -> (String, bool) {
+        let bytes: Vec<_> = self.bytes.iter().copied().collect();
+        // Drop boundary fragments so truncation cannot expose part of a credential.
+        let first = if self.truncated {
+            bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |i| i + 1)
+        } else {
+            0
+        };
+        let bytes = &bytes[first..];
+        let partial = !self.eof && !bytes.is_empty() && !bytes.ends_with(b"\n");
+        let bytes = if partial {
+            &bytes[..bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)]
+        } else {
+            bytes
+        };
+        let refs = config
+            .models
+            .values()
+            .map(|model| model.credential_ref.as_str())
+            .chain(
+                config
+                    .backends
+                    .iter()
+                    .filter_map(|backend| backend.e2b.as_ref())
+                    .map(|backend| backend.credential_ref.as_str()),
+            );
+        // The CLI resolves file credentials into private environment bindings.
+        let mut secrets: Vec<_> = refs
+            .filter_map(|reference| reference.strip_prefix("env:"))
+            .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
+            .filter_map(|name| std::env::var(name).ok())
+            .filter(|value| !value.is_empty())
+            .collect();
+        secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        for secret in secrets {
+            text = text.replace(&secret, "[REDACTED]");
+        }
+        let mut tail = Vec::new();
+        let mut remaining = STDERR_TAIL_BYTES;
+        let mut truncated = self.truncated || partial;
+        for line in text.lines().rev() {
+            let size = line.len() + usize::from(!tail.is_empty());
+            if tail.len() == STDERR_TAIL_LINES || size > remaining {
+                truncated = true;
+                break;
+            }
+            remaining -= size;
+            tail.push(line);
+        }
+        tail.reverse();
+        (tail.join("\n"), truncated)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct InitializationTimeout {
+    elapsed_ms: u128,
+    pid: Option<u32>,
+    exec_succeeded: bool,
+    initialize_written: bool,
+    child_exited: Option<bool>,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
+    stderr_tail: String,
+    stderr_truncated: bool,
+}
+
+impl fmt::Display for InitializationTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let details = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        write!(f, "algorithm initialization timed out: {details}")
+    }
+}
+
+impl std::error::Error for InitializationTimeout {}
 
 struct EventValidator {
     _child: Child,
@@ -69,6 +170,18 @@ struct Resources {
     branches: BTreeSet<String>,
     jobs: BTreeMap<String, bool>,
     operations: BTreeMap<String, OperationIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    turn_reservations: BTreeMap<String, TurnReservation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    token_cutoff: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TurnReservation {
+    request_digest: String,
+    allowance: NonZeroU64,
+    reply: Option<BackendResult<JobReceipt>>,
+    settled: bool,
 }
 
 struct Worker<'a> {
@@ -100,25 +213,29 @@ pub async fn execute(
         Ok(request) => request,
         Err(_) => return Ok(()),
     };
-    let mut worker = Worker {
-        manager,
-        config,
-        request,
-        backend,
-        run_id: run_id.into(),
-        directory: manager.run_directory(run_id)?,
-        resources: Resources::default(),
-        usage: Usage::default(),
-        sequence: 0,
-        next_key: 0,
-        last_renewal: Instant::now(),
-        root: String::new(),
-        notified_jobs: BTreeSet::new(),
-        started: Instant::now(),
+    let directory = manager.run_directory(run_id)?;
+    let mut backend = backend;
+    let recording = if config.record_execution {
+        match RecordingBackend::open(backend.clone(), run_id, &directory) {
+            Ok(recording) => {
+                let recording = Arc::new(recording);
+                backend = recording.clone();
+                Some(recording)
+            }
+            Err(error) => {
+                manager.fail(run_id, format!("cannot open execution recording: {error}"))?;
+                manager.finish(run_id, RunStatus::Failed, CleanupStatus::Complete, None)?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
     };
+    let mut worker = Worker::new(manager, config, request, backend, run_id, directory);
     let outcome = worker.run().await;
     let mut result = None;
     let mut status = RunStatus::Failed;
+    let mut diagnostic = Ok(());
     match outcome {
         Ok((state, value)) => {
             status = state;
@@ -126,6 +243,15 @@ pub async fn execute(
         }
         Err(error) => {
             manager.fail(run_id, error.to_string())?;
+            if let Some(timeout) = error.downcast_ref::<InitializationTimeout>() {
+                diagnostic = worker.event(EventPayload::Extension {
+                    namespace: "run-manager".into(),
+                    version: "1".into(),
+                    schema: "urn:xgovernor:run-manager:diagnostics:1".into(),
+                    name: "algorithm_initialization_timeout".into(),
+                    data: serde_json::to_value(timeout)?,
+                });
+            }
         }
     }
     // No algorithm process remains at this point. Backend reclamation is the
@@ -148,10 +274,75 @@ pub async fn execute(
             RunStatus::Failed
         };
     }
-    manager.finish(run_id, status, cleanup, result)
+    manager.finish(run_id, status, cleanup, result)?;
+    if let Some(recording) = recording {
+        recording.finish(
+            manager
+                .result_run(ResultRequest {
+                    run_id: run_id.into(),
+                })?
+                .run
+                .status,
+        )?;
+    }
+    diagnostic
 }
 
-impl Worker<'_> {
+/// Reconcile durable Agent turn receipts and usage after an owner disappears.
+/// The caller holds the run's execution lock for the duration of accounting.
+pub async fn reconcile_interrupted_usage(
+    manager: &RunManager,
+    config: &Configuration,
+    backend: Arc<dyn ExecutionBackend>,
+    run_id: &str,
+) -> Result<Usage> {
+    let usage = manager.interrupted_usage(run_id)?;
+    let mut worker = Worker::new(
+        manager,
+        config,
+        manager.request(run_id)?,
+        backend,
+        run_id,
+        manager.run_directory(run_id)?,
+    );
+    worker.usage = usage;
+    match std::fs::read(worker.directory.join("execution.json")) {
+        Ok(bytes) => worker.resources = serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(worker.usage),
+        Err(error) => return Err(error.into()),
+    }
+    worker.reconcile_turn_receipts().await?;
+    worker.collect_job_usage(true).await?;
+    Ok(worker.usage)
+}
+
+impl<'a> Worker<'a> {
+    fn new(
+        manager: &'a RunManager,
+        config: &'a Configuration,
+        request: StartRequest,
+        backend: Arc<dyn ExecutionBackend>,
+        run_id: &str,
+        directory: PathBuf,
+    ) -> Self {
+        Self {
+            manager,
+            config,
+            request,
+            backend,
+            run_id: run_id.into(),
+            directory,
+            resources: Resources::default(),
+            usage: Usage::default(),
+            sequence: 0,
+            next_key: 0,
+            last_renewal: Instant::now(),
+            root: String::new(),
+            notified_jobs: BTreeSet::new(),
+            started: Instant::now(),
+        }
+    }
+
     fn context(&self) -> CallContext {
         CallContext {
             plugin_id: self.request.config.algorithm.namespace.clone(),
@@ -249,7 +440,15 @@ impl Worker<'_> {
                 }
             }
         };
-        if !matches!(result, Err(BackendError::OutcomeUnknown { .. })) {
+        // A budgeted turn keeps its operation key until the receipt is bound
+        // to its reservation in the journal.
+        if !matches!(result, Err(BackendError::OutcomeUnknown { .. }))
+            && !(method == "host.agent_turn"
+                && self
+                    .resources
+                    .turn_reservations
+                    .contains_key(&context.idempotency_key))
+        {
             self.resources.operations.remove(&key);
         }
         // Record new resource identities in the same journal update that removes
@@ -294,6 +493,8 @@ impl Worker<'_> {
     }
 
     async fn cleanup(&mut self) -> CleanupStatus {
+        let _ = self.reconcile_turn_receipts().await;
+        let _ = self.collect_job_usage(false).await;
         let request = ReclaimRunRequest {
             context: self.mutation("reclaim"),
         };
@@ -305,36 +506,43 @@ impl Worker<'_> {
                 backend.reclaim_run(request),
             )
             .await;
-        let pending: Vec<_> = self
+        let _ = self.reconcile_turn_receipts().await;
+        let _ = self.collect_job_usage(false).await;
+        self.usage.token_usage_incomplete |= self
             .resources
-            .jobs
-            .iter()
-            .filter(|(_, done)| !**done)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in pending {
-            let state = tokio::time::timeout(
-                Duration::from_millis(100),
-                self.backend.wait_job(self.context(), &id),
-            )
-            .await;
-            let usage = match state {
-                Ok(Ok(JobState::Completed(value))) => Some(value.usage),
-                Ok(Ok(JobState::Failed(value))) => Some(value.usage),
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                self.add_usage(&usage);
-                self.resources.jobs.insert(id, true);
-            }
-        }
+            .turn_reservations
+            .values()
+            .any(|reservation| !reservation.settled);
         let _ = self.manager.account_usage(&self.run_id, self.usage.clone());
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
                 let _ = atomic_json(&self.directory.join("cleanup.json"), &reclaimed);
                 match reclaimed.status {
                     ReclaimStatus::Complete if reclaimed.remaining.is_empty() => {
-                        self.resources = Resources::default();
+                        self.resources.states.clear();
+                        self.resources.branches.clear();
+                        self.resources
+                            .turn_reservations
+                            .retain(|_, turn| !turn.settled);
+                        self.resources.operations.retain(|_, operation| {
+                            operation.method == "host.agent_turn"
+                                && self
+                                    .resources
+                                    .turn_reservations
+                                    .contains_key(&operation.idempotency_key)
+                        });
+                        let unresolved_jobs: BTreeSet<_> = self
+                            .resources
+                            .turn_reservations
+                            .values()
+                            .filter_map(|turn| match &turn.reply {
+                                Some(Ok(receipt)) => Some(receipt.job_id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.resources
+                            .jobs
+                            .retain(|id, _| unresolved_jobs.contains(id.as_str()));
                         let _ = self.persist();
                         CleanupStatus::Complete
                     }
@@ -352,7 +560,113 @@ impl Worker<'_> {
         }
     }
 
+    async fn reconcile_turn_receipts(&mut self) -> Result<()> {
+        let pending: Vec<_> = self
+            .resources
+            .turn_reservations
+            .iter()
+            .filter(|(_, turn)| turn.reply.is_none())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in pending {
+            let operation = OperationIdentity {
+                run_id: self.run_id.clone(),
+                method: "host.agent_turn".into(),
+                idempotency_key: key.clone(),
+            };
+            let mut context = self.context();
+            context.timeout_ms = CALL_MS;
+            let resolution = tokio::time::timeout(
+                Duration::from_millis(CALL_MS),
+                self.backend.reconcile(context, operation),
+            )
+            .await;
+            let reply = match resolution {
+                Ok(Ok(OperationResolution::Succeeded(MutationResult::AgentTurn(receipt)))) => {
+                    Ok(receipt)
+                }
+                Ok(Ok(OperationResolution::Rejected { code, message })) => {
+                    Err(BackendError::Rejected { code, message })
+                }
+                _ => continue,
+            };
+            self.bind_turn_receipt(&key, reply)?;
+        }
+        Ok(())
+    }
+
+    fn bind_turn_receipt(&mut self, key: &str, reply: BackendResult<JobReceipt>) -> Result<()> {
+        let reservation = self
+            .resources
+            .turn_reservations
+            .get_mut(key)
+            .expect("reserved turn");
+        if let Ok(receipt) = &reply {
+            self.resources
+                .jobs
+                .entry(receipt.job_id.clone())
+                .or_insert(false);
+        } else {
+            self.usage = self.manager.confirm_rejected_turn(&self.run_id, key)?;
+            reservation.settled = true;
+        }
+        reservation.reply = Some(reply);
+        self.resources
+            .operations
+            .remove(&format!("host.agent_turn:{key}"));
+        self.persist()
+    }
+
+    async fn collect_job_usage(&mut self, turns_only: bool) -> Result<()> {
+        let turn_jobs: BTreeSet<_> = self
+            .resources
+            .turn_reservations
+            .values()
+            .filter_map(|turn| match &turn.reply {
+                Some(Ok(receipt)) => Some(receipt.job_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pending: Vec<_> = self
+            .resources
+            .jobs
+            .iter()
+            .filter(|(id, done)| !**done && (!turns_only || turn_jobs.contains(id.as_str())))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            match self.poll_job(&id).await {
+                Ok(Some(JobState::Completed(value))) => {
+                    self.account_job(
+                        &id,
+                        &value.usage,
+                        value.outcome == Some(AgentTurnOutcome::BudgetExhausted),
+                    )?;
+                }
+                Ok(Some(JobState::Failed(value))) => {
+                    self.account_job(&id, &value.usage, false)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn run(&mut self) -> Result<(RunStatus, RunResult)> {
+        if !self
+            .backend
+            .capabilities()
+            .capabilities
+            .contains(&Capability::AgentTurnTokenBudget)
+        {
+            self.event(EventPayload::Extension {
+                namespace: "run-manager".into(),
+                version: "1".into(),
+                schema: "urn:xgovernor:run-manager:budget:1".into(),
+                name: "token_budget_mode".into(),
+                data: json!({"mode": "soft", "reason": "backend_missing_turn_token_budget"}),
+            })?;
+        }
         self.renew().await?;
         let mut root = PrepareRootRequest {
             context: self.mutation("root"),
@@ -385,7 +699,7 @@ impl Worker<'_> {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
         // Kill the algorithm if its owning worker disappears unexpectedly.
@@ -401,8 +715,9 @@ impl Worker<'_> {
                 Ok(())
             });
         }
+        let launched_at = Instant::now();
         let mut child = command.spawn()?;
-        let outcome = self.algorithm(&mut child).await;
+        let outcome = self.algorithm(&mut child, launched_at).await;
         // Terminate the complete algorithm process group, including descendants.
         if let Some(pid) = child.id() {
             unsafe {
@@ -413,9 +728,27 @@ impl Worker<'_> {
         outcome
     }
 
-    async fn algorithm(&mut self, child: &mut Child) -> Result<(RunStatus, RunResult)> {
+    async fn algorithm(
+        &mut self,
+        child: &mut Child,
+        launched_at: Instant,
+    ) -> Result<(RunStatus, RunResult)> {
         let mut input = child.stdin.take().ok_or("algorithm stdin unavailable")?;
         let output = child.stdout.take().ok_or("algorithm stdout unavailable")?;
+        let mut stderr = child.stderr.take().ok_or("algorithm stderr unavailable")?;
+        let tail = Arc::new(Mutex::new(StderrTail::default()));
+        let capture = Arc::clone(&tail);
+        let stderr_reader = tokio::spawn(async move {
+            let mut chunk = [0; STDERR_CAPTURE_BYTES];
+            while let Ok(size) = stderr.read(&mut chunk).await {
+                let mut capture = capture.lock().unwrap();
+                if size == 0 {
+                    capture.eof = true;
+                    break;
+                }
+                capture.push(&chunk[..size]);
+            }
+        });
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
         let reader = tokio::spawn(async move {
             let mut output = BufReader::new(output);
@@ -436,10 +769,32 @@ impl Worker<'_> {
                 }
             }
         });
-        let outcome = self.conversation(&mut input, &mut receiver).await;
+        let pid = child.id();
+        let config = self.config;
+        let outcome = self
+            .conversation(&mut input, &mut receiver, || {
+                let elapsed_ms = launched_at.elapsed().as_millis();
+                let status = child.try_wait();
+                let exit = status.as_ref().ok().and_then(Option::as_ref);
+                let (stderr_tail, stderr_truncated) = tail.lock().unwrap().diagnostic(config);
+                InitializationTimeout {
+                    elapsed_ms,
+                    pid,
+                    exec_succeeded: true,
+                    // The initialize deadline is armed only after send succeeds.
+                    initialize_written: true,
+                    child_exited: status.as_ref().ok().map(Option::is_some),
+                    exit_code: exit.and_then(ExitStatus::code),
+                    exit_signal: exit.and_then(ExitStatusExt::signal),
+                    stderr_tail,
+                    stderr_truncated,
+                }
+            })
+            .await;
         let _ = send(&mut input, json!({"jsonrpc":"2.0","id":"manager-shutdown","method":"plugin.shutdown","params":ShutdownParams {plugin_id:self.context().plugin_id,grace_period_ms:100}})).await;
         let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
         reader.abort();
+        stderr_reader.abort();
         outcome
     }
 
@@ -470,16 +825,19 @@ impl Worker<'_> {
         &mut self,
         input: &mut ChildStdin,
         receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        initialization_timeout: impl FnOnce() -> InitializationTimeout,
     ) -> Result<(RunStatus, RunResult)> {
-        let capabilities: BTreeSet<_> = self
-            .backend
-            .capabilities()
-            .capabilities
+        let backend_capabilities = self.backend.capabilities().capabilities;
+        let mut versions = vec![API_VERSION.to_string()];
+        if backend_capabilities.contains(&Capability::AgentTurnTokenBudget) {
+            versions.push(BUDGET_OUTCOME_API_VERSION.into());
+        }
+        let capabilities: BTreeSet<_> = backend_capabilities
             .into_iter()
             .filter_map(WireCapability::from_backend)
             .collect();
         send(input, json!({"jsonrpc":"2.0","id":"manager-initialize","method":"plugin.initialize","params":InitializeParams {
-            plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
+            plugin_id: self.context().plugin_id, supported_api_versions: versions.clone(), host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
         let mut validator = if self.request.config.algorithm.namespace == "mcts" {
             Some(EventValidator::start(&self.config.python_executable)?)
@@ -487,14 +845,32 @@ impl Worker<'_> {
             None
         };
         let mut started = false;
+        let mut notify_budget_outcome = false;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut deadline = Instant::now() + Duration::from_secs(10);
         let mut stop: Option<(&str, Instant)> = None;
+        let mut queued: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
         loop {
+            let earliest = queued
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (deadline, _))| *deadline)
+                .map(|(index, (deadline, _))| (index, *deadline));
+            let ready = match earliest {
+                Some((index, deadline)) if Instant::now() >= deadline => Some(index),
+                Some(_) if stop.is_some() || !self.agent_tokens_reserved() => Some(0),
+                _ => None,
+            };
             tokio::select! {
-                bytes = receiver.recv() => {
-                    let bytes = match bytes {
-                        Some(bytes) => bytes,
+                next = async {
+                    if let Some(index) = ready {
+                        queued.remove(index).map(|(deadline, bytes)| (Some(deadline), bytes))
+                    } else {
+                        receiver.recv().await.map(|bytes| (None, bytes))
+                    }
+                } => {
+                    let (queue_deadline, bytes) = match next {
+                        Some(item) => item,
                         None if stop.is_some() => {
                             let reason = stop.unwrap().0;
                             return Ok((if reason == "user_cancelled" { RunStatus::Cancelled } else { RunStatus::Failed }, stopped_result(reason)));
@@ -505,7 +881,8 @@ impl Worker<'_> {
                     if value["jsonrpc"] != "2.0" { return Err("invalid algorithm JSON-RPC version".into()); }
                     if value["id"] == "manager-initialize" && value.get("method").is_none() {
                         let initialized: InitializeResult = serde_json::from_value(value["result"].clone())?;
-                        if initialized.api_version != API_VERSION || !initialized.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
+                        if started || !versions.contains(&initialized.api_version) || !initialized.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
+                        notify_budget_outcome = initialized.api_version == BUDGET_OUTCOME_API_VERSION;
                         let parameters = self.request.config.algorithm.parameters.clone();
                         if parameters.contains_key("max_time_ms") || parameters.contains_key("max_tokens") { return Err("algorithm parameters cannot override common budget".into()); }
                         let start = StartParams {
@@ -526,7 +903,19 @@ impl Worker<'_> {
                         if cancelled.run_id != self.run_id { return Err("cancel receipt run mismatch".into()); }
                     } else if value.get("method").is_some() && value.get("id").is_some() {
                         let id = value["id"].clone();
-                        let response = self.dispatch(&value).await;
+                        if stop.is_none() && queue_deadline.is_none() && queued.len() < 32
+                            && self.agent_tokens_reserved() && value["method"] == "host.agent_turn"
+                            && value["params"]["idempotency_key"].as_str().is_some_and(|key| {
+                                !self.resources.turn_reservations.contains_key(key)
+                            })
+                        {
+                            if let Some(timeout_ms) = value["params"]["timeout_ms"].as_u64().filter(|ms| *ms > 0) {
+                                let wait = Duration::from_millis(timeout_ms.min(self.call_timeout("host.agent_turn")));
+                                queued.push_back((Instant::now() + wait, bytes));
+                                continue;
+                            }
+                        }
+                        let response = self.dispatch(&value, queue_deadline).await;
                         let envelope = match response {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(error) => {
@@ -595,6 +984,11 @@ impl Worker<'_> {
                         }
                     } else if value.get("error").is_some() { return Err(format!("algorithm lifecycle rejected: {}", value["error"]).into()); }
                 }
+                _ = async {
+                    if let Some((_, deadline)) = earliest {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    }
+                }, if earliest.is_some() && ready.is_none() => {}
                 _ = tick.tick() => {
                     if self.last_renewal.elapsed().as_millis() >= u128::from(self.config.lease_ttl_ms / 3) { self.renew().await?; }
                     let state = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status;
@@ -608,19 +1002,20 @@ impl Worker<'_> {
                     if let Some((reason, since)) = stop {
                         if since.elapsed() >= Duration::from_secs(2) { return Ok((if reason == "user_cancelled" { RunStatus::Cancelled } else { RunStatus::Failed }, stopped_result(reason))); }
                     }
-                    self.jobs(input).await?;
-                    if !started && Instant::now() > deadline { return Err("algorithm initialization timed out".into()); }
+                    self.jobs(input, notify_budget_outcome).await?;
+                    if !started && Instant::now() > deadline { return Err(initialization_timeout().into()); }
                 }
             }
         }
     }
 
-    fn add_usage(&mut self, usage: &BTreeMap<String, u64>) {
-        self.usage.tokens = self.usage.tokens.saturating_add(
+    fn add_usage(total: &mut Usage, usage: &BTreeMap<String, u64>) {
+        total.tokens = total.tokens.saturating_add(
             usage
                 .get("total_tokens")
                 .copied()
                 .or_else(|| usage.get("tokens").copied())
+                .or_else(|| usage.get("observed_total_tokens").copied())
                 .unwrap_or_else(|| {
                     usage
                         .get("input_tokens")
@@ -629,13 +1024,57 @@ impl Worker<'_> {
                         .saturating_add(usage.get("output_tokens").copied().unwrap_or(0))
                 }),
         );
-        self.usage.cost_microunits = self
-            .usage
+        total.cost_microunits = total
             .cost_microunits
             .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
     }
 
-    async fn jobs(&mut self, input: &mut ChildStdin) -> Result<()> {
+    fn account_job(
+        &mut self,
+        job: &str,
+        usage: &BTreeMap<String, u64>,
+        cutoff: bool,
+    ) -> Result<()> {
+        if self.resources.jobs.get(job) == Some(&true) {
+            return Ok(());
+        }
+        let mut delta = Usage::default();
+        Self::add_usage(&mut delta, usage);
+        let reservation =
+            self.resources.turn_reservations.iter_mut().find(
+                |(_, entry)| matches!(&entry.reply, Some(Ok(receipt)) if receipt.job_id == job),
+            );
+        let known = !usage.contains_key("observed_total_tokens")
+            && (usage.contains_key("total_tokens")
+                || usage.contains_key("tokens")
+                || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens")));
+        let turn = reservation.as_ref().map(|(key, _)| (key.as_str(), known));
+        self.usage = self
+            .manager
+            .account_job_usage(&self.run_id, job, delta, turn)?;
+        if let Some((_, reservation)) = reservation {
+            reservation.settled = known;
+        }
+        self.resources.token_cutoff |= cutoff;
+        self.resources.jobs.insert(job.into(), true);
+        self.persist()
+    }
+
+    async fn poll_job(&self, job: &str) -> Result<Option<JobState>> {
+        let mut context = self.context();
+        context.timeout_ms = 100;
+        match tokio::time::timeout(
+            Duration::from_millis(100),
+            self.backend.wait_job(context, job),
+        )
+        .await
+        {
+            Ok(result) => Ok(Some(result?)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn jobs(&mut self, input: &mut ChildStdin, notify_budget_outcome: bool) -> Result<()> {
         let jobs: Vec<_> = self
             .resources
             .jobs
@@ -644,33 +1083,33 @@ impl Worker<'_> {
             .map(|(id, _)| id.clone())
             .collect();
         for job in jobs {
-            let mut context = self.context();
-            context.timeout_ms = 100;
-            let state = tokio::time::timeout(
-                Duration::from_millis(100),
-                self.backend.wait_job(context, &job),
-            )
-            .await;
-            let (method, payload, usage) = match state {
-                Ok(Ok(JobState::Completed(value))) => (
+            let (method, payload, usage, cutoff) = match self.poll_job(&job).await? {
+                Some(JobState::Completed(value)) => (
                     "host.job.completed",
                     serde_json::to_value(&value)?,
                     value.usage,
+                    value.outcome == Some(AgentTurnOutcome::BudgetExhausted),
                 ),
-                Ok(Ok(JobState::Failed(value))) => (
+                Some(JobState::Failed(value)) => (
                     "host.job.failed",
                     serde_json::to_value(&value)?,
                     value.usage,
+                    false,
                 ),
-                Ok(Err(error)) => return Err(error.into()),
                 _ => continue,
             };
-            self.add_usage(&usage);
-            self.manager
-                .account_usage(&self.run_id, self.usage.clone())?;
-            self.resources.jobs.insert(job.clone(), true);
-            self.persist()?;
+            self.account_job(&job, &usage, cutoff)?;
+            let usage_incomplete = self.resources.turn_reservations.values().any(|turn| {
+                !turn.settled && matches!(&turn.reply, Some(Ok(receipt)) if receipt.job_id == job)
+            });
             let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
+            if notify_budget_outcome {
+                if usage_incomplete {
+                    params.insert("token_usage_incomplete".into(), json!(true));
+                }
+            } else {
+                params.remove("outcome");
+            }
             params.insert("run_id".into(), json!(self.run_id));
             params.insert("job_id".into(), json!(job));
             params.insert("sequence".into(), json!(2));
@@ -678,7 +1117,14 @@ impl Worker<'_> {
                 method: method.into(),
                 branch_id: None,
                 job_id: Some(job),
-                status: "terminal".into(),
+                status: if usage_incomplete {
+                    "token_usage_incomplete"
+                } else if cutoff {
+                    "budget_exhausted"
+                } else {
+                    "terminal"
+                }
+                .into(),
             })?;
             send(
                 input,
@@ -689,7 +1135,115 @@ impl Worker<'_> {
         Ok(())
     }
 
-    async fn dispatch(&mut self, value: &Value) -> Result<Value> {
+    fn agent_tokens_reserved(&self) -> bool {
+        !self.resources.token_cutoff
+            && !self.usage.token_usage_incomplete
+            && self
+                .resources
+                .turn_reservations
+                .values()
+                .any(|reservation| !reservation.settled)
+    }
+
+    async fn agent_turn(&mut self, mut request: AgentTurnRequest) -> Result<Value> {
+        let key = request.context.idempotency_key.clone();
+        let identity = orchestration_workspace_pack::digest(&serde_json::to_vec(&(
+            &request.branch_id,
+            &request.input,
+            &request.profile,
+        ))?);
+        if let Some(reservation) = self.resources.turn_reservations.get(&key) {
+            if reservation.request_digest != identity {
+                return Err(BackendError::Rejected {
+                    code: ErrorCode::IdempotencyConflict,
+                    message: "agent turn arguments changed for this idempotency key".into(),
+                }
+                .into());
+            }
+            return match &reservation.reply {
+                Some(Ok(receipt)) => Ok(serde_json::to_value(receipt)?),
+                Some(Err(error)) => Err(error.clone().into()),
+                None => Err(BackendError::OutcomeUnknown {
+                    operation: OperationIdentity {
+                        run_id: self.run_id.clone(),
+                        method: "host.agent_turn".into(),
+                        idempotency_key: key,
+                    },
+                    message: "agent turn is unresolved".into(),
+                }
+                .into()),
+            };
+        }
+        let remaining = self
+            .request
+            .config
+            .budget
+            .max_tokens
+            .saturating_sub(self.usage.tokens);
+        if self.usage.token_usage_incomplete {
+            return Err(BackendError::Rejected {
+                code: ErrorCode::TokenUsageIncomplete,
+                message: "run token usage is incomplete; new turns are fenced".into(),
+            }
+            .into());
+        }
+        if self.resources.token_cutoff || remaining == 0 {
+            return Err(BackendError::Rejected {
+                code: ErrorCode::BudgetExhausted,
+                message: "no run token allowance remains for a new turn".into(),
+            }
+            .into());
+        }
+        let reserved = self
+            .resources
+            .turn_reservations
+            .values()
+            .filter(|reservation| !reservation.settled)
+            .fold(0u64, |total, reservation| {
+                total.saturating_add(reservation.allowance.get())
+            });
+        let Some(allowance) = NonZeroU64::new(remaining.saturating_sub(reserved)) else {
+            return Err(BackendError::Rejected {
+                code: ErrorCode::BranchBusy,
+                message: "remaining run tokens are reserved for an in-flight Agent turn".into(),
+            }
+            .into());
+        };
+        self.resources.turn_reservations.insert(
+            key.clone(),
+            TurnReservation {
+                request_digest: identity,
+                allowance,
+                reply: None,
+                settled: false,
+            },
+        );
+        self.manager.reserve_token_turn(&self.run_id, &key)?;
+        request.token_budget = Some(allowance);
+        let backend = self.backend.clone();
+        let result = self
+            .mutation_call(
+                "host.agent_turn",
+                &request.context.clone(),
+                backend.agent_turn(request),
+            )
+            .await;
+        match &result {
+            Ok(receipt) => {
+                self.bind_turn_receipt(&key, Ok(serde_json::from_value(receipt.clone())?))?
+            }
+            Err(error) => {
+                if let Some(error @ BackendError::Rejected { .. }) =
+                    error.downcast_ref::<BackendError>()
+                {
+                    self.bind_turn_receipt(&key, Err(error.clone()))?;
+                }
+            }
+        }
+        result
+    }
+
+    async fn dispatch(&mut self, value: &Value, queue_deadline: Option<Instant>) -> Result<Value> {
         let method = value["method"].as_str().ok_or("missing host method")?;
         let mut params = value["params"].clone();
         let mut context: CallContext = serde_json::from_value(params.clone())?;
@@ -700,6 +1254,19 @@ impl Worker<'_> {
             return Err("host context is not authorized or deadline is zero".into());
         }
         context.timeout_ms = context.timeout_ms.min(self.call_timeout(method));
+        if let Some(deadline) = queue_deadline {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining == 0 {
+                return Err(BackendError::Rejected {
+                    code: ErrorCode::DeadlineExceeded,
+                    message: "Agent turn deadline expired while awaiting tokens".into(),
+                }
+                .into());
+            }
+            context.timeout_ms = context.timeout_ms.min(remaining as u64);
+        }
         params["timeout_ms"] = json!(context.timeout_ms);
         if let Some(branch) = params["branch_id"].as_str() {
             if !self.resources.branches.contains(branch) {
@@ -722,12 +1289,8 @@ impl Worker<'_> {
         let capability: Capability = serde_json::from_value(json!(method
             .strip_prefix("host.")
             .ok_or("not a host method")?))?;
-        if !self
-            .backend
-            .capabilities()
-            .capabilities
-            .contains(&capability)
-        {
+        let capabilities = self.backend.capabilities().capabilities;
+        if !capabilities.contains(&capability) {
             return Err("host capability unavailable".into());
         }
         self.manager
@@ -750,6 +1313,7 @@ impl Worker<'_> {
         ) && (!running
             || !self.non_token_budget_available()
             || (capability == Capability::AgentTurn
+                && !capabilities.contains(&Capability::AgentTurnTokenBudget)
                 && self.usage.tokens >= self.request.config.budget.max_tokens))
         {
             return Err(BackendError::Rejected {
@@ -786,7 +1350,26 @@ impl Worker<'_> {
                     .await
             }
             "host.snapshot" => mutation!(SnapshotRequest, snapshot),
-            "host.agent_turn" => mutation!(AgentTurnRequest, agent_turn),
+            "host.agent_turn" => {
+                if params.get("token_budget").is_some() {
+                    return Err(BackendError::Rejected {
+                        code: ErrorCode::InvalidParams,
+                        message: "token_budget is assigned by the run manager".into(),
+                    }
+                    .into());
+                }
+                let request: AgentTurnRequest = serde_json::from_value(params.clone())?;
+                if capabilities.contains(&Capability::AgentTurnTokenBudget) {
+                    self.agent_turn(request).await
+                } else {
+                    self.mutation_call(
+                        method,
+                        &request.context.clone(),
+                        backend.agent_turn(request),
+                    )
+                    .await
+                }
+            }
             "host.cancel_job" => {
                 let value = mutation!(CancelJobRequest, cancel_job)?;
                 let backend_result: CancelJobResponse = serde_json::from_value(value)?;
@@ -840,7 +1423,12 @@ impl Worker<'_> {
         }
     }
 
-    async fn deliver(&mut self, value: Value) -> Result<(RunStatus, RunResult)> {
+    async fn deliver(&mut self, mut value: Value) -> Result<(RunStatus, RunResult)> {
+        if self.usage.token_usage_incomplete {
+            value["stop_reason"] = json!("token_usage_incomplete");
+        } else if self.resources.token_cutoff {
+            value["stop_reason"] = json!("budget_exhausted");
+        }
         atomic_json(&self.directory.join("selection.json"), &value)?;
         let mut result = RunResult {
             summary: value["summary"]
@@ -918,10 +1506,8 @@ impl Worker<'_> {
                     }),
                 )
                 .await??;
-            atomic_write(
-                &self.directory.join("selected.patch"),
-                patch.content.as_bytes(),
-            )?;
+            let patch = self.filter_selected_patch(&patch.content).await?;
+            atomic_write(&self.directory.join("selected.patch"), &patch)?;
             result
                 .artifacts
                 .push(artifact("selected.patch", "patch", "text/x-diff"));
@@ -948,6 +1534,76 @@ impl Worker<'_> {
                 .push(artifact("workspace.tar", "workspace", "application/x-tar"));
         }
         Ok(())
+    }
+
+    async fn filter_selected_patch(&self, patch: &str) -> Result<Vec<u8>> {
+        let algorithm = &self.request.config.algorithm;
+        let mode = if algorithm.namespace == "mcts" {
+            algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task.get("mode"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
+        let mode = mode.or(match &self.request.code_source {
+            CodeSource::Task { task, .. } => Some(task.as_str()),
+            _ => None,
+        });
+        let mut command = Command::new(&self.config.python_executable);
+        command
+            .args(["-B", "-P", "-m", "xgovernor_tasks.common.patch_export"])
+            .args(mode)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let mut input = child.stdin.take().ok_or("patch filter stdin unavailable")?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or("patch filter stderr unavailable")?;
+        let deadline = Duration::from_millis(self.delivery_timeout());
+        let output = tokio::time::timeout(deadline, async {
+            let (write, output, stderr) = tokio::join!(
+                async move { input.write_all(patch.as_bytes()).await },
+                child.wait_with_output(),
+                async move {
+                    let mut tail = StderrTail::default();
+                    let mut chunk = [0; STDERR_CAPTURE_BYTES];
+                    loop {
+                        let size = stderr.read(&mut chunk).await?;
+                        if size == 0 {
+                            tail.eof = true;
+                            return Ok::<_, std::io::Error>(tail);
+                        }
+                        tail.push(&chunk[..size]);
+                    }
+                },
+            );
+            let output = output?;
+            let stderr = stderr?;
+            if !output.status.success() {
+                let (tail, truncated) = stderr.diagnostic(self.config);
+                let mut detail = format!("task patch filter exited with {}", output.status);
+                if truncated {
+                    detail.push_str(" (stderr truncated)");
+                }
+                if !tail.is_empty() {
+                    detail.push_str("\n");
+                    detail.push_str(&tail);
+                }
+                return Err(std::io::Error::other(detail));
+            }
+            write?;
+            Ok(output.stdout)
+        })
+        .await??;
+        Ok(output)
     }
 }
 
@@ -982,10 +1638,25 @@ mod tests {
     use super::*;
     use crate::config::BackendRegistration;
 
-    struct ExportTimeout;
+    #[derive(Default)]
+    struct TestBackend {
+        turn_recovery: Option<TurnRecovery>,
+    }
+
+    struct TurnRecovery {
+        recover_receipt: bool,
+        receipt_checks: std::sync::atomic::AtomicUsize,
+    }
+
+    const PRODUCT_PATCH: &str = concat!(
+        "diff --git a/build/x.py b/build/x.py\n",
+        "--- a/build/x.py\n+++ b/build/x.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n",
+        "--- /dev/null\n+++ b/pkg/created.py\n@@ -0,0 +1 @@\n+value = 1\n",
+        "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\n",
+    );
 
     #[async_trait::async_trait]
-    impl ExecutionBackend for ExportTimeout {
+    impl ExecutionBackend for TestBackend {
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
                 capabilities: BTreeSet::new(),
@@ -996,14 +1667,36 @@ mod tests {
                 can_reset_history: false,
             }
         }
+        async fn prepare_root(&self, _: PrepareRootRequest) -> BackendResult<Snapshot> {
+            Ok(Snapshot {
+                state_id: "root".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+            })
+        }
+        async fn reclaim_run(&self, _: ReclaimRunRequest) -> BackendResult<RunReclaimed> {
+            Ok(RunReclaimed {
+                status: ReclaimStatus::Complete,
+                remaining: vec![],
+                message: String::new(),
+            })
+        }
         async fn snapshot(&self, _: SnapshotRequest) -> BackendResult<Snapshot> {
             unreachable!()
         }
         async fn fork(&self, _: ForkRequest) -> BackendResult<Branch> {
             unreachable!()
         }
-        async fn agent_turn(&self, _: AgentTurnRequest) -> BackendResult<JobReceipt> {
-            unreachable!()
+        async fn agent_turn(&self, request: AgentTurnRequest) -> BackendResult<JobReceipt> {
+            assert!(self.turn_recovery.is_some());
+            assert!(request.token_budget.is_some());
+            Err(BackendError::OutcomeUnknown {
+                operation: OperationIdentity {
+                    run_id: request.context.call.run_id,
+                    method: "host.agent_turn".into(),
+                    idempotency_key: request.context.idempotency_key,
+                },
+                message: "lost receipt".into(),
+            })
         }
         async fn cancel_job(&self, _: CancelJobRequest) -> BackendResult<CancelJobResponse> {
             unreachable!()
@@ -1023,20 +1716,47 @@ mod tests {
         async fn release(&self, _: ReleaseRequest) -> BackendResult<Released> {
             unreachable!()
         }
-        async fn wait_job(&self, _: CallContext, _: &str) -> BackendResult<JobState> {
-            unreachable!()
+        async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
+            assert!(self.turn_recovery.as_ref().unwrap().recover_receipt);
+            assert_eq!(job, "recovered-job");
+            Ok(JobState::Completed(JobCompleted {
+                output: String::new(),
+                usage: [("total_tokens".into(), 1)].into(),
+                exit_code: None,
+                truncated: false,
+                outcome: None,
+            }))
         }
         async fn reconcile(
             &self,
             _: CallContext,
-            _: OperationIdentity,
+            operation: OperationIdentity,
         ) -> BackendResult<OperationResolution> {
+            if let Some(recovery) = &self.turn_recovery {
+                assert_eq!(operation.method, "host.agent_turn");
+                assert_eq!(operation.idempotency_key, "original-turn");
+                let prior = recovery
+                    .receipt_checks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if recovery.recover_receipt && prior > 0 {
+                    return Ok(OperationResolution::Succeeded(MutationResult::AgentTurn(
+                        JobReceipt {
+                            job_id: "recovered-job".into(),
+                            status: Accepted::Accepted,
+                        },
+                    )));
+                }
+            }
             Ok(OperationResolution::Unknown)
         }
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
             assert!(r.context.timeout_ms > 30_000 && r.context.timeout_ms <= 90_000);
             Ok(Content {
-                content: "selected patch".into(),
+                content: format!(
+                    "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
+                    --- /dev/null\n+++ b/build/cache.txt\n@@ -0,0 +1 @@\n+generated\n\
+                    --- /dev/null\n+++ b/testcases.py\n@@ -0,0 +1 @@\n+assert True\n"
+                ),
             })
         }
         async fn export_workspace(
@@ -1051,10 +1771,260 @@ mod tests {
         }
     }
 
+    fn test_request(namespace: &str) -> StartRequest {
+        serde_json::from_value(json!({
+            "start_key":"test", "goal":"repair", "content":"",
+            "code_source":{"kind":"snapshot","state_id":"root"},
+            "config":{"budget":{"max_tokens":1,"max_time_ms":90_000},"network_policy":"offline",
+                "backend":{"selection":"auto"}, "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
+                "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
+            "approval":{"budget":{"max_tokens":1,"max_time_ms":90_000}}
+        })).unwrap()
+    }
+
     #[tokio::test]
-    async fn delivery_timeout_preserves_selection_and_published_patch() {
+    async fn interrupted_worker_between_receipt_writes_can_reconcile_usage() -> Result<()> {
+        const CHILD_RUN: &str = "XG_TEST_INTERRUPTED_USAGE_RUN";
+        const CHILD_DIR: &str = "XG_TEST_INTERRUPTED_USAGE_DIR";
+        let temporary = tempfile::tempdir()?;
+        let root =
+            std::env::var_os(CHILD_DIR).map_or_else(|| temporary.path().to_owned(), PathBuf::from);
+        let backend = Arc::new(TestBackend {
+            turn_recovery: Some(TurnRecovery {
+                recover_receipt: true,
+                receipt_checks: std::sync::atomic::AtomicUsize::new(1),
+            }),
+        });
+        let manager = RunManager::open(
+            &root,
+            vec![BackendRegistration {
+                kind: BackendKind::Docker,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":root, "algorithms_dir":"unused", "models":{},
+        }))?;
+        if let Ok(run_id) = std::env::var(CHILD_RUN) {
+            let mut worker = Worker::new(
+                &manager,
+                &config,
+                manager.claim(&run_id)?,
+                backend,
+                &run_id,
+                manager.run_directory(&run_id)?,
+            );
+            let key = "original-turn";
+            worker.resources.turn_reservations.insert(
+                key.into(),
+                TurnReservation {
+                    request_digest: "request".into(),
+                    allowance: NonZeroU64::new(1).unwrap(),
+                    reply: None,
+                    settled: false,
+                },
+            );
+            manager.reserve_token_turn(&run_id, key)?;
+            let context = MutationContext {
+                call: worker.context(),
+                idempotency_key: key.into(),
+            };
+            worker
+                .mutation_call(
+                    "host.agent_turn",
+                    &context,
+                    std::future::ready(Ok(JobReceipt {
+                        job_id: "recovered-job".into(),
+                        status: Accepted::Accepted,
+                    })),
+                )
+                .await?;
+            // The receipt was received and journaled, but the outer Agent-turn
+            // path has yet to bind it to the reservation.
+            std::future::pending::<()>().await;
+            return Ok(());
+        }
+
+        let run_id = manager.start_run(test_request("test"))?.run_id;
+        let directory = manager.run_directory(&run_id)?;
+        let journal_path = directory.join("execution.json");
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "worker::tests::interrupted_worker_between_receipt_writes_can_reconcile_usage",
+            ])
+            .env(CHILD_RUN, &run_id)
+            .env(CHILD_DIR, &root)
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut initial = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(data) = std::fs::read(&journal_path) {
+                    let journal: Resources = serde_json::from_slice(&data)?;
+                    if journal.jobs.contains_key("recovered-job") {
+                        break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(journal);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert!(initial.turn_reservations["original-turn"].reply.is_none());
+        assert!(initial
+            .operations
+            .contains_key("host.agent_turn:original-turn"));
+        assert!(
+            reconcile_interrupted_usage(&manager, &config, backend.clone(), &run_id)
+                .await
+                .is_err()
+        );
+        child.start_kill()?;
+        assert_eq!(child.wait().await?.signal(), Some(libc::SIGKILL));
+        let read_usage = || {
+            serde_json::from_slice::<Usage>(&std::fs::read(directory.join("usage.json")).unwrap())
+                .unwrap()
+        };
+        assert!(read_usage().token_usage_incomplete);
+
+        // Older journals could lose the operation entry before binding the
+        // receipt. Replay that state again after accounting committed.
+        initial.operations.clear();
+        for _ in 0..2 {
+            atomic_json(&journal_path, &initial)?;
+            let usage =
+                reconcile_interrupted_usage(&manager, &config, backend.clone(), &run_id).await?;
+            assert_eq!(
+                usage,
+                Usage {
+                    tokens: 1,
+                    ..Usage::default()
+                }
+            );
+            assert_eq!(read_usage(), usage);
+        }
+        let journal: Resources = serde_json::from_slice(&std::fs::read(journal_path)?)?;
+        assert!(journal.turn_reservations["original-turn"].settled);
+        assert_eq!(journal.jobs.get("recovered-job"), Some(&true));
+        let summary = manager.result_run(ResultRequest { run_id })?.run;
+        assert_eq!(summary.status, RunStatus::Interrupted);
+        assert_eq!(summary.cleanup, CleanupStatus::Unknown);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_turn_receipt_retains_usage_evidence_until_reconciled() {
+        for recover_receipt in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let backend = Arc::new(TestBackend {
+                turn_recovery: Some(TurnRecovery {
+                    recover_receipt,
+                    receipt_checks: std::sync::atomic::AtomicUsize::new(0),
+                }),
+            });
+            let manager = RunManager::open(
+                directory.path(),
+                vec![BackendRegistration {
+                    kind: BackendKind::Docker,
+                    capabilities: backend.capabilities(),
+                }],
+            )
+            .unwrap();
+            let config: Configuration = serde_json::from_value(json!({
+                "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+            }))
+            .unwrap();
+            let run_id = manager.start_run(test_request("test")).unwrap().run_id;
+            let mut worker = Worker {
+                manager: &manager,
+                config: &config,
+                request: manager.claim(&run_id).unwrap(),
+                backend,
+                run_id: run_id.clone(),
+                directory: manager.run_directory(&run_id).unwrap(),
+                resources: Resources::default(),
+                usage: Usage::default(),
+                sequence: 0,
+                next_key: 0,
+                last_renewal: Instant::now(),
+                root: "root".into(),
+                notified_jobs: BTreeSet::new(),
+                started: Instant::now(),
+            };
+            let mut request = AgentTurnRequest {
+                context: MutationContext {
+                    call: worker.context(),
+                    idempotency_key: "original-turn".into(),
+                },
+                branch_id: "branch".into(),
+                input: "solve".into(),
+                profile: None,
+                token_budget: None,
+            };
+            let expected_unknown = |error: Box<dyn std::error::Error + Send + Sync>| {
+                assert!(matches!(
+                    error.downcast_ref::<BackendError>(),
+                    Some(BackendError::OutcomeUnknown { .. })
+                ));
+            };
+            expected_unknown(worker.agent_turn(request.clone()).await.unwrap_err());
+            request.context.call.timeout_ms /= 2;
+            expected_unknown(worker.agent_turn(request).await.unwrap_err());
+            let usage = || -> Usage {
+                serde_json::from_slice(&std::fs::read(worker.directory.join("usage.json")).unwrap())
+                    .unwrap()
+            };
+            // This projection already exists if the worker vanishes right now.
+            assert_eq!(
+                usage(),
+                Usage {
+                    token_usage_incomplete: true,
+                    ..Usage::default()
+                }
+            );
+            let run_directory = worker.directory.clone();
+            assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
+            let final_usage: Usage =
+                serde_json::from_slice(&std::fs::read(run_directory.join("usage.json")).unwrap())
+                    .unwrap();
+            assert_eq!(final_usage.tokens, u64::from(recover_receipt));
+            assert_eq!(final_usage.token_usage_incomplete, !recover_receipt);
+            let journal: Resources = serde_json::from_slice(
+                &std::fs::read(run_directory.join("execution.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                journal.turn_reservations.contains_key("original-turn"),
+                !recover_receipt
+            );
+            assert_eq!(
+                journal
+                    .operations
+                    .contains_key("host.agent_turn:original-turn"),
+                !recover_receipt
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn initialization_timeout_records_process_and_redacted_stderr_tail() {
+        const SECRET_ENV: &str = "XG_TEST_INITIALIZATION_TIMEOUT_CREDENTIAL";
+        const SECRET: &str = "synthetic-test-credential-not-for-logs";
         let directory = tempfile::tempdir().unwrap();
-        let backend = Arc::new(ExportTimeout);
+        let script_dir = directory.path().join("silent");
+        std::fs::create_dir(&script_dir).unwrap();
+        std::fs::write(
+            script_dir.join("__main__.py"),
+            format!(
+                "import json, sys, time\n\
+                 assert json.loads(sys.stdin.readline())['method'] == 'plugin.initialize'\n\
+                 print('old output\\n' * 10000, file=sys.stderr)\n\
+                 print('x' * 3000, file=sys.stderr)\n\
+                 print('still initializing: {SECRET}', file=sys.stderr)\n\
+                 time.sleep(60)\n"
+            ),
+        )
+        .unwrap();
+        let backend = Arc::new(TestBackend::default());
         let manager = RunManager::open(
             directory.path(),
             vec![BackendRegistration {
@@ -1063,17 +2033,96 @@ mod tests {
             }],
         )
         .unwrap();
-        let request = serde_json::from_value(json!({
-            "start_key":"delivery", "goal":"repair", "content":"",
-            "code_source":{"kind":"snapshot","state_id":"root"},
-            "config":{"budget":{"max_tokens":1,"max_time_ms":90_000},"network_policy":"offline",
-                "backend":{"selection":"auto"}, "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
-                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":1,"max_time_ms":90_000}}
-        })).unwrap();
+        let run_id = manager.start_run(test_request("silent")).unwrap().run_id;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":directory.path(), "algorithms_dir":directory.path(),
+            "models":{"solver":{"provider":"test","model":"test","api_base":"http://localhost",
+                "credential_ref":format!("env:{SECRET_ENV}")}}
+        }))
+        .unwrap();
+        std::env::set_var(SECRET_ENV, SECRET);
+        let execution = execute(&manager, &config, backend, &run_id).await;
+        std::env::remove_var(SECRET_ENV);
+        execution.unwrap();
+
+        let terminal = manager
+            .result_run(ResultRequest {
+                run_id: run_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(terminal.run.status, RunStatus::Failed);
+        assert_eq!(terminal.run.cleanup, CleanupStatus::Complete);
+        assert!(terminal.result.is_none());
+        let message = terminal.failure.unwrap().message;
+        let details: Value = serde_json::from_str(
+            message
+                .strip_prefix("algorithm initialization timed out: ")
+                .expect(&message),
+        )
+        .unwrap();
+        assert!(details["elapsed_ms"].as_u64().unwrap() >= 10_000);
+        assert!(details["pid"].as_u64().unwrap() > 0);
+        assert_eq!(details["exec_succeeded"], true);
+        assert_eq!(details["initialize_written"], true);
+        assert_eq!(details["child_exited"], false);
+        assert_eq!(details.get("exit_code"), Some(&Value::Null));
+        assert_eq!(details.get("exit_signal"), Some(&Value::Null));
+        assert_eq!(details["stderr_truncated"], true);
+        assert_eq!(details["stderr_tail"], "still initializing: [REDACTED]");
+        let events =
+            std::fs::read_to_string(manager.run_directory(&run_id).unwrap().join("events.jsonl"))
+                .unwrap();
+        assert!(events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(
+                |event| event["payload"]["name"] == "algorithm_initialization_timeout"
+                    && event["payload"]["data"] == details
+            ));
+        assert!(!events.contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn delivery_timeout_preserves_selection_and_published_patch() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tasks"),
+            directory.path().join("xgovernor_tasks"),
+        )
+        .unwrap();
+        symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
+            directory.path().join("xgovernor_sdk"),
+        )
+        .unwrap();
+        let python = directory.path().join("python");
+        std::fs::write(
+            &python,
+            "#!/bin/sh\nexport PYTHONPATH=\"$(dirname \"$0\")\" PYTHONDONTWRITEBYTECODE=1\nexec python3 \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            directory.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )
+        .unwrap();
+        let mut request = test_request("mcts");
+        request
+            .config
+            .algorithm
+            .parameters
+            .insert("task".into(), json!({"mode":"sweverified"}));
         let run_id = manager.start_run(request).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{}
+            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+            "python_executable":python,
         }))
         .unwrap();
         let mut worker = Worker {
@@ -1102,15 +2151,16 @@ mod tests {
             .unwrap();
         let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
         assert_eq!(terminal.run.status, RunStatus::Failed);
-        assert!(terminal
-            .failure
-            .unwrap()
-            .message
-            .contains("export timed out"));
+        let failure = terminal.failure.unwrap();
+        assert!(failure.message.contains("export timed out"), "{failure:?}");
         let result = terminal.result.unwrap();
         assert_eq!(result.selected_candidate_id.as_deref(), Some("node"));
         assert_eq!(result.answer, "answer");
         assert_eq!(result.stop_reason, "budget_exhausted");
+        assert_eq!(
+            std::fs::read_to_string(worker.directory.join("selected.patch")).unwrap(),
+            PRODUCT_PATCH
+        );
         assert_eq!(
             result
                 .artifacts
@@ -1130,5 +2180,12 @@ mod tests {
             .unwrap(),
             selection
         );
+        let error = worker
+            .filter_selected_patch("invalid patch")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("backend workspace diff is not a unified patch"));
     }
 }

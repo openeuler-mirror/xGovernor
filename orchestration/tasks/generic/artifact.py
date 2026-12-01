@@ -8,39 +8,43 @@ therefore this reader lists and reads files instead of relying on ``git diff``.
 
 from __future__ import annotations
 
-import os
+import posixpath
+import shlex
 from typing import Any
 
 from xgovernor_tasks.common.benchmark_util import completed_output, operation_key, wait_completed
 from xgovernor_tasks.common.mode import ARTIFACT_FILES_READERS, ARTIFACT_READERS, register
-
-REPO = "/home/user/workspace/repo"
-WORKSPACE = "/home/user/workspace"
+from xgovernor_tasks.common.patch_export import SKIP_DIRS
+from xgovernor_tasks.common.paths import paths_for
 
 # Keep the artifact bounded for all consumers (selector prompt, result.answer,
 # artifact.txt). Heavy dependency/cache directories are never part of a code
 # deliverable; binary files are skipped; large files are truncated.
-_SKIP_DIRS = (
-    "/.git/",
-    "/node_modules/",
-    "/.venv/",
-    "/venv/",
-    "/__pycache__/",
-    "/target/",
-    "/dist/",
-    "/build/",
-    "/.mypy_cache/",
-    "/.pytest_cache/",
-)
 _MAX_FILE_CHARS = 64_000
 _MAX_TOTAL_CHARS = 512_000
 _MAX_FILE_BYTES = 512_000
 _OMMIT_PREVIEW = 20
 
 
+def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
+    repo = paths_for(task).repository
+    find_parts = ["find", shlex.quote(repo), "-type f"]
+    for skipped in SKIP_DIRS:
+        find_parts.extend(["-not", "-path", shlex.quote(f"*/{skipped}/*")])
+    find_parts.append("-print | sort")
+    receipt = host.exec(
+        branch_id,
+        ["bash", "-lc", " ".join(find_parts)],
+        cwd=repo,
+        timeout_ms=120_000,
+        idempotency_key=operation_key(branch_id, operation, candidate_id),
+    )
+    return completed_output(wait_completed(receipt, wait_job))
+
+
 @register(ARTIFACT_READERS, "generic_repo")
 def generic_repo(
-    node: Any,
+    candidate_id: str,
     task: Any,
     *,
     host: Any,
@@ -51,18 +55,7 @@ def generic_repo(
     """Export the repository as a bounded, readable text artifact."""
     if wait_job is None:
         raise RuntimeError("generic_repo requires wait_job for host command receipts")
-    find_parts: list[str] = [f"find {REPO} -type f"]
-    for skipped in _SKIP_DIRS:
-        find_parts.append(f"-not -path '*{skipped}*'")
-    find_parts.append("-print | sort")
-    receipt = host.exec(
-        branch_id,
-        ["bash", "-lc", " ".join(find_parts)],
-        cwd=REPO,
-        timeout_ms=120_000,
-        idempotency_key=operation_key(branch_id, "artifact:list", node.node_id),
-    )
-    listing = completed_output(wait_completed(receipt, wait_job))
+    listing = _list_files(task, host, branch_id, candidate_id, "artifact:list", wait_job)
     paths = sorted({line.strip() for line in listing.splitlines() if line.strip()})
 
     parts: list[str] = []
@@ -108,7 +101,7 @@ def generic_repo(
 
 @register(ARTIFACT_FILES_READERS, "generic_files")
 def generic_files(
-    node: Any,
+    candidate_id: str,
     task: Any,
     *,
     host: Any,
@@ -127,25 +120,15 @@ def generic_files(
     """
     if wait_job is None:
         raise RuntimeError("generic_files requires wait_job for host command receipts")
-    find_parts: list[str] = [f"find {REPO} -type f"]
-    for skipped in _SKIP_DIRS:
-        find_parts.append(f"-not -path '*{skipped}*'")
-    find_parts.append("-print | sort")
-    receipt = host.exec(
-        branch_id,
-        ["bash", "-lc", " ".join(find_parts)],
-        cwd=REPO,
-        timeout_ms=120_000,
-        idempotency_key=operation_key(branch_id, "artifact-files:list", node.node_id),
-    )
-    listing = completed_output(wait_completed(receipt, wait_job))
+    listing = _list_files(task, host, branch_id, candidate_id, "artifact-files:list", wait_job)
 
+    workspace = paths_for(task).workspace
     files: dict[str, str] = {}
     for line in listing.splitlines():
         path = line.strip()
         if not path:
             continue
-        rel = os.path.relpath(path, WORKSPACE)
+        rel = posixpath.relpath(path, workspace)
         if not rel or rel == "." or rel.startswith(".."):
             continue
         try:

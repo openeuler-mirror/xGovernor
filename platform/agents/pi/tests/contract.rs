@@ -22,15 +22,14 @@ mod support;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeCancelRequest, RuntimeError, RuntimeEvent,
-    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
-    RuntimeTurnRequest as RuntimeTurnInput,
+    AgentRuntime, LlmOverrideRequest, RuntimeCancelRequest, RuntimeError, RuntimeEvent,
+    RuntimeInteractionAnswer, RuntimeInteractionRequest as RuntimeInteractionInput,
+    RuntimeStartRequest, RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput,
 };
 use serde_json::{json, Value};
 use session_contract::{
-    LlmOverrideRequest, SessionExtensions, SessionInteractionAnswer, SessionOpenRequest,
-    SessionRuntimeCapability, SessionToolActivityPhase, SessionToolActivityStatus,
-    SessionTurnOutcome, SessionTurnRequest,
+    SessionExtensions, SessionOpenRequest, SessionRuntimeCapability, SessionToolActivityPhase,
+    SessionToolActivityStatus, SessionTurnOutcome, SessionTurnRequest,
 };
 use session_core::SecurityContext;
 use std::sync::Arc;
@@ -651,7 +650,7 @@ async fn cancel_interrupts_a_real_pi_turn_before_its_natural_completion() {
             RuntimeEvent::Completed { outcome, .. } => {
                 assert_eq!(
                     outcome,
-                    SessionTurnOutcome::Cancelled,
+                    RuntimeTurnOutcome::Cancelled,
                     "a cancelled turn must complete with outcome Cancelled"
                 );
                 saw_cancelled_completion = true;
@@ -761,7 +760,7 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
     match terminal {
         RuntimeEvent::Completed { outcome, .. } => assert_eq!(
             outcome,
-            SessionTurnOutcome::Cancelled,
+            RuntimeTurnOutcome::Cancelled,
             "a forced cancel must synthesize Cancelled, not a worker failure"
         ),
         RuntimeEvent::Failed { error, .. } => {
@@ -810,7 +809,7 @@ async fn cancel_kills_a_hung_worker_and_the_next_turn_lazily_restarts_it() {
     .expect("restarted worker must finish the next turn");
     match terminal {
         RuntimeEvent::Completed { outcome, .. } => {
-            assert_eq!(outcome, SessionTurnOutcome::Complete)
+            assert_eq!(outcome, RuntimeTurnOutcome::Complete)
         }
         other => panic!("restarted worker failed the next turn: {other:?}"),
     }
@@ -878,7 +877,7 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
             runtime_id: "runtime-1".into(),
             turn_id: "turn-1".into(),
             interaction_id,
-            answer: SessionInteractionAnswer::Confirm(true),
+            answer: RuntimeInteractionAnswer::Confirm(true),
             ext: Default::default(),
         })
         .await
@@ -894,7 +893,7 @@ async fn answer_interaction_round_trips_through_a_real_pi_confirm_dialog() {
                 }
             }
             RuntimeEvent::Completed { outcome, .. } => {
-                assert_eq!(outcome, SessionTurnOutcome::Complete);
+                assert_eq!(outcome, RuntimeTurnOutcome::Complete);
                 saw_completed = true;
                 break;
             }

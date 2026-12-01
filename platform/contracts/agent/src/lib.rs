@@ -1,6 +1,9 @@
 mod capability;
 mod error;
 mod event;
+mod interaction;
+mod model;
+pub mod prompt_utils;
 mod request;
 mod runtime;
 mod state;
@@ -9,6 +12,8 @@ mod worker;
 pub use capability::*;
 pub use error::*;
 pub use event::*;
+pub use interaction::*;
+pub use model::*;
 pub use request::*;
 pub use runtime::*;
 pub use state::*;

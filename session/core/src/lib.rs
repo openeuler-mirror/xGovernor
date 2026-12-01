@@ -4,14 +4,18 @@
 
 pub mod application;
 pub mod domain;
+mod environment;
 pub mod orphan_reaper;
 pub mod projection;
-pub mod prompt_utils;
+pub use platform_contracts_agent::prompt_utils;
 pub mod reclaim_sweeper;
+mod run_checkpoint;
+mod runtime_types;
+pub use run_checkpoint::{E2bCheckpointSource, PinnedRunCheckpoint};
 pub mod security;
 pub mod session_lease;
 pub mod sqlite_repository;
-pub mod turn_cancellation;
+pub use platform_execution::turn_cancellation;
 
 pub use platform_contracts_agent as runtime_protocol;
 
@@ -21,6 +25,7 @@ pub use application::{
     SessionListPage, SessionRepository, SessionSubmission, TurnIdGenerator,
 };
 pub use domain::*;
+pub use environment::SessionEnvironment;
 pub use orphan_reaper::{spawn_orphan_reaper, spawn_orphan_reaper_with_config, OrphanReaperConfig};
 pub use projection::{project_session, project_session_error, project_session_summary};
 pub use prompt_utils::{

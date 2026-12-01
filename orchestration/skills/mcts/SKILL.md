@@ -5,9 +5,11 @@ description: Use MCTS to explore alternative solutions to a difficult coding tas
 
 Use MCTS when several solution paths are worth comparing and the task has executable tests or another explicit scoring method. For a small, direct edit, use ordinary editing tools.
 
-Before starting, agree with the user on the task, code source, budget limits and expected duration. Explain that sandbox execution and model use consume the configured budget. The initial entry supports tasks with their own code source, such as SWE-bench; it cannot upload the current local checkout.
+Before starting, agree with the user on the task, code source, budget limits and expected duration. Explain that sandbox execution and model use consume the configured budget.
 
-Call `mcts_start` with `start_key`, `goal`, `content`, task `code_source`, `config` and `approval`. Put the agreed limits in both `config.budget` and `approval.budget`; they must match exactly. Reuse that key if acceptance is uncertain. Save the returned run ID. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
+Call `mcts_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Put the agreed limits in both `config.budget` and `approval.budget`; they must match exactly. Reuse that key if acceptance is uncertain. Save the returned run ID. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
+
+For a local Git checkout, set `code_source.kind` to `local_repository` and supply the repository path. Omit `approval.workspace` on the first call. When `mcts_start` returns `workspace_confirmation_required`, show the user the upload manifest, including the target provider, included files, exclusions and warnings. After the user confirms, repeat the request with the same start key and copy the returned `workspace_approval` to `approval.workspace`. Request a new manifest and confirmation if the contents or upload target changes.
 
 Use `mcts_status` with the run ID to report progress, budget use, selected backend and any cleanup issues. Pass `next_sequence` as `after_sequence` with an explicit event `limit`; do not repeatedly fetch all logs. Use `mcts_list` to find previous runs. If the user asks to stop, call `mcts_cancel` with the run ID and a reason, and report whether cancellation has taken effect; continue checking until the run reaches a terminal state when needed.
 

@@ -384,6 +384,101 @@ async fn global_cap_applies_to_session_and_run_owners_and_releases_capacity() {
 }
 
 #[tokio::test]
+async fn session_and_run_processes_share_durable_capacity() {
+    use platform_sandbox::SqliteProviderInstanceLedger;
+    use std::path::PathBuf;
+
+    const CHILD_DIR: &str = "XGOVERNOR_CAPACITY_TEST_DEPLOYMENT";
+    let instance_manager = |lifecycle: Arc<FakeLifecycle>, ledger| {
+        Arc::new(InstanceManager::new(
+            lifecycle,
+            Arc::new(FakeAttach::new()),
+            Arc::new(ledger),
+            ProviderKind("fake".into()),
+            InstanceManagerConfig::new(1),
+        ))
+    };
+
+    if let Some(root) = std::env::var_os(CHILD_DIR) {
+        let root = PathBuf::from(root);
+        let lifecycle = Arc::new(FakeLifecycle::new());
+        let run = instance_manager(
+            lifecycle.clone(),
+            SqliteProviderInstanceLedger::open_with_deployment_quota(
+                &root.join("run.sqlite"),
+                &root.join("xgovernor.db"),
+                "test-run",
+            )
+            .unwrap(),
+        );
+        let started = start(&run, "run-instance", "run-owner").await;
+        if std::env::var_os("XGOVERNOR_CAPACITY_TEST_RELEASED").is_some() {
+            started.unwrap();
+            run.stop_instance("run-instance").await.unwrap();
+        } else {
+            assert!(matches!(
+                expect_err(started),
+                ProviderControlError::ResourceLimitExceeded {
+                    current: 1,
+                    max: 1,
+                    ..
+                }
+            ));
+            assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 0);
+        }
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let lifecycle = Arc::new(FakeLifecycle::new());
+    let session = instance_manager(
+        lifecycle.clone(),
+        SqliteProviderInstanceLedger::open(&root.path().join("xgovernor.db")).unwrap(),
+    );
+    let gate = Arc::new(CreateGate {
+        entered: tokio::sync::Notify::new(),
+        proceed: tokio::sync::Notify::new(),
+    });
+    lifecycle.set_gate(gate.clone());
+    let pending = {
+        let session = session.clone();
+        tokio::spawn(async move { start(&session, "session-instance", "service").await })
+    };
+    gate.entered.notified().await;
+
+    let run_process = |released| {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "session_and_run_processes_share_durable_capacity",
+            ])
+            .env(CHILD_DIR, root.path());
+        if released {
+            command.env("XGOVERNOR_CAPACITY_TEST_RELEASED", "1");
+        }
+        command
+    };
+    let rejected = run_process(false).output().await.unwrap();
+    gate.proceed.notify_one();
+    pending.await.unwrap().unwrap();
+    assert!(
+        rejected.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    session.stop_instance("session-instance").await.unwrap();
+    let admitted = run_process(true).output().await.unwrap();
+    assert!(
+        admitted.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&admitted.stdout),
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+}
+
+#[tokio::test]
 async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
     let (manager, _lifecycle, _ledger) = manager_with(10);
     start(&manager, "r1", "owner-a").await.unwrap();

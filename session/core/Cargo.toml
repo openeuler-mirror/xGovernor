@@ -6,6 +6,7 @@ license.workspace = true
 build = false
 
 [dependencies]
+platform-execution = { path = "../../platform/execution" }
 async-trait.workspace = true
 base64.workspace = true
 serde.workspace = true

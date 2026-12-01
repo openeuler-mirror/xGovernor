@@ -8,7 +8,7 @@ from typing import Any
 from xgovernor_mcts.tests.mock_search import run_mock_search
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 from xgovernor_mcts.bridge.server import LifecycleServer
-from xgovernor_mcts.bridge.stdio_transport import StdioTransport
+from xgovernor_sdk.stdio_transport import StdioTransport
 
 
 class MockRunExecutor:

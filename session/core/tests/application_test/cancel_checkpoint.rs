@@ -27,8 +27,12 @@ async fn finish_cancelled_turn(runtime: &HoldingRuntime, mut submission: Session
     let sender = runtime.turn_sender.lock().await.take().unwrap();
     sender
         .send(RuntimeEvent::Completed {
-            outcome: SessionTurnOutcome::Cancelled,
-            usage: usage.clone(),
+            outcome: RuntimeTurnOutcome::Cancelled,
+            usage: RuntimeUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+            },
         })
         .await
         .unwrap();

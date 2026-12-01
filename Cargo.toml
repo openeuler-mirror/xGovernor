@@ -5,6 +5,8 @@ members = [
     "orchestration/workspace-pack",
     "orchestration/run-manager",
     "orchestration/cli",
+    "platform/agents/support",
+    "platform/execution",
     "platform/agents/pi",
     "platform/agents/opencode",
     "platform/agents/xiaoo",

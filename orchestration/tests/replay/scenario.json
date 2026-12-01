@@ -1,0 +1,24 @@
+{
+  "start_key": "workspace-replay",
+  "goal": "Reply exactly READY. Do not call any tools or write files.",
+  "content": "",
+  "code_source": {"kind": "local_repository", "path": "."},
+  "config": {
+    "algorithm": {
+      "namespace": "replay-sample",
+      "version": "1",
+      "schema": "urn:xgovernor:replay-sample:1",
+      "parameters": {"max_iters": 1, "branching": 1}
+    },
+    "backend": {"selection": "explicit", "backend": "e2b"},
+    "budget": {"max_tokens": 20000, "max_time_ms": 360000},
+    "network_policy": "offline",
+    "requirements": {
+      "capabilities": ["fork", "agent_turn", "file_read", "file_write"],
+      "isolation": "none",
+      "joint_snapshots": false,
+      "independent_branches": false
+    }
+  },
+  "approval": {"budget": {"max_tokens": 20000, "max_time_ms": 360000}}
+}

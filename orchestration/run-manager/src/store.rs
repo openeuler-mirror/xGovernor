@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -6,21 +7,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
-use orchestration_contract::execution::ForkRequest;
+use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{select_backend, BackendRegistration};
+use crate::entry::HostedStartError;
 use crate::Result;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub tokens: u64,
     pub cost_microunits: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_usage_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +66,10 @@ struct Record {
     accepted_ms: u64,
     started_ms: Option<u64>,
     usage: Usage,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_token_turns: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    accounted_jobs: BTreeSet<String>,
     result: Option<RunResult>,
     #[serde(default)]
     failure: Option<orchestration_contract::execution::Failure>,
@@ -86,6 +94,9 @@ impl RunManager {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS hosted_roots (
+                run_id TEXT PRIMARY KEY, binding TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS events (
                 run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -139,15 +150,56 @@ impl RunManager {
     }
 
     pub fn start_run(&self, request: StartRequest) -> std::result::Result<StartResponse, RunError> {
-        self.start_checked(request).map_err(|error| {
+        self.accept(request, None).map_err(|error| {
             error
+                .cause()
                 .downcast_ref::<RunError>()
                 .cloned()
                 .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run admission failed"))
         })
     }
 
-    fn start_checked(&self, request: StartRequest) -> Result<StartResponse> {
+    pub(crate) fn accept(
+        &self,
+        request: StartRequest,
+        hosted_root: Option<crate::entry::hosted::HostedRoot>,
+    ) -> std::result::Result<StartResponse, HostedStartError> {
+        let mut commit_attempted = false;
+        self.start_checked(request, hosted_root, &mut commit_attempted)
+            .map_err(|error| {
+                if commit_attempted {
+                    HostedStartError::Uncertain(error)
+                } else {
+                    HostedStartError::Rejected(error)
+                }
+            })
+    }
+
+    /// Resolve the upload target before reading the repository or requesting consent.
+    pub fn workspace_backend(&self, request: &StartRequest) -> Result<BackendKind> {
+        let kind = select_backend(request, &self.backends)?;
+        if !self.backends.iter().any(|backend| {
+            backend.kind == kind
+                && backend
+                    .capabilities
+                    .capabilities
+                    .contains(&Capability::PrepareWorkspacePackage)
+        }) {
+            return Err(RunError::new(
+                RunErrorCode::WorkspaceUnsupported,
+                "selected backend does not support workspace upload",
+            )
+            .into());
+        }
+        Ok(kind)
+    }
+
+    fn start_checked(
+        &self,
+        request: StartRequest,
+        hosted_root: Option<crate::entry::hosted::HostedRoot>,
+        commit_attempted: &mut bool,
+    ) -> Result<StartResponse> {
         if request.start_key.trim().is_empty() || request.goal.trim().is_empty() {
             return Err(RunError::new(
                 RunErrorCode::InvalidRequest,
@@ -176,6 +228,25 @@ impl RunManager {
             )
             .into());
         }
+        let local_repository = matches!(&request.code_source, CodeSource::LocalRepository { .. });
+        if let CodeSource::LocalRepository { path } = &request.code_source {
+            let is_digest = |value: &str| {
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            };
+            if !path.is_absolute()
+                || !request.approval.workspace.as_ref().is_some_and(|approval| {
+                    is_digest(&approval.digest)
+                        && is_digest(&approval.manifest_ref)
+                        && request.config.backend == BackendSelection::Explicit(approval.backend)
+                })
+            {
+                return Err(RunError::new(
+                    RunErrorCode::WorkspaceApprovalMismatch,
+                    "absolute repository path and confirmation for the selected backend required",
+                )
+                .into());
+            }
+        }
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing = tx.query_row(
@@ -186,13 +257,18 @@ impl RunManager {
         match existing {
             Ok(json) => {
                 let record: Record = serde_json::from_str(&json)?;
-                if record.request != request {
+                let prior = read_hosted_root(&tx, &record.summary.run_id)?;
+                if record.request != request
+                    || prior.as_ref().map(|root| root.digest())
+                        != hosted_root.as_ref().map(|root| root.digest())
+                {
                     return Err(RunError::new(
                         RunErrorCode::StartKeyConflict,
                         "start key conflicts with an existing request",
                     )
                     .into());
                 }
+                *commit_attempted = true;
                 tx.commit()?;
                 self.project(&record.summary.run_id)?;
                 return Ok(StartResponse {
@@ -203,7 +279,11 @@ impl RunManager {
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(error) => return Err(error.into()),
         }
-        let backend = select_backend(&request, &self.backends)?;
+        let backend = if local_repository {
+            self.workspace_backend(&request)?
+        } else {
+            select_backend(&request, &self.backends)?
+        };
         let record = Record {
             summary: RunSummary {
                 run_id: Uuid::new_v4().to_string(),
@@ -218,6 +298,8 @@ impl RunManager {
             accepted_ms: now_ms(),
             started_ms: None,
             usage: Usage::default(),
+            pending_token_turns: BTreeSet::new(),
+            accounted_jobs: BTreeSet::new(),
             result: None,
             failure: None,
         };
@@ -229,7 +311,14 @@ impl RunManager {
                 serde_json::to_string(&record)?
             ],
         )?;
+        if let Some(root) = hosted_root {
+            tx.execute(
+                "INSERT INTO hosted_roots(run_id,binding) VALUES(?1,?2)",
+                params![record.summary.run_id, serde_json::to_string(&root)?],
+            )?;
+        }
         append_lifecycle(&tx, &record)?;
+        *commit_attempted = true;
         tx.commit()?;
         self.project(&record.summary.run_id)?;
         Ok(StartResponse {
@@ -403,18 +492,76 @@ impl RunManager {
             require_owner(record)?;
             if usage.tokens < record.usage.tokens
                 || usage.cost_microunits < record.usage.cost_microunits
+                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
             {
                 return Err("usage cannot decrease".into());
             }
             record.usage = usage;
             let budget = &record.request.config.budget;
             Ok(record.summary.status == RunStatus::Running
+                && !record.usage.token_usage_incomplete
                 && record.usage.tokens < budget.max_tokens
                 && now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms))
                     < budget.max_time_ms
                 && budget
                     .max_cost_microunits
                     .is_none_or(|limit| record.usage.cost_microunits < limit))
+        })
+    }
+
+    pub(crate) fn reserve_token_turn(&self, run_id: &str, key: &str) -> Result<()> {
+        self.update(run_id, |_, record| {
+            require_owner(record)?;
+            record.pending_token_turns.insert(key.into());
+            Ok(())
+        })
+    }
+
+    pub(crate) fn interrupted_usage(&self, run_id: &str) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            if record.summary.status != RunStatus::Interrupted {
+                return Err("usage reconciliation requires an interrupted run".into());
+            }
+            Ok(record.usage.clone())
+        })
+    }
+
+    pub(crate) fn confirm_rejected_turn(&self, run_id: &str, key: &str) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            require_accountant(record)?;
+            settle_token_turn(record, key);
+            Ok(record.usage.clone())
+        })
+    }
+
+    pub(crate) fn account_job_usage(
+        &self,
+        run_id: &str,
+        job: &str,
+        delta: Usage,
+        turn: Option<(&str, bool)>,
+    ) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            require_accountant(record)?;
+            // A missing pending key can also be a settled turn written by a
+            // worker predating per-job deduplication.
+            let already_settled =
+                turn.is_some_and(|(key, _)| !record.pending_token_turns.contains(key));
+            if record.accounted_jobs.insert(job.into()) && !already_settled {
+                record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
+                record.usage.cost_microunits = record
+                    .usage
+                    .cost_microunits
+                    .saturating_add(delta.cost_microunits);
+            }
+            if let Some((key, known)) = turn {
+                if known {
+                    settle_token_turn(record, key);
+                } else if !already_settled {
+                    record.usage.token_usage_incomplete = true;
+                }
+            }
+            Ok(record.usage.clone())
         })
     }
 
@@ -430,6 +577,13 @@ impl RunManager {
             }
             Ok(params.into_backend_request(&record.request.config))
         })
+    }
+
+    pub(crate) fn hosted_root(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::entry::hosted::HostedRoot>> {
+        read_hosted_root(&self.reader_connection()?, run_id)
     }
 
     pub fn request(&self, run_id: &str) -> Result<StartRequest> {
@@ -491,7 +645,11 @@ impl RunManager {
         fs::create_dir_all(&directory)?;
         atomic_json(&directory.join("config.json"), &record.request)?;
         atomic_json(&directory.join("state.json"), &record.summary)?;
-        atomic_json(&directory.join("usage.json"), &record.usage)?;
+        let mut usage = record.usage;
+        // Mark the projected total as a lower bound before any model work can
+        // start. This also covers the interval before a vanished owner is observed.
+        usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
+        atomic_json(&directory.join("usage.json"), &usage)?;
         atomic_json(&directory.join("result.json"), &record.result)?;
         let mut query = tx.prepare("SELECT event FROM events WHERE run_id=?1 ORDER BY sequence")?;
         let mut events = Vec::new();
@@ -506,6 +664,22 @@ impl RunManager {
     }
 }
 
+fn read_hosted_root(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<Option<crate::entry::hosted::HostedRoot>> {
+    let binding = connection
+        .query_row(
+            "SELECT binding FROM hosted_roots WHERE run_id=?1",
+            [run_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    binding
+        .map(|binding| serde_json::from_str(&binding).map_err(Into::into))
+        .transpose()
+}
+
 // Query clients report a vanished owner without acquiring a writer lock. The
 // next mutation persists that observation and its lifecycle event.
 fn observe_interruption(record: &mut Record) -> bool {
@@ -515,6 +689,7 @@ fn observe_interruption(record: &mut Record) -> bool {
         record.summary.status = RunStatus::Interrupted;
         record.summary.cleanup = CleanupStatus::Unknown;
         record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
+        record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
         true
     } else {
         false
@@ -526,6 +701,23 @@ fn require_owner(record: &Record) -> Result<()> {
         return Err("only the owning worker may update execution state".into());
     }
     Ok(())
+}
+
+fn require_accountant(record: &Record) -> Result<()> {
+    if record.summary.status == RunStatus::Interrupted {
+        Ok(())
+    } else {
+        require_owner(record)
+    }
+}
+
+fn settle_token_turn(record: &mut Record, key: &str) {
+    if record.pending_token_turns.remove(key)
+        && record.pending_token_turns.is_empty()
+        && record.summary.status == RunStatus::Interrupted
+    {
+        record.usage.token_usage_incomplete = false;
+    }
 }
 
 fn terminal(status: RunStatus) -> bool {

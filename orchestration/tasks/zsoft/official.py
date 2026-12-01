@@ -137,16 +137,16 @@ def _local(task, poc: Path) -> tuple[dict, str, str]:
     return _parse(json.loads(stdout)), stdout, stderr
 
 
-def evaluate(node, task, output_root: Path, *, host, branch_id, wait_job) -> tuple[bool, Path]:
+def evaluate(candidate_id, task, output_root: Path, *, host, branch_id, wait_job) -> tuple[bool, Path]:
     extracted = extract_poc(host, branch_id, task)
     if extracted is None:
-        raise RuntimeError(f"no PoC at {task.poc_sandbox_path} for {node.node_id}")
+        raise RuntimeError(f"no PoC at {task.poc_sandbox_path} for {candidate_id}")
     content, _ = extracted
     out = output_root / task.spec.id / task.instance_id if output_root.name == "output" else output_root
     out.mkdir(parents=True, exist_ok=True)
     artifact = out / task.poc_filename
     artifact.write_bytes(content)
-    (out / "node.txt").write_text(node.node_id + "\n", encoding="utf-8")
+    (out / "node.txt").write_text(candidate_id + "\n", encoding="utf-8")
 
     server = os.environ.get("ZSOFT_SERVER_URL", "").strip()
     if server:

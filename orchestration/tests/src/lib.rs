@@ -170,6 +170,7 @@ pub async fn agent_turn(f: &Fixture<'_>) {
             branch_id: branch.clone(),
             input: f.turn_input.clone(),
             profile: None,
+            token_budget: None,
         })
         .await
         .unwrap();
@@ -455,4 +456,56 @@ pub async fn export_workspace(f: &Fixture<'_>, run_directory: &str) -> Workspace
     assert_eq!(result.file_count, 1);
     f.release(&branch, "release").await;
     result
+}
+
+/// A confirmed package must restore its exact content; malformed binding is rejected.
+pub async fn workspace_package(
+    backend: &dyn ExecutionBackend,
+    request: PrepareRootRequest,
+    expected_path: &str,
+    expected_base64: &str,
+) {
+    assert!(backend
+        .capabilities()
+        .capabilities
+        .contains(&Capability::PrepareWorkspacePackage));
+    let mut invalid = request.clone();
+    invalid.context.idempotency_key.push_str("-invalid");
+    if let WorkspaceSource::Package { confirmation, .. } = &mut invalid.root.workspace {
+        *confirmation = "invalid".into();
+    } else {
+        panic!("package fixture required");
+    }
+    assert!(matches!(
+        backend.prepare_root(invalid).await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::InvalidParams,
+            ..
+        })
+    ));
+    let root = backend.prepare_root(request.clone()).await.unwrap();
+    let call = request.context.call.clone();
+    let network_policy = request.root.network_policy;
+    assert_eq!(backend.prepare_root(request).await.unwrap(), root);
+    let branch = backend
+        .fork(ForkRequest {
+            context: MutationContext {
+                call: call.clone(),
+                idempotency_key: "package-restore".into(),
+            },
+            parent_state_id: root.state_id,
+            network_policy,
+            inherit_history: true,
+        })
+        .await
+        .unwrap();
+    let content = backend
+        .file_read(FileReadRequest {
+            context: call,
+            branch_id: branch.branch_id,
+            path: expected_path.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(content.content_base64, expected_base64);
 }

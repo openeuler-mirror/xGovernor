@@ -15,7 +15,6 @@ MODES.register(
     ModeSpec(
         id="generic",
         name="Generic Code Task",
-        prompts_dir="generic/prompts",
         load_task="generic_task",
         scorer="generic_test",
         materialize="generic-noop",

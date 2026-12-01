@@ -317,6 +317,12 @@ impl ExecutionBackend for MemoryBackend {
     }
 
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
+        if r.token_budget.is_some() {
+            return Err(BackendError::Rejected {
+                code: ErrorCode::Unsupported,
+                message: "model budgets are unavailable on the memory backend".into(),
+            });
+        }
         self.0
             .lock()
             .unwrap()
@@ -330,6 +336,7 @@ impl ExecutionBackend for MemoryBackend {
                         usage: BTreeMap::new(),
                         exit_code: None,
                         truncated: false,
+                        outcome: None,
                     }),
                 );
                 Ok(JobReceipt {
@@ -390,6 +397,7 @@ impl ExecutionBackend for MemoryBackend {
                         usage: BTreeMap::new(),
                         exit_code: Some(7),
                         truncated: false,
+                        outcome: None,
                     })
                 };
                 m.jobs.insert(job_id.clone(), state);

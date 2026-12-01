@@ -1,11 +1,27 @@
 use super::*;
 use futures_util::FutureExt;
+use platform_contracts_agent::LlmOverrideRequest;
 use platform_contracts_operation::capability::filesystem::ReadBytesRequest;
 use platform_contracts_sandbox::*;
 use platform_sandbox::{e2b::E2bProvider, OperationAttach};
-use session_contract::LlmOverrideRequest;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn cleanup_failure_message_keeps_category_and_redacts_before_truncating() {
+    let cleanup = OperationError::Transport {
+        message: format!(
+            "supervisor timeout credential-placeholder {}",
+            "界".repeat(900)
+        ),
+    };
+    let message = cleanup_failure_message(&cleanup, None, &["credential-placeholder"]);
+    assert!(message
+        .starts_with("Sandbox cleanup failed: transport error: supervisor timeout [redacted]"));
+    assert!(!message.contains("credential-placeholder"));
+    assert!(message.len() <= 2048 && message.ends_with('…'));
+}
+
 fn checked<T>(r: Result<T, RuntimeError>) -> Result<T, Box<dyn std::error::Error>> {
     r.map_err(|e| format!("{e:?}").into())
 }
@@ -58,8 +74,8 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
         while let Some(event)=rx.recv().await {
             log.push_str(&serde_json::to_string(&event)?);
             match event {
-                RuntimeEvent::ToolActivity{name,status:session_contract::SessionToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
-                RuntimeEvent::Completed{outcome:SessionTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
+                RuntimeEvent::ToolActivity{name,status:platform_contracts_agent::RuntimeToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
+                RuntimeEvent::Completed{outcome:RuntimeTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
                 RuntimeEvent::Failed{error,..}=>{
                     return Err(format!("turn failed: {}",error.message).into());
                 },
@@ -218,7 +234,7 @@ async fn controlled_active_plugins_and_model_tools() -> TestResult {
     let mut complete = false;
     while let Some(event) = rx.recv().await {
         if let RuntimeEvent::Completed {
-            outcome: SessionTurnOutcome::Complete,
+            outcome: RuntimeTurnOutcome::Complete,
             ..
         } = event
         {
@@ -290,12 +306,12 @@ async fn turn_step_limit_completes_with_usage() -> TestResult {
             match event {
                 RuntimeEvent::Completed { outcome, usage } => terminal = Some((outcome, usage)),
                 RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
-                RuntimeEvent::ToolActivity { phase: session_contract::SessionToolActivityPhase::Begin, .. } => tools += 1,
+                RuntimeEvent::ToolActivity { phase: platform_contracts_agent::RuntimeToolActivityPhase::Begin, .. } => tools += 1,
                 _ => {}
             }
         }
         let (outcome, usage) = terminal.ok_or("missing terminal event")?;
-        assert_eq!(outcome, SessionTurnOutcome::MaxTurns);
+        assert_eq!(outcome, RuntimeTurnOutcome::MaxTurns);
         assert_eq!(tools, 1, "only the first step may run tools");
         assert_eq!(session.bridge.model_requests.load(Ordering::Acquire), 2);
         assert!(usage.total_tokens > 0);
@@ -386,7 +402,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
             RuntimeEvent::Completed { outcome, usage } => {
-                assert_eq!(outcome, SessionTurnOutcome::BudgetExhausted);
+                assert_eq!(outcome, RuntimeTurnOutcome::BudgetExhausted);
                 assert!(usage.total_tokens > 0);
             },
             other => panic!("expected completed time budget, got {other:?}"),
@@ -444,8 +460,8 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         let mut tool = false; let mut completed = false;
         while let Some(event) = events.recv().await {
             match event {
-                RuntimeEvent::ToolActivity { status: session_contract::SessionToolActivityStatus::Succeeded, .. } => tool = true,
-                RuntimeEvent::Completed { outcome: SessionTurnOutcome::Complete, usage } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
+                RuntimeEvent::ToolActivity { status: platform_contracts_agent::RuntimeToolActivityStatus::Succeeded, .. } => tool = true,
+                RuntimeEvent::Completed { outcome: RuntimeTurnOutcome::Complete, usage } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
                 RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
                 _ => {},
             }
@@ -458,4 +474,110 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     }.await;
     checked(runtime.stop("restored").await)?;
     result
+}
+
+#[tokio::test]
+async fn model_token_allowance_blocks_the_next_provider_request() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let token_limit = 1024;
+    let first = json!({"messages":[{"role":"user","content":"ready"}],"max_tokens":4096});
+    let expected_output = token_limit - serde_json::to_vec(&first).unwrap().len() as u64 - 256;
+    let provider = Router::new().route(
+        "/chat/completions",
+        post(move |Json(value): Json<Value>| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(value["max_tokens"], expected_output);
+                Json(json!({"usage":{"prompt_tokens":250,"completion_tokens":50,"total_tokens":300}}))
+            }
+        }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir().unwrap();
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    *bridge.token_budget.lock().await = Some(token_limit);
+    let (url, proxy) = bridge.listen().await.unwrap();
+    let client = reqwest::Client::new();
+    let send = |body: Value| {
+        client
+            .post(format!("{url}/model/chat/completions"))
+            .bearer_auth(&bridge.token)
+            .json(&body)
+            .send()
+    };
+    let response = send(first).await.unwrap();
+    assert!(response.status().is_success());
+    response.bytes().await.unwrap();
+    let response = send(json!({"messages":[{"role":"user","content":"x".repeat(500)}]}))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert!(bridge.token_cutoff.load(Ordering::Acquire));
+    assert_eq!(bridge.usage.lock().await.total_tokens, 300);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    proxy.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_model_request_before_headers_fences_turn_balance() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post, Router};
+    use tokio::sync::Notify;
+
+    let received = Arc::new(Notify::new());
+    let provider = Router::new().route(
+        "/chat/completions",
+        post({
+            let received = received.clone();
+            move || {
+                let received = received.clone();
+                async move {
+                    received.notify_one();
+                    std::future::pending::<axum::http::StatusCode>().await
+                }
+            }
+        }),
+    );
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
+    let directory = tempfile::tempdir().unwrap();
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    *bridge.token_budget.lock().await = Some(1024);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", bridge.token).parse().unwrap(),
+    );
+    let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"ready"}]}"#);
+
+    let request = tokio::spawn(crate::bridge::model(
+        State(bridge.clone()),
+        headers.clone(),
+        body.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), received.notified())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(!bridge.usage_complete.load(Ordering::Acquire));
+    let next = crate::bridge::model(State(bridge.clone()), headers, body).await;
+    assert_eq!(next.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(bridge.model_requests.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.usage.lock().await.total_tokens, 0);
+    server.abort();
 }

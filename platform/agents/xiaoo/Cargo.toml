@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-platform-sandbox = { path = "../../sandbox" }
+platform-agent-support = { path = "../support" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -14,13 +14,9 @@ tokio-util.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-session-contract = { path = "../../../session/contract" }
-platform-contracts-sandbox = { path = "../../contracts/sandbox" }
 platform-contracts-operation = { path = "../../contracts/operation" }
 platform-contracts-agent = { path = "../../contracts/agent" }
-session-core = { path = "../../../session/core" }
 base64.workspace = true
-platform-agent-pi = { path = "../pi" }
 xiaoo-api.workspace = true
 xiaoo-core.workspace = true
 llm-client.workspace = true
@@ -31,6 +27,10 @@ prompt.workspace = true
 tool.workspace = true
 
 [dev-dependencies]
+platform-contracts-sandbox = { path = "../../contracts/sandbox" }
+session-contract = { path = "../../../session/contract" }
+session-core = { path = "../../../session/core" }
+platform-sandbox = { path = "../../sandbox" }
 tempfile.workspace = true
 
 [[bin]]

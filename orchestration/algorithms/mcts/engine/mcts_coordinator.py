@@ -7,11 +7,15 @@ from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
-from .host_api import Clock, HostCapabilities, RunContext, SystemClock
+from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
 from .fork_policy import ForkContext, ForkDecision
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
+
+
+class ExpansionStopped(RuntimeError):
+    """A path that could not finish because model work reached the budget cutoff."""
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,8 @@ class Coordinator:
                     child.solution, child.query = exp.output, exp.query
                     child.oracle_version = exp.oracle_version
                     parent.children.append(child); backprop(child, exp.score)
+                except ExpansionStopped:
+                    pass
                 except ExpansionFailed as exc:
                     child.failed, child.feedback = True, str(exc)
                     parent.children.append(child)
@@ -191,6 +197,9 @@ class Coordinator:
                     job = futures.pop(future)
                     try:
                         result = future.result()
+                    except ExpansionStopped:
+                        job.parent.pending_children = max(0, job.parent.pending_children - 1)
+                        continue
                     except ExpansionFailed as exc:
                         job.child.failed, job.child.feedback = True, str(exc)
                         job.parent.children.append(job.child)

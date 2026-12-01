@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 
-from xgovernor_mcts.engine.mcts_protocol import PROTOCOL_VERSION
+from xgovernor_sdk.protocol import PROTOCOL_VERSION
 
 ALL_CAPABILITIES = [
     "snapshot",

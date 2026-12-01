@@ -62,9 +62,6 @@ pub enum WorkspaceSpec {
         #[serde(default)]
         subdirectory: Option<String>,
     },
-    Shared {
-        workspace_ref: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -72,8 +69,6 @@ pub enum WorkspaceSpec {
 pub struct DeploymentProfile {
     #[serde(default)]
     pub profile: Option<String>,
-    #[serde(default)]
-    pub resource_class: Option<String>,
     #[serde(default)]
     pub options: Value,
 }

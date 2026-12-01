@@ -19,6 +19,12 @@ impl Store {
             .map_err(internal)?;
         Ok(Self(Mutex::new(db)))
     }
+    pub fn open_existing(path: &std::path::Path) -> BackendResult<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(internal)?;
+        Ok(Self(Mutex::new(db)))
+    }
+
     pub fn get<T: DeserializeOwned>(&self, kind: &str, id: &str) -> BackendResult<Option<T>> {
         let value: Option<String> = self
             .0
@@ -40,6 +46,30 @@ impl Store {
             params![kind,id,serde_json::to_string(value).map_err(internal)?]).map_err(internal)?;
         Ok(())
     }
+    pub fn insert<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> BackendResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO own_objects VALUES (?1,?2,?3)",
+                params![kind, id, serde_json::to_string(value).map_err(internal)?],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    pub fn remove(&self, kind: &str, id: &str) -> BackendResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM own_objects WHERE kind=?1 AND id=?2",
+                params![kind, id],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
     pub fn update<T: DeserializeOwned + Serialize>(
         &self,
         kind: &str,

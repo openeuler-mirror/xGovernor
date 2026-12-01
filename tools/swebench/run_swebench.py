@@ -394,44 +394,12 @@ class Runner:
         raise RuntimeError("Event stream ended without a terminal event; partial trace retained")
 
     def evaluate(self, spec, row, prediction, folder):
-        from swebench.harness.grading import get_eval_report
-        evaluation = folder / "evaluation"
-        evaluation.mkdir()
-        image = self.ensure_image(spec.instance_image_key, folder)
-        name = "swe-eval-" + uuid.uuid4().hex[:24]
-        (evaluation / "eval.sh").write_text(spec.eval_script)
-        (evaluation / "model.patch").write_text(prediction["model_patch"] or "")
-        save(evaluation / "image.json", {"name": spec.instance_image_key, "digest": image})
-        created = False
-        try:
-            self.docker_cmd("create", "--name", name, "--network", "none",
-                "--cpus", str(self.args.cpus), "--memory", f"{self.args.memory_mb}m", "--pids-limit", "512",
-                "--entrypoint", "/usr/bin/sleep", image, "infinity")
-            created = True
-            self.docker_cmd("start", name)
-            self.docker_cmd("exec", "-w", "/testbed", name, "git", "reset", "--hard", row["base_commit"])
-            self.docker_cmd("exec", "-w", "/testbed", name, "git", "clean", "-fd")
-            for filename in ("eval.sh", "model.patch"):
-                self.docker_cmd("cp", evaluation / filename, f"{name}:/tmp/{filename}")
-            if prediction["model_patch"]:
-                self.docker_cmd("exec", "-w", "/testbed", name, "git", "apply", "--verbose", "/tmp/model.patch",
-                                log_path=evaluation / "apply-patch.log")
-            result = self.docker_cmd("exec", name, "bash", "/tmp/eval.sh",
-                log_path=evaluation / "test-output.log", timeout=self.args.test_timeout, check=False)
-            report = get_eval_report(spec, prediction, str(evaluation / "test-output.log"), include_tests_status=True)
-            save(evaluation / "report.json", report)
-            detail = report[row["instance_id"]]
-            status = detail.get("tests_status", {})
-            baseline_valid = (len(status.get("FAIL_TO_PASS", {}).get("failure", [])) == len(spec.FAIL_TO_PASS)
-                and not status.get("PASS_TO_PASS", {}).get("failure", [])
-                and detail.get("patch_successfully_applied", False))
-            output = {"resolved": bool(detail.get("resolved")), "eval_exit_code": result.returncode,
-                      "tests_status": status, "baseline_valid": baseline_valid}
-            save(folder / "result.json", output)
-            return output
-        finally:
-            if created:
-                self.docker_cmd("rm", "-f", name, timeout=60)
+        from xgovernor_tasks.swe_bench.official import evaluate_instance
+
+        return evaluate_instance(
+            spec, row, prediction, folder, docker=self.docker_cmd, cpus=self.args.cpus,
+            memory_mb=self.args.memory_mb, timeout=self.args.test_timeout, save=save,
+        )
 
 
 def parser():

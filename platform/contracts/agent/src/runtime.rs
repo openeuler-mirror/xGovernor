@@ -26,7 +26,7 @@ pub trait AgentRuntime: Send + Sync {
     /// must opt in rather than silently ignore protocol/capability declarations.
     fn validate_llm_config(
         &self,
-        config: Option<&session_contract::LlmOverrideRequest>,
+        config: Option<&crate::LlmOverrideRequest>,
     ) -> Result<(), RuntimeError> {
         if config.is_some_and(|config| config.api.is_some() || config.capabilities.is_some()) {
             return Err(RuntimeError::InvalidRequest {
@@ -80,7 +80,7 @@ pub trait AgentRuntime: Send + Sync {
     async fn describe_llm(
         &self,
         _runtime_id: &str,
-    ) -> Result<Option<session_contract::ResolvedLlmDescriptor>, RuntimeError> {
+    ) -> Result<Option<crate::ResolvedLlmDescriptor>, RuntimeError> {
         Ok(None)
     }
 

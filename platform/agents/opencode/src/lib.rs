@@ -3,10 +3,10 @@ mod bridge;
 use async_trait::async_trait;
 use bridge::{Bridge, TOOLS};
 use futures_util::StreamExt;
+use platform_agent_support::{process_group, OperationExecutionExt};
 use platform_contracts_agent::*;
-use platform_sandbox::{execution::OperationExecutionExt, process_group};
+use platform_contracts_operation::OperationError;
 use serde_json::{json, Value};
-use session_contract::{SessionTurnOutcome, SessionUsage};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
@@ -753,6 +753,33 @@ fn sanitize(value: &mut Value, secrets: &[&str]) {
         _ => {}
     }
 }
+
+fn cleanup_failure_message(
+    cleanup: &OperationError,
+    primary: Option<&RuntimeError>,
+    secrets: &[&str],
+) -> String {
+    const MAX_BYTES: usize = 2048;
+    // Display names the error category and omits any captured command output.
+    let mut message = format!("Sandbox cleanup failed: {cleanup}");
+    if let Some(primary) = primary {
+        message.push_str(&format!("; turn error: {primary:?}"));
+    }
+    let mut value = Value::String(message);
+    sanitize(&mut value, secrets);
+    let Value::String(mut message) = value else {
+        unreachable!("sanitizing a string preserves its type");
+    };
+    if message.len() > MAX_BYTES {
+        let mut end = MAX_BYTES - '…'.len_utf8();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push('…');
+    }
+    message
+}
 #[async_trait]
 impl AgentRuntime for OpenCodeRuntime {
     fn runtime_kind(&self) -> &str {
@@ -823,6 +850,16 @@ impl AgentRuntime for OpenCodeRuntime {
                 "Model and reasoning overrides are not supported during a turn",
             ));
         }
+        let token_budget = request
+            .ext
+            .get("xgovernor.turn_token_budget")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("Turn token budget must be positive"))
+            })
+            .transpose()?;
         let s = self.session(&request.runtime_id).await?;
         let gate = s.gate.clone().try_lock_owned().map_err(|_| busy())?;
         if s.poisoned.load(Ordering::Acquire) {
@@ -833,7 +870,9 @@ impl AgentRuntime for OpenCodeRuntime {
             .begin_turn(&request.turn_id)
             .await
             .map_err(|_| failure("Sandbox turn could not begin"))?;
-        *s.bridge.usage.lock().await = SessionUsage::default();
+        *s.bridge.usage.lock().await = RuntimeUsage::default();
+        *s.bridge.token_budget.lock().await = token_budget;
+        s.bridge.token_cutoff.store(false, Ordering::Release);
         s.bridge.usage_complete.store(true, Ordering::Release);
         s.bridge.model_requests.store(0, Ordering::Release);
         s.bridge.limit_reached.store(false, Ordering::Release);
@@ -844,7 +883,13 @@ impl AgentRuntime for OpenCodeRuntime {
             let _gate = gate;
             let driven = tokio::time::timeout(s.turn_timeout, drive_turn(&s, &request, &tx)).await;
             let timed_out = driven.is_err();
-            let mut result = driven.unwrap_or(Ok(SessionTurnOutcome::BudgetExhausted));
+            let mut result = driven.unwrap_or_else(|_| {
+                if token_budget.is_some() {
+                    Err(failure("OpenCode turn timed out"))
+                } else {
+                    Ok(RuntimeTurnOutcome::BudgetExhausted)
+                }
+            });
             let _cancel = s.cancellation.lock().await;
             if timed_out || result.is_err() {
                 if !timed_out {
@@ -893,13 +938,17 @@ impl AgentRuntime for OpenCodeRuntime {
             };
             let event = match (result, cleanup) {
                 (Ok(outcome), Ok(())) => RuntimeEvent::Completed { outcome, usage },
-                (result, _) => RuntimeEvent::Failed {
+                (result, cleanup) => RuntimeEvent::Failed {
                     error: RuntimeFailure {
                         code: "opencode_turn_failed".into(),
-                        message: result
-                            .err()
-                            .map(|e| format!("{e:?}"))
-                            .unwrap_or_else(|| "Sandbox cleanup failed".into()),
+                        message: match cleanup {
+                            Err(error) => cleanup_failure_message(
+                                &error,
+                                result.as_ref().err(),
+                                &[&s.bridge.model_key, &s.bridge.token, &s.api.password],
+                            ),
+                            Ok(()) => format!("{:?}", result.expect_err("failed turn")),
+                        },
                         retryable: false,
                         details: json!({"usage_complete": metering.is_ok() && s.bridge.usage_complete.load(Ordering::Acquire)}),
                     },
@@ -959,7 +1008,7 @@ async fn drive_turn(
     s: &Session,
     r: &RuntimeTurnRequest,
     tx: &mpsc::Sender<RuntimeEvent>,
-) -> Result<SessionTurnOutcome, RuntimeError> {
+) -> Result<RuntimeTurnOutcome, RuntimeError> {
     let id = s.bridge.session.read().await.clone();
     let response = s
         .api
@@ -979,7 +1028,7 @@ async fn drive_turn(
     let mut cancelled = s.cancel.subscribe();
     let mut limit_interrupted = false;
     if *cancelled.borrow() {
-        return Ok(SessionTurnOutcome::Cancelled);
+        return Ok(RuntimeTurnOutcome::Cancelled);
     }
     let mut buffer = Vec::new();
     let mut sequence = 0;
@@ -989,14 +1038,15 @@ async fn drive_turn(
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
             _ = s.bridge.limit_notify.notified(), if !limit_interrupted => {
-                if s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
+                if s.bridge.token_cutoff.load(Ordering::Acquire)
+                    || s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
                     limit_interrupted = true;
                     s.api.post(&format!("/api/session/{id}/interrupt"), json!({})).await?;
                 }
                 continue;
             }
             _ = cancelled.changed() => {
-                if *cancelled.borrow() { break 'events SessionTurnOutcome::Cancelled; }
+                if *cancelled.borrow() { break 'events RuntimeTurnOutcome::Cancelled; }
                 continue;
             }
         }
@@ -1063,8 +1113,8 @@ async fn drive_turn(
                     "session.tool.input.started"
                     | "session.tool.success"
                     | "session.tool.failed" => {
-                        use session_contract::{
-                            SessionToolActivityPhase as Phase, SessionToolActivityStatus as Status,
+                        use platform_contracts_agent::{
+                            RuntimeToolActivityPhase as Phase, RuntimeToolActivityStatus as Status,
                         };
                         let tool_id = data["id"].as_str().unwrap_or("").to_owned();
                         let begin = event["type"] == "session.tool.input.started";
@@ -1091,13 +1141,16 @@ async fn drive_turn(
                         .await
                         .map_err(|_| failure("Runtime receiver closed"))?;
                     }
-                    "session.execution.succeeded" => break 'events SessionTurnOutcome::Complete,
-                    "session.execution.interrupted" => break 'events SessionTurnOutcome::Cancelled,
+                    "session.execution.succeeded" => break 'events RuntimeTurnOutcome::Complete,
+                    "session.execution.interrupted" => break 'events RuntimeTurnOutcome::Cancelled,
+                    "session.execution.failed" if s.bridge.token_cutoff.load(Ordering::Acquire) => {
+                        break 'events RuntimeTurnOutcome::BudgetExhausted;
+                    }
                     "session.execution.failed"
                         if s.bridge.model_requests.load(Ordering::Acquire)
                             > s.bridge.max_requests.load(Ordering::Acquire) =>
                     {
-                        break 'events SessionTurnOutcome::MaxTurns;
+                        break 'events RuntimeTurnOutcome::MaxTurns;
                     }
                     "session.execution.failed" => {
                         let mut error = data["error"].clone();
@@ -1127,18 +1180,24 @@ async fn drive_turn(
         .await
         .map_err(|_| failure("Runtime receiver closed"))?;
     }
+    if *cancelled.borrow() {
+        return Ok(RuntimeTurnOutcome::Cancelled);
+    }
+    if s.bridge.token_cutoff.load(Ordering::Acquire) {
+        s.check_logs().await?;
+        return Ok(RuntimeTurnOutcome::BudgetExhausted);
+    }
     let outcome = if limit_interrupted
-        || (outcome == SessionTurnOutcome::Complete
+        || (outcome == RuntimeTurnOutcome::Complete
             && s.bridge.limit_reached.load(Ordering::Acquire))
     {
-        SessionTurnOutcome::MaxTurns
+        RuntimeTurnOutcome::MaxTurns
     } else {
         outcome
     };
-    if outcome == SessionTurnOutcome::Cancelled {
-        return Ok(outcome);
+    if outcome != RuntimeTurnOutcome::Cancelled {
+        s.check_logs().await?;
     }
-    s.check_logs().await?;
     Ok(outcome)
 }
 

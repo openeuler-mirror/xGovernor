@@ -3,6 +3,7 @@
 use super::{args, transport, DockerConfig};
 use platform_contracts_sandbox::ProviderControlError;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -56,6 +57,133 @@ impl Journal {
             )
             .map_err(transport)
     }
+    pub fn create_intent(
+        &self,
+        name: &str,
+        owner: &str,
+        request: &str,
+        image: &str,
+        expires_at_ms: u64,
+    ) -> Result<u64, ProviderControlError> {
+        let db = self.db.lock().unwrap();
+        let detail = json!({
+            "owner": owner, "request_id": request, "image_id": image,
+            "expires_at_ms": expires_at_ms
+        });
+        db.execute(
+            "INSERT INTO docker_control(identity,state,updated_ms,detail)
+             VALUES(?1,'creating',?2,?3)
+             ON CONFLICT(identity) DO UPDATE SET state='creating', generation=0,
+                 updated_ms=excluded.updated_ms, detail=excluded.detail
+             WHERE docker_control.state='closed'
+               AND json_extract(docker_control.detail,'$.expires_at_ms') <= ?2
+               AND json_extract(docker_control.detail,'$.owner') = ?4
+               AND json_extract(docker_control.detail,'$.request_id') = ?5
+               AND json_extract(docker_control.detail,'$.image_id') = ?6",
+            params![
+                name,
+                super::now_ms(),
+                detail.to_string(),
+                owner,
+                request,
+                image
+            ],
+        )
+        .map_err(transport)?;
+        let (state, body): (String, String) = db
+            .query_row(
+                "SELECT state,detail FROM docker_control WHERE identity=?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(transport)?;
+        let stored: Value = serde_json::from_str(&body).map_err(transport)?;
+        if state == "creating"
+            && stored["owner"] == owner
+            && stored["request_id"] == request
+            && stored["image_id"] == image
+        {
+            if let Some(expires) = stored["expires_at_ms"].as_u64() {
+                return Ok(expires);
+            }
+        }
+        Err(super::conflict(
+            "Docker creation intent has changed or was retired",
+        ))
+    }
+
+    pub fn created(
+        &self,
+        name: &str,
+        id: &str,
+        expiry: Option<u64>,
+    ) -> Result<(), ProviderControlError> {
+        let changed = self
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE docker_control SET state='created', updated_ms=?2,
+             detail=json_set(detail,'$.id',?3) WHERE identity=?1 AND state='creating'
+             AND json_extract(detail,'$.expires_at_ms') IS ?4",
+                params![name, super::now_ms(), id, expiry],
+            )
+            .map_err(transport)?;
+        if changed == 0 {
+            return Err(super::conflict("Docker creation intent was retired"));
+        }
+        Ok(())
+    }
+
+    pub fn expired_container_intent(
+        &self,
+        instance: &super::ProviderInstance,
+        name: &str,
+    ) -> Result<Option<String>, ProviderControlError> {
+        let metadata = &instance.metadata;
+        let Some(expiry) = metadata["expires_at_ms"].as_u64() else {
+            return Ok(None);
+        };
+        if expiry > super::now_ms() {
+            return Ok(None);
+        }
+        let db = self.db.lock().unwrap();
+        let entry = db.query_row(
+            "SELECT detail FROM docker_control WHERE identity=?1 AND state IN ('creating','created')",
+            [name],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(transport)?;
+        let Some(body) = entry else {
+            return Ok(None);
+        };
+        let detail: Value = serde_json::from_str(&body).map_err(transport)?;
+        let matches = detail["owner"] == metadata["owner_ref"]
+            && detail["request_id"] == metadata["request_id"]
+            && detail["image_id"] == metadata["image_id"]
+            && detail["expires_at_ms"].as_u64() == Some(expiry)
+            && detail["id"]
+                .as_str()
+                .is_none_or(|id| id == instance.instance_id.0);
+        Ok(matches.then_some(body))
+    }
+
+    pub fn close_expired_container(
+        &self,
+        name: &str,
+        detail: &str,
+    ) -> Result<(), ProviderControlError> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE docker_control SET state='closed', updated_ms=?2
+             WHERE identity=?1 AND detail=?3 AND state IN ('creating','created')",
+                params![name, super::now_ms(), detail],
+            )
+            .map_err(transport)?;
+        Ok(())
+    }
+
     pub fn generation(&self, id: &str) -> Result<u64, ProviderControlError> {
         Ok(self
             .db

@@ -102,6 +102,10 @@ pub enum CodeSource {
     Snapshot {
         state_id: String,
     },
+    /// Package the current contents of this Git repository after confirmation.
+    LocalRepository {
+        path: std::path::PathBuf,
+    },
     WorkspacePackage {
         digest: String,
         manifest_ref: String,
@@ -111,7 +115,9 @@ pub enum CodeSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct WorkspaceApproval {
+    /// SHA-256 of the proposed archive.
     pub digest: String,
+    /// SHA-256 binding the complete manifest, including the upload target.
     pub manifest_ref: String,
     pub backend: BackendKind,
 }

@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Serialize, Deserialize)]
-struct LeaseRecord {
-    expires_at: String,
-    reclaiming: bool,
+pub(super) struct LeaseRecord {
+    pub(super) expires_at: String,
+    pub(super) reclaiming: bool,
 }
 impl OwnBackend {
     pub(super) fn run_live(&self) -> BackendResult<bool> {
@@ -37,12 +37,19 @@ impl OwnBackend {
     pub(super) fn start_reaper(&self) {
         let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
+            let mut next_maintenance = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
                 let backend = OwnBackend(inner);
+                if tokio::time::Instant::now() >= next_maintenance
+                    && matches!(backend.run_live(), Ok(true))
+                {
+                    next_maintenance = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let _ = backend.heartbeat().await;
+                }
                 if backend
                     .0
                     .store
@@ -122,13 +129,28 @@ impl OwnBackend {
             _ => Err(internal("invalid lease result")),
         }
     }
-    pub(super) async fn prepare_root_impl(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
+    pub(super) async fn prepare_root_impl(
+        &self,
+        mut r: PrepareRootRequest,
+    ) -> BackendResult<Snapshot> {
         self.check(&r.context.call, Some(Capability::PrepareRoot))?;
         if r.root.network_policy != self.0.policy {
             return Err(error(
                 ErrorCode::CapabilityDenied,
                 "root policy differs from run admission",
             ));
+        }
+        if let Some(seed) = self.0.borrowed_root.get() {
+            if !matches!(&r.root.workspace, WorkspaceSource::Snapshot { state_id } if state_id == &seed.state_id)
+            {
+                return Err(error(
+                    ErrorCode::CapabilityDenied,
+                    "root does not match the admitted checkpoint",
+                ));
+            }
+            r.root
+                .working_directory
+                .clone_from(&seed.manifest.workspace.root);
         }
         let cwd = Path::new(&r.root.working_directory);
         if !cwd.is_absolute()
@@ -141,121 +163,122 @@ impl OwnBackend {
                 "absolute normalized working directory required",
             ));
         }
+        if matches!(&r.root.workspace, WorkspaceSource::Package { .. }) {
+            return self.prepare_package(r).await;
+        }
         let b = self.clone();
         let request = r.clone();
         match self.mutation(&r.context, "host.prepare_root", &r, async move {
             let branch = id();
+            let borrowed = b.0.borrowed_root.get();
             match &request.root.workspace {
-                WorkspaceSource::Package { .. } => return Err(error(ErrorCode::Unsupported, "workspace packages are unsupported").into()),
+                WorkspaceSource::Package { .. } => unreachable!(),
                 WorkspaceSource::Snapshot { state_id } => {
-                    let state = b.state(state_id)?;
-                    let checkpoint = b.0.repository.get_checkpoint(&state.checkpoint).await.map_err(internal)?
-                        .ok_or_else(|| error(ErrorCode::StateExpired, "root snapshot missing"))?;
-                    if checkpoint.workspace.root != request.root.working_directory {
-                        return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
+                    if let Some(seed) = borrowed {
+                        b.restore_manifest(seed.manifest.clone(), &branch, false).await?;
+                        b.verify_root_instance(&branch).await?;
+                    } else {
+                        let state = b.state(state_id)?;
+                        if state.manifest.workspace.root != request.root.working_directory {
+                            return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
+                        }
+                        b.load(state_id, &branch, true).await?;
                     }
-                    b.load(state, &branch, true).await?;
                 }
                 WorkspaceSource::Git { repository, commit } => {
+                    if let Some(source) = &b.0.worktree {
+                        if repository != &source.repository {
+                            return Err(error(ErrorCode::CapabilityDenied, "requested repository differs from the configured worktree source").into());
+                        }
+                    }
                     if !repository.starts_with("https://") || repository.contains('@') || repository.contains('?')
                         || !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
-                    let template = match &request.root.environment {
-                        EnvironmentRef::Template(t) => t.clone(),
-                        EnvironmentRef::Image(image) => b.0.store.get::<String>("image", image)?
-                            .ok_or_else(|| error(ErrorCode::Unsupported, "image must first be built as a registered E2B template"))?,
-                    };
-                    if template.is_empty() { return Err(error(ErrorCode::InvalidParams, "template required").into()); }
-                    b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
-                    b.0.app.open(&b.0.owner, session::SessionOpenRequest {
-                        runtime_id: Some(branch.clone()), runtime_kind: None, conversation_id: branch.clone(), sender_id: b.0.owner.principal.clone(),
-                        workspace: session::WorkspaceSpec::Git { url: repository.clone(), reference: Some(commit.clone()), subdirectory: None },
-                        deployment: session::DeploymentProfile { options: json!({"provider_options":{"template_id":template,"workspace_root":request.root.working_directory,"allow_internet_access":b.0.policy == NetworkPolicy::AllowInternet}}), ..Default::default() },
-                        requested_capabilities: Default::default(), llm: b.0.llm.clone(), ext: b.0.bootstrap.clone(), lease: b.0.lease.clone(),
-                    }).await.map_err(internal)?;
+                    let mut options = json!({});
+                    match b.0.environment {
+                        Environment::E2b => {
+                            let template = match &request.root.environment {
+                                EnvironmentRef::Template(t) => t.clone(),
+                                EnvironmentRef::Image(image) => b.0.store.get::<String>("image", image)?
+                                    .ok_or_else(|| error(ErrorCode::Unsupported, "image must first be built as a registered E2B template"))?,
+                            };
+                            if template.is_empty() { return Err(error(ErrorCode::InvalidParams, "template required").into()); }
+                            options["template_id"] = json!(template);
+                        }
+                        Environment::Docker => {
+                            // The provider resolves the image from host configuration.
+                            options["bootstrap"] = json!(true);
+                        }
+                        Environment::Worktree(_) => {
+                            options["commit"] = json!(commit);
+                        }
+                    }
+                    b.provision_root_inner(
+                        &branch, &request.root.working_directory, options, b.0.llm.clone(),
+                    ).await?;
+                    if b.0.worktree.is_none() {
                     // An offline template contains the repository and dependencies.
                     // Missing objects fail offline; only an admitted online root may fetch.
                     let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
-                    let script = r#"import subprocess,sys
+                    let script = r#"import os,shutil,subprocess,sys
 repo,commit,online=sys.argv[1:]
 def git(*args): return subprocess.run(['git',*args],capture_output=True)
 if git('cat-file','-e',commit+'^{commit}').returncode:
  if online!='true' or git('fetch','--no-tags',repo,commit).returncode: raise SystemExit(2)
 if git('checkout','--detach','--force',commit).returncode: raise SystemExit(3)
 if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): raise SystemExit(4)
+def fail(error): raise error
+for parent, dirs, files in os.walk('.', onerror=fail):
+ if '.git' in dirs:
+  dirs.remove('.git')
+  path=os.path.join(parent,'.git')
+  if os.path.islink(path): os.unlink(path)
+  else: shutil.rmtree(path)
+ if '.git' in files: os.unlink(os.path.join(parent,'.git'))
+
 "#;
                     let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
-                    if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "template Git commit preparation failed").into()); }
+                    if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into()); }
+                    }
                 }
             }
             b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
             let snapshot = b.save_snapshot(&branch).await?;
             b.stop_branch(&branch).await?;
+            if let Some(seed) = borrowed {
+                b.0.store.put("root_handoff", &seed.digest, &snapshot.state_id)?;
+            }
             Ok(MutationResult::PrepareRoot(snapshot))
         }).await? { MutationResult::PrepareRoot(v) => Ok(v), _ => Err(internal("invalid prepared root result")) }
     }
     async fn remaining_resources(&self) -> BackendResult<Vec<ResourceIdentity>> {
         let mut remaining = Vec::new();
-        let branches: BTreeSet<_> = self
-            .0
-            .store
-            .list::<BranchRecord>("branch")?
-            .into_iter()
-            .map(|(id, b)| {
-                if !b.released {
-                    remaining.push(ResourceIdentity {
-                        kind: "branch".into(),
-                        id: id.clone(),
-                    });
-                }
-                id
-            })
-            .collect();
-        for (state, record) in self.0.store.list::<StateRecord>("state")? {
-            if self
-                .0
-                .repository
-                .get_checkpoint(&record.checkpoint)
-                .await
-                .map_err(internal)?
-                .is_some()
-            {
+        for (id, branch) in self.0.store.list::<BranchRecord>("branch")? {
+            if !branch.released {
                 remaining.push(ResourceIdentity {
-                    kind: "snapshot".into(),
-                    id: state,
+                    kind: "branch".into(),
+                    id,
                 });
             }
         }
-        let states: BTreeSet<_> = self
-            .0
-            .store
-            .list::<StateRecord>("state")?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        for (intent, body) in self
-            .0
-            .repository
-            .operation_intents()
-            .await
-            .map_err(internal)?
-        {
-            if body["checkpoint"]
-                .as_str()
-                .is_some_and(|t| states.contains(t))
-                || body["target"]
-                    .as_str()
-                    .is_some_and(|t| branches.contains(t))
-                || body["source"]
-                    .as_str()
-                    .is_some_and(|t| branches.contains(t))
-            {
-                remaining.push(ResourceIdentity {
-                    kind: "intent".into(),
-                    id: intent,
-                });
-            }
+        for (id, _) in self.0.store.list::<StateRecord>("state")? {
+            remaining.push(ResourceIdentity {
+                kind: "snapshot".into(),
+                id,
+            });
+        }
+        for (id, _) in self.0.store.list::<runtime::CaptureIntent>("capture")? {
+            remaining.push(ResourceIdentity {
+                kind: "intent".into(),
+                id,
+            });
+        }
+        for (id, _) in self.0.store.list::<runtime::ProvisionIntent>("provision")? {
+            remaining.push(ResourceIdentity {
+                kind: "intent".into(),
+                id,
+            });
         }
         for (job, record) in self.0.store.list::<JobRecord>("job")? {
             if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
@@ -277,7 +300,7 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
         );
         Ok(remaining)
     }
-    async fn reclaim_resources(
+    pub(super) async fn reclaim_resources(
         &self,
         budget: Duration,
         expired_only: bool,
@@ -328,33 +351,20 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
         let remaining = self.remaining_resources().await?;
         if remaining.iter().all(|r| r.kind == "operation") {
             let proof = async {
-                // Fork persists its branch before dispatch. Under the exclusive
-                // run gate, this set includes every possible fork target, even
-                // when an older operation has no direct target association.
-                for (branch, _) in self.0.store.list::<BranchRecord>("branch")? {
-                    let instance = self
-                        .0
-                        .manager
-                        .pending_snapshot_load_instance(&branch)
-                        .await
-                        .map_err(internal)?
-                        .ok_or_else(|| {
-                            error(ErrorCode::BranchBusy, "fork target absence is unconfirmed")
-                        })?;
-                    self.0
-                        .manager
-                        .abort_pending_snapshot_load(&branch, Some(instance))
-                        .await
-                        .map_err(internal)?;
+                if self
+                    .0
+                    .store
+                    .list::<BranchRecord>("branch")?
+                    .iter()
+                    .all(|(_, branch)| branch.released)
+                {
+                    Ok(())
+                } else {
+                    Err(error(
+                        ErrorCode::BranchBusy,
+                        "fork target absence is unconfirmed",
+                    ))
                 }
-                Ok(())
-            };
-            let proof = async {
-                tokio::time::timeout_at(deadline, proof)
-                    .await
-                    .map_err(|_| {
-                        error(ErrorCode::DeadlineExceeded, "reclamation proof timed out")
-                    })?
             };
             if let Err(e) = settle_reclaimed_forks(&self.0.store, proof).await {
                 message = format!("{e:?}");
@@ -413,7 +423,7 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
                     }
                     WorkspaceRef::Snapshot(state) => {
                         let branch = id();
-                        b.load(b.state(state)?, &branch, true).await?;
+                        b.load(state, &branch, true).await?;
                         (branch, true)
                     }
                 };
@@ -763,6 +773,123 @@ mod tests {
                 .reclaiming
         );
     }
+    #[tokio::test]
+    async fn prepare_root_settles_confirmed_provider_rejection() {
+        use platform_agent_opencode::OpenCodeRuntime;
+        use platform_contracts_sandbox::ProviderKind;
+        use platform_sandbox::{
+            e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
+        };
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let response = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /sandboxes "));
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; content_length];
+            request.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["timeout"], 3601);
+            let refusal = r#"{"message":"Timeout cannot be greater than 1 hours"}"#;
+            write!(stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                refusal.len()).unwrap();
+        });
+        let provider = Arc::new(E2bProvider::new());
+        let ledger = Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap());
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            ledger,
+            ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(1),
+        ));
+        let call = CallContext {
+            plugin_id: "test".into(),
+            run_id: "run".into(),
+            timeout_ms: 5000,
+        };
+        let backend = OwnBackend::open(
+            Path::new(":memory:"),
+            Arc::new(OpenCodeRuntime::new("unused")),
+            manager,
+            json!({"api_base": api_base, "api_key":"local-test", "timeout_secs":3601}),
+            "owner".into(),
+            call.clone(),
+            [Capability::PrepareRoot, Capability::ReclaimRun].into(),
+            NetworkPolicy::Offline,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let context = |key: &str| MutationContext {
+            call: call.clone(),
+            idempotency_key: key.into(),
+        };
+        backend
+            .0
+            .store
+            .put(
+                "lease",
+                "run",
+                &LeaseRecord {
+                    expires_at: (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
+                    reclaiming: false,
+                },
+            )
+            .unwrap();
+        let request = PrepareRootRequest {
+            context: context("root"),
+            root: RootDescription {
+                environment: EnvironmentRef::Template("template".into()),
+                workspace: WorkspaceSource::Git {
+                    repository: "https://example.com/repository".into(),
+                    commit: "a".repeat(40),
+                },
+                working_directory: "/testbed".into(),
+                network_policy: NetworkPolicy::Offline,
+            },
+        };
+        let rejected = backend.prepare_root(request.clone()).await;
+        assert!(
+            matches!(&rejected, Err(BackendError::Rejected { message, .. })
+            if message.contains("Timeout cannot be greater"))
+        );
+        response.join().unwrap();
+        assert_eq!(backend.prepare_root(request).await, rejected);
+        let reclaimed = backend
+            .reclaim_run(ReclaimRunRequest {
+                context: context("reclaim"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.status, ReclaimStatus::Complete);
+        assert!(reclaimed.remaining.is_empty());
+    }
+
     #[tokio::test]
     async fn reclaimed_fork_requires_platform_proof_and_preserves_unknown_result() {
         let path = std::env::temp_dir().join(format!("own-reclamation-{}.sqlite", id()));

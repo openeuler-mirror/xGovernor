@@ -78,6 +78,27 @@ impl SqliteSessionRepository {
         let _ = conn.pragma_update(None, "busy_timeout", 5_000i64);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS snapshot_operations (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS checkpoint_run_pins (
+                start_key TEXT PRIMARY KEY,
+                runtime_id TEXT NOT NULL,
+                checkpoint_id TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoint_run_pins_checkpoint
+                ON checkpoint_run_pins(checkpoint_id);
+            CREATE TABLE IF NOT EXISTS checkpoint_run_attempts (
+                id TEXT PRIMARY KEY,
+                start_key TEXT NOT NULL,
+                runtime_id TEXT NOT NULL,
+                checkpoint_id TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoint_run_attempts_key
+                ON checkpoint_run_attempts(start_key);
+            CREATE INDEX IF NOT EXISTS idx_checkpoint_run_attempts_checkpoint
+                ON checkpoint_run_attempts(checkpoint_id);
+            CREATE VIEW IF NOT EXISTS checkpoint_run_references AS
+                SELECT start_key,runtime_id,checkpoint_id FROM checkpoint_run_pins
+                UNION ALL
+                SELECT start_key,runtime_id,checkpoint_id FROM checkpoint_run_attempts;
             CREATE TABLE IF NOT EXISTS sessions (
                 runtime_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL,
@@ -317,8 +338,113 @@ impl SessionRepository for SqliteSessionRepository {
     ) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || { conn.lock().unwrap().execute("INSERT INTO snapshot_operations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,body.to_string()]).map(|_|()).map_err(|e|internal_error(e.to_string())) }).await.map_err(|e|internal_error(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let db = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?;
+            let changed = db
+                .execute(
+                    "INSERT INTO snapshot_operations(id, body)
+                 SELECT ?1, ?2 WHERE NOT EXISTS(
+                     SELECT 1 FROM checkpoint_run_references WHERE checkpoint_id=substr(?1,8)
+                         AND substr(?1,1,7)='delete:'
+                 )
+                 ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                    params![id, body.to_string()],
+                )
+                .map_err(|error| internal_error(error.to_string()))?;
+            if changed == 0 {
+                return Err(SessionDomainError::Conflict {
+                    message: "checkpoint is pinned by an admitted or pending run".into(),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
     }
+
+    async fn pin_checkpoint(
+        &self,
+        runtime_id: &str,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<Option<String>, SessionDomainError> {
+        let conn = self.conn.clone();
+        let (runtime_id, checkpoint_id, start_key) = (
+            runtime_id.to_owned(),
+            checkpoint_id.to_owned(),
+            start_key.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let db = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?;
+            db.query_row(
+                "INSERT INTO checkpoint_run_attempts(id,start_key,runtime_id,checkpoint_id)
+                 SELECT lower(hex(randomblob(16))),?1,?2,?3 FROM checkpoints
+                 WHERE checkpoint_id=?3 AND source_runtime_id=?2
+                 AND NOT EXISTS(SELECT 1 FROM snapshot_operations WHERE id='delete:'||?3)
+                 AND NOT EXISTS(
+                     SELECT 1 FROM checkpoint_run_references
+                     WHERE start_key=?1 AND (runtime_id<>?2 OR checkpoint_id<>?3)
+                 )
+                 RETURNING id",
+                params![start_key, runtime_id, checkpoint_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| internal_error(error.to_string()))
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+    }
+
+    async fn rollback_checkpoint_pin(&self, attempt_id: &str) -> Result<(), SessionDomainError> {
+        let conn = self.conn.clone();
+        let attempt_id = attempt_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let db = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?;
+            db.execute(
+                "DELETE FROM checkpoint_run_attempts WHERE id=?1",
+                [attempt_id],
+            )
+            .map(|_| ())
+            .map_err(|error| internal_error(error.to_string()))
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+    }
+
+    async fn release_checkpoint_pin(
+        &self,
+        runtime_id: &str,
+        checkpoint_id: &str,
+        start_key: &str,
+    ) -> Result<(), SessionDomainError> {
+        let conn = self.conn.clone();
+        let (runtime_id, checkpoint_id, start_key) = (
+            runtime_id.to_owned(),
+            checkpoint_id.to_owned(),
+            start_key.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut db = conn.lock().map_err(|error| internal_error(error.to_string()))?;
+            let tx = db.transaction().map_err(|error| internal_error(error.to_string()))?;
+            tx.execute(
+                "DELETE FROM checkpoint_run_attempts WHERE start_key=?1 AND runtime_id=?2 AND checkpoint_id=?3",
+                params![start_key, runtime_id, checkpoint_id],
+            ).map_err(|error| internal_error(error.to_string()))?;
+            tx.execute(
+                "DELETE FROM checkpoint_run_pins WHERE start_key=?1 AND runtime_id=?2 AND checkpoint_id=?3",
+                params![start_key, runtime_id, checkpoint_id],
+            ).map_err(|error| internal_error(error.to_string()))?;
+            tx.commit().map_err(|error| internal_error(error.to_string()))
+        }).await.map_err(|error| internal_error(error.to_string()))?
+    }
+
     async fn operation_intents(
         &self,
     ) -> Result<Vec<(String, serde_json::Value)>, SessionDomainError> {
@@ -394,7 +520,8 @@ impl SessionRepository for SqliteSessionRepository {
                 .lock()
                 .map_err(|_| "sqlite session repository lock poisoned".to_string())?;
             conn.execute(
-                "DELETE FROM checkpoints WHERE checkpoint_id = ?1",
+                "DELETE FROM checkpoints WHERE checkpoint_id=?1
+                 AND NOT EXISTS(SELECT 1 FROM checkpoint_run_references WHERE checkpoint_id=?1)",
                 params![checkpoint_id],
             )
             .map(|changed| changed > 0)
@@ -624,6 +751,39 @@ mod tests {
             created_at_ms: 1,
         };
         repo.save_checkpoint(cp).await.unwrap();
+        let first = repo
+            .pin_checkpoint("source", "cp", "start")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(repo);
+        let repo = SqliteSessionRepository::open(&path).unwrap();
+        let retry = repo
+            .pin_checkpoint("source", "cp", "start")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(repo
+            .pin_checkpoint("other", "cp", "start")
+            .await
+            .unwrap()
+            .is_none());
+        let deletion = serde_json::json!({"kind":"delete","checkpoint":"cp"});
+        repo.rollback_checkpoint_pin(&retry).await.unwrap();
+        assert!(matches!(
+            repo.save_operation_intent("delete:cp", deletion.clone())
+                .await,
+            Err(SessionDomainError::Conflict { .. }),
+        ));
+        assert!(!repo.delete_checkpoint("cp").await.unwrap());
+        repo.release_checkpoint_pin("other", "cp", "start")
+            .await
+            .unwrap();
+        assert!(repo
+            .save_operation_intent("delete:cp", deletion.clone())
+            .await
+            .is_err());
+        repo.rollback_checkpoint_pin(&first).await.unwrap();
         repo.save_operation_intent(
             "delete:cp",
             serde_json::json!({"kind":"delete","checkpoint":"cp"}),
@@ -633,6 +793,11 @@ mod tests {
         drop(repo);
         let repo = SqliteSessionRepository::open(&path).unwrap();
         assert_eq!(repo.operation_intents().await.unwrap().len(), 1);
+        assert!(repo
+            .pin_checkpoint("source", "cp", "retry")
+            .await
+            .unwrap()
+            .is_none());
         assert!(repo.get_checkpoint("cp").await.unwrap().is_none());
         assert_eq!(repo.list_checkpoints(None, 200, 0).await.unwrap().total, 0);
         assert!(repo.delete_checkpoint("cp").await.unwrap());

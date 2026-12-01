@@ -6,7 +6,7 @@ import base64
 from dataclasses import dataclass, field
 from typing import Any
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, require_capability
+from xgovernor_sdk.protocol import ProtocolError, require_capability
 
 
 @dataclass

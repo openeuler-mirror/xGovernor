@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-agent-support = { path = "../support" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-operation = { path = "../../contracts/operation" }
-session-contract = { path = "../../../session/contract" }
-platform-sandbox = { path = "../../sandbox" }
 async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
@@ -20,4 +19,5 @@ tokio = { workspace = true, features = ["process", "fs", "io-util", "net", "sync
 uuid.workspace = true
 
 [dev-dependencies]
+platform-sandbox = { path = "../../sandbox" }
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }

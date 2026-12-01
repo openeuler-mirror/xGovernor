@@ -10,7 +10,7 @@ import jsonschema
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 from xgovernor_mcts.bridge.launch_spec import resolve_profile_source
 from xgovernor_mcts.bridge.server import LifecycleServer
-from xgovernor_mcts.bridge.stdio_transport import StdioTransport
+from xgovernor_sdk.stdio_transport import StdioTransport
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_tasks.common.mode import MODES
 
@@ -43,7 +43,7 @@ def main():
         if spec.id == "deepswe":
             arguments.update(oracle_dir=Path("oracles"), root_state_id=params["root_state_id"])
         task = spec.loader()(spec, **arguments)
-        return BenchmarkStrategy(task, spec.scorer_fn(), oracle=getattr(task, "oracle_host_path", None),
+        return BenchmarkStrategy(task, oracle=getattr(task, "oracle_host_path", None),
                                  evaluation_version=f"{spec.id}:{spec.scorer}:v1")
 
     def executor_factory(params, transport, emit, *, strategy):

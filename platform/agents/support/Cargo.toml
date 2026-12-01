@@ -1,0 +1,18 @@
+[package]
+name = "platform-agent-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+platform-contracts-agent = { path = "../../contracts/agent" }
+platform-contracts-operation = { path = "../../contracts/operation" }
+platform-execution = { path = "../../execution" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

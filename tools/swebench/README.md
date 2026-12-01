@@ -118,7 +118,7 @@ astropy__astropy-14995
 ## 依赖与配置
 
 - Linux、本地 Docker socket、cgroup v2。模型请求由宿主机发出；agent 工具容器和验收容器均使用 `network=none`。
-- Python **3.11+**。入口自动准备独立 venv 并安装 `tools/swebench/swebench-requirements.txt`，固定使用 `swebench==4.1.0` 的测试规范和判分 API。
+- Python **3.11+**。入口自动准备独立 venv 并安装 `tools/swebench/swebench-requirements.txt`，固定使用 `swebench==4.1.0` 的测试规范和判分 API，并安装本仓的任务包与执行 SDK。
 - 数据集默认 `SWE-bench/SWE-bench_Verified`，优先复用仓库同级 `.cache/huggingface/datasets` 中对应的 Arrow 缓存，否则下载。可用 `--dataset-file` 指定完整的 JSON/JSONL/Arrow 数据集，或 `--dataset-cache` 指定缓存。
 - 解题和验收都直接使用 `swebench/sweb.eval...` 官方实例镜像，不构建派生镜像。xGovernor 在解题容器启动后写入 helper、准备 `/testbed` 和 `/home/agent` 的 UID 10001 权限；运行脚本在容器内恢复到 `base_commit`。准备过程不把参考补丁、官方测试补丁放进 agent 容器。
 - 验收使用单独的官方实例容器，应用生成补丁，然后运行官方 `TestSpec.eval_script` 和 `get_eval_report`。脚本自行管理 Docker 容器，未调用 harness 的整个 CLI。离线环境缺少构建依赖时会在终端显示失败信息，需要补全镜像环境；不会用其他测试命令悄悄替代官方脚本。
@@ -172,3 +172,17 @@ pi 和 xiaoO 均支持在会话打开请求中指定**容器内**的工作目录
 初始化要求镜像已有 `/bin/sh`、`/bin/bash`、`/usr/bin/sleep` 和 Python 3.11+（自动检查 `/usr/local/bin/python3`、`/usr/bin/python3`、`/opt/miniconda3/bin/python`）。不自动下载依赖。初始化目录不能为 `/` 或符号链接；递归修改所有权不会跟随仓库中的符号链接。测试依赖仍由镜像提供，SWE-bench 的 Python 测试使用 `conda run --no-capture-output -n testbed ...`。
 
 初始化由管控进程执行 root 命令；只有写入 helper 和修复工作区所有权的 bootstrap `docker exec` 使用 `--privileged`，该权限仅作用于这次可信 exec，不改变容器的 `Privileged=false`。容器仍只将 `CHOWN` 加入 capability bounding set，并保留 `CapDrop=ALL`、`no-new-privileges`、无挂载和所选网络策略；agent 默认仍是 UID 10001，有效与 permitted capabilities 均为 0。helper 通过同目录临时文件和原子替换安装，可覆盖先前失败留下的只读 helper，并避免跟随目标符号链接。失败时新容器被移除，不向 agent 开放工具。默认 `bootstrap: false` 保持已有预配置镜像的行为及全部 capabilities 被移除的策略。
+
+## E2B root templates
+
+Use a SWE-bench image with the instance checked out under `/testbed`.
+The template build can reach the package index to install pytest for the
+testbed interpreter. Set `E2B_API_KEY` in the builder process environment.
+
+```sh
+python3 -m pip install ./orchestration/sdk ./orchestration/tasks 'e2b==2.64.0'
+python3 tools/swebench/build_e2b_template.py --image IMAGE --name TEMPLATE_NAME
+```
+
+Use the returned template ID in the provider's image mapping and set the
+run's network policy to offline.

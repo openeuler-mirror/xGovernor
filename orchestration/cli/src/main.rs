@@ -1,15 +1,8 @@
-mod assembly;
+mod start;
 
 use clap::{Parser, Subcommand};
-use orchestration_contract::{
-    execution::{CallContext, NetworkPolicy},
-    run::*,
-};
-use orchestration_run_manager::{
-    config::{BackendRegistration, Configuration},
-    service::Service,
-    Result, RunManager,
-};
+use orchestration_contract::run::*;
+use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -28,6 +21,9 @@ enum Action {
     Run {
         #[arg(long)]
         request: PathBuf,
+        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
+        #[arg(long)]
+        confirm_workspace: Option<String>,
     },
     Status {
         run_id: String,
@@ -53,6 +49,12 @@ enum Action {
         limit: u32,
     },
     Mcp,
+    /// Settle expired own E2B resources from durable run journals.
+    Reap,
+    /// Reconcile the recorded model usage of an interrupted run.
+    ReconcileUsage {
+        run_id: String,
+    },
     Install {
         #[arg(long)]
         target: String,
@@ -118,34 +120,12 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let mut registrations = Vec::new();
-
-    if matches!(args.action, Action::Run { .. } | Action::Mcp) {
-        for descriptor in &config.backends {
-            if registrations
-                .iter()
-                .any(|r: &BackendRegistration| r.kind == descriptor.kind)
-            {
-                return Err("duplicate backend registration".into());
-            }
-            let probe = tempfile::tempdir()?;
-            let provider = assembly::assemble(
-                descriptor,
-                &config,
-                probe.path(),
-                CallContext {
-                    plugin_id: "admission".into(),
-                    run_id: "admission".into(),
-                    timeout_ms: 1000,
-                },
-                NetworkPolicy::Offline,
-                false,
-            )?;
-            registrations.push(BackendRegistration {
-                kind: descriptor.kind,
-                capabilities: provider.capabilities(),
-            });
-        }
+    if matches!(args.action, Action::Reap) {
+        println!(
+            "{}",
+            serde_json::to_string(&orchestration_run_manager::entry::reap(&config).await?)?
+        );
+        return Ok(());
     }
     let manager = if matches!(
         args.action,
@@ -153,7 +133,7 @@ async fn run() -> Result<()> {
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
-        RunManager::open(&config.runs_dir, registrations)?
+        RunManager::open(&config.runs_dir, Vec::new())?
     };
     let service = Service {
         manager,
@@ -161,7 +141,10 @@ async fn run() -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let value = match args.action {
-        Action::Run { request } => {
+        Action::Run {
+            request,
+            confirm_workspace,
+        } => {
             let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
             if let Some(config) = value["config"].as_object_mut() {
                 config
@@ -169,7 +152,7 @@ async fn run() -> Result<()> {
                     .or_insert_with(|| serde_json::json!({"selection":"auto"}));
             }
             let request: StartRequest = serde_json::from_value(value)?;
-            serde_json::to_value(service.start_run(request)?)?
+            start::run(&service, &config, request, confirm_workspace).await?
         }
         Action::Status {
             run_id,
@@ -198,7 +181,7 @@ async fn run() -> Result<()> {
             limit,
         })?)?,
         Action::Mcp => {
-            orchestration_mcp::McpServer::new(service)
+            orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
                     tokio::io::BufReader::new(tokio::io::stdin()),
                     tokio::io::stdout(),
@@ -207,43 +190,15 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Action::Worker { run_id } => {
-            let selected = service
-                .manager
-                .result_run(ResultRequest {
-                    run_id: run_id.clone(),
-                })?
-                .run
-                .backend
-                .ok_or("run has no selected backend")?;
-            let descriptor = config
-                .backends
-                .iter()
-                .find(|b| b.kind == selected)
-                .ok_or("recorded backend is no longer configured")?;
-            let request = service.manager.request(&run_id)?;
-            let directory = service.manager.run_directory(&run_id)?;
-            let provider = assembly::assemble(
-                descriptor,
-                &config,
-                &directory,
-                CallContext {
-                    plugin_id: request.config.algorithm.namespace.clone(),
-                    run_id: run_id.clone(),
-                    timeout_ms: 1000,
-                },
-                request.config.network_policy,
-                true,
-            )?;
-            orchestration_run_manager::worker::execute(
-                &service.manager,
-                &config,
-                provider,
-                &run_id,
-            )
-            .await?;
+            orchestration_run_manager::entry::run_worker(&service.manager, &config, &run_id)
+                .await?;
             return Ok(());
         }
-        Action::Install { .. } => unreachable!(),
+        Action::ReconcileUsage { run_id } => serde_json::to_value(
+            orchestration_run_manager::entry::reconcile_usage(&service.manager, &config, &run_id)
+                .await?,
+        )?,
+        Action::Install { .. } | Action::Reap => unreachable!(),
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(())

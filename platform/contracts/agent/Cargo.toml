@@ -9,7 +9,6 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-session-contract = { path = "../../../session/contract" }
 platform-contracts-operation = { path = "../operation" }
 
 [dev-dependencies]

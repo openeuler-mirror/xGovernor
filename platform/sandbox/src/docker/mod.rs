@@ -1,7 +1,7 @@
-//! Experimental, administrator-only Docker tool backend. No host mounts; opt-in idle filesystem snapshots.
+//! Host-managed Docker environments with filesystem snapshots and no host mounts.
 mod bootstrap;
 mod operations;
-use bootstrap::{bootstrapped, BOOTSTRAP};
+use bootstrap::{bootstrapped, BOOTSTRAP, BOOTSTRAP_USER, TOOL_USER};
 mod snapshots;
 
 use crate::OperationAttach;
@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const LABEL: &str = "io.xgovernor.docker-prototype";
 const OWNER: &str = "io.xgovernor.owner";
 const REQUEST: &str = "io.xgovernor.request";
+const EXPIRES: &str = "io.xgovernor.expires-at-ms";
 const WORKSPACE: &str = "/workspace";
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -39,16 +40,27 @@ pub struct DockerProviderOptions {
     #[serde(default)]
     pub workspace_root: Option<String>,
     #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
     pub network_mode: DockerNetworkMode,
+    #[serde(default)]
+    pub isolate_peers: bool,
     /// Install the bundled helper and prepare workspace ownership in the container.
     #[serde(default)]
     pub bootstrap: bool,
 }
 
 impl DockerProviderOptions {
-    /// Parse the shared admission/provider contract. Paths refer to the container,
-    /// never to a host mount, and remain unchanged through attach and restore.
+    /// Parse session-facing options. Image selection belongs to trusted hosts.
     pub fn parse(value: &Value) -> Result<Self, ProviderControlError> {
+        if value.get("image").is_some() {
+            return Err(invalid("Docker image selection requires host admission"));
+        }
+        Self::parse_host(value)
+    }
+
+    /// Paths refer to the container and remain unchanged through attach and restore.
+    pub fn parse_host(value: &Value) -> Result<Self, ProviderControlError> {
         let options: Self = serde_json::from_value(if value.is_null() {
             json!({})
         } else {
@@ -56,6 +68,11 @@ impl DockerProviderOptions {
         })
         .map_err(|error| invalid(format!("invalid Docker provider_options: {error}")))?;
         validate_workspace_root(options.workspace_root())?;
+        if options.image.as_deref().is_some_and(|image| {
+            image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace)
+        }) {
+            return Err(invalid("invalid Docker image reference"));
+        }
         if options.bootstrap && options.workspace_root() == "/" {
             return Err(invalid("Docker bootstrap cannot use / as workspace_root"));
         }
@@ -104,6 +121,11 @@ fn invalid(message: impl ToString) -> ProviderControlError {
 fn transport(message: impl ToString) -> ProviderControlError {
     ProviderControlError::Transport {
         message: message.to_string(),
+    }
+}
+fn conflict(message: &str) -> ProviderControlError {
+    ProviderControlError::Conflict {
+        message: message.into(),
     }
 }
 fn unsupported(capability: &str) -> ProviderControlError {
@@ -166,6 +188,13 @@ impl DockerProvider {
         })
     }
 
+    pub fn snapshot_ttl(&self) -> Option<std::time::Duration> {
+        self.config
+            .limits
+            .snapshot_enabled
+            .then(|| std::time::Duration::from_secs(self.config.limits.snapshot_ttl_secs))
+    }
+
     fn control(&self, id: &str) -> Result<Arc<Control>, ProviderControlError> {
         let mut controls = self.controls.lock().unwrap();
         if let Some(control) = controls.get(id) {
@@ -191,7 +220,12 @@ impl DockerProvider {
         let l = &self.config.limits;
         let has = |v: &Value, s: &str| v.as_array().is_some_and(|a| a.iter().any(|x| x == s));
         if expected_image.is_some_and(|image| image != &value["Image"])
-            || c["User"] != "10001:10001"
+            || c["User"]
+                != if c["Labels"][BOOTSTRAP] == "v2" {
+                    BOOTSTRAP_USER
+                } else {
+                    TOOL_USER
+                }
             || h["Privileged"] != false
             || h["Init"] != true
             || !has(&h["CapDrop"], "ALL")
@@ -213,6 +247,9 @@ impl DockerProvider {
             || h["DeviceRequests"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
+            || l.cgroup_parent
+                .as_ref()
+                .is_some_and(|parent| h["CgroupParent"] != parent.as_str())
             || h["NanoCpus"].as_u64() != Some(l.cpus as u64 * 1_000_000_000)
             || h["Memory"].as_u64() != Some(l.memory_mb * 1024 * 1024)
             || h["MemorySwap"] != h["Memory"]
@@ -231,6 +268,7 @@ impl DockerProvider {
     /// Called by the assembly layer every monitor interval. Never touches another deployment.
     pub async fn maintenance(&self) -> Result<(), ProviderControlError> {
         let low_disk = self.config.free_bytes().await? < self.config.limits.reserve_bytes;
+        self.reclaim_expired_containers().await?;
         for instance in self.list_instances().await? {
             let id = &instance.instance_id.0;
             let control = self.control(id)?;
@@ -264,6 +302,9 @@ impl DockerProvider {
             if state == "ready" && value["State"]["Running"] != true {
                 let _guard = control.gate.lock().await;
                 if control.state()? == "ready" {
+                    if value["HostConfig"]["NetworkMode"] != "none" {
+                        self.preflight_isolated_bridge().await?;
+                    }
                     self.config.checked(args(&["start", id])).await?;
                 }
             }
@@ -274,6 +315,29 @@ impl DockerProvider {
             }
         }
         self.reconcile_snapshots().await?;
+        Ok(())
+    }
+
+    async fn reclaim_expired_containers(&self) -> Result<(), ProviderControlError> {
+        let _creation = self.creation_lock.lock().await;
+        for instance in self.list_instances().await? {
+            let Some(name) = instance.metadata["container_name"].as_str() else {
+                continue;
+            };
+            let name = name.trim_start_matches('/');
+            let Some(intent) = self.journal.expired_container_intent(&instance, name)? else {
+                continue;
+            };
+            self.delete(ProviderDeleteRequest {
+                backend_id: instance.backend_id,
+                instance_id: Some(instance.instance_id),
+                snapshot_id: None,
+                reason: ProviderLifecycleReason::ErrorCleanup,
+                correlation: Value::Null,
+            })
+            .await?;
+            self.journal.close_expired_container(name, &intent)?;
+        }
         Ok(())
     }
 
@@ -323,16 +387,71 @@ impl DockerProvider {
         if info["OSType"] != "linux"
             || info["CgroupVersion"] != "2"
             || info["MemoryLimit"] != true
+            || info["SwapLimit"] != true
             || info["PidsLimit"] != true
             || info["CpuCfsQuota"] != true
         {
             return Err(invalid(
-                "Docker prototype requires Linux, cgroup v2, memory and PID limits",
+                "Docker requires Linux, cgroup v2, CPU, memory, swap and PID limits",
             ));
         }
         self.config
             .checked(args(&["image", "inspect", &self.config.image]))
             .await?;
+        Ok(())
+    }
+
+    pub async fn preflight_isolated_bridge(&self) -> Result<(), ProviderControlError> {
+        let output = self
+            .config
+            .run(
+                &args(&[
+                    "network",
+                    "inspect",
+                    "bridge",
+                    "--format",
+                    "{{json .Options}}",
+                ]),
+                None,
+                30_000,
+            )
+            .await?;
+        let unavailable =
+            || unsupported("Docker bridge requires inter-container communication disabled");
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            if message.contains("No such network") || message.contains("network bridge not found") {
+                return Err(unavailable());
+            }
+            return Err(transport(message));
+        }
+        let options: Value = serde_json::from_slice(&output.stdout).map_err(transport)?;
+        if options["com.docker.network.bridge.enable_icc"] != "false" {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    async fn ensure_network_isolation(
+        &self,
+        mode: DockerNetworkMode,
+    ) -> Result<(), ProviderControlError> {
+        if mode != DockerNetworkMode::None {
+            self.preflight_isolated_bridge().await?;
+        }
+        Ok(())
+    }
+
+    fn expiry(value: &Value) -> Option<u64> {
+        value["Config"]["Labels"][EXPIRES].as_str()?.parse().ok()
+    }
+
+    fn ensure_live(value: &Value) -> Result<(), ProviderControlError> {
+        if Self::expiry(value).is_some_and(|expires| now_ms() >= expires) {
+            return Err(ProviderControlError::NotFound {
+                resource_ref: value["Id"].as_str().unwrap_or("expired container").into(),
+            });
+        }
         Ok(())
     }
 
@@ -389,6 +508,7 @@ impl DockerProvider {
             },
             metadata: json!({"workspace_root": value["Config"]["WorkingDir"], "image_id": value["Image"], "deployment": self.config.deployment,
                 "owner_ref": value["Config"]["Labels"][OWNER], "request_id": value["Config"]["Labels"][REQUEST],
+                "expires_at_ms": Self::expiry(value), "network_mode": value["HostConfig"]["NetworkMode"],
                 "pids_limit": self.config.limits.pids, "container_name": value["Name"], "effective_limits": self.config.limits, "helper_protocol": 2}),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
@@ -401,9 +521,9 @@ impl DockerProvider {
         provider_options: &Value,
         resource_limits: &ProviderResourceLimits,
     ) -> Result<DockerProviderOptions, ProviderControlError> {
-        let options = DockerProviderOptions::parse(provider_options)?;
+        let options = DockerProviderOptions::parse_host(provider_options)?;
         if *resource_limits != ProviderResourceLimits::default() {
-            return Err(invalid("prototype resources are fixed by the server"));
+            return Err(invalid("Docker resources are fixed by the host"));
         }
         Ok(options)
     }
@@ -418,6 +538,21 @@ impl DockerProvider {
         let options =
             Self::validate_request_options(&request.provider_options, &request.resource_limits)?;
         let network_mode = options.network_mode;
+        self.ensure_network_isolation(network_mode).await?;
+        let bootstrap = options.bootstrap && source_image.is_none();
+        let reference = source_image
+            .or(options.image.as_deref())
+            .unwrap_or(&self.config.image);
+        let image = self.image_info(reference).await?;
+        if image["Config"]["Volumes"]
+            .as_object()
+            .is_some_and(|volumes| !volumes.is_empty())
+        {
+            return Err(invalid("Docker image declares volumes"));
+        }
+        let image_id = image["Id"]
+            .as_str()
+            .ok_or_else(|| transport("missing Docker image ID"))?;
         let workspace = options.workspace_root();
         if self.config.free_bytes().await? < self.config.limits.reserve_bytes {
             return Err(transport("Docker filesystem reserve exhausted"));
@@ -442,10 +577,11 @@ impl DockerProvider {
                 {
                     return Err(invalid("creation identity mismatch"));
                 }
-                self.validate_container(&value, None)?;
+                Self::ensure_live(&value)?;
+                self.validate_container(&value, Some(&image["Id"]))?;
                 validate_requested_network_mode(&value, network_mode)?;
                 validate_requested_workspace(&value, workspace)?;
-                if bootstrapped(&value) != options.bootstrap {
+                if bootstrapped(&value) != bootstrap {
                     return Err(invalid("existing container bootstrap differs from request"));
                 }
                 let id = value["Id"]
@@ -460,9 +596,11 @@ impl DockerProvider {
                 if value["State"]["Running"] != true {
                     self.config.checked(args(&["start", &name])).await?;
                 }
-                if options.bootstrap && self.journal.state(&name)? != "created" {
-                    self.bootstrap_container(&name, workspace).await?;
-                    self.journal.set(&name, "created", 0, json!({"id":id}))?;
+                if self.journal.state(&name)? == "creating" {
+                    if bootstrap {
+                        self.bootstrap_container(id, workspace).await?;
+                    }
+                    self.journal.created(&name, id, Self::expiry(&value))?;
                 }
                 return self.instance(&self.raw_inspect(&name).await?);
             }
@@ -478,20 +616,19 @@ impl DockerProvider {
                 max: self.config.limits.max_containers,
             });
         }
-        let image = self
-            .config
-            .checked(args(&[
-                "image",
-                "inspect",
-                "--format",
-                "{{.Id}}",
-                source_image.unwrap_or(&self.config.image),
-            ]))
-            .await?;
-        let image_id = String::from_utf8_lossy(&image.stdout).trim().to_string();
-        self.journal.set(&name,"creating",0,json!({"owner":request.owner_ref,"request_id":request_id,"image_id":image_id,"limits":self.config.limits}))?;
+        let expires = self.journal.create_intent(
+            &name,
+            &request.owner_ref,
+            request_id,
+            image_id,
+            now_ms().saturating_add(self.config.limits.resource_ttl_secs * 1000),
+        )?;
+        if now_ms() >= expires {
+            return Err(conflict("Docker creation intent has expired"));
+        }
         let mut create = args(&[
             "create",
+            "--pull=never",
             "--name",
             &name,
             "--label",
@@ -501,10 +638,9 @@ impl DockerProvider {
             "--label",
             &format!("{REQUEST}={request_id}"),
             "--label",
-            &format!(
-                "{BOOTSTRAP}={}",
-                if options.bootstrap { "v1" } else { "none" }
-            ),
+            &format!("{EXPIRES}={expires}"),
+            "--label",
+            &format!("{BOOTSTRAP}={}", if bootstrap { "v2" } else { "none" }),
             "--cpus",
             &self.config.limits.cpus.to_string(),
             "--memory",
@@ -519,7 +655,7 @@ impl DockerProvider {
             "--security-opt",
             "no-new-privileges:true",
             "--user",
-            "10001:10001",
+            if bootstrap { BOOTSTRAP_USER } else { TOOL_USER },
             "--workdir",
             workspace,
             "--log-driver",
@@ -532,27 +668,23 @@ impl DockerProvider {
             "/usr/bin/sleep",
             "--env",
             "HOME=/home/agent",
-            &image_id,
+            image_id,
             "infinity",
         ]);
-        if options.bootstrap {
-            let insert_at = create.iter().position(|arg| arg == "--cpus").unwrap();
+        let insert_at = create.iter().position(|arg| arg == "--cpus").unwrap();
+        if bootstrap {
             create.splice(insert_at..insert_at, ["--cap-add".into(), "CHOWN".into()]);
         }
-        if network_mode != DockerNetworkMode::Default {
-            let network_arg = match network_mode {
-                DockerNetworkMode::None => "none",
-                DockerNetworkMode::Bridge => "bridge",
-                DockerNetworkMode::Default => unreachable!(),
-            };
-            let insert_at = create
-                .iter()
-                .position(|arg| arg == "--cpus")
-                .expect("create command always has resource flags");
-            create.splice(
-                insert_at..insert_at,
-                ["--network".into(), network_arg.into()],
-            );
+        let network_arg = match network_mode {
+            DockerNetworkMode::None => "none",
+            DockerNetworkMode::Default | DockerNetworkMode::Bridge => "bridge",
+        };
+        create.splice(
+            insert_at..insert_at,
+            ["--network".into(), network_arg.into()],
+        );
+        if let Some(parent) = &self.config.limits.cgroup_parent {
+            create.splice(1..1, ["--cgroup-parent".into(), parent.clone()]);
         }
         if let Err(error) = self.config.checked(create).await {
             // A lost create response is resolved by the same stable name on retry.
@@ -561,29 +693,34 @@ impl DockerProvider {
                 Err(_) => return Err(error),
             }
         }
-        if let Err(error) = self.config.checked(args(&["start", &name])).await {
-            let _ = self.config.checked(args(&["rm", "-f", &name])).await;
-            return Err(error);
-        }
         let value = self.raw_inspect(&name).await?;
-        if let Err(error) = self.validate_container(&value, Some(&Value::String(image_id))) {
-            let _ = self.config.checked(args(&["rm", "-f", &name])).await;
-            return Err(error);
-        }
-        if let Err(error) = validate_requested_network_mode(&value, network_mode)
-            .and_then(|_| validate_requested_workspace(&value, workspace))
+        let id = value["Id"]
+            .as_str()
+            .ok_or_else(|| transport("missing container ID"))?;
+        if value["Config"]["Labels"][OWNER] != request.owner_ref
+            || value["Config"]["Labels"][REQUEST] != request_id
+            || Self::expiry(&value) != Some(expires)
         {
-            let _ = self.config.checked(args(&["rm", "-f", &name])).await;
+            return Err(invalid("creation identity mismatch"));
+        }
+        self.validate_container(&value, Some(&image["Id"]))?;
+        validate_requested_network_mode(&value, network_mode)?;
+        validate_requested_workspace(&value, workspace)?;
+        let result = async {
+            self.config.checked(args(&["start", id])).await?;
+            if bootstrap {
+                self.bootstrap_container(id, workspace).await?;
+            }
+            Self::ensure_live(&value)?;
+            self.journal.created(&name, id, Some(expires))
+        }
+        .await;
+        if let Err(error) = result {
+            // Identify by full container ID after checking the create labels.
+            let _ = self.config.checked(args(&["rm", "-f", id])).await;
             return Err(error);
         }
-        if options.bootstrap && source_image.is_none() {
-            if let Err(error) = self.bootstrap_container(&name, workspace).await {
-                let _ = self.config.checked(args(&["rm", "-f", &name])).await;
-                return Err(error);
-            }
-        }
-        self.journal
-            .set(&name, "created", 0, json!({"id":value["Id"]}))?;
+        let value = self.raw_inspect(id).await?;
         self.instance(&value)
     }
 }
@@ -771,7 +908,11 @@ impl OperationAttach for DockerProvider {
         instance: &ProviderInstance,
     ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
         let value = self.raw_inspect(&instance.instance_id.0).await?;
+        Self::ensure_live(&value)?;
         self.validate_container(&value, instance.metadata.get("image_id"))?;
+        if value["HostConfig"]["NetworkMode"] != "none" {
+            self.preflight_isolated_bridge().await?;
+        }
         let workspace = instance.metadata["workspace_root"]
             .as_str()
             .unwrap_or(WORKSPACE);
@@ -798,6 +939,7 @@ impl OperationAttach for DockerProvider {
             self.config.clone(),
             instance.instance_id.0.clone(),
             workspace.into(),
+            Self::expiry(&value),
             control,
         );
         backend.health().await.map_err(transport)?;
@@ -877,5 +1019,147 @@ mod tests {
         assert!(c.validate().is_ok());
         c.deployment = "../other".into();
         assert!(c.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a local Docker daemon whose bridge allows inter-container communication"]
+    async fn bridge_requires_peer_isolation_without_caller_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DockerConfig::from_env().unwrap();
+        config.state_dir = dir.path().to_owned();
+        let provider = DockerProvider::new(config).unwrap();
+        for mode in ["default", "bridge"] {
+            let result = provider
+                .create(ProviderCreateRequest {
+                    backend_id: BackendId("docker".into()),
+                    owner_ref: "bridge-probe".into(),
+                    reason: ProviderLifecycleReason::Acquire,
+                    resource_limits: Default::default(),
+                    provider_options: json!({"network_mode":mode}),
+                    correlation: json!({"request_id":mode}),
+                })
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ProviderControlError::UnsupportedCapability { .. })
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Docker daemon and snapshot-enabled image"]
+    async fn host_expiry_sweep_uses_persisted_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DockerConfig::from_env().unwrap();
+        config.state_dir = dir.path().to_owned();
+        config.limits.resource_ttl_secs = 45;
+        config.limits.snapshot_ttl_secs = 30;
+        let provider = DockerProvider::new(config.clone()).unwrap();
+        provider.preflight().await.unwrap();
+        let request = ProviderCreateRequest {
+            backend_id: BackendId("docker".into()),
+            owner_ref: "expiry-probe".into(),
+            reason: ProviderLifecycleReason::Acquire,
+            resource_limits: Default::default(),
+            provider_options: json!({"network_mode":"none","bootstrap":true}),
+            correlation: json!({"request_id":"expires"}),
+        };
+        let instance = provider.create(request.clone()).await.unwrap();
+        let saved = provider
+            .checkpoint(ProviderCheckpointRequest {
+                backend_id: instance.backend_id.clone(),
+                instance_id: instance.instance_id.clone(),
+                reason: ProviderLifecycleReason::UserRequested,
+                correlation: json!({"request_id":"expires"}),
+            })
+            .await
+            .unwrap();
+        let deadline = instance.metadata["expires_at_ms"]
+            .as_u64()
+            .unwrap()
+            .max(saved.metadata["expires_at_ms"].as_u64().unwrap());
+        let mut live = config.clone();
+        live.limits.resource_ttl_secs = 120;
+        let live_provider = DockerProvider::new(live).unwrap();
+        let live_instance = live_provider
+            .create(ProviderCreateRequest {
+                correlation: json!({"request_id":"still-live"}),
+                ..request.clone()
+            })
+            .await
+            .unwrap();
+        drop(provider);
+        drop(live_provider);
+        tokio::time::sleep(std::time::Duration::from_millis(
+            deadline.saturating_sub(now_ms()).saturating_add(100),
+        ))
+        .await;
+        let output = tokio::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", include_str!("reap_expired.py"), "--state-dir"])
+            .arg(&config.state_dir)
+            .args([
+                "--deployment",
+                &config.deployment,
+                "--socket",
+                &config.socket,
+                "--cli",
+                &config.executable,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        let provider = DockerProvider::new(config).unwrap();
+        assert!(matches!(
+            provider.raw_inspect(&instance.instance_id.0).await,
+            Err(ProviderControlError::NotFound { .. })
+        ));
+        assert!(matches!(
+            provider
+                .image_info(saved.metadata["image_id"].as_str().unwrap())
+                .await,
+            Err(ProviderControlError::NotFound { .. })
+        ));
+        assert!(provider
+            .raw_inspect(&live_instance.instance_id.0)
+            .await
+            .is_ok());
+        let name = instance.metadata["container_name"].as_str().unwrap();
+        assert_eq!(
+            provider
+                .journal
+                .state(name.trim_start_matches('/'))
+                .unwrap(),
+            "closed"
+        );
+        let replacement = provider.create(request).await.unwrap();
+        assert_ne!(replacement.instance_id, instance.instance_id);
+        assert_eq!(replacement.metadata["container_name"], name);
+        println!("expired name closed and reused with a new container ID");
+        for current in [live_instance, replacement] {
+            provider
+                .delete(ProviderDeleteRequest {
+                    backend_id: current.backend_id,
+                    instance_id: Some(current.instance_id),
+                    snapshot_id: None,
+                    reason: ProviderLifecycleReason::Release,
+                    correlation: Value::Null,
+                })
+                .await
+                .unwrap();
+        }
     }
 }

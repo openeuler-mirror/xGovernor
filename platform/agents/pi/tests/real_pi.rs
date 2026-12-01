@@ -2,11 +2,11 @@
 #[allow(dead_code)]
 mod support;
 use axum::{routing::post, Router};
+use platform_contracts_agent::LlmOverrideRequest;
 use platform_contracts_agent::{
     AgentRuntime, RuntimeEvent, RuntimeStartRequest, RuntimeTurnRequest,
 };
 use serde_json::json;
-use session_contract::LlmOverrideRequest;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,

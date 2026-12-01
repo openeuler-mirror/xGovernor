@@ -1,0 +1,437 @@
+//! Native backend assembly. Admission and worker instances use backend declarations.
+use std::{path::Path, sync::Arc, time::Duration};
+
+use crate::{config::*, Result};
+use orchestration_backend_own::OwnBackend;
+use orchestration_contract::{
+    execution::*,
+    run::{BackendKind, RunError, RunErrorCode},
+};
+use platform_agent_opencode::OpenCodeRuntime;
+use platform_contracts_agent::LlmOverrideRequest;
+use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
+use platform_sandbox::{
+    docker::{DockerConfig, DockerProvider},
+    e2b::E2bProvider,
+    SqliteProviderInstanceLedger,
+};
+use serde_json::json;
+
+pub async fn assemble(
+    descriptor: &BackendDescriptor,
+    config: &Configuration,
+    directory: &Path,
+    context: CallContext,
+    policy: NetworkPolicy,
+    resolve_files: bool,
+    borrowed: Option<orchestration_backend_own::BorrowedRoot>,
+) -> Result<Arc<dyn ExecutionBackend>> {
+    if descriptor.driver != "own" {
+        return Err("backend kind/driver is not supported by this distribution".into());
+    }
+    let (model_name, executable) = match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
+        (BackendKind::E2b, Some(e2b), None) => {
+            if e2b.timeout_secs == 0 {
+                return Err("E2B timeout must be positive".into());
+            }
+            (&e2b.model, &e2b.opencode_executable)
+        }
+        (BackendKind::Docker, None, Some(docker)) => (&docker.model, &docker.opencode_executable),
+        _ => return Err("own backend requires matching E2B or Docker configuration".into()),
+    };
+    let model = config
+        .models
+        .get(model_name)
+        .ok_or("configured backend model is missing")?;
+    if !executable.is_absolute() {
+        return Err("OpenCode executable must be absolute".into());
+    }
+    // The runtime resolves the host-only credential reference when it opens an instance.
+    let llm = LlmOverrideRequest {
+        provider: Some(model.provider.clone()),
+        model: Some(model.model.clone()),
+        api_base: Some(model.api_base.clone()),
+        api_key_env: Some(credential_environment(
+            &model.credential_ref,
+            "MCTS_OWN_MODEL_KEY",
+            resolve_files,
+        )?),
+        ..Default::default()
+    };
+    let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
+        &directory.join("platform.sqlite"),
+        &deployment_db(),
+        &context.run_id,
+    )?);
+    let runtime = Arc::new(OpenCodeRuntime::new(executable));
+    let owner = OWN_BACKEND_OWNER.into();
+    let store = directory.join("backend.sqlite");
+    let (own, manager) = if let Some(e2b) = &descriptor.e2b {
+        let options = e2b_provider_options(e2b, resolve_files)?;
+        let maximum = match std::env::var("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL") {
+            Ok(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|limit| *limit > 0)
+                .ok_or("XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL must be a positive integer")?
+                as usize,
+            Err(std::env::VarError::NotPresent) => 1024,
+            Err(error) => return Err(error.into()),
+        };
+        let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            ledger,
+            platform_contracts_sandbox::ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(maximum),
+        ));
+        let own = OwnBackend::open(
+            &store,
+            runtime,
+            manager.clone(),
+            options,
+            owner,
+            context,
+            grants(true),
+            policy,
+            Some(llm),
+            Default::default(),
+        )?;
+        if resolve_files {
+            own.record_recovery_connection(&e2b_recovery_descriptor(e2b))?;
+        }
+        for (image, template) in &e2b.image_templates {
+            own.register_image_template(image, template)?;
+        }
+        (own, manager)
+    } else {
+        let settings = descriptor
+            .docker
+            .as_ref()
+            .expect("Docker configuration validated");
+        let mut config = DockerConfig::from_env().map_err(docker_unavailable)?;
+        config.image = settings.image.clone();
+        config.socket = settings.socket.clone();
+        config.deployment = format!("mcts-{}", context.run_id);
+        config.state_dir = directory.join("docker-state");
+        config.limits.snapshot_enabled = true;
+        let maximum = config.limits.max_containers;
+        let monitor_ms = config.limits.monitor_ms;
+        let socket = config.socket.clone();
+        let provider = Arc::new(DockerProvider::new(config).map_err(docker_unavailable)?);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::UnixStream::connect(&socket),
+        )
+        .await
+        .map_err(|_| docker_unavailable(format!("Docker socket connection timed out at {socket}")))?
+        .map_err(|error| {
+            docker_unavailable(format!("cannot connect to Docker socket {socket}: {error}"))
+        })?;
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            ledger,
+            platform_contracts_sandbox::ProviderKind("docker".into()),
+            InstanceManagerConfig::new(maximum),
+        ));
+        let own = OwnBackend::open_docker(
+            &store,
+            runtime,
+            manager.clone(),
+            json!({}),
+            owner,
+            context,
+            grants(false),
+            policy,
+            Some(llm),
+            Default::default(),
+            &provider,
+        )
+        .await
+        .map_err(docker_unavailable)?;
+        if resolve_files {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(monitor_ms)).await;
+                    if let Err(error) = provider.maintenance().await {
+                        eprintln!("Docker maintenance pending: {error}");
+                    }
+                }
+            });
+        }
+        (own, manager)
+    };
+    if resolve_files {
+        manager.spawn_retry_loop();
+    }
+    if let Some(seed) = borrowed {
+        own.accept_borrowed_root(seed)?;
+    }
+    Ok(Arc::new(own))
+}
+
+const OWN_BACKEND_OWNER: &str = "mcts-local-user";
+
+fn deployment_db() -> std::path::PathBuf {
+    std::env::var("XGOVERNOR_DATA_DIR")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".xgovernor")))
+        .unwrap_or_else(|| std::env::temp_dir().join(".xgovernor"))
+        .join("xgovernor.db")
+}
+
+fn e2b_provider_options(e2b: &E2bDescriptor, resolve_files: bool) -> Result<serde_json::Value> {
+    Ok(json!({
+        "api_base": e2b.api_url,
+        "domain": e2b.domain,
+        "envd_scheme": e2b.envd_scheme,
+        "api_key_env": credential_environment(&e2b.credential_ref, "MCTS_OWN_E2B_KEY", resolve_files)?,
+        "timeout_secs": e2b.timeout_secs,
+    }))
+}
+
+fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
+    json!({
+        "api_base": e2b.api_url,
+        "domain": e2b.domain,
+        "envd_scheme": e2b.envd_scheme,
+        "credential_ref": e2b.credential_ref,
+    })
+}
+
+/// A timer can invoke this without opening the run manager or an Agent worker.
+pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
+    let e2b = config
+        .backends
+        .iter()
+        .find(|descriptor| descriptor.kind == BackendKind::E2b && descriptor.driver == "own")
+        .and_then(|descriptor| descriptor.e2b.as_ref())
+        .map(|settings| {
+            let options = e2b_provider_options(settings, true)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                Arc::new(E2bProvider::new().with_cleanup_options(options)),
+                Arc::new(OpenCodeRuntime::new(&settings.opencode_executable)),
+                deployment_db(),
+                e2b_recovery_descriptor(settings),
+            ))
+        });
+    let mut results = Vec::new();
+    if config.runs_dir.exists() {
+        for directory in std::fs::read_dir(&config.runs_dir)? {
+            let directory = directory?;
+            if !directory.file_type()?.is_dir() {
+                continue;
+            }
+            let name = directory.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if uuid::Uuid::parse_str(id).is_err() {
+                continue;
+            }
+            let path = directory.path();
+            match OwnBackend::reap_expired_worktree(&path, id).await {
+                Ok(Some(reaped)) if reaped > 0 => {
+                    results.push(json!({"run_id": id, "backend": "worktree", "reaped": reaped}));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    results.push(
+                        json!({"run_id": id, "backend": "worktree", "error": error.to_string()}),
+                    );
+                }
+            }
+            if let Some(Ok((provider, runtime, db, descriptor))) = &e2b {
+                match OwnBackend::reap_expired_e2b(
+                    &path,
+                    db,
+                    id,
+                    OWN_BACKEND_OWNER,
+                    descriptor,
+                    provider.clone(),
+                    runtime.clone(),
+                )
+                .await
+                {
+                    Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                    Ok(None) => {}
+                    Err(error) => results.push(json!({"run_id": id, "error": error})),
+                }
+            }
+        }
+    }
+    if let Some(Err(error)) = e2b {
+        return Err(error);
+    }
+    Ok(json!({"runs": results}))
+}
+
+fn docker_unavailable(error: impl std::fmt::Display) -> RunError {
+    RunError::new(
+        RunErrorCode::BackendUnavailable,
+        format!("Docker admission failed: {error}"),
+    )
+}
+
+// Grants cover the assembled backend's host and algorithm execution operations.
+fn grants(workspace_package: bool) -> std::collections::BTreeSet<Capability> {
+    [
+        Capability::PrepareRoot,
+        Capability::RenewRunLease,
+        Capability::ReclaimRun,
+        Capability::ExportWorkspace,
+        Capability::Snapshot,
+        Capability::Fork,
+        Capability::AgentTurn,
+        Capability::CancelJob,
+        Capability::Inspect,
+        Capability::Exec,
+        Capability::FileRead,
+        Capability::FileWrite,
+        Capability::Diff,
+        Capability::Release,
+    ]
+    .into_iter()
+    .chain(workspace_package.then_some(Capability::PrepareWorkspacePackage))
+    .collect()
+}
+
+fn credential_environment(
+    reference: &str,
+    private_name: &str,
+    resolve_files: bool,
+) -> Result<String> {
+    if let Some(file) = reference.strip_prefix("file:") {
+        if !Path::new(file).is_absolute() {
+            return Err("credential file path must be absolute".into());
+        }
+        if resolve_files {
+            let value =
+                std::fs::read_to_string(file).map_err(|_| "credential file is unavailable")?;
+            let value = value.trim();
+            if value.is_empty() {
+                return Err("credential file is empty".into());
+            }
+            std::env::set_var(private_name, value);
+        }
+        return Ok(private_name.into());
+    }
+    let name = reference
+        .strip_prefix("env:")
+        .ok_or("credential source must be env:NAME or file:/absolute/path")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
+    {
+        return Err("invalid credential environment reference".into());
+    }
+    Ok(name.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use platform_contracts_sandbox::{
+        BackendId, ProviderCreateRequest, ProviderLifecycle, ProviderLifecycleReason,
+    };
+    use platform_sandbox::worktree::{WorktreeConfig, WorktreeProvider};
+    use std::{fs, process::Command};
+
+    #[tokio::test]
+    async fn reap_removes_expired_worktree_left_with_its_git_link() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let git = |path: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&source, &["init", "-q"]);
+        git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
+        let baseline = git(&source, &["rev-parse", "HEAD"]);
+        let runs = root.path().join("runs");
+        let id = uuid::Uuid::new_v4();
+        let run = runs.join(id.to_string());
+        fs::create_dir_all(&run).unwrap();
+        let provider = WorktreeProvider::open(WorktreeConfig {
+            state_dir: run.clone(),
+            source_repository: source.clone(),
+            instance_ttl: Duration::from_secs(60),
+            snapshot_ttl: Duration::from_secs(60),
+            deployment: Default::default(),
+            path_isolation: None,
+        })
+        .unwrap();
+        let instance = provider
+            .create(ProviderCreateRequest {
+                backend_id: BackendId("worktree".into()),
+                owner_ref: OWN_BACKEND_OWNER.into(),
+                reason: ProviderLifecycleReason::Acquire,
+                resource_limits: Default::default(),
+                provider_options: json!({"commit": baseline.trim()}),
+                correlation: json!({}),
+            })
+            .await
+            .unwrap();
+        drop(provider);
+
+        let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+        let private_git = run.join("worktree/repository");
+        let gitdir = private_git.join("worktrees").join(&instance.instance_id.0);
+        fs::write(
+            workspace.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let db_path = run.join("worktree/ledger.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let saved: String = db
+            .query_row("SELECT body FROM resources", [], |row| row.get(0))
+            .unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        record["phase"] = json!("Creating");
+        record["expires_at_ms"] = json!(0);
+        db.execute("UPDATE resources SET body = ?1", [record.to_string()])
+            .unwrap();
+        drop(db);
+        fs::rename(&source, root.path().join("source-moved")).unwrap();
+
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": runs, "algorithms_dir": root.path(), "models": {},
+        }))
+        .unwrap();
+        let worker = orchestration_backend_own::lock_run(&run).unwrap().unwrap();
+        assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
+        assert!(workspace.join(".git").is_file());
+        drop(worker);
+
+        assert_eq!(
+            reap(&config).await.unwrap(),
+            json!({"runs": [{
+                "run_id": id, "backend": "worktree", "reaped": 1,
+            }]})
+        );
+        assert!(!workspace.exists());
+        assert!(!gitdir.exists());
+        assert!(git(&private_git, &["for-each-ref", "refs/xgovernor"]).is_empty());
+        assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
+    }
+}

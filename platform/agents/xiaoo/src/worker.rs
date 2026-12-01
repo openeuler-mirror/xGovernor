@@ -5,6 +5,7 @@ use agent_types::interaction::{InteractionRequest, InteractionResponse};
 use agent_types::outcome::AgentOutcome;
 use agent_types::AgentId;
 use async_trait::async_trait;
+use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::RuntimeFailure;
 use platform_contracts_agent::{
     decode_worker_request, encode_worker_response, RuntimeError, RuntimeEvent,
@@ -90,9 +91,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                         &roles,
                     )
                     .await?;
-                    Ok::<_, session_core::SessionDomainError>((
-                        roles, next_llm, effort, runtime, meter,
-                    ))
+                    Ok::<_, RuntimeHostError>((roles, next_llm, effort, runtime, meter))
                 }
                 .await;
                 let (roles, next_llm, effort, runtime, usage_meter) = match proposed {
@@ -133,7 +132,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                     tokio::select! {
                         result = &mut run => break match result {
                             Ok(RuntimeOutput::Complete(outcome)) => RuntimeEvent::Completed {
-                                outcome: match outcome { AgentOutcome::Complete { .. } => session_contract::SessionTurnOutcome::Complete, AgentOutcome::MaxTurnsReached { .. } => session_contract::SessionTurnOutcome::MaxTurns, AgentOutcome::BudgetExhausted { .. } => session_contract::SessionTurnOutcome::BudgetExhausted, AgentOutcome::Cancelled { .. } => session_contract::SessionTurnOutcome::Cancelled },
+                                outcome: match outcome { AgentOutcome::Complete { .. } => platform_contracts_agent::RuntimeTurnOutcome::Complete, AgentOutcome::MaxTurnsReached { .. } => platform_contracts_agent::RuntimeTurnOutcome::MaxTurns, AgentOutcome::BudgetExhausted { .. } => platform_contracts_agent::RuntimeTurnOutcome::BudgetExhausted, AgentOutcome::Cancelled { .. } => platform_contracts_agent::RuntimeTurnOutcome::Cancelled },
                                 usage: Default::default(),
                             },
                             Ok(RuntimeOutput::Suspended(_)) => failed("xiaoo_suspended", "xiaoO suspended without a pending interaction"),
@@ -258,7 +257,7 @@ impl InteractionHandle for WorkerInteractionHandle {
                 "choice".into(),
                 options
                     .iter()
-                    .map(|v| session_contract::SessionInteractionOption {
+                    .map(|v| platform_contracts_agent::RuntimeInteractionOption {
                         id: v.clone(),
                         label: v.clone(),
                         description: None,
@@ -288,23 +287,25 @@ impl InteractionHandle for WorkerInteractionHandle {
 }
 
 fn interaction_answer_to_agent(
-    answer: session_contract::SessionInteractionAnswer,
+    answer: platform_contracts_agent::RuntimeInteractionAnswer,
 ) -> InteractionResponse {
     match answer {
-        session_contract::SessionInteractionAnswer::Confirm(allowed) => {
+        platform_contracts_agent::RuntimeInteractionAnswer::Confirm(allowed) => {
             InteractionResponse::Confirmed { allowed }
         }
-        session_contract::SessionInteractionAnswer::Text(answer) => InteractionResponse::Text {
-            value: answer.value,
-            display_value: answer.display_value,
-        },
-        session_contract::SessionInteractionAnswer::Selection(values) => {
+        platform_contracts_agent::RuntimeInteractionAnswer::Text(answer) => {
+            InteractionResponse::Text {
+                value: answer.value,
+                display_value: answer.display_value,
+            }
+        }
+        platform_contracts_agent::RuntimeInteractionAnswer::Selection(values) => {
             InteractionResponse::Choice {
                 value: values.into_iter().next(),
             }
         }
-        session_contract::SessionInteractionAnswer::Cancelled
-        | session_contract::SessionInteractionAnswer::Data(_) => {
+        platform_contracts_agent::RuntimeInteractionAnswer::Cancelled
+        | platform_contracts_agent::RuntimeInteractionAnswer::Data(_) => {
             InteractionResponse::Choice { value: None }
         }
     }

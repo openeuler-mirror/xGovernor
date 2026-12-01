@@ -1,7 +1,7 @@
 """P3 structured completion result builder and cross-reference validation."""
 from __future__ import annotations
 from typing import Any
-from .mcts_protocol import validate_completion_result, ProtocolError
+from xgovernor_sdk.protocol import validate_completion_result, ProtocolError
 class ResultBuilder:
     def __init__(self, *, root_state_id: str): self.root_state_id=root_state_id
     def build(self, *, answer='', summary='', stop_reason='completed', candidates=None, evidence=None, selected_candidate_id=None, limitations=None, apply_plan=None, files=None):

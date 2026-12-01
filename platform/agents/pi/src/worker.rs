@@ -2,16 +2,17 @@ use super::{
     configure_pi_launch, extract_usage, map_answer_to_pi_value, read_role, resolve_llm, write_role,
     PiLlmConfig, PiRoleConfig, DIALOG_METHODS, EXT_NAMESPACE, PI_ROLE_FILE,
 };
+use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{
     decode_worker_request, encode_worker_response, RuntimeError, RuntimeEvent, RuntimeFailure,
     WorkerRequest, WorkerResponse,
 };
+use platform_contracts_agent::{
+    RuntimeInteractionOption, RuntimeToolActivityPhase, RuntimeToolActivityStatus,
+    RuntimeTurnOutcome, RuntimeUsage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use session_contract::{
-    SessionInteractionOption, SessionToolActivityPhase, SessionToolActivityStatus,
-    SessionTurnOutcome, SessionUsage,
-};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -44,7 +45,7 @@ struct ActiveTurn {
     aborted: bool,
     pending_interactions: HashMap<String, String>,
     output_sequence: u64,
-    usage: SessionUsage,
+    usage: RuntimeUsage,
     model_error: Option<String>,
 }
 
@@ -69,13 +70,11 @@ struct NativePi {
 pub(crate) async fn spawn_worker_process(
     worker_executable: &PathBuf,
     config: &PiWorkerConfig,
-) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), session_core::SessionDomainError> {
-    let config_json = serde_json::to_string(config).map_err(|error| {
-        session_core::SessionDomainError::Internal {
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), RuntimeHostError> {
+    let config_json =
+        serde_json::to_string(config).map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to serialize Pi worker config: {error}"),
-            source: None,
-        }
-    })?;
+        })?;
     let mut command = Command::new(worker_executable);
     command
         .arg("--pi-worker")
@@ -90,36 +89,35 @@ pub(crate) async fn spawn_worker_process(
     // itself is SIGKILLed. The native pi inherits the group.
     #[cfg(unix)]
     command.process_group(0);
-    let mut child =
-        command
-            .spawn()
-            .map_err(|error| session_core::SessionDomainError::Unavailable {
-                message: format!(
-                    "failed to spawn Pi worker '{}': {error}",
-                    worker_executable.display()
-                ),
-            })?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| RuntimeHostError::Unavailable {
+            message: format!(
+                "failed to spawn Pi worker '{}': {error}",
+                worker_executable.display()
+            ),
+        })?;
     let stdin = child.stdin.take().expect("Pi worker stdin was piped");
     let stdout = child.stdout.take().expect("Pi worker stdout was piped");
     let mut stdout = BufReader::new(stdout);
     let mut ready = String::new();
     timeout(Duration::from_secs(20), stdout.read_line(&mut ready))
         .await
-        .map_err(|_| session_core::SessionDomainError::Unavailable {
+        .map_err(|_| RuntimeHostError::Unavailable {
             message: "Pi worker readiness timed out".into(),
         })?
-        .map_err(|error| session_core::SessionDomainError::Unavailable {
+        .map_err(|error| RuntimeHostError::Unavailable {
             message: format!("failed to read Pi worker readiness: {error}"),
         })?;
     match platform_contracts_agent::decode_worker_response(&ready) {
         Ok(WorkerResponse::Ready) => Ok((child, stdin, stdout)),
-        Ok(WorkerResponse::Error { error }) => Err(session_core::SessionDomainError::Unavailable {
+        Ok(WorkerResponse::Error { error }) => Err(RuntimeHostError::Unavailable {
             message: format!("Pi worker startup failed: {error:?}"),
         }),
-        Ok(other) => Err(session_core::SessionDomainError::Unavailable {
+        Ok(other) => Err(RuntimeHostError::Unavailable {
             message: format!("Pi worker sent unexpected readiness response: {other:?}"),
         }),
-        Err(error) => Err(session_core::SessionDomainError::Unavailable {
+        Err(error) => Err(RuntimeHostError::Unavailable {
             message: format!("invalid Pi worker readiness response: {error}"),
         }),
     }
@@ -315,7 +313,7 @@ async fn handle_worker_request(
     match request {
         WorkerRequest::SubmitTurn(request) => {
             if let Some(value) = request.ext.get(EXT_NAMESPACE) {
-                super::validate_turn_policy(value).map_err(super::to_runtime_error)?;
+                super::validate_turn_policy(value).map_err(super::RuntimeError::from)?;
             }
             let context_path = native.session_dir.join("xgovernor-turn.json");
             let pending = context_path.with_extension("pending");
@@ -386,7 +384,7 @@ async fn handle_worker_request(
                     aborted: false,
                     pending_interactions: HashMap::new(),
                     output_sequence: 0,
-                    usage: SessionUsage::default(),
+                    usage: RuntimeUsage::default(),
                     model_error: None,
                 });
                 drop(active);
@@ -645,7 +643,7 @@ async fn handle_response(native: &NativePi, message: &Value) {
                     retryable: false,
                     details: message.clone(),
                 },
-                usage: SessionUsage::default(),
+                usage: RuntimeUsage::default(),
             },
         );
     }
@@ -720,13 +718,13 @@ async fn handle_tool_start(native: &NativePi, message: &Value) {
         native,
         RuntimeEvent::ToolActivity {
             activity_id: activity_id.into(),
-            phase: SessionToolActivityPhase::Begin,
+            phase: RuntimeToolActivityPhase::Begin,
             name: message
                 .get("toolName")
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .into(),
-            status: SessionToolActivityStatus::Running,
+            status: RuntimeToolActivityStatus::Running,
             summary: message.get("args").map(Value::to_string),
             ext: Default::default(),
         },
@@ -744,7 +742,7 @@ async fn handle_tool_end(native: &NativePi, message: &Value) {
         native,
         RuntimeEvent::ToolActivity {
             activity_id: activity_id.into(),
-            phase: SessionToolActivityPhase::End,
+            phase: RuntimeToolActivityPhase::End,
             name: message
                 .get("toolName")
                 .and_then(Value::as_str)
@@ -755,9 +753,9 @@ async fn handle_tool_end(native: &NativePi, message: &Value) {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                SessionToolActivityStatus::Failed
+                RuntimeToolActivityStatus::Failed
             } else {
-                SessionToolActivityStatus::Succeeded
+                RuntimeToolActivityStatus::Succeeded
             },
             summary: message.get("result").map(Value::to_string),
             ext: Default::default(),
@@ -795,13 +793,13 @@ async fn handle_interaction(native: &NativePi, message: &Value) {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, option)| match option {
-                    Value::String(text) => Some(SessionInteractionOption {
+                    Value::String(text) => Some(RuntimeInteractionOption {
                         id: text.clone(),
                         label: text.clone(),
                         description: None,
                         value: option.clone(),
                     }),
-                    Value::Object(_) => Some(SessionInteractionOption {
+                    Value::Object(_) => Some(RuntimeInteractionOption {
                         id: option
                             .get("id")
                             .or_else(|| option.get("value"))
@@ -870,9 +868,9 @@ async fn handle_settled(native: &NativePi, message: &Value) {
             native,
             RuntimeEvent::Completed {
                 outcome: if turn.aborted {
-                    SessionTurnOutcome::Cancelled
+                    RuntimeTurnOutcome::Cancelled
                 } else {
-                    SessionTurnOutcome::Complete
+                    RuntimeTurnOutcome::Complete
                 },
                 usage,
             },
@@ -912,7 +910,7 @@ pub(crate) async fn probe_llm(executable: &str, config: &PiLlmConfig) -> Result<
         .kill_on_drop(true);
     configure_pi_launch(&mut command, dir.path(), Some(config), false)
         .await
-        .map_err(super::to_runtime_error)?;
+        .map_err(super::RuntimeError::from)?;
     let mut child = command.spawn().map_err(setup_error)?;
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let result = timeout(Duration::from_secs(60), async {

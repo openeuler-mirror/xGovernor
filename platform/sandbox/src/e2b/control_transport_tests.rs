@@ -233,7 +233,25 @@ async fn broken_remote_stream_is_not_confirmed_cleanup() {
     let _ = OPERATION_CONTEXT
         .scope(operation(), start_process(&state, command()))
         .await;
-    assert!(state.execution.drain("turn", true).await.is_err());
+    let error = state
+        .execution
+        .drain("turn", true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cleanup is unconfirmed"));
+    let (_, details) = error.rsplit_once("; ").unwrap();
+    let details: Value = serde_json::from_str(details).unwrap();
+    assert!(details["elapsed_ms"].is_u64());
+    let supervisor = &details["supervisors"][0];
+    assert!(supervisor["tag"]
+        .as_str()
+        .unwrap()
+        .starts_with("xgovernor-"));
+    assert_eq!(supervisor["ready"], true);
+    assert_eq!(supervisor["done"], true);
+    assert_eq!(supervisor.get("exit_code"), Some(&Value::Null));
+    assert_eq!(supervisor.get("signal"), Some(&Value::Null));
     assert!(state.execution.begin_turn("next").is_err());
     tokio::time::sleep(Duration::from_millis(500)).await;
     endpoint.abort();

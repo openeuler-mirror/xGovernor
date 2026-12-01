@@ -5,7 +5,7 @@ wire data and intentionally has no benchmark-specific mode field.
 """
 from __future__ import annotations
 import argparse
-from xgovernor_mcts.bridge.stdio_transport import StdioTransport
+from xgovernor_sdk.stdio_transport import StdioTransport
 from xgovernor_mcts.bridge.server import LifecycleServer
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
@@ -29,8 +29,7 @@ def main(argv=None):
         spec.configure_cli(parser)
     args = parser.parse_args(argv)
     task = spec.loader()(spec, **vars(args))
-    scorer = spec.scorer_fn()
     def strategy_factory(params):
-        return BenchmarkStrategy(task, scorer, oracle=getattr(task, 'oracle_host_path', None), evaluation_version=f'{spec.id}:{spec.scorer}:v1')
+        return BenchmarkStrategy(task, oracle=getattr(task, 'oracle_host_path', None), evaluation_version=f'{spec.id}:{spec.scorer}:v1')
     LifecycleServer(StdioTransport(), RunRegistry(), strategy_factory=strategy_factory).serve_forever()
 if __name__=='__main__': main()

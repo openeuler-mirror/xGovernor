@@ -2,12 +2,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_contract::execution::{
     BackendCapabilities, EnvironmentRef, NetworkPolicy, RootDescription, WorkspaceSource,
 };
 use orchestration_contract::run::{
     BackendKind, BackendSelection, CodeSource, RunError, RunErrorCode, StartRequest,
+    WorkspaceApproval,
 };
+use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -22,6 +25,9 @@ pub struct Configuration {
     #[serde(default)]
     pub swebench_python: Option<PathBuf>,
     pub models: BTreeMap<String, ModelDescriptor>,
+    /// Save a private execution recording in the run directory.
+    #[serde(default)]
+    pub record_execution: bool,
     #[serde(default)]
     pub backends: Vec<BackendDescriptor>,
     #[serde(default = "default_tasks")]
@@ -113,23 +119,7 @@ pub fn select_backend(
     request: &StartRequest,
     backends: &[BackendRegistration],
 ) -> Result<BackendKind> {
-    let selected = match request.config.backend {
-        BackendSelection::Explicit(kind) => backends.iter().find(|b| b.kind == kind),
-        BackendSelection::Auto => [
-            BackendKind::Thinkprocess,
-            BackendKind::E2b,
-            BackendKind::Docker,
-            BackendKind::Worktree,
-        ]
-        .iter()
-        .find_map(|kind| backends.iter().find(|b| b.kind == *kind)),
-    }
-    .ok_or_else(|| {
-        RunError::new(
-            RunErrorCode::BackendUnavailable,
-            "requested backend is not configured",
-        )
-    })?;
+    let selected = preferred_backend(&request.config.backend, backends, |backend| backend.kind)?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
     if !needs.capabilities.is_subset(&caps.capabilities)
@@ -148,6 +138,49 @@ pub fn select_backend(
         .into());
     }
     Ok(selected.kind)
+}
+
+/// Resolve the configured backend before performing live admission checks.
+pub fn configured_backend<'a>(
+    config: &'a Configuration,
+    selection: &BackendSelection,
+) -> Result<&'a BackendDescriptor> {
+    let backend = preferred_backend(selection, &config.backends, |backend| backend.kind)?;
+    if config
+        .backends
+        .iter()
+        .filter(|entry| entry.kind == backend.kind)
+        .count()
+        != 1
+    {
+        return Err("duplicate backend registration".into());
+    }
+    Ok(backend)
+}
+
+fn preferred_backend<'a, T>(
+    selection: &BackendSelection,
+    backends: &'a [T],
+    kind: impl Fn(&T) -> BackendKind,
+) -> Result<&'a T> {
+    match selection {
+        BackendSelection::Explicit(selected) => backends.iter().find(|b| kind(b) == *selected),
+        BackendSelection::Auto => [
+            BackendKind::Thinkprocess,
+            BackendKind::E2b,
+            BackendKind::Docker,
+            BackendKind::Worktree,
+        ]
+        .into_iter()
+        .find_map(|selected| backends.iter().find(|b| kind(b) == selected)),
+    }
+    .ok_or_else(|| {
+        RunError::new(
+            RunErrorCode::BackendUnavailable,
+            "requested backend is not configured",
+        )
+        .into()
+    })
 }
 
 /// The common StartRequest already contains a required effective policy.
@@ -177,6 +210,8 @@ pub struct BackendDescriptor {
     pub driver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2b: Option<E2bDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<DockerDescriptor>,
 }
 
 /// Connection settings for the own-backend assembly; contains no credential.
@@ -194,6 +229,23 @@ pub struct E2bDescriptor {
     pub opencode_executable: PathBuf,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
+}
+
+/// Host-selected local image and model configuration for the Docker backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerDescriptor {
+    pub image: String,
+    #[serde(default = "default_docker_socket")]
+    pub socket: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_opencode")]
+    pub opencode_executable: PathBuf,
+}
+
+fn default_docker_socket() -> String {
+    "/var/run/docker.sock".into()
 }
 
 fn default_model() -> String {
@@ -261,7 +313,54 @@ fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
     .collect()
 }
 
+const PACKAGE_TEMPLATE: &str = "base";
+const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
+
 impl Configuration {
+    pub fn prepare_local_workspace(
+        &self,
+        path: &Path,
+        kind: BackendKind,
+        policy: NetworkPolicy,
+    ) -> Result<PreparedPack> {
+        let backend = self
+            .backends
+            .iter()
+            .find(|backend| backend.kind == kind)
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::BackendUnavailable,
+                    "workspace backend is not configured",
+                )
+            })?;
+        let e2b = backend
+            .e2b
+            .as_ref()
+            .filter(|_| kind == BackendKind::E2b && backend.driver == "own")
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::WorkspaceUnsupported,
+                    "selected backend does not support workspace upload",
+                )
+            })?;
+        let target = BackendTarget {
+            provider: "e2b".into(),
+            configuration_fingerprint: orchestration_workspace_pack::digest(&serde_json::to_vec(
+                &(
+                    &e2b.api_url,
+                    &e2b.domain,
+                    &e2b.envd_scheme,
+                    &e2b.credential_ref,
+                    PACKAGE_TEMPLATE,
+                    PACKAGE_ROOT,
+                    policy,
+                ),
+            )?),
+        };
+        orchestration_workspace_pack::prepare(path, target)
+            .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
+    }
+
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {
         let (environment, workspace, working_directory) = match &request.code_source {
             CodeSource::Snapshot { state_id } => (
@@ -292,6 +391,49 @@ impl Configuration {
                         commit: source.commit.clone(),
                     },
                     task.working_directory.clone(),
+                )
+            }
+            CodeSource::LocalRepository { path } => {
+                let mismatch = || {
+                    RunError::new(
+                    RunErrorCode::WorkspaceApprovalMismatch,
+                    "workspace contents or upload target changed; review and confirm the new manifest",
+                )
+                };
+                let BackendSelection::Explicit(kind) = request.config.backend else {
+                    return Err(mismatch().into());
+                };
+                let Some(WorkspaceApproval {
+                    backend,
+                    digest,
+                    manifest_ref,
+                }) = &request.approval.workspace
+                else {
+                    return Err(mismatch().into());
+                };
+                if kind != *backend {
+                    return Err(mismatch().into());
+                }
+                let pack =
+                    self.prepare_local_workspace(path, kind, request.config.network_policy)?;
+                let manifest = pack.manifest();
+                if digest != &manifest.archive_sha256 {
+                    return Err(mismatch().into());
+                }
+                let confirmation = Confirmation {
+                    binding_sha256: manifest_ref.clone(),
+                };
+                let bytes = pack
+                    .validated_bytes(&confirmation, &manifest.target)
+                    .map_err(|_| mismatch())?;
+                (
+                    EnvironmentRef::Template(PACKAGE_TEMPLATE.into()),
+                    WorkspaceSource::Package {
+                        content_base64: STANDARD.encode(bytes),
+                        manifest: serde_json::to_value(manifest)?,
+                        confirmation: manifest_ref.clone(),
+                    },
+                    PACKAGE_ROOT.into(),
                 )
             }
             CodeSource::WorkspacePackage { .. } => {

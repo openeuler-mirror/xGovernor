@@ -26,7 +26,8 @@ is separate from execution status.
 Backend registrations contain actual capabilities supplied by each configured
 backend. Auto selection uses ThinkProcess, E2B, Docker, worktree order, chooses
 the first configured backend and then checks admission. Failed admission never
-falls through to another backend. Workspace uploads are unsupported.
+falls through to another backend. Local workspace uploads require the selected
+backend to declare `PrepareWorkspacePackage`.
 
 `network_policy(source, override)` resolves SWE-bench to offline and DeepSWE to
 allow internet; unknown task defaults require an explicit policy. The common
@@ -118,8 +119,14 @@ with image `deepswe/{reference}:latest`, `/testbed`, internet allowed. Deploymen
 can replace these image naming rules. Each `instances.<reference>` supplies
 `repository` and full immutable Git `commit`; missing task data fails preparation.
 The independent task layer will supply these descriptions later. Snapshot
-sources use the backend's `existing-snapshot` template reference. Package upload
-is reserved and unsupported.
+sources use the backend's `existing-snapshot` template reference.
+
+For a `local_repository` source, the entry displays the upload manifest and
+obtains confirmation. MCP callers copy the returned `workspace_approval` to
+`approval.workspace` after the user confirms. The worker rebuilds the package
+from the local checkout and checks its contents and target against the approval
+before preparing the root. A change to either requires a new confirmation.
+See the [CLI](../cli/README.md) and [MCP](../mcp/README.md) guides.
 
 Additional configuration fields are `backends` (kind and assembled driver),
 `lease_ttl_ms` (default 30000, minimum 300), `export_max_bytes` (default 256 MiB),
@@ -176,3 +183,19 @@ repairing JSON projections; the next mutation persists that observation.
 Workers disconnect stdio and start a new session. When launching inside a service
 manager, place the launcher/worker in a persistent unit separate from polling or
 monitoring units: a cgroup-wide stop also kills detached processes in that cgroup.
+
+## Execution recordings
+
+Set `"record_execution": true` in the configuration to record execution
+backend activity for newly started runs. The worker creates a private
+`execution-recording.raw.jsonl` file in each run directory. The file uses
+version 1 of the `urn:xgovernor:execution-recording:1` event extension. It
+contains the backend capabilities, ordered calls with typed requests and
+responses, elapsed microseconds and reported usage, and a terminal marker.
+A call dropped by a deadline is marked as abandoned. Workspace upload bytes
+are omitted, with their digest and manifest retained.
+
+Recordings may contain private workspace data or execution output. Keep the
+raw file in the run directory and use the [replay cleaner](../tests/replay/README.md)
+to prepare a shareable fixture. The recording is capped at 16 MiB. A missing
+terminal marker indicates an incomplete recording.

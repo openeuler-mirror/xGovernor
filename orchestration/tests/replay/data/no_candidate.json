@@ -1,0 +1,122 @@
+{
+  "schema": "urn:xgovernor:execution-recording:1",
+  "capabilities": {
+    "can_reset_history": true,
+    "capabilities": [
+      "prepare_root",
+      "prepare_workspace_package",
+      "renew_run_lease",
+      "reclaim_run",
+      "export_workspace",
+      "snapshot",
+      "fork",
+      "agent_turn",
+      "cancel_job",
+      "inspect",
+      "exec",
+      "file_read",
+      "file_write",
+      "diff",
+      "release"
+    ],
+    "independent_branches": true,
+    "isolation": "sandbox",
+    "joint_snapshots": true,
+    "network_policies": [
+      "offline",
+      "allow_internet"
+    ]
+  },
+  "status": "completed",
+  "calls": [
+    {
+      "order": 2,
+      "method": "renew_run_lease",
+      "request": {
+        "idempotency_key": "manager-lease",
+        "plugin_id": "replay-sample",
+        "run_id": "run",
+        "timeout_ms": 1000,
+        "ttl_ms": 30000
+      },
+      "response": {
+        "Ok": {
+          "expires_at": "2099-01-01T00:00:00Z"
+        }
+      },
+      "elapsed_us": 6098,
+      "usage": null
+    },
+    {
+      "order": 3,
+      "method": "prepare_root",
+      "request": {
+        "idempotency_key": "manager-root",
+        "plugin_id": "replay-sample",
+        "root": {
+          "environment": {
+            "kind": "template",
+            "reference": "base"
+          },
+          "network_policy": "offline",
+          "working_directory": "/home/user/workspace/repo",
+          "workspace": {
+            "confirmation": "0000000000000000000000000000000000000000000000000000000000000000",
+            "kind": "package",
+            "manifest": {
+              "archive_bytes": 2048,
+              "archive_sha256": "8ec3c6bfdbff62b45fec04909d697dd19d93f8589a6c57b8abb53b29ebfc9341",
+              "content_bytes": 2,
+              "excluded": [],
+              "file_count": 1,
+              "files": [
+                {
+                  "bytes": 2,
+                  "executable": false,
+                  "path": "answer.txt",
+                  "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+                }
+              ],
+              "policy": "workspace-v1",
+              "target": {
+                "configuration_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+                "provider": "e2b"
+              },
+              "warnings": []
+            }
+          }
+        },
+        "run_id": "run",
+        "timeout_ms": 120000
+      },
+      "response": {
+        "Ok": {
+          "expires_at": "2099-01-01T00:00:00Z",
+          "state_id": "state-1"
+        }
+      },
+      "elapsed_us": 17456038,
+      "usage": null
+    },
+    {
+      "order": 7,
+      "method": "reclaim_run",
+      "request": {
+        "idempotency_key": "manager-reclaim",
+        "plugin_id": "replay-sample",
+        "run_id": "run",
+        "timeout_ms": 120000
+      },
+      "response": {
+        "Ok": {
+          "message": "",
+          "remaining": [],
+          "status": "complete"
+        }
+      },
+      "elapsed_us": 2112890,
+      "usage": null
+    }
+  ],
+  "scenario": "no_candidate"
+}

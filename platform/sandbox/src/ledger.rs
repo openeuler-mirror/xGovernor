@@ -17,6 +17,23 @@ pub struct ActiveLedgerEntry {
 /// which is opaque to everything outside the provider).
 #[async_trait]
 pub trait ProviderInstanceLedger: Send + Sync {
+    /// Reserve a backend slot before dispatch. In-memory implementations
+    /// can rely on the instance manager's process-local admission counter.
+    async fn reserve_capacity(
+        &self,
+        _provider: &ProviderKind,
+        _runtime_id: &str,
+        _owner_ref: &str,
+        _max: usize,
+    ) -> Result<(), ProviderControlError> {
+        Ok(())
+    }
+
+    /// Release a reservation only on a confirmed rejection or absence.
+    async fn release_capacity(&self, _runtime_id: &str) -> Result<(), ProviderControlError> {
+        Ok(())
+    }
+
     async fn record_created(
         &self,
         runtime_id: &str,

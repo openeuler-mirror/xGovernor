@@ -1645,16 +1645,18 @@ dependencies = [
  "libc",
  "orchestration-compat",
  "orchestration-contract",
+ "orchestration-run-manager",
+ "orchestration-workspace-pack",
  "platform-agent-opencode",
  "platform-agent-pi",
+ "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-execution",
  "platform-sandbox",
  "rusqlite",
  "serde",
  "serde_json",
- "session-contract",
- "session-core",
  "sha2",
  "similar",
  "tokio",
@@ -1667,20 +1669,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
- "orchestration-backend-own",
  "orchestration-contract",
  "orchestration-mcp",
  "orchestration-run-manager",
- "platform-agent-opencode",
- "platform-contracts-sandbox",
- "platform-sandbox",
+ "orchestration-workspace-pack",
  "rusqlite",
  "serde_json",
- "session-contract",
- "session-core",
  "tempfile",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1727,12 +1723,22 @@ name = "orchestration-run-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
+ "dirs",
  "libc",
+ "orchestration-backend-own",
  "orchestration-contract",
  "orchestration-mcp",
+ "orchestration-workspace-pack",
+ "platform-agent-opencode",
+ "platform-contracts-agent",
+ "platform-contracts-sandbox",
+ "platform-execution",
+ "platform-sandbox",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",
@@ -1852,6 +1858,7 @@ dependencies = [
  "async-trait",
  "axum",
  "futures-util",
+ "platform-agent-support",
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
@@ -1859,7 +1866,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "session-contract",
  "tempfile",
  "tokio",
  "uuid",
@@ -1872,6 +1878,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "platform-agent-support",
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
@@ -1888,6 +1895,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "platform-agent-support"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-execution",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "platform-agent-xiaoo"
 version = "0.1.0"
 dependencies = [
@@ -1897,7 +1921,7 @@ dependencies = [
  "base64",
  "compact",
  "llm-client",
- "platform-agent-pi",
+ "platform-agent-support",
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
@@ -1926,7 +1950,6 @@ dependencies = [
  "platform-contracts-operation",
  "serde",
  "serde_json",
- "session-contract",
  "tokio",
 ]
 
@@ -1949,6 +1972,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "platform-execution"
+version = "0.1.0"
+dependencies = [
+ "platform-contracts-agent",
+ "platform-contracts-operation",
+ "platform-contracts-sandbox",
+ "platform-sandbox",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2611,6 +2649,7 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-execution",
  "platform-sandbox",
  "rusqlite",
  "serde",
@@ -2634,9 +2673,12 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "mcts-plugin-host",
+ "orchestration-contract",
+ "orchestration-run-manager",
  "platform-agent-pi",
  "platform-agent-xiaoo",
  "platform-contracts-agent",
+ "platform-contracts-operation",
  "platform-contracts-sandbox",
  "platform-sandbox",
  "reqwest",

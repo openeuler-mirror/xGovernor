@@ -1,0 +1,16 @@
+[package]
+name = "platform-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+platform-contracts-agent = { path = "../contracts/agent" }
+platform-contracts-operation = { path = "../contracts/operation" }
+platform-contracts-sandbox = { path = "../contracts/sandbox" }
+platform-sandbox = { path = "../sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tracing.workspace = true

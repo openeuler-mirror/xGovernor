@@ -45,12 +45,16 @@ impl Isolation {
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     PrepareRoot,
+    /// Accepts confirmed bounded workspace packages in root preparation.
+    PrepareWorkspacePackage,
     RenewRunLease,
     ReclaimRun,
     ExportWorkspace,
     Snapshot,
     Fork,
     AgentTurn,
+    /// The backend enforces a host-assigned model token allowance per turn.
+    AgentTurnTokenBudget,
     CancelJob,
     Inspect,
     Exec,
@@ -111,10 +115,11 @@ pub enum WorkspaceSource {
     Snapshot {
         state_id: String,
     },
-    /// Reserved for workspace upload; implementations currently reject it.
+    /// Immutable bytes and complete manifest; confirmation binds the manifest.
     Package {
-        digest: String,
-        manifest_ref: String,
+        content_base64: String,
+        manifest: serde_json::Value,
+        confirmation: String,
     },
 }
 
@@ -237,6 +242,9 @@ pub struct AgentTurnRequest {
     pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Host reservation for total model tokens, if supported by this backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +358,12 @@ pub struct Failure {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnOutcome {
+    BudgetExhausted,
+}
+
 /// Empty usage means unavailable, never a measured zero. A completed command
 /// includes exit_code (nonzero is still completion); an Agent turn omits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +373,8 @@ pub struct JobCompleted {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AgentTurnOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +458,7 @@ pub enum ErrorCode {
     BudgetExhausted,
     Internal,
     ExportTooLarge,
+    TokenUsageIncomplete,
 }
 
 /// Typed cached mutation result, also used when an unknown operation resolves.

@@ -1,20 +1,21 @@
 # MCTS algorithm
 
-Python 3.11+ package `xgovernor-mcts`. Search scheduling is in `engine/`, shared memory in `memory/`, stdio lifecycle and host clients in `bridge/`, and offline drivers in `benchmarks/`.
+Python 3.11+ package `xgovernor-mcts`. Search scheduling is in `engine/`, shared memory in `memory/`, algorithm lifecycle assembly in `bridge/`, and offline drivers in `benchmarks/`.
 
-From the repository root, install the three Python packages together:
+Run these commands from the repository root.
 
 ```sh
-python3 -m pip install ./orchestration/tasks ./orchestration/algorithms/mcts ./orchestration/legacy/opencode-host
+python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
+    ./orchestration/algorithms/mcts ./orchestration/legacy/opencode-host
 python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 ```
 
-The host starts `python3 -m xgovernor_mcts.engine.main --mode sweverified --instance-id <id>` over stdio. SWE dataset loading additionally requires `datasets`. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. Task registration and profile resources use the installed `xgovernor-tasks` package.
+The host starts `python3 -m xgovernor_mcts.engine.main --mode sweverified --instance-id <id>` over stdio. SWE dataset loading additionally requires `datasets`. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. The SDK provides the execution client and stdio transport. The task package provides task operations. MCTS role profiles are in `roles/tasks/`.
 
 The optional `run_union.sh` wrapper reads `config.env` beside the script; start it with the Python environment containing these installed packages.
 
 For durable runs, set `algorithms_dir` to `orchestration/algorithms` and install
-all three packages in the `python3` environment used by run management. The
+the four packages in the `python3` environment used by run management. The
 manager invokes `mcts/__main__.py` in the private run directory. It reads that
 run's persisted `config.json`; no legacy environment or `config.env` is read.
 Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
@@ -31,8 +32,7 @@ Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
 ```
 
 The parameter schema is [run-config-v1.schema.json](resources/run-config-v1.schema.json).
-Task arguments go to the existing task loader; a generic task uses the run goal.
-Search and evaluation continue to use the existing task implementations.
+Task arguments go to the task loader. The generic task uses the run goal.
 
 Run management owns the budget. In managed runs, remaining tokens equal the
 `plugin.start` budget minus usage from distinct `host.job.completed/failed`

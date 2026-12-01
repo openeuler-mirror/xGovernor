@@ -2,12 +2,12 @@ import threading
 import time
 import unittest
 
-from xgovernor_mcts.engine.mcts_protocol import ProtocolError, notification
+from xgovernor_sdk.protocol import ProtocolError, notification
 from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
-from xgovernor_mcts.bridge.host_client import RpcHostCapabilities
-from xgovernor_mcts.bridge.job_registry import JobRegistry
+from xgovernor_sdk.host_client import RpcHostCapabilities
+from xgovernor_sdk.job_registry import JobRegistry
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
-from xgovernor_mcts.bridge.rpc_transport import MockTransport, RpcPeer
+from xgovernor_sdk.rpc_transport import MockTransport, RpcPeer
 
 
 def init_params():
@@ -124,7 +124,7 @@ if __name__ == "__main__": unittest.main()
 class LifecycleServerMockTests(unittest.TestCase):
     def test_stdio_lifecycle_dispatch(self):
         from xgovernor_mcts.bridge.server import LifecycleServer
-        from xgovernor_mcts.engine.mcts_protocol import request
+        from xgovernor_sdk.protocol import request
 
         class StubExecutor:
             """Lifecycle-only runner; no benchmark or model work is performed."""

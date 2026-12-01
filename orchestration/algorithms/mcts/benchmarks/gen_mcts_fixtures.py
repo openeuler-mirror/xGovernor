@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from xgovernor_mcts.engine.mcts_protocol import notification, request, result
+from xgovernor_sdk.protocol import notification, request, result
 
 
 CAPABILITIES = [

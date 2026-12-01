@@ -17,13 +17,22 @@ use platform_contracts_sandbox::{
     ProviderInstanceId, ProviderKind, ProviderLifecycleState, ProviderResourceAllocation,
     ProviderSnapshot,
 };
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, Row, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SqliteProviderInstanceLedger {
     conn: Arc<Mutex<Connection>>,
+    quota: Arc<Mutex<Connection>>,
+    scope: String,
+}
+
+/// A deployment reservation with no dependence on the run's instance journal.
+pub struct RunCapacityReservation {
+    pub runtime_id: String,
+    pub owner_ref: String,
+    pub created_at_ms: i64,
 }
 
 impl SqliteProviderInstanceLedger {
@@ -36,18 +45,79 @@ impl SqliteProviderInstanceLedger {
         }
         let conn = Connection::open(path)?;
         Self::init(&conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(Self::with_connection(conn))
     }
 
     /// In-memory database. For tests only.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init(&conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+        Ok(Self::with_connection(conn))
+    }
+
+    fn with_connection(conn: Connection) -> Self {
+        let conn = Arc::new(Mutex::new(conn));
+        Self {
+            quota: conn.clone(),
+            conn,
+            scope: String::new(),
+        }
+    }
+
+    /// Keep run instance reconciliation local while sharing deployment admission.
+    pub fn open_with_deployment_quota(
+        path: &Path,
+        deployment_db: &Path,
+        run_id: &str,
+    ) -> rusqlite::Result<Self> {
+        if run_id.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "empty run identity".into(),
+            ));
+        }
+        let mut ledger = Self::open(path)?;
+        ledger.quota = Self::open(deployment_db)?.quota;
+        ledger.scope = format!("run:{run_id}");
+        Ok(ledger)
+    }
+
+    /// Read only reservations in this run's scope. The session ledger has
+    /// no run scope and cannot use this recovery query.
+    pub async fn run_capacity_reservations(
+        &self,
+        provider: ProviderKind,
+    ) -> Result<Vec<RunCapacityReservation>, ProviderControlError> {
+        if self.scope.is_empty() {
+            return Err(ProviderControlError::InvalidRequest {
+                message: "capacity recovery requires a run ledger".into(),
+            });
+        }
+        let conn = self.quota.clone();
+        let scope = self.scope.clone();
+        tokio::task::spawn_blocking(move || {
+            let failed = |error: rusqlite::Error| transport_error(error.to_string());
+            let conn = conn
+                .lock()
+                .map_err(|_| transport_error("quota ledger lock poisoned"))?;
+            let mut statement = conn
+                .prepare(
+                    "SELECT runtime_id, owner_ref, created_at_ms FROM provider_capacity
+                 WHERE scope=?1 AND provider=?2 ORDER BY runtime_id",
+                )
+                .map_err(failed)?;
+            let rows = statement
+                .query_map(params![scope, provider.0], |row| {
+                    Ok(RunCapacityReservation {
+                        runtime_id: row.get(0)?,
+                        owner_ref: row.get(1)?,
+                        created_at_ms: row.get(2)?,
+                    })
+                })
+                .map_err(failed)?;
+            rows.collect::<Result<_, _>>().map_err(failed)
         })
+        .await
+        .map_err(|error| transport_error(error.to_string()))?
     }
 
     fn init(conn: &Connection) -> rusqlite::Result<()> {
@@ -71,7 +141,20 @@ impl SqliteProviderInstanceLedger {
                 updated_at_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_provider_instances_owner_ref
-                ON provider_instances(owner_ref);",
+                ON provider_instances(owner_ref);
+            CREATE TABLE IF NOT EXISTS provider_capacity (
+                provider TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                runtime_id TEXT NOT NULL,
+                owner_ref TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (scope, runtime_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_provider_capacity_kind ON provider_capacity(provider);
+            CREATE TABLE IF NOT EXISTS provider_capacity_limits (
+                provider TEXT PRIMARY KEY,
+                maximum INTEGER NOT NULL
+            );",
         )
     }
 }
@@ -151,6 +234,94 @@ fn row_to_active_entry(row: &Row<'_>) -> rusqlite::Result<Result<ActiveLedgerEnt
 
 #[async_trait]
 impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
+    async fn reserve_capacity(
+        &self,
+        provider: &ProviderKind,
+        runtime_id: &str,
+        owner_ref: &str,
+        max: usize,
+    ) -> Result<(), ProviderControlError> {
+        let conn = self.quota.clone();
+        let provider = provider.clone();
+        let scope = self.scope.clone();
+        let runtime_id = runtime_id.to_owned();
+        let owner_ref = owner_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let failed = |error: rusqlite::Error| transport_error(error.to_string());
+            let mut conn = conn.lock().map_err(|_| transport_error("quota ledger lock poisoned"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_capacity WHERE scope=?1 AND runtime_id=?2)",
+                params![scope, runtime_id],
+                |row| row.get(0),
+            ).map_err(failed)?;
+            if exists {
+                return Err(ProviderControlError::Conflict {
+                    message: format!("runtime '{runtime_id}' already has a durable capacity reservation"),
+                });
+            }
+            let active = state_to_column(ProviderLifecycleState::Active);
+            // Existing deployments can have active rows created before durable
+            // reservations were enabled. Count those rows once during rollout.
+            let current: usize = tx.query_row(
+                "SELECT (SELECT count(*) FROM provider_capacity WHERE provider = ?1) +
+                    (SELECT count(*) FROM provider_instances AS i
+                      WHERE i.provider = ?1 AND i.desired_state = ?2 AND NOT EXISTS (
+                        SELECT 1 FROM provider_capacity AS c
+                          WHERE c.scope = '' AND c.runtime_id = i.runtime_id
+                      ))",
+                params![provider.0, active],
+                |row| row.get(0),
+            ).map_err(failed)?;
+            tx.execute(
+                "INSERT INTO provider_capacity_limits VALUES(?1, ?2)
+                 ON CONFLICT(provider) DO UPDATE SET maximum=excluded.maximum WHERE ?3=0",
+                params![provider.0, max, current],
+            ).map_err(failed)?;
+            let deployed_max: usize = tx.query_row(
+                "SELECT maximum FROM provider_capacity_limits WHERE provider=?1",
+                [&provider.0],
+                |row| row.get(0),
+            ).map_err(failed)?;
+            if max != deployed_max {
+                return Err(ProviderControlError::InvalidRequest {
+                    message: format!("configured backend capacity {max} differs from deployed capacity {deployed_max}"),
+                });
+            }
+            if current >= max {
+                return Err(ProviderControlError::ResourceLimitExceeded {
+                    provider,
+                    owner_ref,
+                    current,
+                    max,
+                });
+            }
+            tx.execute(
+                "INSERT INTO provider_capacity VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![provider.0, scope, runtime_id, owner_ref, now_ms()],
+            ).map_err(failed)?;
+            tx.commit().map_err(failed)
+        }).await.map_err(|error| transport_error(error.to_string()))?
+    }
+
+    async fn release_capacity(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
+        let conn = self.quota.clone();
+        let runtime_id = runtime_id.to_owned();
+        let scope = self.scope.clone();
+        tokio::task::spawn_blocking(move || {
+            conn.lock()
+                .map_err(|_| transport_error("quota ledger lock poisoned"))?
+                .execute(
+                    "DELETE FROM provider_capacity WHERE scope=?1 AND runtime_id=?2",
+                    params![scope, runtime_id],
+                )
+                .map(|_| ())
+                .map_err(|error| transport_error(error.to_string()))
+        })
+        .await
+        .map_err(|error| transport_error(error.to_string()))?
+    }
+
     async fn record_created(
         &self,
         runtime_id: &str,
@@ -237,31 +408,49 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
 
     async fn record_deleted(&self, runtime_id: &str) -> Result<(), ProviderControlError> {
         let conn = self.conn.clone();
-        let runtime_id = runtime_id.to_string();
+        let shared_connection = Arc::ptr_eq(&self.conn, &self.quota);
+        let scope = self.scope.clone();
+        let key = runtime_id.to_string();
         let updated_at_ms = now_ms() as i64;
 
-        let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        tokio::task::spawn_blocking(move || {
+            let failed = |error: rusqlite::Error| transport_error(error.to_string());
             let deleted_state = state_to_column(ProviderLifecycleState::Deleted);
-            let conn = conn
+            let mut conn = conn
                 .lock()
-                .map_err(|_| "sqlite provider instance ledger lock poisoned".to_string())?;
-            // No-op (not an error) if `runtime_id` has no row — see the
-            // trait doc on `record_deleted` for why.
-            conn.execute(
+                .map_err(|_| transport_error("sqlite provider instance ledger lock poisoned"))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed)?;
+            // A confirmed absence can settle a reservation even if creation
+            // never produced an instance row.
+            tx.execute(
                 "UPDATE provider_instances
                  SET state = ?1, desired_state = ?1, updated_at_ms = ?2
                  WHERE runtime_id = ?3",
-                params![deleted_state, updated_at_ms, runtime_id],
+                params![deleted_state, updated_at_ms, key],
             )
-            .map_err(|error| error.to_string())?;
-            Ok(())
+            .map_err(failed)?;
+            if shared_connection {
+                tx.execute(
+                    "DELETE FROM provider_capacity WHERE scope=?1 AND runtime_id=?2",
+                    params![scope, key],
+                )
+                .map_err(failed)?;
+            }
+            tx.commit().map_err(failed)
         })
         .await
         .map_err(|error| {
             transport_error(format!("ledger record_deleted task panicked: {error}"))
-        })?;
+        })??;
 
-        result.map_err(|error| transport_error(format!("ledger record_deleted failed: {error}")))
+        if !shared_connection {
+            // The run keeps its cleanup intent until the deployment slot
+            // settles. A retry can repeat the idempotent local update.
+            self.release_capacity(runtime_id).await?;
+        }
+        Ok(())
     }
 
     async fn recorded_instance(

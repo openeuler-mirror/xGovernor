@@ -28,6 +28,8 @@ tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+orchestration-run-manager = { path = "../../orchestration/run-manager" }
+orchestration-contract = { path = "../../orchestration/contract" }
 session-contract = { path = "../contract" }
 platform-contracts-agent = { path = "../../platform/contracts/agent" }
 platform-contracts-sandbox = { path = "../../platform/contracts/sandbox" }
@@ -39,5 +41,6 @@ platform-agent-xiaoo = { path = "../../platform/agents/xiaoo" }
 dirs.workspace = true
 
 [dev-dependencies]
+platform-contracts-operation = { path = "../../platform/contracts/operation" }
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["test-util"] }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 const SNAPSHOT: &str = "io.xgovernor.snapshot";
+const SNAPSHOT_EXPIRY: &str = "io.xgovernor.snapshot-expires-at-ms";
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     id: String,
@@ -19,6 +20,8 @@ struct Record {
     state: String,
     paused: bool,
     created: u64,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
     #[serde(default = "protocol_version")]
     helper_protocol: u32,
     #[serde(default = "policy_version")]
@@ -30,6 +33,12 @@ struct Record {
     #[serde(default)]
     retry_at_ms: u64,
 }
+impl Record {
+    fn expired(&self) -> bool {
+        self.expires_at_ms.is_some_and(|expiry| now_ms() >= expiry)
+    }
+}
+
 fn default_workspace() -> String {
     WORKSPACE.into()
 }
@@ -83,9 +92,22 @@ impl SnapshotStore {
                 resource_ref: id.into(),
             })
     }
-    fn pin(&self, request: &str, snapshot: &str) -> Result<(), ProviderControlError> {
-        let db = self.db.lock().unwrap();
-        let previous: Option<String> = db
+    fn pin(
+        &self,
+        request: &str,
+        snapshot: &str,
+        expiry: Option<u64>,
+    ) -> Result<(), ProviderControlError> {
+        let mut db = self.db.lock().unwrap();
+        let transaction = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(transport)?;
+        if expiry.is_some_and(|expiry| now_ms() >= expiry) {
+            return Err(ProviderControlError::NotFound {
+                resource_ref: snapshot.into(),
+            });
+        }
+        let previous: Option<String> = transaction
             .query_row(
                 "SELECT snapshot FROM snapshot_loads WHERE request=?1",
                 [request],
@@ -96,12 +118,13 @@ impl SnapshotStore {
         if previous.as_deref().is_some_and(|id| id != snapshot) {
             return Err(invalid("load request reused for another snapshot"));
         }
-        db.execute(
-            "INSERT OR IGNORE INTO snapshot_loads(request,snapshot) VALUES(?1,?2)",
-            params![request, snapshot],
-        )
-        .map_err(transport)?;
-        Ok(())
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO snapshot_loads(request,snapshot) VALUES(?1,?2)",
+                params![request, snapshot],
+            )
+            .map_err(transport)?;
+        transaction.commit().map_err(transport)
     }
     fn finish_pin(
         &self,
@@ -148,11 +171,6 @@ impl SnapshotStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(transport)
     }
 }
-fn conflict(message: &str) -> ProviderControlError {
-    ProviderControlError::Conflict {
-        message: message.into(),
-    }
-}
 impl DockerProvider {
     fn job_dir(&self, id: &str) -> std::path::PathBuf {
         self.config
@@ -169,16 +187,27 @@ impl DockerProvider {
         let path = dir.join("request.json");
         if !path.exists() {
             use std::io::Write;
-            let argv = vec![
+            let mut argv = vec![
                 self.config.executable.clone(),
                 "--host".into(),
                 format!("unix://{}", self.config.socket),
                 "commit".into(),
                 "--change".into(),
                 format!("LABEL {SNAPSHOT}={}", r.id),
+                "--change".into(),
+                format!("USER {TOOL_USER}"),
                 r.source.clone(),
                 self.snapshot_tag(&r.id),
             ];
+            if let Some(expiry) = r.expires_at_ms {
+                argv.splice(
+                    6..6,
+                    [
+                        "--change".into(),
+                        format!("LABEL {SNAPSHOT_EXPIRY}={expiry}"),
+                    ],
+                );
+            }
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -206,6 +235,11 @@ impl DockerProvider {
         let mut child = tokio::process::Command::new("/usr/bin/python3")
             .args(["-I", "-c", include_str!("snapshot_job.py")])
             .arg(&dir)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -255,7 +289,7 @@ impl DockerProvider {
             id
         )
     }
-    async fn image_info(&self, image: &str) -> Result<Value, ProviderControlError> {
+    pub(super) async fn image_info(&self, image: &str) -> Result<Value, ProviderControlError> {
         if image.is_empty() || image.starts_with('-') {
             return Err(invalid("invalid image identity"));
         }
@@ -289,6 +323,9 @@ impl DockerProvider {
             || image["Config"]["Labels"][LABEL] != self.config.deployment
             || image["Config"]["Labels"][OWNER] != r.owner
             || image["Config"]["Labels"][SNAPSHOT] != r.id
+            || r.expires_at_ms.is_some_and(|expiry| {
+                image["Config"]["Labels"][SNAPSHOT_EXPIRY] != expiry.to_string()
+            })
             || r.image.as_ref().is_some_and(|id| image["Id"] != *id)
             || image["Config"]["User"] != "10001:10001"
             || image["Config"]["WorkingDir"] != r.workspace_root
@@ -306,7 +343,7 @@ impl DockerProvider {
             provider: self.kind.clone(),
             source_instance_id: Some(ProviderInstanceId(r.source.clone())),
             serialized_handle: None,
-            metadata: json!({"workspace_root":r.workspace_root,"image_id":r.image,"base_image_id":r.parent_image,"owner_ref":r.owner,"deployment":self.config.deployment,"helper_protocol":2,"policy_version":1,"filesystem_only":true,"bytes":r.bytes}),
+            metadata: json!({"workspace_root":r.workspace_root,"image_id":r.image,"base_image_id":r.parent_image,"owner_ref":r.owner,"deployment":self.config.deployment,"helper_protocol":2,"policy_version":1,"filesystem_only":true,"bytes":r.bytes,"expires_at_ms":r.expires_at_ms}),
             created_at_ms: r.created,
         }
     }
@@ -370,7 +407,7 @@ impl DockerProvider {
             if r.source != instance_id.0 || r.paused != paused {
                 return Err(conflict("snapshot request identity mismatch"));
             }
-            if r.state == "ready" {
+            if r.state == "ready" && !r.expired() {
                 self.validate_snapshot_image(
                     &r,
                     &self.image_info(r.image.as_ref().unwrap()).await?,
@@ -380,6 +417,7 @@ impl DockerProvider {
             return Err(conflict("snapshot request is pending or retired"));
         }
         let value = self.raw_inspect(&instance_id.0).await?;
+        Self::ensure_live(&value)?;
         self.validate_container(&value, None)?;
         let parent = self
             .image_info(
@@ -399,6 +437,7 @@ impl DockerProvider {
         {
             return Err(transport("insufficient disk reserve for snapshot"));
         }
+        let created = now_ms();
         let mut r = Record {
             id: format!("snapshot-{}", uuid::Uuid::new_v4().simple()),
             request,
@@ -413,7 +452,10 @@ impl DockerProvider {
             bytes: estimate,
             state: "prepared".into(),
             paused,
-            created: now_ms(),
+            created,
+            expires_at_ms: Some(
+                created.saturating_add(self.config.limits.snapshot_ttl_secs * 1000),
+            ),
             helper_protocol: 2,
             policy_version: 1,
             last_error: None,
@@ -517,6 +559,8 @@ impl DockerProvider {
                 &args(&[
                     "exec",
                     "-i",
+                    "--user",
+                    TOOL_USER,
                     id,
                     "/usr/local/bin/python3",
                     "-I",
@@ -550,7 +594,9 @@ impl DockerProvider {
         let _snapshots = self.snapshot_lock.lock().await;
         match request.source {
             ProviderLoadSource::Instance(id) => {
+                self.ensure_network_isolation(network_mode).await?;
                 let value = self.raw_inspect(&id.0).await?;
+                Self::ensure_live(&value)?;
                 if value["Config"]["Labels"][OWNER] != request.owner_ref {
                     return Err(invalid("instance owner mismatch"));
                 }
@@ -569,7 +615,7 @@ impl DockerProvider {
             }
             ProviderLoadSource::Snapshot(id) => {
                 let r = self.snapshots.get(&id.0)?;
-                if r.state != "ready" {
+                if r.state != "ready" || r.expired() {
                     return Err(ProviderControlError::NotFound { resource_ref: id.0 });
                 }
                 if r.owner != request.owner_ref {
@@ -592,8 +638,9 @@ impl DockerProvider {
                 if self.snapshots.aborted(&request_id)? {
                     return Err(conflict("load request was abandoned"));
                 }
-                self.snapshots.pin(&request_id, &r.id)?;
+                self.snapshots.pin(&request_id, &r.id, r.expires_at_ms)?;
                 let _creation = self.creation_lock.lock().await;
+                drop(_snapshots);
                 let result = self
                     .create_container(
                         ProviderCreateRequest {
@@ -684,6 +731,10 @@ impl DockerProvider {
             return Ok(());
         };
         for mut r in self.snapshots.all()? {
+            if r.state == "ready" && r.expired() {
+                r.state = "deleting".into();
+                self.snapshots.put(&r)?;
+            }
             if matches!(r.state.as_str(), "prepared" | "committing" | "captured") {
                 if r.state == "committing" {
                     self.start_commit_job(&r)?;
@@ -826,6 +877,7 @@ mod tests {
             state: "ready".into(),
             paused: false,
             created: 1,
+            expires_at_ms: None,
             helper_protocol: 2,
             policy_version: 1,
             last_error: None,
@@ -840,7 +892,7 @@ mod tests {
         {
             let store = SnapshotStore::open(&c).unwrap();
             store.put(&record("one", "image")).unwrap();
-            store.pin("load", "one").unwrap();
+            store.pin("load", "one", None).unwrap();
             store.abort_load("load").unwrap();
         }
         let store = SnapshotStore::open(&c).unwrap();
@@ -849,7 +901,7 @@ mod tests {
             store.pins().unwrap()[0],
             ("load".into(), "one".into(), None, false)
         );
-        assert!(store.pin("load", "other").is_err());
+        assert!(store.pin("load", "other", None).is_err());
         store.finish_pin("load", Some("child")).unwrap();
         assert_eq!(store.pins().unwrap()[0].2.as_deref(), Some("child"));
     }
