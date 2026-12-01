@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import install_support
 from dsh.install import install as install_dsh
-from opencode.install import COMMAND, REMOTE, FILES as OPENCODE_FILES
+from opencode.install import COMMAND, PANEL, REMOTE, FILES as OPENCODE_FILES
 from opencode.install import install as install_opencode
 from xiaoo.install import install as install_xiaoo
 
@@ -125,7 +125,7 @@ class PluginOwnershipTest(unittest.TestCase):
             (install_dsh, "cordis.patch.yml", b"# Keep the comment\n- id: other", False),
         )
         replace = install_support._replace
-        legacy_files = {name: source for name, source in OPENCODE_FILES.items() if name not in (COMMAND, REMOTE)}
+        legacy_files = {name: source for name, source in OPENCODE_FILES.items() if name not in (COMMAND, PANEL, REMOTE)}
         for install, filename, original, upgrade in platforms:
             with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HOME=directory):
                 home = Path(directory)
@@ -141,7 +141,7 @@ class PluginOwnershipTest(unittest.TestCase):
                 user_file.write_bytes(b"keep user settings")
                 files = (registration, skill)
                 if install is install_opencode:
-                    files += (root / COMMAND, root / REMOTE)
+                    files += (root / PANEL, root / COMMAND, root / REMOTE)
                 elif install is install_xiaoo:
                     files += (home / ".xiaoo/commands/xg-go.md",)
                 else:
@@ -167,7 +167,7 @@ class PluginOwnershipTest(unittest.TestCase):
                 self.assertEqual(snapshot(), before)
 
                 # The legacy fixtures already have the current plugin and Skill bytes.
-                writes = (state, root / COMMAND, root / REMOTE, state) if upgrade else (state, *files, state)
+                writes = (state, root / PANEL, root / COMMAND, root / REMOTE, state) if upgrade else (state, *files, state)
                 for boundary in range(1, len(writes)):
                     for uninstall in (False, True):
                         with self.subTest(
