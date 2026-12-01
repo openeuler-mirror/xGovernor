@@ -75,6 +75,7 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .current_dir(root)
             .env_remove("XG_GO_WORKSPACE_ROOTS")
+            .env("MODEL", "synthetic-model-key")
             .args([
                 "--config",
                 "config.json",
@@ -166,6 +167,9 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
         .as_object_mut()
         .unwrap()
         .remove("algorithm");
+    request["algorithm"] = json!("mcts");
+    assert_eq!(run(&request)["code"], "invalid_request");
+    request["algorithm"] = json!("missing");
     assert_eq!(
         run(&request)["message"],
         "algorithm \"missing\" is not installed"
@@ -175,4 +179,82 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
         .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[test]
+fn cli_and_stdio_normalize_the_same_start_requests() {
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("algorithms/mcts")).unwrap();
+    std::fs::write(root.join("algorithms/mcts/__main__.py"), "").unwrap();
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+    )
+    .unwrap();
+    let budget = json!({"max_tokens":1,"max_time_ms":1000});
+    let request = json!({
+        "start_key":"parity","goal":"repair","content":"",
+        "code_source":{"kind":"snapshot","state_id":"session_workspace"},
+        "config":{"budget":budget},"approval":{"budget":budget},
+        "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
+    });
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xg-go"));
+        command.current_dir(root).args(["--config", "config.json"]);
+        command
+    };
+    for (mut raw, code, unknown) in [
+        (request.clone(), "backend_unavailable", false),
+        (request.clone(), "invalid_request", false),
+        (request.clone(), "invalid_request", true),
+        (request, "budget_approval_mismatch", false),
+    ] {
+        match code {
+            "invalid_request" if unknown => raw["config"]["budget"]["max_token"] = json!(2),
+            "invalid_request" => {
+                raw["config"]["algorithm"] = json!({
+                    "namespace":"mcts", "version":"1", "schema":"v1", "parameters":{"branching":2}
+                })
+            }
+            "budget_approval_mismatch" => raw["approval"]["budget"]["max_tokens"] = json!(2),
+            _ => {}
+        }
+        std::fs::write(root.join("request.json"), raw.to_string()).unwrap();
+        let cli = command()
+            .args(["run", "--request", "request.json"])
+            .output()
+            .unwrap();
+        assert!(!cli.status.success());
+        let cli: Value = serde_json::from_slice(&cli.stderr).unwrap();
+        let mut stdio = command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            stdio.stdin.take().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"run_start","arguments":raw}
+            })
+        )
+        .unwrap();
+        let response = stdio.wait_with_output().unwrap();
+        assert!(response.status.success());
+        let response: Value = serde_json::from_slice(&response.stdout).unwrap();
+        let mcp = response["error"].get("data").cloned().unwrap_or_else(|| {
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        });
+        assert_eq!(cli["code"], code);
+        assert_eq!(cli, mcp);
+        if unknown {
+            assert_eq!(cli["message"], "unknown field $.config.budget.max_token");
+        }
+    }
 }

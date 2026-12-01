@@ -2,7 +2,7 @@ use crate::ledger::{
     CapacityReservation, ProvisionAttempt, ProvisionDispatch, INSTANCE_GENERATION,
 };
 use crate::{ActiveLedgerEntry, OperationAttach, ProviderInstanceLedger};
-use platform_contracts_agent::{verify_binding, BindingMismatch, DeploymentBinding};
+use platform_contracts_agent::DeploymentBinding;
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
     BackendId, ProviderCapability, ProviderControlError, ProviderCreateRequest,
@@ -11,6 +11,7 @@ use platform_contracts_sandbox::{
     ProviderLifecycleState, ProviderLoadRequest, ProviderLoadSource, ProviderResourceLimits,
     ProviderSnapshot,
 };
+use platform_deployment::model::{verify_binding, BindingMismatch};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;

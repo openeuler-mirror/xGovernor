@@ -59,92 +59,9 @@ pub struct DeploymentBinding {
     pub deployment_digest: String,
 }
 
-impl DeploymentBinding {
-    pub fn from_description(
-        model: Option<&ResolvedModel>,
-        backend: &str,
-        template: Option<&str>,
-        backend_description: &serde_json::Value,
-    ) -> Self {
-        use serde_json::json;
-        use sha2::{Digest, Sha256};
-
-        let model_description = model.map(|entry| {
-            json!({
-                "profile": entry.profile,
-                "revision": entry.revision,
-                "provider": entry.provider,
-                "model": entry.model,
-                "api": entry.api,
-                "api_base": entry.api_base,
-            })
-        });
-        let mut description = json!({"model": model_description, "backend": backend_description});
-        description.sort_all_objects();
-        let canonical = serde_json::to_vec(&description).expect("JSON values are serializable");
-        Self {
-            version: 1,
-            model_profile: model.map(|entry| entry.profile.clone()),
-            model_revision: model.map(|entry| entry.revision),
-            backend: backend.into(),
-            template: template.map(str::to_owned),
-            deployment_digest: format!("{:x}", Sha256::digest(canonical)),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BindingMismatch;
-
-impl fmt::Display for BindingMismatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(
-            "Stored session configuration cannot be reused. Contact the deployment operator.",
-        )
-    }
-}
-
-impl std::error::Error for BindingMismatch {}
-
-pub fn verify_binding(
-    stored: Option<&DeploymentBinding>,
-    current: &DeploymentBinding,
-) -> Result<(), BindingMismatch> {
-    if current.version == 1 && stored == Some(current) {
-        Ok(())
-    } else {
-        Err(BindingMismatch)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recovery_rejects_missing_changed_and_unsupported_bindings() {
-        let current = DeploymentBinding {
-            version: 1,
-            model_profile: Some("solver".into()),
-            model_revision: Some(1),
-            backend: "e2b".into(),
-            template: Some("greeting".into()),
-            deployment_digest: "a".repeat(64),
-        };
-        let mut changed = current.clone();
-        changed.model_revision = Some(2);
-        assert_eq!(verify_binding(Some(&current), &current), Ok(()));
-        assert_eq!(verify_binding(None, &current), Err(BindingMismatch));
-        assert_eq!(
-            verify_binding(Some(&changed), &current),
-            Err(BindingMismatch)
-        );
-        changed.version = 2;
-        assert_eq!(
-            verify_binding(Some(&changed), &changed),
-            Err(BindingMismatch)
-        );
-    }
 
     #[test]
     fn model_credentials_are_redacted() {

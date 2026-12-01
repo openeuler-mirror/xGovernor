@@ -1,7 +1,7 @@
 # Docker provider
 
 Use E2B in production. Docker is experimental. See the
-[installation guide](../../../../docs/install.md#实验后端) for deployment
+[installation guide](../../../../docs/deploy.md#实验后端) for deployment
 options.
 
 ## Supported features
@@ -72,7 +72,6 @@ information can remain on disk.
 
 ## Known issues
 
-- Using xiaoO as the solver on Docker is unverified.
 - A service crash can leave containers or snapshot images behind. An
   interrupted restore can also leave a snapshot reference or reservation
   outstanding. A missing container in one listing gives an incomplete view

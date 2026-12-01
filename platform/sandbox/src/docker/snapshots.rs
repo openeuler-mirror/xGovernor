@@ -1,5 +1,6 @@
 //! Durable file snapshots. Engine resources are never inferred from CLI success alone.
 use super::*;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -59,10 +60,13 @@ impl SnapshotStore {
                 .join(format!("{}-snapshots.sqlite", config.deployment)),
         )
         .map_err(transport)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(transport)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        configure_connection(
+            &db,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(transport)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshot_loads(request TEXT PRIMARY KEY, snapshot TEXT NOT NULL, container TEXT, done INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS aborted_loads(request TEXT PRIMARY KEY);
             PRAGMA user_version=1;").map_err(transport)?;

@@ -37,6 +37,7 @@ use crate::domain::{
     SessionDomainError, SessionLease, SessionRecord, SessionStatus, WorkspaceFacts,
 };
 use async_trait::async_trait;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,11 @@ impl SqliteSessionRepository {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        configure_connection(
+            &conn,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )?;
         Self::init(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -65,6 +71,7 @@ impl SqliteSessionRepository {
     /// to survive a restart.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::init(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -72,10 +79,6 @@ impl SqliteSessionRepository {
     }
 
     fn init(conn: &Connection) -> rusqlite::Result<()> {
-        // Best-effort: `:memory:` connections silently ignore WAL (falls
-        // back to the default journal mode), which is fine for tests.
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "busy_timeout", 5_000i64);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS snapshot_operations (id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoint_run_pins (

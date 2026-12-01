@@ -13,13 +13,14 @@ from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_opencode_host.opencode_adapter import FakeSessionApi, OpenCodeAdapter, load_agent_profiles
-from xgovernor_mcts.engine.submission_selector import collect_candidates
+from xgovernor_mcts.engine.submission_selector import collect_candidates, select_node
 from xgovernor_opencode_host.run_opencode_mcts import (
     OpenCodeGenericTask,
     build_parser,
     opencode_generic_test,
 )
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
+from test_benchmark_strategy import ScriptedHost
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -375,7 +376,6 @@ class AgentTurnExecTests(unittest.TestCase):
             )
             branch = adapter.fork(state, timeout_ms=1000, idempotency_key="f", run_id="run")
             bid = branch["branch_id"]
-            # Dirty the worktree so git_diff returns a non-empty artifact.
             wt = adapter.branches[bid].worktree
             (wt / "app.py").write_text("print('fixed')\n", encoding="utf-8")
             snap = adapter.snapshot(bid, timeout_ms=1000, idempotency_key="s", run_id="run")
@@ -397,7 +397,27 @@ class AgentTurnExecTests(unittest.TestCase):
             )
             self.assertEqual(len(candidates), 1, candidates)
             self.assertEqual(candidates[0].node.node_id, "root/c0")
-            self.assertTrue(candidates[0].artifact.strip())
+            self.assertIn("print('fixed')", candidates[0].artifact)
+
+    def test_selector_excludes_the_root_when_the_solver_candidate_scores_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _init_repo(root)
+            host = ScriptedHost()
+            host.files["branch-root", "./app.py"] = (source / "app.py").read_bytes()
+            state = "state-root"
+            branch = host.fork(state, timeout_ms=1000, idempotency_key="fork")
+            snap = host.snapshot(branch["branch_id"], timeout_ms=1000, idempotency_key="snapshot")
+
+            tree = Node("root", state_id=state)
+            candidate = Node("root/c0", state_id=snap["state_id"], parent=tree, score=0.0)
+            tree.children.append(candidate)
+            task = OpenCodeGenericTask(goal="fix app", oracle_dir=root / "oracles")
+            selected = select_node(
+                tree, task, candidate, min_score=0.0, host=host,
+                wait_job=lambda _: {"output": "./app.py"},
+            )
+            self.assertEqual(selected.node_id, "root/c0")
 
 
 class RunParserDefaultsTests(unittest.TestCase):

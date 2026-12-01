@@ -38,11 +38,13 @@ export function launchConfig(): ModelConfig | undefined {
 // Resolve against the unmodified built-in catalogue, never against a previous
 // turn's provider overrides or the minimal startup models.json bootstrap.
 let catalog: ReturnType<typeof ModelRuntime.create> | undefined;
+export class ModelNotFound extends Error {}
+
 export async function resolveModelConfig(config: ModelConfig) {
     validateConfig(config);
     catalog ??= ModelRuntime.create({modelsPath:null, refreshOnCreate:false, allowModelNetwork:false});
     const builtin = (await catalog).getModel(config.provider, config.model);
-    if (!config.apiBase && !builtin) throw new Error("Model not found in Pi catalogue");
+    if (!config.apiBase && !builtin) throw new ModelNotFound("Model not found in Pi catalogue");
     if (!config.apiBase && config.api != null && config.api !== builtin?.api) {
         throw new Error("Protocol conflicts with built-in model; supply api_base for a custom endpoint");
     }
@@ -84,13 +86,27 @@ export async function registerModel(pi: ExtensionAPI, config: ModelConfig, persi
     return resolved.model;
 }
 
-export function safeModelError(error: unknown): {code:string;message:string} {
-    const text = error instanceof Error ? error.message : String(error);
-    // Never return provider response bodies, endpoint URLs or credential values.
-    if (/401|403|auth|api.?key|credential|expired/i.test(text)) return {code:"llm_auth",message:"Model authentication failed"};
-    if (/not found|404|unknown model/i.test(text)) return {code:"llm_model",message:"Model not found or unavailable"};
-    if (/timeout|timed out|abort/i.test(text)) return {code:"llm_timeout",message:"Model request timed out"};
-    if (/connect|fetch|network|ECONN/i.test(text)) return {code:"llm_connection",message:"Model endpoint connection failed"};
-    if (/protocol|capabilit|token limits|input must|configuration|required/i.test(text)) return {code:"llm_config",message:"Invalid model protocol or capabilities"};
-    return {code:"llm_provider",message:"Model provider request failed"};
+const modelErrorMessages = {
+    llm_auth: "Model authentication failed",
+    llm_model: "Model not found or unavailable",
+    llm_timeout: "Model request timed out",
+    llm_connection: "Model endpoint connection failed",
+    llm_rate_limit: "Model endpoint rate limited",
+    llm_unavailable: "Model endpoint unavailable",
+    llm_config: "Invalid model protocol or capabilities",
+    llm_provider: "Model provider request failed",
+};
+
+export type ModelErrorCode = keyof typeof modelErrorMessages;
+
+export function safeModelError({status, fallback = "llm_provider"}: {
+    status?: number;
+    fallback?: ModelErrorCode;
+}) {
+    let code = fallback;
+    if (status === 401 || status === 403) code = "llm_auth";
+    else if (status === 404) code = "llm_model";
+    else if (status === 429) code = "llm_rate_limit";
+    else if (status !== undefined && status >= 500 && status <= 599) code = "llm_unavailable";
+    return {code, message:modelErrorMessages[code]};
 }

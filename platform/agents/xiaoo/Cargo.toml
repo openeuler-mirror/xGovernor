@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-deployment = { path = "../../deployment" }
 platform-agent-support = { path = "../support" }
 platform-contracts-operation = { path = "../../contracts/operation" }
 platform-contracts-agent = { path = "../../contracts/agent" }

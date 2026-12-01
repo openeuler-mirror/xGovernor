@@ -10,14 +10,15 @@ class GreetingSessionTest(unittest.TestCase):
         server = Mock()
         server.post.side_effect = [
             {"runtime_id": "runtime-greeting"},
-            {"status": "budget_confirmation_required"},
+            {"status": "confirmation_required", "confirm_token": "preview-token",
+             "budget": {"max_tokens": None, "max_time_ms": None}},
             {"status": "accepted", "run_id": "run-greeting"},
             {"status": "closed"},
         ]
         request = {
             "start_key": "greeting-request",
             "goal": "Update the greeting.",
-            "config": {"budget": {"max_time_ms": 1000}},
+            "config": {},
         }
         heartbeat = Mock()
         with (
@@ -32,10 +33,7 @@ class GreetingSessionTest(unittest.TestCase):
         self.assertEqual(opened.args[0], "/sessions/open")
         self.assertEqual(opened.args[1]["llm"], {"profile": "solver"})
         self.assertEqual(opened.args[1]["template"], "greeting")
-        self.assertEqual(
-            opened.args[1]["deployment"]["options"]["provider_options"],
-            {"timeout_secs": 1800},
-        )
+        self.assertNotIn("deployment", opened.args[1])
         self.assertEqual(preview.args[0], "/sessions/turns")
         self.assertEqual(start.args[0], "/sessions/turns")
         self.assertEqual(

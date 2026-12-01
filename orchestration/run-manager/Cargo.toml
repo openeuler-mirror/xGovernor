@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-deployment = { path = "../../platform/deployment" }
+platform-storage = { path = "../../platform/storage" }
 async-trait.workspace = true
 orchestration-contract = { path = "../contract" }
 orchestration-workspace-pack = { path = "../workspace-pack" }

@@ -25,21 +25,9 @@ impl Model {
         if config.provider.trim().is_empty() || config.model.trim().is_empty() {
             return Err(invalid("xiaoO model provider and name are required"));
         }
-        let endpoint =
-            reqwest::Url::parse(&config.api_base).map_err(|_| invalid("invalid model endpoint"))?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(invalid(
-                "model endpoint must be HTTP(S) without credentials, query or fragment",
-            ));
-        }
+        platform_deployment::model::model_endpoint(&config.api_base).map_err(invalid)?;
         if let Some(caps) = &config.capabilities {
-            caps.validate().map_err(invalid)?;
+            platform_deployment::model::validate_capabilities(caps).map_err(invalid)?;
             if caps.max_tokens.is_some()
                 || caps.reasoning.is_some()
                 || caps

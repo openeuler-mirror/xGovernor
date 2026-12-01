@@ -2,6 +2,7 @@ use std::path::{Component, Path};
 
 use orchestration_backend_own::{borrowed_root_ready, BorrowedRoot};
 use orchestration_contract::{execution::NetworkPolicy, run::*};
+use platform_deployment::credential::{resolve_credential_ref, CredentialPurpose};
 use platform_execution::SnapshotManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +32,7 @@ struct Deployment {
 }
 
 impl Deployment {
-    fn new(api_url: &str, domain: &str, scheme: &str, credential: &str) -> Result<Self> {
+    fn new(api_url: &str, domain: &str, scheme: &str, credential: &[u8]) -> Result<Self> {
         let api_url = api_url.trim().trim_end_matches('/');
         let domain = domain.trim().trim_end_matches('.');
         let scheme = scheme.trim().to_ascii_lowercase();
@@ -51,18 +52,12 @@ impl Deployment {
     }
 
     fn configured(settings: &E2bDescriptor) -> Result<Self> {
-        let credential = if let Some(env) = settings.credential_ref.strip_prefix("env:") {
-            std::env::var(env).map_err(|_| invalid("E2B credential is unavailable"))?
-        } else if let Some(file) = settings.credential_ref.strip_prefix("file:") {
-            super::assembly::read_credential_file(Path::new(file))?
-        } else {
-            return Err(invalid("E2B credential reference is invalid"));
-        };
+        let credential = resolve_credential_ref(&settings.credential_ref, CredentialPurpose::E2b)?;
         Self::new(
             &settings.api_url,
             &settings.domain,
             &settings.envd_scheme,
-            &credential,
+            credential.as_bytes(),
         )
     }
 }
@@ -100,8 +95,11 @@ pub(crate) struct HostedRoot {
 impl HostedRoot {
     fn from_checkpoint(request: &StartRequest, snapshot: HostedSnapshot) -> Result<Self> {
         let origin = snapshot.origin;
-        let credential = std::env::var(&origin.credential_env)
-            .map_err(|_| invalid("checkpoint E2B credential is unavailable"))?;
+        let credential = resolve_credential_ref(
+            &format!("env:{}", origin.credential_env),
+            CredentialPurpose::E2b,
+        )
+        .map_err(|_| invalid("checkpoint E2B credential is unavailable"))?;
         let binding = Binding {
             version: 1,
             checkpoint_id: snapshot.checkpoint_id,
@@ -114,7 +112,7 @@ impl HostedRoot {
                 &origin.api_url,
                 &origin.domain,
                 &origin.envd_scheme,
-                &credential,
+                credential.as_bytes(),
             )?,
             manifest: snapshot.manifest,
         };
@@ -243,8 +241,25 @@ pub async fn start_hosted(
         return Err(invalid("request source differs from the verified session").into());
     }
     request.source_session = Some(snapshot.source.clone());
-    let descriptor = configured_backend(config, &request.config.backend)?;
+    super::validate_start_request(&request)
+        .map_err(|error| HostedStartError::Rejected(error.into()))?;
     let root = HostedRoot::from_checkpoint(&request, snapshot)?;
+    if let Some(receipt) = service.manager.find_start(&request.start_key)? {
+        let accepted = service.manager.request(&receipt.run_id)?;
+        let binding = service.manager.hosted_root(&receipt.run_id)?;
+        if accepted != request || !binding.is_some_and(|prior| prior.digest() == root.digest()) {
+            return Err(HostedStartError::Rejected(
+                RunError::new(
+                    RunErrorCode::StartKeyConflict,
+                    "start key conflicts with an existing request",
+                )
+                .into(),
+            ));
+        }
+        let _ = service.spawn_accepted(receipt.clone());
+        return Ok(receipt);
+    }
+    let descriptor = configured_backend(config, &request.config.backend)?;
     root.borrow_seed(&request, descriptor)?;
     let service = admitted_service(service, config, &request).await?;
     let response = service.manager.accept(request, Some(root))?;
@@ -266,7 +281,8 @@ pub fn resume_hosted(
     service
         .manager
         .verify_hosted_root(&receipt.run_id, runtime_id, checkpoint_id, start_key)?;
-    service.spawn_accepted(receipt).map(Some)
+    let _ = service.spawn_accepted(receipt.clone());
+    Ok(Some(receipt))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -278,48 +294,6 @@ pub enum HostedRootStatus {
 }
 
 impl RunManager {
-    /// Export only the registered selected patch for session feedback. The
-    /// workspace archive remains a run artifact.
-    pub fn hosted_selected_patch(&self, response: &ResultResponse) -> Result<Option<Vec<u8>>> {
-        use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
-
-        const LIMIT: u64 = 256 * 1024;
-        let has_patch = response.result.as_ref().is_some_and(|result| {
-            result.artifacts.iter().any(|artifact| {
-                artifact.artifact_id == "selected.patch"
-                    && artifact.kind == "patch"
-                    && artifact.media_type == "text/x-diff"
-            })
-        });
-        if !has_patch {
-            return Ok(None);
-        }
-        let run_id = &response.run.run_id;
-        if uuid::Uuid::parse_str(run_id).is_err() {
-            return Err("invalid run identity for patch export".into());
-        }
-        let directory = self.run_directory(run_id)?;
-        if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
-            return Err("run directory is not an ordinary directory".into());
-        }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(directory.join("selected.patch"))?;
-        let metadata = file.metadata()?;
-        if !metadata.file_type().is_file() || metadata.len() > LIMIT {
-            return Err(
-                "selected patch is not a regular file within the feedback size limit".into(),
-            );
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("selected patch exceeded the feedback size limit".into());
-        }
-        Ok(Some(bytes))
-    }
-
     fn verify_hosted_root(
         &self,
         run_id: &str,

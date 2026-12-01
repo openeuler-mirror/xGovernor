@@ -18,7 +18,7 @@ SIGKILL 可能把正在写入的 JSONL 截成半行 JSON，或留在该 turn 的
 
 ## 惰性恢复
 
-daemon 重启时，实例管理器校验 provider 账本绑定后恢复实例与 operation backend。会话、checkpoint 和运行时状态的绑定校验失败时返回 409。[旧部署清查](../../docs/install.md#清查旧会话和-checkpoint)
+daemon 重启时，实例管理器校验 provider 账本绑定后恢复实例与 operation backend。会话、checkpoint 和运行时状态的绑定校验失败时返回 409。[旧部署清查](../../docs/deploy.md#清查旧会话和-checkpoint)
 
 会话在第一次 attach/turn/interaction/cancel 到达时，Application 执行：
 

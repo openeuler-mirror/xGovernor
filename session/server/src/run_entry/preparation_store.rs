@@ -1,11 +1,12 @@
 use std::{fs::OpenOptions, path::Path, time::Duration};
 
-use orchestration_contract::run::{StartRequest, StartResponse};
+use orchestration_contract::run::{RunError, StartRequest, StartResponse};
 use orchestration_run_manager::Result;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Preparation {
     pub id: String,
     pub runtime_id: String,
@@ -13,7 +14,7 @@ pub(super) struct Preparation {
     pub request: StartRequest,
     pub goal: Option<String>,
     pub receipt: Option<StartResponse>,
-    pub rejection: Option<String>,
+    pub rejection: Option<RunError>,
     pub checkpoint_retired: bool,
     pub feedback: Feedback,
     pub waiting: Option<String>,
@@ -28,12 +29,15 @@ impl Preparation {
         if self.receipt.is_none() && self.rejection.is_none() {
             return true;
         }
+        if matches!(self.feedback, Feedback::Submitting) {
+            return false;
+        }
         !self.checkpoint_retired
             || (self.receipt.is_some() && matches!(self.feedback, Feedback::Pending))
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Feedback {
     Pending,
@@ -78,12 +82,16 @@ impl PreparationStore {
 
     fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(&self.path)?;
-        connection.busy_timeout(Duration::from_secs(2))?;
-        connection.execute_batch("PRAGMA synchronous=FULL;")?;
+        configure_connection(&connection, ConnectionMode::Write, Duration::from_secs(2))?;
         Ok(connection)
     }
 
-    pub fn admit(&self, job: Preparation, client_id: &str) -> Result<Option<Preparation>> {
+    pub fn admit(
+        &self,
+        job: Preparation,
+        client_id: &str,
+        validate_new: impl FnOnce(&StartRequest) -> Result<()>,
+    ) -> Result<Option<Preparation>> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prior: Option<String> = tx
@@ -106,6 +114,7 @@ impl PreparationStore {
             )?;
             prior
         } else {
+            validate_new(&job.request)?;
             tx.execute(
                 "INSERT INTO hosted_run_preparations VALUES (?1,?2,NULL,1,0,?3)",
                 params![job.id, client_id, serde_json::to_string(&job)?],
@@ -158,6 +167,16 @@ impl PreparationStore {
             }
         }
         Ok(jobs)
+    }
+
+    pub fn accepted_run_ids(&self, runtime: &str, generation: u64) -> Result<Vec<String>> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT run_id FROM hosted_run_preparations WHERE run_id IS NOT NULL
+             AND json_extract(record,'$.runtime_id')=?1 AND json_extract(record,'$.generation')=?2",
+        )?;
+        let rows = query.query_map(params![runtime, generation], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn by_run(&self, run_id: &str) -> Result<Option<Preparation>> {

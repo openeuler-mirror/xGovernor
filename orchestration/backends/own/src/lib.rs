@@ -34,7 +34,7 @@ use std::{
     future::Future,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
@@ -661,10 +661,18 @@ impl OwnBackend {
         diff.and(provisions).and(captures).and(snapshots)
     }
 
-    /// Reclaim only run-owned resources. Failed or uncertain identities
-    /// remain durable until the provider confirms settlement.
+    /// Reclaim run-owned resources through the same gate as lease expiration.
+    /// Failed or uncertain identities remain durable for subsequent recovery.
     pub async fn cleanup(&self) -> BackendResult<()> {
-        self.cleanup_except(&[]).await
+        let budget = Duration::from_millis(self.0.context.timeout_ms);
+        let reclaimed = self.reclaim_resources(budget, false, &[]).await?;
+        if reclaimed.status == ReclaimStatus::Complete && reclaimed.message.is_empty() {
+            Ok(())
+        } else if reclaimed.message.is_empty() {
+            Err(internal("run resources remain after reclamation"))
+        } else {
+            Err(internal(reclaimed.message))
+        }
     }
 
     async fn quarantined_runtimes(&self, unverified: &[String]) -> BackendResult<Vec<String>> {
@@ -774,6 +782,10 @@ impl OwnBackend {
     }
 }
 
+fn startup_deadline(call: &CallContext) -> Instant {
+    Instant::now() + Duration::from_millis(call.timeout_ms.min(120_000))
+}
+
 #[async_trait]
 impl ExecutionBackend for OwnBackend {
     fn capabilities(&self) -> BackendCapabilities {
@@ -860,6 +872,7 @@ impl ExecutionBackend for OwnBackend {
         }
     }
     async fn fork(&self, r: ForkRequest) -> BackendResult<Branch> {
+        let deadline = startup_deadline(&r.context.call);
         self.check(&r.context.call, Some(Capability::Fork))?;
         if r.network_policy != self.0.policy {
             return Err(error(
@@ -872,8 +885,13 @@ impl ExecutionBackend for OwnBackend {
         let result = self
             .mutation(&r.context, "host.fork", &r, async move {
                 let branch = id();
-                b.load(&request.parent_state_id, &branch, request.inherit_history)
-                    .await?;
+                b.load(
+                    &request.parent_state_id,
+                    &branch,
+                    request.inherit_history,
+                    deadline,
+                )
+                .await?;
                 Ok(MutationResult::Fork(Branch { branch_id: branch }))
             })
             .await?;

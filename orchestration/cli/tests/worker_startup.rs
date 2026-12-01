@@ -1,15 +1,10 @@
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    process::Command,
-    time::{Duration, Instant},
-};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 use serde_json::{json, Value};
 
 #[test]
-fn worker_reports_empty_credential_as_a_clean_initialization_failure(
-) -> orchestration_run_manager::Result<()> {
+fn run_rejects_an_empty_model_credential_before_acceptance() -> orchestration_run_manager::Result<()>
+{
     let root = tempfile::tempdir()?;
     let alg = root.path().join("algorithms/mcts");
     fs::create_dir_all(&alg)?;
@@ -49,46 +44,24 @@ fn worker_reports_empty_credential_as_a_clean_initialization_failure(
             "approval": {"budget": budget}
         }).to_string(),
     )?;
-    let call = |args: &[&str]| -> orchestration_run_manager::Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
-            .arg("--config")
-            .arg(&configuration)
-            .current_dir(root.path())
-            .env("XGOVERNOR_DATA_DIR", root.path().join("platform"))
-            .args(args)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    };
-    let accepted = call(&["run", "--request", "request.json"])?;
-    let id = accepted["run_id"].as_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        let status = call(&["status", id])?;
-        if status["run"]["status"] == "failed" {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "worker did not report failure: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    let result = call(&["result", id])?;
-    let message =
-        "backend initialization failed: configured model credential: credential file is empty";
-    assert_eq!(status["run"]["summary"], message);
-    assert_eq!(result["failure"]["message"], message);
-    assert_eq!(result["run"]["cleanup"], "complete");
-    assert!(!root
-        .path()
-        .join("runs")
-        .join(id)
-        .join("execution.json")
-        .exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .arg("--config")
+        .arg(configuration)
+        .current_dir(root.path())
+        .env("XGOVERNOR_DATA_DIR", root.path().join("platform"))
+        .args(["run", "--request", "request.json"])
+        .output()?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["code"], "backend_unavailable");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("credential file is empty"));
+    let db = rusqlite::Connection::open(root.path().join("runs/runs.sqlite"))?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, u64>(0))?,
+        0
+    );
     Ok(())
 }

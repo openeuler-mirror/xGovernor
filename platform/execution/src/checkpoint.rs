@@ -49,6 +49,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -239,12 +240,7 @@ where
     result.map_err(QuiescentCheckpointError::Capture)
 }
 
-#[derive(Debug)]
-pub enum RestoreInstanceError {
-    Provider(ProviderControlError),
-    Preflight(RuntimeError),
-    Runtime { error: RuntimeError, released: bool },
-}
+pub use crate::StartInstanceError as RestoreInstanceError;
 
 /// Check durable Agent state before reserving a restore or writing its intent.
 pub async fn verify_restore_request(
@@ -253,7 +249,7 @@ pub async fn verify_restore_request(
     state: Option<&RuntimeStateSnapshot>,
     binding: &platform_contracts_agent::DeploymentBinding,
 ) -> Result<(), RuntimeError> {
-    if let Some(state) = state.filter(|state| binding.version != 0 && !state.state.is_null()) {
+    if let Some(state) = state.filter(|state| !state.state.is_null()) {
         runtime
             .verify_restore_state(runtime_id, state, binding)
             .await?;
@@ -274,27 +270,18 @@ pub async fn restore_instance(
     provider_options: serde_json::Value,
     request: RuntimeStartRequest,
 ) -> Result<AcquiredInstance, RestoreInstanceError> {
-    verify_restore_request(
-        runtime,
-        &request.runtime_id,
-        request.state.as_ref(),
-        &request.binding,
-    )
+    use crate::{start_instance, StartupTarget};
+    let mut target = StartupTarget::new(
+        backend_id,
+        provider_options,
+        platform_contracts_agent::AdmissionPurpose::Restore,
+        Instant::now() + Duration::from_secs(120),
+    );
+    target.source = Some(snapshot_id);
+    start_instance(runtime, manager, owner_ref, request, target, async || {
+        Ok::<(), std::convert::Infallible>(())
+    })
     .await
-    .map_err(RestoreInstanceError::Preflight)?;
-    let acquired = manager
-        .load_acquired_instance(
-            request.runtime_id.clone(),
-            backend_id,
-            owner_ref,
-            snapshot_id,
-            provider_options,
-        )
-        .await
-        .map_err(RestoreInstanceError::Provider)?;
-    if let Err(error) = crate::start_runtime(runtime, request, acquired.backend()).await {
-        let released = manager.stop_acquired(&acquired).await.is_ok();
-        return Err(RestoreInstanceError::Runtime { error, released });
-    }
-    Ok(acquired)
+    .unwrap_or_else(|never| match never {})
+    .map(|(acquired, _)| acquired)
 }

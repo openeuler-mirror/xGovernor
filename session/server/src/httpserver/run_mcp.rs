@@ -8,8 +8,7 @@ use axum::{
     routing::any,
     Json, Router,
 };
-use orchestration_mcp::{supports_protocol, McpServer};
-use serde_json::Value;
+use orchestration_mcp::{McpServer, StartScope, UniqueJson};
 use session_contract::SessionLeaseClaim;
 use session_core::SecurityContext;
 
@@ -68,6 +67,16 @@ async fn handle(
     runtime_id: Option<String>,
     request: Request,
 ) -> Response {
+    let scope = if runtime_id.is_some() {
+        StartScope::BoundSession
+    } else {
+        StartScope::Http {
+            local_repositories: state
+                .app
+                .as_ref()
+                .is_some_and(|app| app.has_workspace_roots()),
+        }
+    };
     let headers = request.headers();
     if let Some(origin) = headers.get(header::ORIGIN) {
         if headers.get_all(header::ORIGIN).iter().count() != 1
@@ -86,7 +95,7 @@ async fn handle(
             || !protocol
                 .to_str()
                 .ok()
-                .is_some_and(|version| version != "2024-11-05" && supports_protocol(version))
+                .is_some_and(|version| scope.supports_protocol(version))
         {
             return (StatusCode::BAD_REQUEST, "unsupported MCP protocol version").into_response();
         }
@@ -150,17 +159,13 @@ async fn handle(
     let Ok(body) = to_bytes(request.into_body(), 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let Ok(mut message) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(UniqueJson(message)) = serde_json::from_slice(&body) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})),
         ).into_response();
     };
-    // The stdio adapter also speaks the revision that predates Streamable HTTP.
-    if message["method"] == "initialize" && message["params"]["protocolVersion"] == "2024-11-05" {
-        message["params"]["protocolVersion"] = Value::Null;
-    }
-    let server = McpServer::new(app.client(ctx, binding));
+    let server = McpServer::with_scope(app.client(ctx, binding), scope);
     match server.handle(message).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -183,4 +188,204 @@ fn accepts(headers: &HeaderMap, required: &str) -> bool {
             })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::httpserver::session::{session_router, SessionHttpState};
+    use axum::body::Body;
+    use serde_json::{json, Value};
+    use session_core::{
+        Clock, NormalizedSessionEnvironment, RuntimeIdGenerator, SessionApplication,
+        SessionDomainError, SessionEnvironmentNormalizer, SessionLeaseTable, SessionRepository,
+        SqliteSessionRepository, TurnIdGenerator,
+    };
+    use tower::ServiceExt;
+
+    struct Unused;
+
+    impl TurnIdGenerator for Unused {
+        fn next_turn_id(&self) -> String {
+            unreachable!("a rejected run cannot start a turn")
+        }
+    }
+
+    impl RuntimeIdGenerator for Unused {
+        fn next_runtime_id(&self) -> String {
+            unreachable!("a rejected run cannot create a runtime")
+        }
+    }
+
+    impl Clock for Unused {
+        fn now_ms(&self) -> u64 {
+            1
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionEnvironmentNormalizer for Unused {
+        async fn normalize(
+            &self,
+            _: &SecurityContext,
+            _: &session_contract::SessionOpenRequest,
+        ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
+            unreachable!("a rejected run cannot create an environment")
+        }
+    }
+
+    #[tokio::test]
+    async fn http_mcp_and_slash_share_start_rejection_codes() {
+        let files = tempfile::tempdir().unwrap();
+        let config = files.path().join("runs.json");
+        std::fs::write(
+            &config,
+            r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+        )
+        .unwrap();
+        let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+        records.save(serde_json::from_value(json!({
+            "runtime_id":"source-session","conversation_id":"conversation","sender_id":"sender",
+            "status":"idle","created_at_ms":1,"updated_at_ms":1,
+            "workspace":{"workspace_id":"work","root":".","access":"read_write"},
+            "isolation":{"boundary":"host","workspace_access":"read_write","network":"none"},
+            "capabilities":{},"runtime":{"runtime_kind":"xiaoo","schema_version":1,"state":null},
+        })).unwrap()).await.unwrap();
+        let leases = Arc::new(SessionLeaseTable::new());
+        leases.acquire("source-session", "writer", None, None).await;
+        let database = files.path().join("preparations.sqlite");
+        let sessions = SessionApplication::new(
+            Arc::new(platform_agent_xiaoo::XiaooRuntime::new()),
+            Default::default(),
+            records,
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            Arc::new(Unused),
+        )
+        .with_lease_table(leases);
+        let hosted = Arc::new(
+            SessionRunApplication::open(
+                sessions.clone(),
+                &config,
+                "/bin/false".into(),
+                &database,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let state = SessionHttpState::for_test(sessions).with_hosted_runs(hosted.clone(), None);
+        let routes = router(Some(hosted), None, None)
+            .merge(session_router(Arc::new(state)))
+            .layer(Extension(SecurityContext::new("service")));
+        let post = |path: &'static str, body: String| {
+            let routes = routes.clone();
+            async move {
+                let request = Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("x-xgovernor-client-id", "writer")
+                    .body(Body::from(body))
+                    .unwrap();
+                let response = routes.oneshot(request).await.unwrap();
+                let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let budget = json!({"max_tokens":1,"max_time_ms":1000});
+        for (goal, approval, code, unknown) in [
+            (
+                "x".repeat(16 * 1024 + 1),
+                budget.clone(),
+                "invalid_request",
+                false,
+            ),
+            ("repair".into(), budget.clone(), "invalid_request", true),
+            (
+                "repair".into(),
+                json!({"max_tokens":2,"max_time_ms":1000}),
+                "budget_approval_mismatch",
+                false,
+            ),
+        ] {
+            let mut raw = json!({
+                "start_key":"parity","goal":goal,"content":"",
+                "code_source":{"kind":"snapshot","state_id":"session_workspace"},
+                "config":{"budget":budget},"approval":{"budget":approval},
+            });
+            if unknown {
+                raw["config"]["budget"]["max_token"] = json!(2);
+            }
+            let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"run_start","arguments":raw}});
+            let slash = json!({
+                "runtime_id":"source-session","text":format!("/xg-go {goal}"),
+                "client_request_id":"parity","ext":{"xg_go":{
+                    "config":raw["config"],"approval":raw["approval"],
+                }},
+            });
+            for (path, body) in [
+                ("/api/v1/mcp", &mcp),
+                ("/api/v1/sessions/source-session/mcp", &mcp),
+                ("/api/v1/sessions/turns", &slash),
+            ] {
+                let value = post(path, body.to_string()).await;
+                let rejection = value.pointer("/error/data/code").unwrap_or(&value["code"]);
+                assert_eq!(rejection, code, "{path}");
+                if unknown {
+                    assert_eq!(
+                        value
+                            .pointer("/error/data/message")
+                            .unwrap_or(&value["message"]),
+                        "unknown field $.config.budget.max_token",
+                        "{path}"
+                    );
+                }
+            }
+        }
+        let bound = "/api/v1/sessions/source-session/mcp";
+        let turns = "/api/v1/sessions/turns";
+        let raw = json!({
+            "start_key":"known-rejection","goal":"repair","content":"",
+            "code_source":{"kind":"snapshot","state_id":"session_workspace"},
+            "config":{"budget":budget},"approval":{"budget":budget},
+        });
+        let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"run_start","arguments":raw}})
+        .to_string();
+        let mut slash = json!({"runtime_id":"source-session","text":"/xg-go repair",
+            "client_request_id":"known-rejection","lease":{"client_id":"writer"},
+            "ext":{"xg_go":{"config":raw["config"],"approval":raw["approval"]}}});
+        assert_eq!(
+            post(bound, mcp.clone()).await["result"]["structuredContent"]["result"]["status"],
+            "preparing"
+        );
+        let rejection =
+            json!({"code":"backend_unavailable","message":"selected backend model is unavailable"});
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute(
+                "UPDATE hosted_run_preparations SET record=json_set(record,'$.rejection',json(?1))",
+                [rejection.to_string()],
+            )
+            .unwrap();
+        assert_eq!(post(turns, slash.to_string()).await, rejection);
+        let response = post(bound, mcp.clone()).await;
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"].as_str().unwrap()
+            )
+            .unwrap(),
+            rejection
+        );
+        slash["llm"] = json!({"profile":"absent"});
+        let reply = post(turns, slash.to_string()).await;
+        assert_eq!(reply["code"], "invalid_request");
+        assert!(reply["message"].as_str().unwrap().contains("run backend"));
+        let duplicate = mcp.replace("\"max_tokens\":1", "\"max_tokens\":1,\"max_tokens\":1");
+        for path in ["/api/v1/mcp", bound] {
+            assert_eq!(post(path, duplicate.clone()).await["error"]["code"], -32700);
+        }
+    }
 }

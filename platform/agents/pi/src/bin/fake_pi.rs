@@ -1,4 +1,7 @@
 //Only for testing purposes
+#[path = "../version.rs"]
+mod version;
+
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -97,6 +100,10 @@ fn start_model_control() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", version::SUPPORTED_VERSION);
+        return;
+    }
     if std::env::var_os("XGOVERNOR_PI_PROBE").is_some() {
         let path = std::env::var_os("XGOVERNOR_PI_LLM_CONFIG").unwrap();
         let config: serde_json::Value =

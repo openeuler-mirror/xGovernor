@@ -14,12 +14,12 @@
         <span class="visually-hidden">选择运行</span>
         <select id="run-select"></select>
       </label>
-      <label class="button" title="打开导出的运行记录（.json）或 events.jsonl">
-        打开记录文件
+      <label class="button" title="从浏览器所在电脑导入导出的运行记录（.json）或 events.jsonl。服务器上的运行请在左侧下拉框中选择">
+        导入本机记录
         <input type="file" id="file-input" accept=".json,.jsonl,application/json" hidden>
       </label>
-      <label class="button" title="选择一个运行目录，或包含多个运行的目录">
-        打开运行目录
+      <label class="button" title="从浏览器所在电脑导入一个运行目录，或包含多个运行的目录。服务器上的运行请在左侧下拉框中选择">
+        导入本机目录
         <input type="file" id="dir-input" webkitdirectory multiple hidden>
       </label>
       <label class="run-picker" id="dir-picker" hidden>
@@ -93,7 +93,7 @@
   <section class="empty" id="empty">
     <div class="drop" id="drop">
       <h1>运行回放</h1>
-      <p>拖入导出的运行记录（<code>.json</code>），或用上方按钮打开记录文件、运行目录。</p>
+      <p>拖入导出的运行记录（<code>.json</code>），或用上方按钮导入本机的记录文件或运行目录。</p>
       <p class="muted" id="empty-hint">记录只在本页读取，不会上传。</p>
       <p class="error" id="load-error" role="alert" hidden></p>
     </div>

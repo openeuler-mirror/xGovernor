@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from xgovernor_tasks.common import interface
 from xgovernor_tasks.common.mode import MODES
@@ -103,3 +104,12 @@ class SwePreparedRootTest(unittest.TestCase):
             task.row["base_commit"] = ""
             with self.assertRaisesRegex(RuntimeError, "task materialization failed \\(exit 1\\)"):
                 interface.prepare(task, host, "base", "invalid", remaining_ms=lambda: 10_000, wait_job=host.wait)
+
+
+    def test_delivery_rejects_binary_summary_with_reason(self):
+        row = {"instance_id": "sample__repo-1", "base_commit": "a" * 40}
+        task = SweTask(MODES.get("sweverified"), testbench="sweverified", row=row, split="test")
+        task.historyless_base_state_id = "base"
+        host = SimpleNamespace(diff=lambda *args, **kwargs: "Binary files a/data.bin and b/data.bin differ\n")
+        with self.assertRaisesRegex(RuntimeError, "data.bin: Git binary patch unavailable"):
+            interface.export(task, "selected", host=host, branch_id="candidate", wait_job=None)

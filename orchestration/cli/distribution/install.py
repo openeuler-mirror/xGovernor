@@ -1,115 +1,533 @@
 #!/usr/bin/env python3
-"""Install this native xg-go bundle into a new directory owned by the current user."""
+"""Install, upgrade or remove a native xGovernor bundle."""
 import argparse
+import errno
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+
+
+DEPLOYMENT = "deployment.json"
+DISTRIBUTION = "distribution.json"
+PACKAGE_DIRS = {
+    "xg-go": ("bin", "examples", "plugins", "share", "skills", "wheelhouse"),
+    "xg-server": ("bin", "share"),
+}
+PLAN = "plan.json"
+JOURNAL_MARK = ".xgovernor-install"
+JOURNAL_VERSION = b"1"
+
+
+def inventory(root):
+    files = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if name == DISTRIBUTION:
+            continue
+        if path.is_symlink():
+            if not path.resolve(strict=True).is_relative_to(root):
+                raise ValueError(f"Bundle link points outside the package: {name}")
+            files[name] = {"link": os.readlink(path)}
+        elif path.is_dir():
+            files[name] = {"directory": True}
+        elif path.is_file():
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            files[name] = {"sha256": digest, "executable": bool(path.stat().st_mode & 0o111)}
+        else:
+            raise ValueError(f"Unsupported bundle file: {name}")
+    return files
+
+
+def missing_dirs(paths):
+    missing = set()
+    for path in paths:
+        for directory in (path, *path.parents):
+            owned_path(directory, stat.S_ISDIR, check_owner=False)
+            if directory.exists():
+                break
+            missing.add(directory)
+    return sorted(missing, key=lambda path: (len(path.parts), path))
+
+
+def remove_empty(path):
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ENOTEMPTY:
+            raise
+
+
+def owned_path(path, kind, *, check_owner=True):
+    if not path.is_absolute() or path != path.resolve():
+        raise ValueError(f"Expected a canonical deployment path: {path}")
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    if (check_owner and metadata.st_uid != os.geteuid()) or not kind(metadata.st_mode):
+        raise ValueError(f"Unexpected owner or file type: {path}")
+
+
+def payload_path(prefix, entry):
+    relative = Path(entry)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError(f"Invalid deployment entry: {entry}")
+    return prefix / relative
+
+
+def read_deployment(prefix):
+    manifest = prefix / DEPLOYMENT
+    owned_path(prefix, stat.S_ISDIR)
+    owned_path(manifest, stat.S_ISREG)
+    deployment = json.loads(manifest.read_bytes())
+    paths = deployment["paths"]
+    if deployment["owner_uid"] != os.geteuid() or Path(paths["prefix"]) != prefix:
+        raise ValueError("Deployment manifest does not belong to this installation")
+    if "files" not in deployment or "created_dirs" not in deployment:
+        raise ValueError("This deployment lacks a file-level manifest")
+    return deployment
+
+
+def external_files(deployment):
+    paths = deployment["paths"]
+    if deployment["name"] == "xg-server":
+        return []
+    prefix = Path(paths["prefix"])
+    config = Path(paths["config"])
+    credentials = Path(paths["credentials"])
+    if credentials != config.parent / "credentials" or Path(paths["runs"]) != prefix / "runs":
+        raise ValueError("Invalid xg-go deployment paths")
+    files = [config]
+    for reference in deployment["credential_refs"]:
+        scheme, _, value = reference.partition(":")
+        path = Path(value)
+        if scheme != "file" or path.parent != credentials:
+            raise ValueError("Invalid xg-go deployment credential reference")
+        files.append(path)
+    for path in files:
+        owned_path(path, stat.S_ISREG)
+    return files
+
+
+def validate_file(path):
+    owned_path(path.parent, stat.S_ISDIR, check_owner=False)
+    if os.path.lexists(path):
+        metadata = path.lstat()
+        if metadata.st_uid != os.geteuid() or not (stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)):
+            raise ValueError(f"Unexpected deployment file: {path}")
+
+
+def deployment_dirs(prefix, deployment):
+    paths = deployment["paths"]
+    allowed = {prefix, *prefix.parents}
+    if deployment["name"] == "xg-go":
+        config = Path(paths["config"])
+        allowed.update((*config.parents, Path(paths["credentials"])))
+    directories = [Path(path) for path in deployment["created_dirs"]]
+    for path in directories:
+        if path in (Path("/"), Path.home()) or (path not in allowed and not path.is_relative_to(prefix)):
+            raise ValueError(f"Invalid deployment directory: {path}")
+        owned_path(path, stat.S_ISDIR)
+    return directories
+
+
+def uninstall(prefix):
+    deployment = read_deployment(prefix)
+    directories = deployment_dirs(prefix, deployment)
+    files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
+    files += external_files(deployment)
+    for path in files:
+        validate_file(path)
+    for path in files:
+        path.unlink(missing_ok=True)
+    (prefix / DEPLOYMENT).unlink()
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        remove_empty(directory)
+    print(f"Uninstalled {deployment['name']} from {prefix}")
+
+
+def install_payload(source, prefix, destination, name, lock):
+    for directory in PACKAGE_DIRS[name]:
+        shutil.copytree(source / directory, prefix / directory, symlinks=True)
+    shutil.copy2(source / DISTRIBUTION, prefix / DISTRIBUTION)
+    shutil.copy2(source / "install.py", prefix / "uninstall.py")
+    if name == "xg-server":
+        return
+
+    subprocess.run([sys.executable, "-m", "venv", str(prefix / "python")], check=True, pass_fds=(lock,))
+    python = prefix / "python/bin/python3"
+    wheels = sorted((prefix / "wheelhouse").glob("*.whl"))
+    pip = [str(python), "-m", "pip", "--isolated", "--disable-pip-version-check"]
+    env = dict(os.environ, PIP_CONFIG_FILE=os.devnull)
+    subprocess.run([*pip, "install", "--no-index", "--no-deps", *map(str, wheels)], env=env, check=True, pass_fds=(lock,))
+    subprocess.run([*pip, "check"], env=env, check=True, pass_fds=(lock,))
+    relocate_venv(prefix / "python", destination / "python")
+    algorithm = prefix / "algorithms/mcts"
+    algorithm.mkdir(parents=True, exist_ok=True)
+    (algorithm / "__main__.py").write_text("from xgovernor_mcts.bridge.managed import main\nmain()\n")
+    launcher = prefix / "bin/xg-go"
+    launcher.rename(prefix / "bin/xg-go-native")
+    launcher.write_text(
+        '#!/bin/sh\nbin=$(CDPATH="" cd -P -- "$(dirname -- "$0")" && pwd) || exit 1\n'
+        'export PATH="$bin/../python/bin:$PATH"\nexec "$bin/xg-go-native" "$@"\n'
+    )
+    launcher.chmod(0o755)
+
+
+def relocate_venv(staged, destination):
+    old = os.fsencode(staged)
+    new = os.fsencode(destination)
+    interpreter = shlex.quote(str(destination / "bin/python3")).encode()
+    trampoline = b"#!/bin/sh\n'''exec' " + interpreter + b" \"$0\" \"$@\"\n' '''\n"
+    for path in [staged / "pyvenv.cfg", *(staged / "bin").iterdir()]:
+        if path.is_symlink() or not path.is_file():
+            continue
+        contents = path.read_bytes()
+        if contents.startswith(b"#!" + old + b"/"):
+            contents = trampoline + contents.split(b"\n", 1)[1]
+        elif contents.startswith(b"#!/bin/sh\n'''exec' ") and old in contents.splitlines()[1]:
+            contents = trampoline + contents.split(b"\n", 3)[3]
+        else:
+            contents = contents.replace(old, new)
+        path.write_bytes(contents)
+
+
+def configure_go(source, prefix, config, journal):
+    credentials = config.parent / "credentials"
+    if os.path.lexists(config) or os.path.lexists(credentials):
+        raise ValueError("Configuration and credentials directory must be new paths")
+    runs = prefix / "runs"
+    configuration = json.loads((source / "examples/config.json").read_bytes())
+    configuration.update(runs_dir=str(runs), algorithms_dir=str(prefix / "algorithms"),
+                         python_executable=str(prefix / "python/bin/python3"), package_directory=str(prefix))
+    opencode = shutil.which("opencode")
+    if opencode:
+        for backend in configuration["backends"]:
+            if "e2b" in backend:
+                backend["e2b"]["opencode_executable"] = str(Path(opencode).absolute())
+    approval_key = credentials / "workspace-approval.key"
+    configuration["workspace_approval_key_ref"] = f"file:{approval_key}"
+    settings = [*configuration["models"].values(),
+                *(backend["e2b"] for backend in configuration["backends"] if "e2b" in backend)]
+    keys = {approval_key: secrets.token_bytes(32)}
+    for item in settings:
+        path = credentials / Path(item["credential_ref"].removeprefix("file:")).name
+        if path in keys:
+            raise ValueError(f"Duplicate credential filename: {path.name}")
+        keys[path] = b""
+        item["credential_ref"] = f"file:{path}"
+
+    files = {}
+    for index, (path, contents) in enumerate([*keys.items(), (config, json.dumps(configuration, indent=2).encode() + b"\n")]):
+        staged = journal / f"external-{index}"
+        with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(contents)
+        files[str(path)] = staged.name
+    if not opencode:
+        print("Set the OpenCode executable path in the configuration if you use OpenCode.")
+    print("Fill the credential files you use with one API key per file (reviewer.key is optional):")
+    for path in keys:
+        if path != approval_key:
+            print(f"  {path}")
+    paths = dict(config=str(config), credentials=str(credentials), runs=str(runs))
+    return paths, [f"file:{path}" for path in keys], files
+
+
+def write_json(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def journal_paths(prefix):
+    digest = hashlib.sha256(os.fsencode(prefix)).hexdigest()
+    journal = Path.home() / f".xg-install-{digest}"
+    return journal, journal.with_suffix(".done")
+
+
+def create_journal(journal):
+    staging = Path(tempfile.mkdtemp(prefix=journal.name + ".", dir=journal.parent))
+    try:
+        (staging / JOURNAL_MARK).write_bytes(JOURNAL_VERSION)
+        if os.path.lexists(journal):
+            raise FileExistsError(f"Installation recovery path already exists: {journal}")
+        staging.rename(journal)
+    finally:
+        (staging / JOURNAL_MARK).unlink(missing_ok=True)
+        remove_empty(staging)
+
+
+def check_journal(path):
+    owned_path(path, stat.S_ISDIR)
+    marker = path / JOURNAL_MARK
+    if path.exists() and (marker.is_symlink() or not marker.is_file() or marker.read_bytes() != JOURNAL_VERSION):
+        raise ValueError(f"Unmarked installation recovery directory: {path}")
+
+
+def file_state(path):
+    validate_file(path)
+    if path.is_symlink():
+        return {"link": os.readlink(path)}
+    if not path.exists():
+        return None
+    with path.open("rb") as stream:
+        return {"sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+                "mode": stat.S_IMODE(os.fstat(stream.fileno()).st_mode)}
+
+
+def check_file_state(path, expected):
+    if file_state(path) not in expected:
+        raise ValueError(f"Installation target changed since planning: {path}")
+
+
+def check_targets(files, directories):
+    required = {parent for path in (*files, *directories) for parent in path.parents}
+    overlap = files & (directories | required)
+    if overlap:
+        raise ValueError(f"Installation target is both a file and a directory: {min(overlap)}")
+
+
+def retire(journal, retired):
+    check_journal(journal)
+    if os.path.lexists(retired):
+        raise FileExistsError(f"Installation retirement path already exists: {retired}")
+    journal.rename(retired)
+    clean_retired(retired)
+
+
+def clean_retired(retired):
+    for path in (entry for entry in retired.iterdir() if entry.name != JOURNAL_MARK):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    with tempfile.TemporaryDirectory(dir=retired.parent) as scratch:
+        retired.rename(Path(scratch) / "retired")
+
+
+def apply_plan(journal, plan):
+    states = plan["states"]
+    for destination, expected in states.items():
+        check_file_state(Path(destination), expected)
+    for directory in plan["mkdir"]:
+        path = Path(directory)
+        owned_path(path, stat.S_ISDIR)
+        path.mkdir(mode=0o700, exist_ok=True)
+    for destination, name in plan["write"].items():
+        path = Path(destination)
+        staged = journal / name
+        if file_state(staged) != states[destination][1]:
+            raise ValueError(f"Staged installation file changed: {staged}")
+        check_file_state(path, states[destination])
+        temporary = path.parent / plan["temporary"]
+        temporary.unlink(missing_ok=True)
+        if staged.is_symlink():
+            temporary.symlink_to(os.readlink(staged))
+        else:
+            shutil.copy2(staged, temporary)
+        temporary.replace(path)
+    for entry in plan["remove"]:
+        path = Path(entry)
+        check_file_state(path, states[entry])
+        path.unlink(missing_ok=True)
+    for directory in plan["prune"]:
+        remove_empty(Path(directory))
+    # Publish the deployment manifest only after all payload operations have finished.
+    destination = Path(plan["deployment"])
+    if file_state(journal / DEPLOYMENT) != states[str(destination)][1]:
+        raise ValueError(f"Staged installation file changed: {journal / DEPLOYMENT}")
+    check_file_state(destination, states[str(destination)])
+    temporary = destination.parent / plan["temporary"]
+    temporary.unlink(missing_ok=True)
+    shutil.copy2(journal / DEPLOYMENT, temporary)
+    temporary.replace(destination)
+
+
+def recover(journal, retired):
+    for path in (journal, retired):
+        check_journal(path)
+    if retired.exists():
+        clean_retired(retired)
+    if not journal.exists():
+        return None
+    plan_file = journal / PLAN
+    # Staging alone cannot change the deployment. A published plan always rolls forward.
+    if plan_file.is_file():
+        apply_plan(journal, json.loads(plan_file.read_bytes()))
+    retire(journal, retired)
+    return True
+
+
+def install(source, prefix, config, distribution, upgrade, journal, retired, lock):
+    name = distribution["name"]
+    if upgrade:
+        deployment = read_deployment(prefix)
+        if deployment["name"] != name:
+            raise ValueError(f"Expected a {name} installation")
+        if config is not None and str(config) != deployment["paths"]["config"]:
+            raise ValueError("Use the existing configuration path for upgrades")
+        external_files(deployment)
+        old_dirs = deployment_dirs(prefix, deployment)
+        old_files = set(deployment["files"])
+    else:
+        if os.path.lexists(prefix / DEPLOYMENT):
+            raise ValueError(f"Unowned deployment manifest: {prefix / DEPLOYMENT}")
+        deployment = {"name": name, "owner_uid": os.geteuid(),
+                      "paths": {"prefix": str(prefix)}, "credential_refs": []}
+        old_dirs = []
+        old_files = set()
+
+    create_journal(journal)
+    staged = journal / "payload"
+    staged.mkdir()
+    install_payload(source, staged, prefix, name, lock)
+    external = {}
+    directories = {prefix}
+    if not upgrade and name == "xg-go":
+        paths, references, external = configure_go(source, prefix, config, journal)
+        deployment["paths"].update(paths)
+        deployment["credential_refs"] = references
+        directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
+
+    writes = {}
+    for path in sorted(staged.rglob("*")):
+        relative = path.relative_to(staged)
+        destination = prefix / relative
+        if path.is_dir() and not path.is_symlink():
+            directories.add(destination)
+        else:
+            validate_file(destination)
+            if os.path.lexists(destination) and relative.as_posix() not in old_files:
+                raise ValueError(f"Bundle file would replace an unowned file: {destination}")
+            writes[str(destination)] = str(path.relative_to(journal))
+
+    destination = prefix / DEPLOYMENT
+    sources = {**writes, **external, str(destination): DEPLOYMENT}
+    check_targets({Path(path) for path in sources}, directories)
+    append_dirs = missing_dirs(directories)
+    created = set(old_dirs) | set(append_dirs)
+    keep = {ancestor for path in directories for ancestor in (path, *path.parents)}
+    keep.add(prefix / "runs")
+    if name == "xg-go":
+        external_dirs = (Path(deployment["paths"]["credentials"]), *Path(deployment["paths"]["config"]).parents)
+        keep.update(external_dirs)
+    prune = sorted(created - keep, key=lambda path: (len(path.parts), path), reverse=True)
+    files = [Path(path).relative_to(prefix).as_posix() for path in writes]
+    files.append(DEPLOYMENT)
+    deployment.update(version=distribution["version"], commit=distribution["commit"], files=files,
+                      created_dirs=[str(path) for path in sorted(created & keep)])
+    obsolete = [payload_path(prefix, entry) for entry in sorted(old_files - set(files))]
+    check_targets(set(obsolete) | {Path(path) for path in sources}, directories | set(prune))
+    write_json(journal / DEPLOYMENT, deployment)
+    states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
+              for path, staged_file in sources.items()}
+    states.update({str(path): [file_state(path), None] for path in obsolete})
+    plan = {
+        "states": states,
+        "mkdir": list(map(str, append_dirs)),
+        "write": {**writes, **external},
+        "remove": list(map(str, obsolete)),
+        "prune": list(map(str, prune)),
+        "deployment": str(destination),
+        "temporary": f".xg-install-{secrets.token_hex(16)}",
+    }
+    write_json(journal / PLAN, plan)
+    apply_plan(journal, plan)
+    retire(journal, retired)
+    return deployment["paths"].get("config")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--prefix', type=Path, default=Path.home() / '.local/share/xg-go')
-    parser.add_argument('--config', type=Path, default=Path.home() / '.config/xg-go/config.json')
+    parser.add_argument("--prefix", type=Path)
+    parser.add_argument("--config", type=Path, help="xg-go configuration path")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--upgrade", action="store_true", help="replace the package and keep deployment state")
+    action.add_argument("--uninstall", action="store_true")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
-        parser.error('Python 3.11+ with venv is required')
+        parser.error("Python 3.11+ is required")
     source = Path(__file__).resolve().parent
-    prefix = args.prefix.expanduser().absolute()
-    config_path = args.config.expanduser().absolute()
-    credentials = config_path.parent / 'credentials'
-    manifest = json.loads((source / 'distribution.json').read_text())
-    if manifest['python'] != list(sys.version_info[:2]):
-        parser.error('bundle requires the same Python major/minor version used to build its wheels')
-    if manifest['machine'] != os.uname().machine:
-        parser.error('bundle architecture does not match this host')
-    if any(path.exists() or path.is_symlink() for path in (prefix, config_path, credentials)):
-        parser.error('prefix, configuration and credentials directory must be new paths; '
-                     'existing files are preserved')
-    credentials_created = False
-    config_created = False
-    prefix_created = False
     try:
-        prefix.mkdir(parents=True, mode=0o700)
-        prefix_created = True
-        for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples', 'share']:
-            shutil.copytree(source / name, prefix / name)
-        shutil.copy2(source / 'distribution.json', prefix / 'distribution.json')
-        subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)
-        python = prefix / 'python/bin/python3'
-        subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', '--find-links', str(prefix / 'wheelhouse'),
-                        'xgovernor-mcts==0.1.1', 'xgovernor-tasks==0.1.1', 'xgovernor-opencode-host==0.1.1',
-                        'xgovernor-viewer==0.1.0'], check=True)
-        algorithm = prefix / 'algorithms/mcts'
-        algorithm.mkdir(parents=True)
-        (algorithm / '__main__.py').write_text('from xgovernor_mcts.bridge.managed import main\nmain()\n')
-        launcher = prefix / 'bin/xg-go'
-        launcher.rename(prefix / 'bin/xg-go-native')
-        launcher.write_text('#!/bin/sh\nexport PATH=' + shlex.quote(str(prefix / 'python/bin')) + ':"$PATH"\nexec ' +
-                            shlex.quote(str(prefix / 'bin/xg-go-native')) + ' "$@"\n')
-        launcher.chmod(0o755)
-        (prefix / 'runs').mkdir(mode=0o700)
-        configuration = json.loads((prefix / 'examples/config.json').read_text())
-        configuration.update(runs_dir=str(prefix / 'runs'), algorithms_dir=str(prefix / 'algorithms'),
-                             python_executable=str(python), package_directory=str(prefix))
-        opencode = shutil.which('opencode')
-        if opencode:
-            for backend in configuration['backends']:
-                if 'e2b' in backend:
-                    backend['e2b']['opencode_executable'] = str(Path(opencode).absolute())
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        credentials.mkdir(mode=0o700)
-        credentials_created = True
-        approval_key = credentials / 'workspace-approval.key'
-        with open(approval_key, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-            stream.write(secrets.token_bytes(32))
-        configuration['workspace_approval_key_ref'] = f'file:{approval_key}'
-        credential_settings = [
-            *configuration['models'].values(),
-            *(backend['e2b'] for backend in configuration['backends'] if 'e2b' in backend),
-        ]
-        credential_files = []
-        for settings in credential_settings:
-            filename = Path(settings['credential_ref'].removeprefix('file:')).name
-            path = credentials / filename
-            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            settings['credential_ref'] = f'file:{path}'
-            credential_files.append(path)
-        with open(config_path, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-            config_created = True
-            stream.write(json.dumps(configuration, indent=2) + '\n')
-    except BaseException:
-        if config_created:
-            config_path.unlink()
-        if credentials_created:
-            shutil.rmtree(credentials)
-        if prefix_created:
-            shutil.rmtree(prefix)
-        raise
-    print('Installed xg-go into ' + str(prefix))
-    print('Add to your shell: export PATH=' + shlex.quote(str(prefix / 'bin')) + ':"$PATH"')
-    print('Configuration: ' + str(config_path))
-    if not opencode:
-        print('OpenCode was not found on PATH. Install it, then update the E2B executable path:')
-        config_arg = shlex.quote(str(config_path))
-        update = (
-            'import json, sys; from pathlib import Path; '
-            'p = Path(sys.argv[1]); config = json.loads(p.read_text()); '
-            'config["backends"][0]["e2b"]["opencode_executable"] = str(Path(sys.argv[2]).absolute()); '
-            'p.write_text(json.dumps(config, indent=2) + chr(10))'
-        )
-        print(
-            '  opencode="$(command -v opencode)" && python3 -c '
-            + shlex.quote(update) + ' ' + config_arg + ' "$opencode"'
-        )
-    print('Fill the credential files you use with one API key per file (reviewer.key is optional):')
-    for path in credential_files:
-        print('  ' + str(path))
+        bundled = Path(__file__).name != "uninstall.py"
+        if args.uninstall and args.config is not None:
+            parser.error("--uninstall reads paths from the deployment manifest")
+        distribution = json.loads((source / DISTRIBUTION).read_bytes()) if bundled and not args.uninstall else None
+        name = distribution["name"] if distribution else None
+        if args.uninstall and bundled and args.prefix is None:
+            name = json.loads((source / DISTRIBUTION).read_bytes())["name"]
+        default = Path.home() / ".local/share" / name if name is not None else source
+        prefix = (args.prefix or default).expanduser().absolute()
+        config = args.config
+        if not args.uninstall:
+            if name not in PACKAGE_DIRS:
+                parser.error("Unsupported bundle")
+            if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == Path.home():
+                parser.error("Installation prefix must be a dedicated directory separate from the bundle")
+            if distribution["machine"] != os.uname().machine or sys.platform != "linux":
+                parser.error("Bundle architecture does not match this host")
+            if name == "xg-go" and distribution["python"] != list(sys.version_info[:2]):
+                parser.error("Bundle requires the same Python major/minor version used to build its wheels")
+            if distribution["files"] != inventory(source):
+                parser.error("Bundle contents do not match the distribution manifest")
+            if name == "xg-server" and config is not None:
+                parser.error("--config is only supported by xg-go")
+            if name == "xg-go" and not args.upgrade and config is None:
+                config = Path.home() / ".config/xg-go/config.json"
+            if config is not None:
+                config = config.expanduser().absolute()
+                owned_path(config, stat.S_ISREG)
+                check_targets({config}, {prefix, config.parent / "credentials"})
+                if config.is_relative_to(prefix) or prefix.is_relative_to(config.parent / "credentials"):
+                    parser.error("Configuration and credentials must be outside the installation prefix")
+        owned_path(prefix, stat.S_ISDIR)
+        journal, retired = journal_paths(prefix)
+        descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            recovering = recover(journal, retired)
+            if args.uninstall:
+                if not recovering or (prefix / DEPLOYMENT).is_file():
+                    uninstall(prefix)
+                return
+            if not args.upgrade and (prefix / DEPLOYMENT).is_file():
+                deployment = read_deployment(prefix)
+                if (deployment["name"], deployment["commit"], deployment["paths"].get("config")) != (
+                    name, distribution["commit"], str(config) if config is not None else None
+                ):
+                    raise ValueError("A different deployment exists; use its configuration and --upgrade")
+                if any(not os.path.lexists(payload_path(prefix, path)) for path in deployment["files"]):
+                    raise ValueError("The deployment has missing files; use --upgrade to reinstall")
+                config = deployment["paths"].get("config")
+            else:
+                try:
+                    config = install(source, prefix, config, distribution, args.upgrade, journal, retired, descriptor)
+                except Exception:
+                    if journal.exists() and not (journal / PLAN).is_file():
+                        retire(journal, retired)
+                    raise
+        finally:
+            os.close(descriptor)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
+    print(f"Installed {name} {distribution['version']} into {prefix}")
+    print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
+    if config is not None:
+        print(f"Configuration: {config}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

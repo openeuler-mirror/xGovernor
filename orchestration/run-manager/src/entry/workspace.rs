@@ -1,4 +1,4 @@
-use super::{assembly, WorkspaceConsent};
+use super::WorkspaceConsent;
 use crate::{
     config::{Configuration, E2bDescriptor, PACKAGE_ROOT, PACKAGE_TEMPLATE},
     store::atomic_json,
@@ -9,6 +9,9 @@ use orchestration_backend_own::WorkspaceUpload;
 use orchestration_contract::{execution::*, run::*};
 use orchestration_workspace_pack::{
     BackendTarget, GitMetadataOutsideAllowedRoot, Manifest, PreparedPack, RootIdentity,
+};
+use platform_deployment::credential::{
+    read_private_file, resolve_credential_ref, CredentialPurpose,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,7 +72,7 @@ fn signing_key(config: &Configuration) -> Result<Vec<u8>> {
     let unavailable = || {
         RunError::new(
             RunErrorCode::InvalidRequest,
-            "workspace_approval_key_ref requires a private signing key owned by this user (0600)",
+            "workspace_approval_key_ref requires a private signing key owned by this user (0600 or 0400)",
         )
     };
     let path = config
@@ -79,23 +82,8 @@ fn signing_key(config: &Configuration) -> Result<Vec<u8>> {
         .map(Path::new)
         .filter(|path| path.is_absolute())
         .ok_or_else(unavailable)?;
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| unavailable())?;
-    let metadata = file.metadata().map_err(|_| unavailable())?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(unavailable().into());
-    }
-    let mut bytes = Vec::new();
-    file.take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| unavailable())?;
-    if !(32..=4096).contains(&bytes.len()) {
+    let bytes = read_private_file(path, 4096).map_err(|_| unavailable())?;
+    if bytes.len() < 32 {
         return Err(unavailable().into());
     }
     Ok(bytes)
@@ -156,8 +144,7 @@ fn endpoint(e2b: &E2bDescriptor) -> Result<(&str, &str, String)> {
 impl ResolvedTarget {
     fn resolve(e2b: &E2bDescriptor, policy: NetworkPolicy, key: &[u8]) -> Result<Self> {
         let (api_base, domain, envd_scheme) = endpoint(e2b)?;
-        let credential =
-            assembly::resolve_credential(&e2b.credential_ref, assembly::CredentialPurpose::E2b)?;
+        let credential = resolve_credential_ref(&e2b.credential_ref, CredentialPurpose::E2b)?;
         let version = mac(key, CREDENTIAL_DOMAIN, credential.as_bytes());
         let target = BackendTarget {
             provider: "e2b".into(),
@@ -177,7 +164,7 @@ impl ResolvedTarget {
             api_base: api_base.into(),
             domain: domain.into(),
             envd_scheme,
-            credential,
+            credential: credential.as_str()?.to_owned(),
             target,
         })
     }
@@ -366,6 +353,7 @@ pub(super) fn admit(
         "status": "workspace_confirmation_required",
         "message": "The selected provider will receive all included files. Path exclusions do not scan file contents for secrets.",
         "manifest": package.manifest(),
+        "budget": request.config.budget,
         "workspace_approval": approval,
     });
     if let WorkspaceConsent::Prompt(prompt) = consent {
@@ -572,7 +560,8 @@ mod tests {
     #[tokio::test]
     async fn approval_binds_signing_key_credential_and_actual_upload_options() {
         use orchestration_backend_own::OwnBackend;
-        use platform_agent_opencode::OpenCodeRuntime;
+        use platform_agent_xiaoo::{XiaooRuntime, SUPPORTED_BUILD_COMMIT, SUPPORTED_VERSION};
+        use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
         use platform_sandbox::{
             e2b::E2bProvider,
             quota::{InstanceManager, InstanceManagerConfig},
@@ -656,6 +645,58 @@ mod tests {
             run_id: "run".into(),
             timeout_ms: 1000,
         };
+        let executable = f._dir.path().join("fixture-xiaoo");
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/python3
+import json
+import os
+import sys
+
+def send(**message):
+    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    params = request["params"]
+    if request["method"] == "initialize":
+        coding = params["clientCapabilities"].get("terminal")
+        result = {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "xiaoo", "version": "@VERSION@"},
+            "_meta": {"org.openeuler.xiaoo/build": {"commit": "@BUILD@"}},
+            "agentCapabilities": {"loadSession": True, "_meta": {"org.openeuler.xiaoo/acp": {
+                "version": 1, "mode": "controlled-coding" if coding else "controlled-text",
+                "turnToolPolicy": True,
+                "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1]},
+            }}},
+        }
+    elif request["method"] == "session/new":
+        result = {"sessionId": "fixture"}
+    else:
+        assert request["method"] == "session/prompt" and params["sessionId"] == "fixture"
+        assert os.environ["XGOVERNOR_ACP_MODEL_KEY"] == "fixture-model-key"
+        send(method="session/update", params={"sessionId": "fixture", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"},
+        }})
+        result = {"stopReason": "end_turn"}
+    send(id=request["id"], result=result)
+"#
+            .replace("@VERSION@", SUPPORTED_VERSION)
+            .replace("@BUILD@", SUPPORTED_BUILD_COMMIT),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = ResolvedModel {
+            profile: "fixture".into(),
+            revision: 1,
+            provider: "openai".into(),
+            model: "fixture".into(),
+            api: LlmApi::OpenaiCompletions,
+            api_base: "https://models.invalid/v1".into(),
+            capabilities: None,
+            credential: ModelCredential::new(b"fixture-model-key".to_vec()),
+        };
         let backend = |options: Value| {
             let provider = Arc::new(E2bProvider::new());
             let manager = Arc::new(InstanceManager::new(
@@ -667,7 +708,7 @@ mod tests {
             ));
             let own = OwnBackend::open(
                 Path::new(":memory:"),
-                Arc::new(OpenCodeRuntime::new("unused")),
+                Arc::new(XiaooRuntime::with_caller_deadline(&executable)),
                 manager,
                 options,
                 "fixture".into(),
@@ -679,7 +720,7 @@ mod tests {
                 ]
                 .into(),
                 f.request.config.network_policy,
-                None,
+                Some(model.clone()),
                 Default::default(),
             )
             .unwrap();

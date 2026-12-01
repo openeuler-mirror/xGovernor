@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {createServer} from "node:http";
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from "node:fs";
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -75,27 +75,62 @@ for(const api of ["openai-completions","openai-responses","anthropic-messages"])
             respond(res,api);
         });
         await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+        const apiBase=`http://127.0.0.1:${server.address().port}${api==="anthropic-messages"?"":"/v1"}`;
         try{
-            const result=await runProbe({provider:"test-provider",model:"test-model",api,apiBase:`http://127.0.0.1:${server.address().port}${api==="anthropic-messages"?"":"/v1"}`});
+            const result=await runProbe({provider:"test-provider",model:"test-model",api,apiBase});
             assert.equal(result.success,true,JSON.stringify(result));
-            assert.equal(received.url,api==="openai-completions"?"/v1/chat/completions":api==="openai-responses"?"/v1/responses":"/v1/messages");
             assert.equal(received.body.model,"test-model");
             assert.equal(received.body.stream,true);
-            if(api==="anthropic-messages")assert.equal(received.headers["x-api-key"],"test-secret");
-            else assert.equal(received.headers.authorization,"Bearer test-secret");
+            if(api==="anthropic-messages"){
+                // The deployment base URL has no query. The SDK may add one to its request.
+                assert.equal(new URL(received.url,apiBase).pathname,"/v1/messages");
+                assert.equal(received.headers["x-api-key"],"test-secret");
+            }else{
+                assert.equal(received.url,api==="openai-completions"?"/v1/chat/completions":"/v1/responses");
+                assert.equal(received.headers.authorization,"Bearer test-secret");
+            }
         }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
     });
 }
 
-test("probe errors are classified and redacted",async()=>{
+const probeCases=JSON.parse(readFileSync(new URL("../../support/tests/fixtures/model_probe_cases.json",import.meta.url)));
+for(const fixture of probeCases){
+    test(`Pi probe settles ${fixture.name} after one upstream request`,async()=>{
+        let requests=0;
+        const server=createServer((_req,res)=>{
+            requests++;
+            res.writeHead(fixture.status,{"content-type":fixture.content_type});
+            res.end(fixture.body);
+        });
+        await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+        try{
+            const result=await runProbe({
+                provider:"test-provider",model:"test-model",capabilities:{reasoning:true},
+                apiBase:`http://127.0.0.1:${server.address().port}/v1`,
+            });
+            assert.equal(result.success,fixture.status===200,JSON.stringify(result));
+            if(fixture.status===401)assert.equal(result.code,"llm_auth");
+            assert.equal(requests,1);
+        }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+    });
+}
+
+test("probe errors preserve HTTP status without using response text",async()=>{
     let status=401;
-    const server=createServer((_req,res)=>{res.writeHead(status,{"content-type":"application/json"});res.end(JSON.stringify({error:{message:"test-secret unavailable",type:"invalid_request_error"}}));});
+    let requests=0;
+    const server=createServer((_req,res)=>{
+        requests++;
+        res.writeHead(status,{"content-type":"application/json"});
+        res.end(JSON.stringify({error:{message:"authentication failed: test-secret",type:"invalid_request_error"}}));
+    });
     await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
     try{
-        for(const [code,expected] of [[401,"llm_auth"],[404,"llm_model"],[500,"llm_provider"]]){
+        for(const [code,expected] of [[401,"llm_auth"],[403,"llm_auth"],[404,"llm_model"],[429,"llm_rate_limit"],[500,"llm_unavailable"]]){
             status=code;
+            const before=requests;
             const result=await runProbe({provider:"test-provider",model:"test-model",apiBase:`http://127.0.0.1:${server.address().port}/v1`});
             assert.equal(result.success,false);assert.equal(result.code,expected,JSON.stringify(result));
+            assert.equal(requests,before+1);
             assert.ok(!JSON.stringify(result).includes("test-secret"));
         }
     }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}

@@ -1,9 +1,14 @@
-use crate::{invalid, unavailable, Credentials, RuntimeError, XiaooRuntime};
+use crate::{invalid, unavailable, Credentials, ExecutableIdentity, RuntimeError, XiaooRuntime};
+use platform_agent_support::process::{isolated_command, ControlledChild, ProcessGroup};
 use serde_json::{json, Value};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
     time::timeout,
 };
 
@@ -17,7 +22,7 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(15);
 
 pub struct Wire {
-    child: Child,
+    child: ControlledChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     partial: Vec<u8>,
@@ -32,40 +37,39 @@ impl Wire {
         coding: bool,
         interactive: bool,
     ) -> Result<Self, RuntimeError> {
+        let mut wire = Self::spawn(runtime, root, credentials).await?;
+        let identity = wire.initialize(coding, interactive).await?;
+        verify_executable_identity(&identity)?;
+        Ok(wire)
+    }
+
+    pub(super) async fn spawn(
+        runtime: &XiaooRuntime,
+        root: &Path,
+        credentials: &Credentials,
+    ) -> Result<Self, RuntimeError> {
         let configured = &runtime.executable;
         let executable = if configured.components().count() == 1 && !configured.is_absolute() {
-            use std::os::unix::fs::PermissionsExt;
-            std::env::var_os("PATH")
-                .into_iter()
-                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(configured))
-                .find(|path| {
-                    path.metadata()
-                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-                })
+            platform_agent_support::process::launcher_executable(configured.as_os_str())
                 .ok_or_else(|| unavailable("xiaoo was not found on the launcher PATH"))?
         } else {
             configured.clone()
         };
-        let executable = executable
-            .canonicalize()
+        let executable = tokio::fs::canonicalize(executable)
+            .await
             .map_err(|_| unavailable("cannot resolve xiaoo executable"))?;
-        let mut child = Command::new(executable)
+        let mut command = isolated_command(executable, root, "/usr/bin:/bin");
+        command
             .arg("acp")
             .arg("--config")
             .arg(root.join("acp.toml"))
-            .current_dir(root)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root)
             .envs(credentials)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(Stdio::null());
+        let mut child = ControlledChild::spawn(&mut command, ProcessGroup::Own)
             .map_err(|_| unavailable("could not start xiaoo acp"))?;
         let stdin = child
             .stdin
@@ -75,13 +79,20 @@ impl Wire {
             .stdout
             .take()
             .ok_or_else(|| unavailable("missing ACP stdout"))?;
-        let mut wire = Self {
+        Ok(Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
             partial: Vec::new(),
             next_id: 0,
-        };
+        })
+    }
+
+    pub(super) async fn initialize(
+        &mut self,
+        coding: bool,
+        interactive: bool,
+    ) -> Result<ExecutableIdentity, RuntimeError> {
         let mut capabilities = match coding {
             true => json!({"terminal":true,"fs":{"readTextFile":true,"writeTextFile":true}}),
             false => json!({}),
@@ -89,7 +100,7 @@ impl Wire {
         if interactive {
             capabilities["elicitation"] = json!({"form":{}});
         }
-        let init = wire
+        let init = self
             .exchange(
                 "initialize",
                 json!({
@@ -97,58 +108,53 @@ impl Wire {
                 }),
             )
             .await?;
-        check_initialize(&init, coding, interactive)?;
-        Ok(wire)
+        check_initialize(&init, coding, interactive)
     }
 
     pub async fn probe(&mut self) -> Result<(), RuntimeError> {
-        timeout(RPC_DEADLINE, async {
-            let session = session_id(
-                &self
-                    .exchange("session/new", json!({"cwd":"/workspace","mcpServers":[]}))
-                    .await?,
-            )?;
-            let id = self
-                .request(
-                    "session/prompt",
-                    json!({
-                        "sessionId":session, "prompt":[{"type":"text","text":"Reply with OK."}],
-                    }),
+        let session = session_id(
+            &self
+                .exchange("session/new", json!({"cwd":"/workspace","mcpServers":[]}))
+                .await?,
+        )?;
+        let id = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId":session, "prompt":[{"type":"text","text":"Reply with OK."}],
+                }),
+            )
+            .await?;
+        loop {
+            let message = self.read().await?;
+            if message["id"] == id
+                && message.get("error").is_none()
+                && matches!(
+                    message["result"]["stopReason"].as_str(),
+                    Some("end_turn" | "max_tokens")
                 )
-                .await?;
-            let mut text_seen = false;
-            loop {
-                let message = self.read().await?;
-                if message["id"] == id && message["result"]["stopReason"] == "end_turn" && text_seen
-                {
-                    return Ok(());
-                }
-                if message["method"] != "session/update"
-                    || message.get("id").is_some()
-                    || message["params"]["sessionId"] != session
-                {
-                    return Err(invalid(
-                        "xiaoO model preflight failed connectivity or authentication",
-                    )
-                    .into());
-                }
-                let update = &message["params"]["update"];
-                text_seen |= update["sessionUpdate"] == "agent_message_chunk"
-                    && update["content"]["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.is_empty());
+            {
+                return Ok(());
             }
-        })
-        .await
-        .map_err(|_| unavailable("xiaoO model preflight timed out"))?
+            if message["method"] != "session/update"
+                || message.get("id").is_some()
+                || message["params"]["sessionId"] != session
+            {
+                return Err(invalid("xiaoO model probe did not report a successful prompt").into());
+            }
+        }
     }
 
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    pub(super) async fn finish_probe(&mut self, deadline: Instant) -> Result<(), RuntimeError> {
+        self.child.reap_probe(deadline).await
+    }
+
     pub async fn terminate(&mut self) {
-        let _ = self.child.kill().await;
+        self.child.terminate().await;
     }
 
     pub async fn write(&mut self, message: &Value) -> Result<(), RuntimeError> {
@@ -248,17 +254,32 @@ impl Wire {
     }
 }
 
-fn check_initialize(init: &Value, coding: bool, interactive: bool) -> Result<(), RuntimeError> {
-    if init["protocolVersion"] != 1
-        || init["agentInfo"]["name"] != "xiaoo"
-        || init["agentInfo"]["version"] != crate::SUPPORTED_VERSION
-    {
+pub(super) fn verify_executable_identity(
+    identity: &ExecutableIdentity,
+) -> Result<(), RuntimeError> {
+    if identity.version != crate::SUPPORTED_VERSION {
         return Err(invalid("unsupported xiaoO ACP identity, version or ACP protocol").into());
     }
-    let caps = &init["agentCapabilities"];
-    if init["_meta"][BUILD]["commit"] != crate::SUPPORTED_BUILD_COMMIT {
+    if identity.build_commit.as_deref() != Some(crate::SUPPORTED_BUILD_COMMIT) {
         return Err(invalid("unsupported xiaoO ACP preview build").into());
     }
+    Ok(())
+}
+
+fn check_initialize(
+    init: &Value,
+    coding: bool,
+    interactive: bool,
+) -> Result<ExecutableIdentity, RuntimeError> {
+    if init["protocolVersion"] != 1 || init["agentInfo"]["name"] != "xiaoo" {
+        return Err(invalid("unsupported xiaoO ACP identity, version or ACP protocol").into());
+    }
+    let version = init["agentInfo"]["version"]
+        .as_str()
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| invalid("xiaoO ACP omitted its release version"))?;
+    let build_commit = init["_meta"][BUILD]["commit"].as_str().map(str::to_owned);
+    let caps = &init["agentCapabilities"];
     let profile = &caps["_meta"][PROFILE];
     if profile["version"] != 1
         || profile["mode"]
@@ -280,7 +301,10 @@ fn check_initialize(init: &Value, coding: bool, interactive: bool) -> Result<(),
             invalid("xiaoo acp did not negotiate controlled profile and portable state").into(),
         );
     }
-    Ok(())
+    Ok(ExecutableIdentity {
+        version: version.into(),
+        build_commit,
+    })
 }
 
 pub(super) fn session_id(response: &Value) -> Result<String, RuntimeError> {

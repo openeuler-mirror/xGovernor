@@ -2,11 +2,11 @@
 
 ## xg-go 配置
 
-默认文件为 `~/.config/xg-go/config.json`。安装器写入与实际安装位置对应的路径，并带有一套 E2B 配置。可参考随包安装的[示例配置](../orchestration/cli/examples/config.json)。下表区分解析缺省值和示例填入的值。配置使用 JSON。
+配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。通常只需填写模型和密钥（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
 
 | 字段 | 缺省值或要求 |
 | --- | --- |
-| `runs_dir` | 必填。运行、制品、账本和游标存储目录。安装器写入前缀下的 `runs`。 |
+| `runs_dir` | 必填。运行记录与交付文件的存储目录。安装器写入安装目录下的 `runs`。 |
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
 | `swebench_python` | 默认空。指定主机官方评测所用 Python 环境的绝对路径。 |
@@ -15,15 +15,19 @@
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 默认包含 SWE-bench 与 DeepSWE，`instances` 均为空。见下文。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
-| `job_timeout_ms` | 默认 1,800,000，须为正数。作业及交付调用上限，仍受剩余运行时间约束。 |
+| `job_timeout_ms` | 默认 1,800,000，须为正数。作业及交付调用上限，仍有运行时间上限时还受剩余运行时间约束。 |
 | `export_max_bytes` | 默认 268,435,456。随包示例设置为 16,777,216 字节。 |
 | `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
 
-`runs_dir`、`algorithms_dir`、`package_directory` 的相对路径以配置目录为基准。带目录的相对 `python_executable` 也以配置目录为基准，单独的程序名通过 PATH 解析。
+相对路径以配置文件所在目录为基准。
+
+### 配置生效时点
+
+一次性 CLI 命令每次启动时读取配置，修改后立即生效。常驻进程（`xg-go mcp`、xg-server）只在启动时读取，修改后需重启它们及启动它们的 Agent。修改配置前，先停止受理并等在途运行结束，避免新旧配置混用（例如修改 `runs_dir` 后，worker 会去新目录查找运行）。
 
 ### 模型与凭据
 
-每个 `models.<alias>` 要求 `provider`、`model`、`api_base` 和 `credential_ref`。此处配置供 xg-go CLI、stdio、普通 HTTP MCP 与会话内 `/xg-go` 的运行使用。会话 Agent 使用[独立模型清单](#会话模型清单)。
+`models` 下每个条目以别名区分，后端默认使用 `solver`：
 
 ```json
 {
@@ -34,27 +38,42 @@
 }
 ```
 
-`file:/absolute/path` 指向 worker 宿主上的单行凭据文件。文件对组或其他用户可读时会拒绝读取，使用 `chmod 600 /absolute/path` 修复。运行期间 worker 的进程环境会持有凭据副本。
-`env:VARIABLE` 从 worker 宿主环境读取，需保证入口 Agent 启动的 stdio
-子进程可以获得该变量。勿将密钥写入 JSON、请求、任务源码或日志。
+- `api_base`：OpenAI 兼容端点，须为不含用户名、查询参数的 HTTP(S) 地址。
+- `credential_ref`：`file:/绝对路径` 指向密钥文件（属于部署账户，权限 `0600` 或 `0400`），或 `env:变量名` 从环境变量读取。不要把密钥写进 JSON、请求或日志。
+- 可选 `api`（`openai-completions` 默认、`openai-responses`、`anthropic-messages`）、`revision`（正整数，默认 1）和 `capabilities`（`reasoning`、`input`、`context_window`、`max_tokens`）。各 Agent 支持的范围不同：
 
-`workspace_approval_key_ref` 引用同一部署的独立签发密钥，例如
-`file:/home/your-user/.config/xg-go/credentials/workspace-approval.key`。
-使用系统随机源生成，文件须由部署账户拥有，是权限为 `0600` 的普通文件。
-入口和 worker 共同使用该文件。缺失时无法批准本机上传。签发密钥或上传目标凭据变化后，须重新预览和批准。
+| Agent | 协议 | `capabilities` 支持 |
+| --- | --- | --- |
+| OpenCode 解题 | `openai-completions` | 省略整个对象，显式声明会被拒绝。 |
+| xiaoO 解题和会话 | `openai-completions` 用于 `openai`、`openai-compatible`、`deepseek`，`anthropic-messages` 用于 `anthropic` | 可声明 `input: ["text"]` 和至少 4,096 token 的 `context_window`。显式 `max_tokens`、`reasoning` 或图像输入会被拒绝。 |
+| Pi 会话 | `openai-completions`、`openai-responses`、`anthropic-messages` | 支持 `reasoning`、文本或图像输入、上下文和输出 token 上限。省略的字段取 Pi 内置目录值，其次取默认值（关闭推理、文本、128,000 上下文 token、32,000 输出 token）。 |
+
+`workspace_approval_key_ref` 引用本机代码上传的批准密钥，由安装器生成，无需修改；缺失时无法批准上传。更换该密钥或上传目标的凭据后，需重新确认上传。
 
 ### 后端
 
-`backends[]` 需要 `kind` 与 `driver`。发行版装配 `driver: "own"` 的
-`kind: "e2b"` 或 `kind: "docker"`，每种 kind 至多一个。自动选择按已配置的
-优先级 ThinkProcess、E2B、Docker、worktree 取第一个候选，然后核对能力和
-网络策略。发行版可用的自动选择为 E2B、Docker，能力不匹配会拒绝。
+`backends[]` 中每项包含 `kind`、`driver` 和同名子对象。发行版支持 `driver: "own"` 的 E2B 和 Docker，每种最多一个；未指定时自动选择 E2B，其次 Docker。
 
 | 后端子对象 | 字段 |
 | --- | --- |
 | `e2b` | `api_url`、`domain`、`envd_scheme`、`credential_ref`、`timeout_secs` 必填。随包示例使用 `https://api.e2b.app`、`e2b.app`、`https`、文件引用、3600 秒。 |
 | `e2b` | `model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
 | `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
+
+**改用 xiaoO 解题。** 在 `backends[].e2b` 或 `backends[].docker` 中加入下面的字段，`executable` 为 worker 主机上 xiaoO [预览构建](build.md#准备-xiaoo-预览构建)的绝对路径。省略时使用 OpenCode。
+
+```json
+{
+  "solver_agent": {
+    "kind": "xiaoo",
+    "executable": "/home/your-user/.local/bin/xiaoo"
+  }
+}
+```
+
+xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用量不完整时结果标记 `token_usage_incomplete`。
+
+**Docker 后端**（实验功能，见[实验后端](deploy.md#实验后端)）：
 
 ```json
 {
@@ -69,62 +88,82 @@
 }
 ```
 
-请求显式选择可用 `{"selection":"explicit","backend":"docker"}`。
-在 `backends[].e2b` 或 `backends[].docker` 中添加以下字段可使用 xiaoO 解题。
+请求中用 `{"selection":"explicit","backend":"docker"}` 显式选择。
 
-```json
-{
-  "solver_agent": {
-    "kind": "xiaoo",
-    "executable": "/home/your-user/.local/bin/xiaoo"
-  }
-}
-```
+### 运行预算与单轮上限
 
-`solver_agent.kind` 可用 `opencode` 或 `xiaoo`，`executable` 必须是 worker 主机上的绝对路径。省略整个对象时使用 OpenCode 和 `opencode_executable`。显式对象的路径优先。每次运行使用受理时记录的解题程序。发起运行的 CLI、插件或会话可独立选择。xiaoO 使用 [ACP 预览构建](install.md#准备-xiaoo-预览构建) 和后端 `model` 指定的 OpenAI 兼容模型。
+| 范围 | 字段与单位 | 生效范围 |
+| --- | --- | --- |
+| 运行总预算 | 可选的 `config.budget.max_tokens`（累计 token）、`max_time_ms`（毫秒）、`max_cost_microunits`（金额微单位） | 上限可分别省略或设为 `null`，表示不限。零表示零额度。`approval.budget` 须批准相同额度。当前自有解题后端拒绝正金额上限。 |
+| 运行中的单个作业 | 部署的 `job_timeout_ms`（毫秒，默认 1,800,000） | 限制单个 Agent turn 或 exec 作业，有运行时间上限时还受剩余运行时间约束。 |
+| OpenCode 单轮 | `steps`（模型请求次数，默认 30）、`turn_timeout_s`（秒，默认 1,800） | OpenCode 运行时每轮计数，计时包含模型退避。直接启动适配器时可在 `ext.opencode` 设置。 |
+| xiaoO 单轮 | `max_turns`（Agent 循环次数） | xiaoO 解题使用 30 次循环的配置和作业时限。会话可在 `ext.xiaoo` 配置循环次数，回合时间受下文的会话回合上限约束。 |
+| 单次模型输出 | Pi 模型的 `capabilities.max_tokens`、OpenCode 运行时的 `output_tokens`（默认 2,048），单位均为输出 token | 限制单个模型请求的输出，OpenCode 也计入提供方的推理额度。xiaoO 不接受这一输出上限的显式覆盖。 |
 
-xiaoO 按已经报告的 token 执行软预算，单轮及已经开始的并发轮次可能超过阈值。要求轮内硬 token 上限（`agent_turn_token_budget`）的请求会在受理时拒绝。轮次用量不足以完整计量时，结果标记 `token_usage_incomplete`，已观察到的 token 仍计入总量。
+命令未给出上限时会逐项读取 `defaults.budget`。新安装省略此项，已有配置可继续使用。
 
-Docker 后端的
-`image` 和 `socket` 来自此处的 JSON，运行时会启用快照。
-服务内 Docker 会话使用[部署模板](#docker-会话模板)及下表的环境变量。
-资源限定、镜像及回收维护见 [Docker provider](../platform/sandbox/src/docker/README.md)。
-worktree 的网络和容器隔离由外部部署提供，宿主应声明对应能力并执行准入检查。
+会话中，每回合工作时间上限为 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`（秒，默认 600，等待用户回答时暂停计时），每段交互等待上限为 `XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS`（秒，默认 1800）。到期时回合停止并报告 `deadline_exceeded`。
 
 ## 任务和镜像
 
-`tasks.<name>` 包含必填的 `image`（可含 `{reference}`）、`working_directory`、
-`default_network_policy`，以及可选 `instances`（默认空对象）。
-每个实例提供 HTTPS `repository` 和不可变的完整 Git `commit`。
+`tasks.<name>` 包含 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。
 
 | 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
 | --- | --- | --- | --- |
 | `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `offline` |
 | `deepswe` | `deepswe/{reference}:latest` | `/testbed` | `allow_internet` |
 
-SWE-bench 进阶请求用 `code_source.kind: "task"` 加任务名和实例 ID。E2B 把解析后的镜像
-名映射到已预装目标仓库、准确提交及测试依赖的模板。Docker 使用配置中的本地
-镜像。请求填写有效的 `config.network_policy`。官方评测在宿主配置
-`swebench_python`、Docker 和实例镜像后执行。实例 JSON 用正常问题描述和
-元数据，省去 gold patch 和测试补丁。配置细节见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
+SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
 
-ZSoft 是可选任务模式。发行包不含外部任务包，也未预设 `tasks.zsoft`。在 xg-go 配置文件的顶层设置 `"zsoft_tasks_dir": "/path/to/zsoft-l1/tasks"`，并按所用执行后端配置任务来源。相对路径以配置文件所在目录为基准。xg-go 在接受 ZSoft 运行前检查该目录可读，再将绝对路径通过 `ZSOFT_TASKS_DIR` 传给算法子进程。详见 [任务模块](../orchestration/tasks/README.md)。
+ZSoft 是可选任务模式，需另行提供任务包，在配置顶层设置 `"zsoft_tasks_dir": "/path/to/zsoft-l1/tasks"`。详见[任务模块](../orchestration/tasks/README.md)。
+
+### 宿主官方评测的离线数据集
+
+官方评测离线读取 SWE-bench 数据集，需事先下载到 worker 账户的 `~/.cache/huggingface`：Verified 用 `SWE-bench/SWE-bench_Verified`，Lite 用 `princeton-nlp/SWE-bench_Lite`，split 默认 `test`。worker 会清空环境变量，终端中设置的 `HF_HOME` 不起作用；需要代理时，在启动 xg-go 或 xg-server 的环境中设置 `HTTPS_PROXY` 等标准代理变量，worker 会传给评测。
+
+下面的命令以 worker 账户先联网下载一次，再离线读取一次确认缓存可用。把账户、Python 路径和实例 ID 换成自己的；需要代理时，第一次调用写成 `read_instance HTTPS_PROXY="$HTTPS_PROXY"`。
+
+```sh
+worker_user=xg-runner
+swebench_python=/opt/swebench/bin/python
+dataset=SWE-bench/SWE-bench_Verified
+split=test
+instance_id=your-instance-id
+
+read_instance() {
+    sudo -u "$worker_user" -- env -i PATH=/usr/local/bin:/usr/bin:/bin "$@" \
+        "$swebench_python" -I -B - "$dataset" "$split" "$instance_id" <<'PY'
+import sys
+from swebench.harness.utils import load_swebench_dataset
+
+dataset, split, instance_id = sys.argv[1:]
+rows = [row for row in load_swebench_dataset(dataset, split) if row["instance_id"] == instance_id]
+if len(rows) != 1:
+    raise SystemExit(f"Expected one row for {instance_id} in {dataset} ({split})")
+print(f"Read {instance_id} from {dataset} ({split})")
+PY
+}
+
+read_instance && read_instance HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+```
 
 ## xg-server 环境变量
+
+写在 `server.env` 中，由[部署脚本](deploy.md#1-准备服务与配置环境)生成，修改后重启服务。
 
 | 名称 | 缺省值与作用 |
 | --- | --- |
 | `XGOVERNOR_BEARER_TOKEN` | 必填。非空、无空白的服务令牌。 |
 | `XGOVERNOR_BIND_ADDR` | `127.0.0.1:8787`。 |
-| `XGOVERNOR_DATA_DIR` | `~/.xgovernor`。存储会话库、provider 账本及运行时数据。同一 E2B 部署的服务、CLI 和清扫应使用同一目录。未找到用户目录时使用系统临时目录。 |
+| `XGOVERNOR_DATA_DIR` | `~/.xgovernor`。存储会话库、资源记录及运行时数据。同一 E2B 部署的服务、CLI 和清扫应使用同一目录。未找到用户目录时使用系统临时目录。 |
 | `XGOVERNOR_DEFAULT_WORKSPACE_ROOT` | 部署方设置的默认工作区根。使用远端后端时指沙箱内路径。 |
 | `XG_GO_CONFIG` | 默认 `~/.config/xg-go/config.json`。托管运行的配置绝对路径。 |
 | `XG_GO_EXECUTABLE` | 默认先找服务二进制同目录的 `xg-go`，再找 `~/.local/share/xg-go/bin/xg-go`。 |
 | `XG_GO_ALLOWED_ORIGIN` | 默认未配置。浏览器请求带 Origin 时必须匹配允许的 HTTP(S) origin。 |
 | `XG_GO_WORKSPACE_ROOTS` | 默认空。普通 HTTP MCP 允许上传的服务主机目录。在 Linux 上用冒号分隔多个绝对路径。Git worktree 的检出与管理目录必须分别位于某个允许根下。管理目录在所有允许根外时，将主仓库根加入该配置。 |
-| `XGOVERNOR_SESSION_MODELS` | 会话模型清单的绝对文件路径，文件权限 `0600`。 |
+| `XGOVERNOR_SESSION_MODELS` | 会话模型清单的绝对文件路径，文件权限 `0600` 或 `0400`。 |
 | `XGOVERNOR_E2B_TEMPLATES` | 逗号分隔的唯一模板名列表，首项为默认。模板名使用小写字母、数字、下划线和连字符，首字符为字母或数字，最多 64 字符。单独设置 E2B 密钥不会启用会话连接。 |
-| `XGOVERNOR_DOCKER_TEMPLATES` | Docker 会话模板清单的绝对文件路径，文件权限 `0600`。会话按模板名选择镜像与隔离配置。 |
+| `XGOVERNOR_DOCKER_TEMPLATES` | Docker 会话模板清单的绝对文件路径，文件权限 `0600` 或 `0400`。会话按模板名选择镜像与隔离配置。 |
 | `E2B_API_URL`、`E2B_DOMAIN`、`E2B_API_KEY` | E2B 会话部署的控制面 HTTPS URL、数据面域和服务凭据。控制面地址独立配置。 |
 | `XGOVERNOR_PI_WORKER`、`XGOVERNOR_PI_EXECUTABLE` | 分别指定 Pi worker 和 Pi CLI。默认由服务自身运行 worker 子进程，从 PATH 查找 `pi`。 |
 | `XGOVERNOR_PI_NODE` | 可信 Node 可执行文件绝对路径，供 Pi worker 和探测共用。省略时在服务启动时从绝对 PATH 条目查找 `node`。 |
@@ -143,17 +182,24 @@ ZSoft 是可选任务模式。发行包不含外部任务包，也未预设 `tas
 | `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` | Docker 工具文件传输上限，默认 4 MiB。 |
 | `XGOVERNOR_DOCKER_FILE_BYTES` | 默认未设置，HTTP 请求体限额为 2 MiB。设置后，请求体限额为该字节数（最多计 64 MiB）的两倍再加 1 MiB。 |
 
-有活会话时不要切换 E2B 账户。先在原账户下完成或关闭活会话，再更换部署凭据。
+### E2B 运行与会话
 
-有效的会话模型清单和 Docker 模板清单共同启用 Docker 会话与恢复轮询。`XGOVERNOR_DOCKER_FILE_BYTES` 只调整 HTTP 请求体上限。
-恢复轮询对持续的同一故障只提示一次。纯 E2B 部署可以省略所有 Docker 设置。
-[Docker 环境参数](../platform/sandbox/src/docker/README.md)
+xg-go 运行使用 `config.json` 中的 E2B 设置，xg-server 会话使用 `server.env` 中的变量，两者须指向同一个 E2B 账户：
 
-会话服务不注册 local 后端。local 供命令行及内部集成宿主使用，会在宿主权限范围内执行。
+| `config.json` 的 E2B 字段 | 会话服务环境 | 用途 |
+| --- | --- | --- |
+| `api_url` | `E2B_API_URL` | 控制面地址，服务要求显式 HTTPS。 |
+| `domain` | `E2B_DOMAIN` | 数据面域，服务缺省为 `e2b.app`。 |
+| `envd_scheme` | `E2B_ENVD_SCHEME` | 数据面协议，服务缺省为 `https`。 |
+| `credential_ref` | `E2B_API_KEY` | 将运行配置的凭据引用解析为同一账户的密钥，交给服务环境。 |
+| `timeout_secs` | `XGOVERNOR_E2B_TIMEOUT_SECS` | 沙箱租期（秒）。运行配置要求正整数，服务缺省或非有效值使用 3,600。会话 open 可显式传入正整数 `deployment.options.provider_options.timeout_secs`。 |
+| `image_templates` | `XGOVERNOR_E2B_TEMPLATES` | 前者把运行的任务镜像映射到模板 ID，后者列出允许打开会话的模板，首项为缺省。 |
+
+有活跃会话时不要切换 E2B 账户。纯 E2B 部署可以省略所有 Docker 设置。
 
 ### 会话模型清单
 
-`XGOVERNOR_SESSION_MODELS` 指向部署账户拥有的 `0600` JSON 文件。每个条目同时声明端点与对应凭据。`api_base` 使用绝对 HTTP 或 HTTPS URL，且不得包含用户信息、查询参数或片段。xg-server 启动时会按条目名对非回环 HTTP 端点告警。下面是使用 Chat Completions 的会话模型。
+`XGOVERNOR_SESSION_MODELS` 指向的 JSON 文件（权限 `0600` 或 `0400`），字段与[模型与凭据](#模型与凭据)相同。打开会话时用 `"llm":{"profile":"solver"}` 选择。
 
 ```json
 {
@@ -172,17 +218,9 @@ ZSoft 是可选任务模式。发行包不含外部任务包，也未预设 `tas
 }
 ```
 
-模型条目的 `revision` 默认 1。HTTP 的模型选择字段为 `"llm":{"profile":"solver"}`。
-服务从当前清单解析模型和凭据。Pi 与 xiaoO 在启动和单轮选模时使用所选条目。冷恢复根据会话部署绑定重新解析原模型。
-[会话 API 和租约](../session/docs/http_api.md) · [服务部署](install.md#部署-xg-server)
-
 ### Docker 会话模板
 
-此模板用于[实验后端](install.md#实验后端)。生产环境请使用 E2B。
-
-`XGOVERNOR_DOCKER_TEMPLATES` 指向部署账户维护的 `0600` JSON 文件。
-模板名称使用小写字母、数字、下划线和连字符，首字符为字母或数字，最多 64 字符。
-每个模板指定服务使用的 Docker daemon 上的镜像、容器网络、容器内绝对工作目录和可信初始化开关。
+实验功能。`XGOVERNOR_DOCKER_TEMPLATES` 指向的 JSON 文件（权限 `0600` 或 `0400`），每个模板指定镜像、网络（`none` 或 `bridge`）、容器内工作目录和是否初始化。`bootstrap` 为 `true` 时在容器内用 Python 3.11 或更高版本运行随包的初始化程序；镜像已配置好时用 `false`。
 
 ```json
 {
@@ -198,7 +236,4 @@ ZSoft 是可选任务模式。发行包不含外部任务包，也未预设 `tas
 }
 ```
 
-`network_mode` 取 `none` 或 `bridge`。离线任务使用 `none`。`bootstrap` 为布尔值，启用时，provider 从安装前缀只读挂载随发行包交付的 `bootstrap.py` 和 `helper.py`，在容器内用 Python 3.11 或更高版本运行初始化。镜像提供 Python 即可。已预配置的镜像可以使用 `false`。
-打开 Docker 会话时传入已配置的 `template` 名称与 `llm.profile`。未知模板会被拒绝。
-镜像、网络、工作目录、初始化和 Pi 扩展目录都由部署方配置。
-[安装与启动](install.md#部署-xg-server) · [打开会话](usage.md#打开-docker-会话)
+打开会话见[打开 Docker 会话](deploy.md#打开-docker-会话)。

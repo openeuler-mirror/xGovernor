@@ -20,6 +20,7 @@ use platform_contracts_sandbox::{
     ProviderInstanceId, ProviderKind, ProviderLifecycleState, ProviderResourceAllocation,
     ProviderSnapshot,
 };
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,11 @@ impl SqliteProviderInstanceLedger {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        configure_connection(
+            &conn,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )?;
         Self::init(&conn)?;
         Ok(Self::with_connection(conn))
     }
@@ -54,6 +60,7 @@ impl SqliteProviderInstanceLedger {
     /// In-memory database. For tests only.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::init(&conn)?;
         Ok(Self::with_connection(conn))
     }
@@ -164,8 +171,6 @@ impl SqliteProviderInstanceLedger {
     }
 
     fn init(conn: &Connection) -> rusqlite::Result<()> {
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "busy_timeout", 5_000i64);
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS provider_instances (

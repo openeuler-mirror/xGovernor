@@ -10,8 +10,11 @@
   const STEP_X = 196;
   const STEP_Y = 112;
   const DETAIL_LIMIT = 20000;
-  const PATCH_LIMIT = 8 * 1024 * 1024;
   const POLL_MS = 2000;
+  const LANE_GAP = 72;
+  const LANE_STEP = CARD_H + 18;
+  const ROLE_TEXT = { root: "初始代码", solver: "解题", author: "出题", merge: "合并" };
+  const NODE_STATUS_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
 
   const ui = {
     record: null, index: 0, playing: false, timer: null, node: null, tab: "events",
@@ -158,14 +161,14 @@
     const entry = ui.groups.get(directory);
     const texts = {};
     for (const [name, file] of Object.entries(entry)) {
-      if (name === "selected.patch" && file.size > PATCH_LIMIT) continue;
-      texts[name] = await file.text();
+      if (name === "selected.patch") {
+        if (file.size <= R.PATCH_LIMIT) texts[name] = await file.arrayBuffer();
+      } else {
+        texts[name] = await file.text();
+      }
     }
     try {
       const record = R.fromFiles(texts);
-      if (entry["selected.patch"] && entry["selected.patch"].size > PATCH_LIMIT) {
-        record.omitted.push({ artifact_id: "selected.patch", bytes: entry["selected.patch"].size, reason: "size_limit" });
-      }
       setRecord(record);
     } catch (error) {
       showError(error.message || String(error));
@@ -292,9 +295,53 @@
     return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
   }
 
+  function roleText(role) {
+    return role ? (ROLE_TEXT[role] || role) : "无数据";
+  }
+
+  function nodeStatusText(status) {
+    return status ? (NODE_STATUS_TEXT[status] || status) : "无数据";
+  }
+
+  // MCTS draws the author in its own lane: one card per draft or revision of the scoring script.
+  function renderAuthorLane(state, left, fresh) {
+    const group = svg("g", {});
+    const rounds = state.authorRounds;
+    const rows = Math.max(rounds.length, 1);
+    group.append(svg("rect", { class: "lane-band", x: left - 14, y: -CARD_H / 2 - 44, width: CARD_W + 28, height: rows * LANE_STEP + 44 + 6, rx: 12 }));
+    group.append(svg("text", { class: "lane-title", x: left, y: -CARD_H / 2 - 18, text: "出题者（评分脚本）" }));
+    if (!rounds.length) {
+      const placeholder = svg("g", { class: "node lane-card pending", transform: `translate(${left},${-CARD_H / 2})` });
+      placeholder.append(svg("rect", { class: "card", width: CARD_W, height: CARD_H, rx: 8 }));
+      placeholder.append(svg("text", { x: 12, y: 34, text: "等待出题" }));
+      group.append(placeholder);
+      return group;
+    }
+    const current = currentSequence();
+    rounds.forEach((round, index) => {
+      const tone = round.failed ? "failed" : round.end === null ? "running" : "done";
+      const classes = ["node", "lane-card", tone];
+      if (ui.node === round.node) classes.push("focus");
+      if (fresh && round.sequences.includes(current)) classes.push("fresh");
+      const head = `第 ${index + 1} 版` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
+      const body = round.failed ? "未产出" : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成");
+      const span = [round.start, round.end].filter(Boolean).map(timeText).join("–");
+      const card = svg("g", { class: classes.join(" "), transform: `translate(${left},${index * LANE_STEP - CARD_H / 2})`, "data-node": round.node, tabindex: "0", role: "button" });
+      card.append(svg("title", { text: `${head}\n${body}${span ? `\n${span}` : ""}` }));
+      card.append(svg("rect", { class: "card", width: CARD_W, height: CARD_H, rx: 8 }));
+      card.append(svg("text", { x: 12, y: 22, text: head }));
+      card.append(svg("text", { class: "sub", x: 12, y: 40, text: body }));
+      if (span) card.append(svg("text", { class: "marker", x: 12, y: 53, text: span }));
+      group.append(card);
+    });
+    return group;
+  }
+
   function renderGraph(state) {
     const root = $("graph-root");
-    const layout = R.layout(state);
+    const authors = state.order.filter((id) => state.nodes.get(id).role === "author");
+    const lane = state.algorithm === "mcts" || authors.length > 0;
+    const layout = R.layout(state, lane ? new Set(authors) : null);
     const path = R.selectedPath(state);
     const selected = new Set(state.selection ? state.selection.candidates : []);
     const current = currentSequence();
@@ -319,6 +366,7 @@
     }
     const nodes = svg("g", {});
     for (const id of state.order) {
+      if (!layout.positions.has(id)) continue;
       const node = state.nodes.get(id);
       const p = position(id);
       const score = R.nodeScore(node);
@@ -328,12 +376,12 @@
       if (ui.node === id) classes.push("focus");
       if (fresh && node.sequences.includes(current)) classes.push("fresh");
       const group = svg("g", { class: classes.join(" "), transform: `translate(${p.x - CARD_W / 2},${p.y - CARD_H / 2})`, "data-node": id, tabindex: "0", role: "button" });
-      group.append(svg("title", { text: `${id}\n角色：${node.role ?? "无数据"}\n状态：${node.status ?? "无数据"}` }));
+      group.append(svg("title", { text: `${id}\n角色：${roleText(node.role)}\n状态：${nodeStatusText(node.status)}` }));
       group.append(svg("rect", { class: "card", width: CARD_W, height: CARD_H, rx: 8 }));
       group.append(svg("text", { x: 12, y: 22, text: truncate(id, score ? 13 : 19) }));
-      group.append(svg("text", { class: "sub", x: 12, y: 40, text: truncate(`${node.role ?? "无数据"} · ${node.status ?? "无数据"}`, 22) }));
+      group.append(svg("text", { class: "sub", x: 12, y: 40, text: truncate(`${roleText(node.role)} · ${nodeStatusText(node.status)}`, 22) }));
       const marks = [];
-      if (node.oracleRevision !== null && node.oracleRevision !== undefined) marks.push(`测试 v${node.oracleRevision}`);
+      if (node.oracleRevision !== null && node.oracleRevision !== undefined) marks.push(`评分脚本 v${node.oracleRevision}`);
       if (node.failure !== null) marks.push("回合失败");
       if (marks.length) group.append(svg("text", { class: "marker", x: 12, y: 53, text: marks.join(" · ") }));
       if (score) {
@@ -346,14 +394,19 @@
       }
       nodes.append(group);
     }
-    root.replaceChildren(edges, nodes);
+    const laneLeft = -CARD_W / 2 - LANE_GAP - CARD_W;
+    if (lane) root.replaceChildren(renderAuthorLane(state, laneLeft, fresh), edges, nodes);
+    else root.replaceChildren(edges, nodes);
     $("graph-empty").hidden = state.order.length > 0;
+    const laneRows = lane ? Math.max(state.authorRounds.length, 1) : 0;
     ui.bounds = {
-      minX: -CARD_W / 2, minY: -CARD_H / 2,
-      maxX: (layout.width - 1) * STEP_X + CARD_W / 2, maxY: layout.depth * STEP_Y + CARD_H / 2,
+      minX: lane ? laneLeft - 14 : -CARD_W / 2, minY: lane ? -CARD_H / 2 - 44 : -CARD_H / 2,
+      maxX: (layout.width - 1) * STEP_X + CARD_W / 2,
+      maxY: Math.max(layout.depth * STEP_Y + CARD_H / 2, laneRows * LANE_STEP - CARD_H / 2 + 6),
     };
-    if (ui.autoFit && state.order.length !== ui.nodeCount) fit();
-    ui.nodeCount = state.order.length;
+    const drawn = state.order.length + state.authorRounds.length;
+    if (ui.autoFit && drawn !== ui.nodeCount) fit();
+    ui.nodeCount = drawn;
     applyView();
   }
 
@@ -601,8 +654,8 @@
       parts.push(el("h2", { text: "请求" }), fields([
         ["目标", value(request.goal)],
         ["代码来源", value(R.codeSourceText(request.code_source))],
-        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none()],
-        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none()],
+        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none("不限")],
+        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none("不限")],
         ["费用上限", budget.max_cost_microunits == null ? none("不限") : String(budget.max_cost_microunits)],
         ["网络策略", value(config.network_policy)],
         ["后端选择", value(backend.selection === "explicit" ? backend.backend : backend.selection)],

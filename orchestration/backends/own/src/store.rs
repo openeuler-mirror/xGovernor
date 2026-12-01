@@ -2,11 +2,16 @@ use std::sync::Mutex;
 
 use orchestration_contract::execution::*;
 use platform_sandbox::valid_resource_identifier;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
 use crate::{error, internal};
+
+pub(super) fn accepts_reclamation_receipt(method: &str, e2b: bool) -> bool {
+    method == "host.fork" || (e2b && matches!(method, "host.prepare_root" | "host.release"))
+}
 
 fn validate_object(kind: &str, id: &str, body: &Value) -> BackendResult<()> {
     let optional_id = |name: &str| {
@@ -54,8 +59,13 @@ pub(crate) struct Store(Mutex<Connection>);
 impl Store {
     pub fn open(path: &std::path::Path) -> BackendResult<Self> {
         let db = Connection::open(path).map_err(internal)?;
-        db.execute_batch("PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS own_objects (kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(kind,id));
+        configure_connection(
+            &db,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(internal)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS own_objects (kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(kind,id));
             CREATE TABLE IF NOT EXISTS own_mutations (method TEXT, key TEXT, args TEXT NOT NULL, result TEXT, PRIMARY KEY(method,key));")
             .map_err(internal)?;
         Ok(Self(Mutex::new(db)))
@@ -63,6 +73,12 @@ impl Store {
     pub fn open_existing(path: &std::path::Path) -> BackendResult<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(internal)?;
+        configure_connection(
+            &db,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(internal)?;
         Ok(Self(Mutex::new(db)))
     }
 
@@ -273,13 +289,28 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM own_objects WHERE kind='reclaimed_operation' AND id=?1)",
                     [&identity], |r| r.get(0),
                 ).map_err(internal)?;
-                if !matches!(method.as_str(), "host.fork" | "host.prepare_root") || !reclaimed {
+                if !accepts_reclamation_receipt(&method, true) || !reclaimed {
                     unresolved.push(identity);
                 }
             }
         }
         Ok(unresolved)
     }
+    pub(super) fn release_branch(&self, key: &str) -> BackendResult<Option<String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(args, '$.branch_id') FROM own_mutations
+                 WHERE method='host.release' AND key=?1",
+                [key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(internal)
+    }
+
     pub fn resolution(&self, op: &OperationIdentity) -> BackendResult<OperationResolution> {
         let value: Option<Option<String>> = self
             .0

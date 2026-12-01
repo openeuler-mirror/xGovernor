@@ -3,6 +3,7 @@
 (function (root) {
   "use strict";
 
+  const PATCH_LIMIT = 8 * 1024 * 1024;
   const FORMAT = "urn:xgovernor:run-record:1";
   const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch"];
   const TERMINAL = new Set(["completed", "cancelled", "failed", "interrupted"]);
@@ -32,19 +33,50 @@
 
   // Build a record from the text of run-directory files keyed by file name.
   function fromFiles(files) {
+    const run = parseJson(files["state.json"]);
+    const projection = run?.record || {};
+    let patchView = run?.patch_view || { status: "unregistered" };
+    let patch = null;
+    if (patchView.status === "delivered") {
+      const bytes = files["selected.patch"];
+      const isBuffer = bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes);
+      if (isBuffer && bytes.byteLength <= PATCH_LIMIT && bytes.byteLength === patchView.bytes) {
+        try {
+          patch = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } catch (_) {
+          // Invalid UTF-8 leaves the registered patch damaged.
+        }
+      }
+      if (patch === null) patchView = { status: "damaged" };
+    }
+    if (run && typeof run === "object") {
+      delete run.record;
+      delete run.patch_view;
+    }
+    const projected = (key, filename) => Object.hasOwn(projection, key) ? projection[key] : parseJson(files[filename]);
+    const events = files["events.jsonl"] !== undefined ? parseLines(files["events.jsonl"]) : [];
+    const omitted = [];
+    if (patchView.status === "omitted" || patchView.status === "damaged") {
+      omitted.push({
+        artifact_id: "selected.patch", bytes: patchView.bytes || 0,
+        reason: patchView.status === "omitted" ? "size_limit" : "damaged",
+      });
+    }
     const record = {
       format: FORMAT,
       exported_at: null,
-      run: parseJson(files["state.json"]),
-      request: parseJson(files["config.json"]),
-      usage: parseJson(files["usage.json"]),
-      result: parseJson(files["result.json"]),
-      failure: parseJson(files["failure.json"]),
-      events: files["events.jsonl"] !== undefined ? parseLines(files["events.jsonl"]) : [],
+      run,
+      request: projected("request", "config.json"),
+      usage: projected("usage", "usage.json"),
+      result: projected("result", "result.json"),
+      failure: projected("failure", "failure.json"),
+      events: Number.isInteger(projection.last_sequence)
+        ? events.filter((event) => event.sequence <= projection.last_sequence) : events,
       selection: parseJson(files["selection.json"]),
-      patch: files["selected.patch"] !== undefined ? String(files["selected.patch"]) : null,
+      patch,
+      patch_view: patchView,
       cleanup: parseJson(files["cleanup.json"]),
-      omitted: [],
+      omitted,
     };
     return normalize(record);
   }
@@ -112,6 +144,34 @@
     return node;
   }
 
+  // MCTS author rounds: each draft or revision of the scoring script, in order.
+  function authorStatus(state, node, status, timestamp, sequence) {
+    const rounds = state.authorRounds;
+    const open = rounds.length ? rounds[rounds.length - 1] : null;
+    const isOpen = open && open.end === null && !open.failed;
+    const value = String(status || "").toLowerCase();
+    if (/running|pending|started|retry/.test(value)) {
+      if (!isOpen) rounds.push({ node: node.id, start: timestamp, end: null, version: null, failed: false, revision: rounds.length > 0, sequences: [sequence] });
+      else open.sequences.push(sequence);
+    } else if (isOpen) {
+      open.end = timestamp;
+      open.failed = /fail|error|cancel/.test(value);
+      open.sequences.push(sequence);
+    }
+  }
+
+  function authorRevision(state, node, revision, timestamp, sequence) {
+    const rounds = state.authorRounds;
+    const pending = rounds.find((round) => round.version === null && !round.failed);
+    if (pending) {
+      pending.version = revision;
+      if (pending.end === null) pending.end = timestamp;
+      pending.sequences.push(sequence);
+    } else {
+      rounds.push({ node: node.id, start: null, end: timestamp, version: revision, failed: false, revision: true, sequences: [sequence] });
+    }
+  }
+
   function addParents(node, parents) {
     for (const parent of parents) if (typeof parent === "string" && !node.parents.includes(parent)) node.parents.push(parent);
   }
@@ -132,6 +192,7 @@
         const node = nodeOf(state, id, sequence);
         node.oracleRevision = data.revision === undefined ? null : data.revision;
         node.sequences.push(sequence);
+        if (node.role === "author") authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
         return true;
       }
       if (name === "turn_failed" && id) {
@@ -156,6 +217,7 @@
     const limit = upto === undefined ? Infinity : upto;
     const state = {
       sequence: 0, status: null, summary: null, cleanup: null, nodes: new Map(), order: [], selection: null,
+      algorithm: null, authorRounds: [],
       artifacts: [], executions: 0, stopped: null, progress: [], unknown: 0,
       firstTimestamp: null, lastTimestamp: null, lastEvent: null,
     };
@@ -183,6 +245,7 @@
           node.status = payload.status ?? node.status;
           node.history.push({ sequence, status: payload.status ?? null, timestamp: event.timestamp || null });
           node.sequences.push(sequence);
+          if (node.role === "author") authorStatus(state, node, payload.status, event.timestamp || null, sequence);
           break;
         }
         case "score": {
@@ -208,6 +271,7 @@
           const module = MODULES[payload.namespace];
           const data = payload.data && typeof payload.data === "object" ? payload.data : {};
           if (!module || !module(state, event, data, sequence)) state.unknown += 1;
+          else if (!state.algorithm) state.algorithm = payload.namespace;
           break;
         }
         default:
@@ -238,13 +302,16 @@
   }
 
   // Layered layout: the first known parent places a node; further parents are extra edges.
-  function layout(state) {
+  // `skip` leaves nodes drawn elsewhere (such as the MCTS author lane) out of the tree.
+  function layout(state, skip) {
     const children = new Map();
     const roots = [];
     const primary = new Map();
-    for (const id of state.order) {
+    const order = skip ? state.order.filter((id) => !skip.has(id)) : state.order;
+    const known = (id) => state.nodes.has(id) && !(skip && skip.has(id));
+    for (const id of order) {
       const node = state.nodes.get(id);
-      const parent = node.parents.find((candidate) => candidate !== id && state.nodes.has(candidate));
+      const parent = node.parents.find((candidate) => candidate !== id && known(candidate));
       if (parent === undefined) { roots.push(id); continue; }
       primary.set(id, parent);
       if (!children.has(parent)) children.set(parent, []);
@@ -266,11 +333,11 @@
     for (const id of roots) place(id, 0);
     // Parent cycles leave nodes unplaced; put them in a final row instead of dropping them.
     const maxDepth = Math.max(0, ...Array.from(positions.values(), (p) => p.depth));
-    for (const id of state.order) if (!positions.has(id)) positions.set(id, { x: leaf++, depth: maxDepth + 1 });
+    for (const id of order) if (!positions.has(id)) positions.set(id, { x: leaf++, depth: maxDepth + 1 });
     const edges = [];
-    for (const id of state.order) {
+    for (const id of order) {
       for (const parent of state.nodes.get(id).parents) {
-        if (parent === id || !state.nodes.has(parent)) continue;
+        if (parent === id || !known(parent)) continue;
         edges.push({ from: parent, to: id, primary: primary.get(id) === parent });
       }
     }
@@ -385,7 +452,7 @@
   }
 
   const api = {
-    FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT,
+    FORMAT, PATCH_LIMIT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT,
     fromFiles, normalize, merge, lastSequence, project, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, durationText, formatNumber, officialEvaluation, codeSourceText,
   };

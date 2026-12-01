@@ -184,8 +184,19 @@ class ManagedBudgetTests(unittest.TestCase):
                 transport.close()
                 server.join(timeout=2)
 
+    def test_unlimited_time_allows_host_job_timeouts_above_thirty_minutes(self):
+        params = _params()
+        del params["budget"]["max_time_ms"]
+        executor = RunExecutor(params, MockTransport(), lambda *_: None, managed_parameters={})
+        executor.deadline = float("inf")
+        receipt = {"job_id": "solver", "status": "accepted"}
+        with patch.object(executor.host.peer, "call", return_value={"result": receipt}) as call:
+            executor.host.agent_turn("branch", "solve", timeout_ms=executor.remaining_ms(),
+                                     idempotency_key="solve")
+        self.assertGreaterEqual(call.call_args.args[1]["timeout_ms"], 2_400_000)
+
     def test_budget_stop_selects_exports_and_evaluates(self):
-        for budget_kind in ("token", "time"):
+        for budget_kind in ("token", "time", "unlimited"):
             with self.subTest(budget=budget_kind):
                 self._run_budget_case(budget_kind)
 
@@ -197,7 +208,11 @@ class ManagedBudgetTests(unittest.TestCase):
             prepare=lambda executor: None,
             _author_init=lambda executor: strategy.oracle_ready.set(),
         )
-        executor = RunExecutor(_params(100), None,
+        params = _params(100)
+        if budget_kind == "unlimited":
+            del params["budget"]["max_tokens"]
+            del params["budget"]["max_time_ms"]
+        executor = RunExecutor(params, None,
                                lambda method, data: events.append((method, data)),
                                strategy=strategy,
                                managed_parameters={"max_concurrent": 1})
@@ -208,11 +223,13 @@ class ManagedBudgetTests(unittest.TestCase):
             expanded.append(child.node_id)
             notification = {"jsonrpc": "2.0", "method": "host.job.completed", "params": {
                 "run_id": "r1", "job_id": "solver", "sequence": 2,
-                "output": "fixed", "usage": {"total_tokens": 100 if budget_kind == "token" else 0}, "truncated": False}}
+                "output": "fixed", "usage": {"total_tokens": 0 if budget_kind == "time" else 300_001}, "truncated": False}}
             managed_peer.dispatch(notification)
             managed_peer.dispatch(notification)
             if budget_kind == "time":
                 clock[0] = 0.95
+            elif budget_kind == "unlimited":
+                clock[0] = 1_201
             return Expansion(1.0, "checked" * 300_000, output="fixed")
 
         strategy.expand = expand
@@ -224,11 +241,16 @@ class ManagedBudgetTests(unittest.TestCase):
              patch.object(executor, "_run_official", side_effect=lambda node: finished.append("official") or (True, "report")), \
              patch.object(executor, "_write_search_trace"):
             executor.run()
-        self.assertEqual(expanded, ["root/c0"])
+        if budget_kind == "unlimited":
+            self.assertIsNone(executor.token_limit)
+            self.assertGreater(len(expanded), 1)
+        else:
+            self.assertEqual(expanded, ["root/c0"])
         self.assertEqual(finished, ["select", "official"])
         method, data = events[-1]
         self.assertEqual(method, "plugin.completed")
-        self.assertEqual(data["result"]["stop_reason"], budget_kind + "_budget")
+        expected = "node_budget" if budget_kind == "unlimited" else budget_kind + "_budget"
+        self.assertEqual(data["result"]["stop_reason"], expected)
         self.assertEqual(data["result"]["selected_candidate_id"], "root/c0")
         self.assertLess(len(json.dumps(data).encode()), 1 << 20)
 

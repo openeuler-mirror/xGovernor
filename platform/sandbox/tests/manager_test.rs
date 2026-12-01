@@ -1334,7 +1334,7 @@ async fn active_reconciliation_cannot_publish_or_settle_a_sqlite_deleting_row() 
 
 #[tokio::test]
 async fn startup_keeps_unbound_instances_without_provider_actions() {
-    use platform_contracts_agent::DeploymentBinding;
+    use platform_deployment::model::deployment_binding;
     use platform_sandbox::quota::{ProviderDeployment, PROVIDER_BINDING};
     use serde_json::json;
 
@@ -1342,9 +1342,8 @@ async fn startup_keeps_unbound_instances_without_provider_actions() {
     let attach = Arc::new(FakeAttach::new());
     let ledger = Arc::new(FakeLedger::default());
     let description = json!({"kind":"fake"});
-    let binding = DeploymentBinding::from_description(None, "fake", Some("main"), &description);
-    let different =
-        DeploymentBinding::from_description(None, "fake", Some("retired"), &description);
+    let binding = deployment_binding(None, "fake", Some("main"), &description);
+    let different = deployment_binding(None, "fake", Some("retired"), &description);
     for (id, binding) in [
         ("legacy", None),
         ("retired", Some(&different)),

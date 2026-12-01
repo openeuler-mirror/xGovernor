@@ -1,8 +1,8 @@
 //! Platform execution and run-private resource settlement.
 use super::*;
 use platform_contracts_agent::{
-    DeploymentBinding, RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot, RuntimeWorkspace,
-    RuntimeWorkspaceAccess,
+    AdmissionPurpose, DeploymentBinding, RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot,
+    RuntimeWorkspace, RuntimeWorkspaceAccess,
 };
 use platform_contracts_operation::{
     capability::path::{ResolveBase, ResolvePathRequest},
@@ -118,9 +118,13 @@ fn runtime_failure(e: RuntimeError) -> BackendError {
         RuntimeError::NotFound { runtime_id } => (ErrorCode::BranchNotFound, runtime_id),
         RuntimeError::Conflict { message, .. } => (ErrorCode::BranchBusy, message),
         RuntimeError::UnsupportedCapability { capability } => (ErrorCode::Unsupported, capability),
-        RuntimeError::WorkerUnavailable { message, .. } | RuntimeError::Internal { message } => {
-            (ErrorCode::Internal, message)
+        RuntimeError::DeadlineExceeded { message } => (ErrorCode::DeadlineExceeded, message),
+        RuntimeError::OperationResultUnknown { code, message } => {
+            (ErrorCode::Internal, format!("{code}: {message}"))
         }
+        RuntimeError::Protocol { message, .. }
+        | RuntimeError::WorkerUnavailable { message, .. }
+        | RuntimeError::Internal { message } => (ErrorCode::Internal, message),
     };
     error(code, message)
 }
@@ -212,10 +216,7 @@ impl OwnBackend {
     }
 
     pub(super) fn agent_binding(&self, model: Option<&ResolvedModel>) -> DeploymentBinding {
-        if self.0.runtime.runtime_kind() != "xiaoo" {
-            return DeploymentBinding::default();
-        }
-        DeploymentBinding::from_description(
+        platform_deployment::model::deployment_binding(
             model,
             self.0.environment.backend_id(),
             None,
@@ -301,8 +302,9 @@ impl OwnBackend {
         selection: Value,
         llm: Option<ResolvedModel>,
     ) -> BackendResult<()> {
+        let deadline = startup_deadline(&self.0.context);
         let _run = self.0.run_gate.read().await;
-        self.provision_root_inner(branch, root, selection, llm)
+        self.provision_root_inner(branch, root, selection, llm, deadline)
             .await
             .map_err(|failure| match failure {
                 MutationFailure::Definite(error) | MutationFailure::Uncertain(error) => error,
@@ -315,12 +317,9 @@ impl OwnBackend {
         root: &str,
         selection: Value,
         llm: Option<ResolvedModel>,
+        deadline: Instant,
     ) -> Result<(), MutationFailure> {
         self.require_live()?;
-        self.0
-            .runtime
-            .validate_model(llm.as_ref())
-            .map_err(runtime_failure)?;
         let branch_gate = self.branch_lock(branch);
         let _branch = branch_gate.lock().await;
         if self
@@ -350,22 +349,23 @@ impl OwnBackend {
             metadata: Value::Null,
         };
         let request = self.branch_start(branch, workspace.clone(), llm);
-        self.0
-            .runtime
-            .probe_llm(&request)
-            .await
-            .map_err(runtime_failure)?;
-        self.record_provision(branch, ProvisionKind::Create, true)?;
+        let target = execution::StartupTarget::new(
+            self.backend_id(),
+            options,
+            AdmissionPurpose::NewRoot,
+            deadline,
+        );
         match execution::start_instance(
             self.0.runtime.as_ref(),
             &self.0.manager,
-            self.backend_id(),
             self.0.owner.clone(),
-            options,
             request,
+            target,
+            async || self.record_provision(branch, ProvisionKind::Create, true),
         )
-        .await
+        .await?
         {
+            Err(StartInstanceError::Preflight(error)) => return Err(runtime_failure(error).into()),
             Ok(_) => {}
             Err(StartInstanceError::Provider(e)) => {
                 let failure = error(provider_code(&e), e.to_string());
@@ -532,10 +532,18 @@ impl OwnBackend {
         state_id: &str,
         branch: &str,
         inherit: bool,
+        deadline: Instant,
     ) -> Result<(), MutationFailure> {
         let _snapshot = self.0.snapshots.restoring(state_id).await;
         let state = self.state(state_id)?;
-        self.restore_manifest(state.manifest, branch, inherit).await
+        self.restore_manifest(
+            state.manifest,
+            branch,
+            inherit,
+            AdmissionPurpose::Restore,
+            deadline,
+        )
+        .await
     }
 
     pub(super) async fn load_diff_baseline(
@@ -584,6 +592,8 @@ impl OwnBackend {
         manifest: SnapshotManifest,
         branch: &str,
         inherit: bool,
+        purpose: AdmissionPurpose,
+        deadline: Instant,
     ) -> Result<(), MutationFailure> {
         if manifest.backend_id != self.backend_id() {
             return Err(error(
@@ -595,10 +605,6 @@ impl OwnBackend {
         let history = manifest
             .restore_state(self.0.runtime.as_ref(), inherit)
             .map_err(runtime_failure)?;
-        self.0
-            .runtime
-            .validate_model(self.0.llm.as_ref())
-            .map_err(runtime_failure)?;
         let mut workspace = manifest.workspace;
         workspace.workspace_id = branch.into();
         workspace.metadata = Value::Null;
@@ -606,25 +612,18 @@ impl OwnBackend {
         request.state = history;
         let options = self.provider_options(&workspace.root, &json!({}))?;
         let _branch = self.branch_lock(branch).lock_owned().await;
-        execution::verify_restore_request(
-            self.0.runtime.as_ref(),
-            branch,
-            request.state.as_ref(),
-            &request.binding,
-        )
-        .await
-        .map_err(runtime_failure)?;
-        self.record_provision(branch, ProvisionKind::Load, false)?;
-        match execution::restore_instance(
+        let mut target =
+            execution::StartupTarget::new(self.backend_id(), options, purpose, deadline);
+        target.source = Some(manifest.snapshot_id);
+        match execution::start_instance(
             self.0.runtime.as_ref(),
             &self.0.manager,
-            self.backend_id(),
             self.0.owner.clone(),
-            manifest.snapshot_id,
-            options,
             request,
+            target,
+            async || self.record_provision(branch, ProvisionKind::Load, false),
         )
-        .await
+        .await?
         {
             Ok(_) => self
                 .publish_execution(branch, &workspace)
@@ -642,10 +641,7 @@ impl OwnBackend {
                     definite,
                 ))
             }
-            Err(RestoreInstanceError::Preflight(e)) => {
-                self.0.store.remove("provision", branch)?;
-                Err(runtime_failure(e).into())
-            }
+            Err(RestoreInstanceError::Preflight(e)) => Err(runtime_failure(e).into()),
             Err(RestoreInstanceError::Runtime {
                 error: e,
                 released: confirmed,
@@ -1083,23 +1079,20 @@ impl OwnBackend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use platform_agent_opencode::OpenCodeRuntime;
     use platform_sandbox::{
         e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
     };
 
-    #[tokio::test]
-    async fn managed_stop_skips_a_replaced_generation() {
+    pub(crate) fn provider_fixture_runtime(allow_stop: bool) -> Arc<dyn AgentRuntime> {
         use platform_contracts_agent::{
             RuntimeCancelRequest, RuntimeCapability, RuntimeEventReceiver, RuntimeExecutionContext,
             RuntimeInteractionRequest, RuntimeTurnRequest,
         };
-        use platform_contracts_sandbox::ProviderKind;
-        use platform_sandbox::local::LocalProvider;
 
-        struct Runtime;
+        struct Runtime(bool);
         #[async_trait::async_trait]
         impl AgentRuntime for Runtime {
             fn runtime_kind(&self) -> &str {
@@ -1122,8 +1115,11 @@ mod tests {
             ) -> Result<(), RuntimeError> {
                 unreachable!()
             }
-            async fn stop(&self, _: &str) -> Result<(), RuntimeError> {
-                panic!("stale stop reached the Agent")
+            async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+                assert!(self.0, "stale stop reached the Agent");
+                Err(RuntimeError::NotFound {
+                    runtime_id: runtime_id.into(),
+                })
             }
             async fn check_alive(&self, _: &str) -> Result<bool, RuntimeError> {
                 unreachable!()
@@ -1145,6 +1141,13 @@ mod tests {
             }
         }
 
+        Arc::new(Runtime(allow_stop))
+    }
+
+    #[tokio::test]
+    async fn managed_stop_skips_a_replaced_generation() {
+        use platform_contracts_sandbox::ProviderKind;
+        use platform_sandbox::local::LocalProvider;
         let provider = Arc::new(LocalProvider::new());
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
@@ -1155,7 +1158,7 @@ mod tests {
         ));
         let backend = OwnBackend::open_for_environment(
             Path::new(":memory:"),
-            Arc::new(Runtime),
+            provider_fixture_runtime(false),
             manager.clone(),
             Value::Null,
             "owner".into(),
@@ -1244,6 +1247,33 @@ mod tests {
             Default::default(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn root_rejection_precedes_the_provider_intent() {
+        let dir = SnapshotTestDir(std::env::temp_dir().join(id()));
+        let backend = snapshot_test_backend(&dir.0);
+        let expires_at = chrono::Utc::now() + chrono::Duration::minutes(1);
+        let lease = json!({"expires_at": expires_at.to_rfc3339(), "reclaiming": false});
+        backend.0.store.put("lease", "run", &lease).unwrap();
+        let error = backend
+            .provision_root("rejected", "/testbed", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BackendError::Rejected {
+                code: ErrorCode::InvalidParams,
+                ..
+            }
+        ));
+        assert!(backend
+            .0
+            .store
+            .get::<ProvisionIntent>("provision", "rejected")
+            .unwrap()
+            .is_none());
+        assert_eq!(backend.0.manager.global_active_count(), 0);
     }
 
     #[tokio::test]

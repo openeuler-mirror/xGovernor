@@ -75,8 +75,13 @@ pub struct SessionHttpState {
 }
 
 impl SessionHttpState {
-    pub fn new(application: SessionApplication) -> Self {
-        Self::with_deployment(application, Arc::new(SessionDeployment::from_env()))
+    pub fn new(application: SessionApplication) -> Result<Self, String> {
+        let deployment = Arc::new(SessionDeployment::from_env()?);
+        let (turn_timeout, interaction_timeout) = deployment.turn_timeouts();
+        Ok(Self::with_deployment(
+            application.with_turn_timeouts(turn_timeout, interaction_timeout),
+            deployment,
+        ))
     }
 
     pub fn with_deployment(
@@ -371,6 +376,7 @@ async fn handle_xg_go_turn(
     ctx: &SecurityContext,
     request: SessionTurnRequest,
     goal: &str,
+    algorithm: Option<&str>,
     options: Option<crate::run_entry::SlashOptions>,
 ) -> Response {
     use crate::run_entry::EntryError;
@@ -380,20 +386,27 @@ async fn handle_xg_go_turn(
             "Configure the xg-go worker for hosted session runs.",
         ));
     };
-    match hosted.slash(ctx, request, goal, options).await {
+    match hosted.slash(ctx, request, goal, algorithm, options).await {
         Ok(receipt) => {
-            let status = match receipt["status"].as_str() {
-                Some("budget_confirmation_required") => StatusCode::OK,
-                Some("rejected") => StatusCode::UNPROCESSABLE_ENTITY,
-                _ => StatusCode::ACCEPTED,
+            let status = if receipt.get("run_id").is_some() || receipt["status"] == "preparing" {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
             };
             (status, Json(receipt)).into_response()
         }
         Err(EntryError::Session(error)) => session_error(project_session_error(error)),
-        Err(EntryError::Conflict) => session_error(SessionWireError::Conflict {
-            message: "Start key is already bound to a different request.".into(),
-        }),
-        Err(EntryError::BadRequest(_)) => session_error(invalid_fields()),
+        Err(EntryError::Run(error)) => {
+            use orchestration_contract::run::RunErrorCode;
+            let status = match error.code {
+                RunErrorCode::StartKeyConflict => StatusCode::CONFLICT,
+                RunErrorCode::InvalidRequest | RunErrorCode::CapabilityMismatch => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            (status, Json(error)).into_response()
+        }
         Err(EntryError::Unavailable) => session_error(unavailable(
             "The hosted session run is temporarily unavailable.",
         )),
@@ -414,22 +427,28 @@ async fn submit_turn(
             .map_err(project_session_error)?;
         let options =
             crate::run_entry::SlashOptions::from_turn(&request).map_err(|_| invalid_fields())?;
-        if leading_xg_go_goal(&request.text).is_some() {
-            admission::check_model(&state.deployment, profile.as_deref())?;
+        let trigger = leading_xg_go_goal(&request.text)
+            .map(|goal| (goal, None))
+            .or_else(|| state.hosted_runs.as_ref()?.algorithm_trigger(&request.text));
+        if trigger.is_some() && profile.is_some() {
+            return Err(SessionWireError::InvalidRequest {
+                message: "llm.profile cannot select a run solver; configure the model on the run backend.".into(),
+            });
         }
-        Ok((request, options))
+        Ok((request, options, trigger))
     })();
-    let (request, options) = match validated {
+    let (request, options, trigger) = match validated {
         Ok(input) => input,
         Err(error) => return session_error(error),
     };
-    if let Some(goal) = leading_xg_go_goal(&request.text) {
+    if let Some((goal, algorithm)) = trigger {
         if goal.is_empty() {
             return session_error(SessionWireError::InvalidRequest {
                 message: "Provide a task goal after /xg-go.".into(),
             });
         }
-        return handle_xg_go_turn(&state, &ctx, request, &goal, options).await;
+        return handle_xg_go_turn(&state, &ctx, request, &goal, algorithm.as_deref(), options)
+            .await;
     }
     match state.application.submit_turn(&ctx, request).await {
         Ok(submission) => {

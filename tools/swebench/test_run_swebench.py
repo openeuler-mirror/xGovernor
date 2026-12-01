@@ -103,7 +103,7 @@ class ImageTests(unittest.TestCase):
 
 
 class BatchTests(unittest.TestCase):
-    def batch(self, root, outcomes, mode="baseline", run_id="test", jobs=1):
+    def batch(self, root, outcomes, mode="baseline", run_id="test", jobs=1, docker_available=True):
         dataset = root / "dataset.json"
         dataset.write_text(json.dumps([{"instance_id": iid, "base_commit": "a" * 40,
             "problem_statement": "issue", "patch": "DO NOT EXPOSE", "test_patch": "HELD OUT"}
@@ -113,12 +113,15 @@ class BatchTests(unittest.TestCase):
         max_active = 0
         active_lock = threading.Lock()
 
+        evaluate = runner.Runner.evaluate
+
         class FakeRunner:
             def __init__(self, *args):
                 pass
 
             def docker_cmd(self, *args, **kwargs):
-                return None
+                if not docker_available:
+                    raise FileNotFoundError("docker")
 
             def ensure_image(self, image, folder):
                 (folder / "image-pull.log").write_text("pull output")
@@ -144,7 +147,11 @@ class BatchTests(unittest.TestCase):
                 value = outcomes[row["instance_id"]]
                 if isinstance(value, BaseException):
                     raise value
-                return {"resolved": value, "baseline_valid": not value}
+                if value is None:
+                    self.args = types.SimpleNamespace(arch="x86_64", cpus=1, memory_mb=128, test_timeout=1)
+                    self.docker_cmd = Mock(return_value=types.SimpleNamespace(returncode=1))
+                    return evaluate(self, spec, row, prediction, folder)
+                return {"status": "evaluated", "resolved": value, "baseline_valid": not value}
 
         module = types.ModuleType("swebench.harness.test_spec.test_spec")
         module.make_test_spec = lambda row, **kwargs: types.SimpleNamespace(instance_image_key=f"fixture:{row['instance_id']}")
@@ -188,6 +195,55 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Summary: 1/2 passed", output)
             self.assertTrue((root / "test/summary.json").is_file())
+
+    def test_missing_official_image_is_not_run_in_batch_and_managed(self):
+        from xgovernor_tasks.swe_bench.official import evaluate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code, _, _ = self.batch(root, {FIRST: None, SECOND: True}, mode="evaluate")
+            self.assertEqual(code, 1)
+            summary = json.loads((root / "test/summary.json").read_bytes())
+            self.assertEqual((summary["failed"], summary["not_run"]), (0, 1))
+            case = summary["cases"][0]
+            self.assertEqual(case["status"], "not_run")
+            self.assertIsNone(case["resolved"])
+            task = types.SimpleNamespace(
+                spec=types.SimpleNamespace(artifact_reader_fn=lambda: lambda *args, **kwargs: ("", "")),
+                testbench="sweverified", instance_id=FIRST, official_python="/fake/python",
+            )
+            with patch("shutil.which", return_value="/usr/bin/docker"), \
+                 patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as inspect:
+                verdict, artifact = evaluate("selected", task, root / "managed",
+                                              host=None, branch_id="branch", wait_job=None)
+            self.assertIsNone(verdict)
+            self.assertEqual(task.official_status, "not_run")
+            self.assertEqual(inspect.call_args.args[0][-1], "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest")
+            result = json.loads(artifact.with_name("official_result.json").read_bytes())
+            self.assertEqual(result["evaluation"], case["evaluation"])
+
+    def test_missing_docker_records_not_run_for_each_instance(self):
+        from xgovernor_tasks.swe_bench.official import evaluate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code, _, _ = self.batch(root, {}, mode="evaluate", docker_available=False)
+            self.assertEqual(code, 1)
+            summary = json.loads((root / "test/summary.json").read_bytes())
+            self.assertEqual((summary["failed"], summary["not_run"]), (0, 2))
+            task = types.SimpleNamespace(
+                spec=types.SimpleNamespace(artifact_reader_fn=lambda: lambda *args, **kwargs: ("", "")),
+                testbench="sweverified", instance_id=FIRST, official_python="/fake/python",
+            )
+            with patch("shutil.which", return_value=None):
+                _, artifact = evaluate("selected", task, root / "managed",
+                                       host=None, branch_id="branch", wait_job=None)
+            managed = json.loads(artifact.with_name("official_result.json").read_bytes())
+            self.assertEqual([case["instance_id"] for case in summary["cases"]], [FIRST, SECOND])
+            for case in summary["cases"]:
+                self.assertEqual(case["status"], "not_run")
+                self.assertIsNone(case["resolved"])
+                self.assertEqual(case["evaluation"], managed["evaluation"])
 
     def test_baseline_failure_is_the_expected_success_condition(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -257,8 +313,9 @@ class PatchTests(unittest.TestCase):
             git("add", "modified.txt")
             (root / "new.txt").write_text("new\n")
             (root / "deleted.txt").unlink()
-            git("add", "-N", "--", ".")
-            diff = git("diff", "--binary", "HEAD", "--", ".")
+            from xgovernor_tasks.swe_bench.artifact import git_patch_script
+
+            diff = subprocess.check_output(["bash", "-c", git_patch_script()], cwd=root)
             git("reset", "--hard", "HEAD")
             git("clean", "-fd")
             subprocess.run(["git", "-C", str(root), "apply"], input=diff, check=True)

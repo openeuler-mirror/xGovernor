@@ -1,94 +1,56 @@
 #!/usr/bin/env python3
-"""Install or remove the local OpenCode xg-go plugin without editing user config."""
-from __future__ import annotations
+"""Install the OpenCode xg-go plugin, command, and Skill alongside user configuration."""
 
-import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
+import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from install_support import Installation, STATE, command_file, launch_args, launch_command, render_commands, render_skill, run_cli  # noqa: E402,F401
+
+COMMAND = "commands/xg-go.md"
+REMOTE = "xg-go-remote.py"
 FILES = {
     "plugins/xg-go.js": HERE / "xg-go.js",
     "skills/xg-go/SKILL.md": HERE.parents[1] / "skills/xg-go/SKILL.md",
+    COMMAND: HERE / COMMAND,
+    REMOTE: HERE.parent / "remote.py",
 }
-STATE = ".xg-go-install.json"
 
 
-def default_config_dir() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode"
-
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def safe_path(root: Path, relative: str) -> Path:
-    path = root / relative
-    for part in [path, *path.parents]:
-        if part.is_symlink():
-            raise ValueError(f"Refusing symlink: {part}")
-        if part == root:
-            break
-    return path
-
-
-def replace(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
-def install(config_dir: Path | None = None, *, uninstall: bool = False) -> None:
-    root = Path(config_dir) if config_dir is not None else default_config_dir()
-    root = root.expanduser().absolute()
-    state_path = safe_path(root, STATE)
-    state = json.loads(state_path.read_text()) if state_path.exists() else None
-    if state is not None and (
-        state.get("package") != "xg-go"
-        or not isinstance(state.get("files"), dict)
-        or set(state["files"]) != set(FILES)
-    ):
-        raise ValueError("Unrecognized xg-go installation manifest")
-    # Check every destination before changing any file, including on uninstall.
-    for relative in FILES:
-        path = safe_path(root, relative)
-        if path.exists():
-            if state is None or digest(path.read_bytes()) != state["files"][relative]:
-                raise ValueError(f"Preserving existing or modified file: {path}")
-    if uninstall:
-        if state is None:
-            return
-        for relative in FILES:
-            safe_path(root, relative).unlink(missing_ok=True)
-        state_path.unlink()
+def install(config_dir: Path | None = None, *, config: Path | None = None,
+            uninstall=False, algorithms: tuple[str, ...] = ()) -> None:
+    default = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode"
+    root = (config_dir or default).expanduser().absolute()
+    sources = {root / name: source for name, source in FILES.items()}
+    installation = Installation(root, "opencode", sources, uninstall=uninstall,
+                                added_paths=(root / COMMAND, root / REMOTE), dynamic=lambda p: command_file(root / "commands", p))
+    if not installation.active:
         return
-    contents = {relative: source.read_bytes() for relative, source in FILES.items()}
-    for relative, data in contents.items():
-        replace(safe_path(root, relative), data)
-    replace(state_path, (json.dumps({
-        "package": "xg-go",
-        "files": {relative: digest(data) for relative, data in contents.items()},
-    }, indent=2) + "\n").encode())
+    targets = installation.owned_paths if uninstall else sources
+    for path in targets:
+        installation.check(path, installation.read(path))
+    if uninstall:
+        installation.apply(dict.fromkeys(targets), {})
+        return
 
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config-dir", type=Path)
-    parser.add_argument("--uninstall", action="store_true")
-    args = parser.parse_args()
-    try:
-        install(args.config_dir, uninstall=args.uninstall)
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"{error}\n")
+    contents = {path: source.read_bytes() for path, source in sources.items()}
+    skill = root / "skills/xg-go/SKILL.md"
+    contents[skill] = render_skill(sources[skill], algorithms)
+    plugin = root / "plugins/xg-go.js"
+    command = json.dumps([launch_command(), *launch_args(config)])
+    contents[plugin] = contents[plugin].replace(
+        b'const command = ["xg-go", "mcp"];', f"const command = {command};".encode("utf-8"), 1,
+    )
+    contents[plugin] = contents[plugin].replace(
+        b'const python = "python3";', f"const python = {json.dumps(sys.executable)};".encode(), 1,
+    )
+    contents.update({root / f"commands/{name}.md": prompt.encode()
+                     for name, prompt in render_commands(algorithms, include_generic=False).items()})
+    installation.apply(contents, contents)
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(install, __doc__)

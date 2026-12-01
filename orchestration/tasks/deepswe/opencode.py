@@ -12,6 +12,9 @@ from xgovernor_opencode_host.opencode_adapter import (
 )
 
 
+from .task import ORACLE_PATH
+
+
 def _gitlinks(repo: Path, revision: str) -> dict[str, str]:
     links = {}
     for entry in _nul_split(_git_out(repo, ["ls-tree", "-rz", revision])):
@@ -77,5 +80,5 @@ class DeepSWEOpenCodeAdapter(OpenCodeAdapter):
 
     def _diff_patch(self, base_commit: str, head_commit: str) -> str:
         return _git_out(self._require_private(), [
-            "diff", "--binary", base_commit, head_commit, "--", ".", ":(exclude,literal)verify.sh",
+            "diff", "--binary", base_commit, head_commit, "--", ".", f":(exclude,literal){ORACLE_PATH}",
         ])

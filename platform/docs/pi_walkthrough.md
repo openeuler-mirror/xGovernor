@@ -4,7 +4,7 @@ xg-server 在宿主机运行 `pi --mode rpc`，Pi 工具经桥接层访问 E2B �
 
 ## 准备服务
 
-按[安装指南](../../docs/install.md#安装-opencode-和-pi)安装 Pi 1.2.0 和 Node.js 22.19.0 或更新版本。按[部署步骤](../../docs/install.md#部署-xg-server)设置 Pi 程序、扩展目录与模型清单，再启动服务。探测、正常启动和恢复使用部署方安装目录，只加载部署方的桥接扩展。Pi 与 worker 使用私有目录和按角色构造的环境。
+按[安装指南](../../docs/deploy.md#部署-xg-server)安装 Pi 1.2.0 和 Node.js 22.19.0 或更新版本。按[部署步骤](../../docs/deploy.md#部署-xg-server)设置 Pi 程序、扩展目录与模型清单，再启动服务。探测、正常启动和恢复使用部署方安装目录，只加载部署方的桥接扩展。Pi 与 worker 使用私有目录和按角色构造的环境。
 
 下例按名使用会话模型 `solver` 和部署允许的默认 E2B 模板。模型的端点和凭据由[会话模型清单](../../docs/configuration.md#会话模型清单)配对。
 
@@ -84,4 +84,4 @@ pi_api "/api/v1/sessions/$RUNTIME_ID/turns/$TURN_ID/events" --no-buffer
 pi_api /api/v1/sessions/close --json "{\"runtime_id\":\"$RUNTIME_ID\"}"
 ```
 
-预期返回 `status: "closed"`。E2B 会话关闭时由会话服务回收它的沙箱。托管的 `/xg-go` 编排示例见[部署指南](../../docs/install.md#4-在-pi-会话中运行-xg-go)。
+预期返回 `status: "closed"`。E2B 会话关闭时由会话服务回收它的沙箱。托管的 `/xg-go` 编排示例见[部署指南](../../docs/deploy.md#4-在-pi-会话中运行-xg-go)。

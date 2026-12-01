@@ -18,6 +18,15 @@ from uuid import uuid4
 TERMINAL = {"completed", "cancelled", "failed", "interrupted"}
 
 
+def error_details(payload):
+    if not isinstance(payload, dict):
+        return ""
+    return ": ".join(
+        value for value in (payload.get("code"), payload.get("reason") or payload.get("message"))
+        if isinstance(value, str) and value
+    )
+
+
 class NoRedirect(HTTPRedirectHandler):
     # Keep the service token on the configured origin.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -47,7 +56,13 @@ class Server:
                 body = response.read()
                 return json.loads(body) if body else None
         except HTTPError as error:
-            raise RuntimeError(f"POST {path}: HTTP {error.code}") from None
+            with error:
+                try:
+                    details = error_details(json.load(error))
+                except ValueError:
+                    details = ""
+            message = f"POST {path}: HTTP {error.code}"
+            raise RuntimeError(f"{message}: {details}" if details else message) from None
 
     def mcp(self, path, client_id=None):
         headers = {"X-XGovernor-Client-Id": client_id} if client_id else {}
@@ -62,7 +77,8 @@ class Server:
             if notification:
                 return None
             if "error" in response:
-                raise RuntimeError(response["error"]["message"])
+                error = response["error"]
+                raise RuntimeError(error_details(error.get("data")) or error["message"])
             return response["result"]
 
         version = rpc("initialize", {
@@ -88,21 +104,36 @@ def confirm(prompt, details):
         raise RuntimeError("Example declined.")
 
 
-def wait_for_result(call, run_id, deadline, heartbeat=lambda: None, session=False):
+def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=False):
+    run_id = receipt.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        details = error_details(receipt) or f"status={receipt['status']}"
+        raise RuntimeError(f"Run start did not return a run ID: {details}.")
     print(f"run_id={run_id}", flush=True)
     previous_status = None
-    while monotonic() < deadline:
+    status = receipt["status"]
+    while True:
         heartbeat()
-        status = call("run_status", run_id=run_id, after_sequence=0, limit=1)["run"]["status"]
-        if status != previous_status:
-            print(f"status={status}", flush=True)
-            previous_status = status
         if status in TERMINAL:
             result = call("run_result", run_id=run_id)
-            if not session or result["writeback"]["delivery"]["status"] in {"delivered", "undelivered"}:
+            delivery_pending = (
+                session and status == "completed"
+                and result["writeback"]["delivery"]["status"] not in {"delivered", "undelivered"}
+            )
+            if not delivery_pending:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
+                print(f"status={status}", flush=True)
+                if status != "completed":
+                    raise RuntimeError(f"Run {run_id} ended with status={status}.")
                 return
+        elif status != previous_status:
+            print(f"status={status}", flush=True)
+            previous_status = status
+        if monotonic() >= deadline:
+            break
         sleep(2)
+        if status not in TERMINAL:
+            status = call("run_status", run_id=run_id, after_sequence=0, limit=1)["run"]["status"]
     raise RuntimeError(f"Timed out waiting for run {run_id}.")
 
 
@@ -115,11 +146,11 @@ def run_mcp(server, request, wait_seconds):
     confirm("Approve this workspace upload and budget?", {
         "manifest": preview["manifest"],
         "workspace_approval": preview["workspace_approval"],
-        "budget": request["config"]["budget"],
+        "budget": preview["budget"],
     })
     request["approval"]["workspace"] = preview["workspace_approval"]
     receipt = call("run_start", **request)
-    wait_for_result(call, receipt["run_id"], monotonic() + wait_seconds)
+    wait_for_result(call, receipt, monotonic() + wait_seconds)
 
 
 @contextmanager
@@ -163,7 +194,6 @@ def run_session(server, request, model_profile, template, wait_seconds):
         "runtime_kind": "pi",
         "lease": lease,
         "template": template,
-        "deployment": {"options": {"provider_options": {"timeout_secs": 1800}}},
         "ext": {"runtime_pi": {"backend_id": "e2b", "tools_enabled": False}},
         "llm": {"profile": model_profile},
     }, timeout=910)
@@ -177,23 +207,25 @@ def run_session(server, request, model_profile, template, wait_seconds):
                 "ext": {"xg_go": {"config": request["config"]}},
             }
             preview = server.post("/sessions/turns", turn)
-            if preview["status"] != "budget_confirmation_required":
+            if preview["status"] != "confirmation_required" or not preview.get("confirm_token"):
                 raise RuntimeError(f"Expected a budget preview, received {preview['status']}.")
             confirm("Approve this run budget?", preview)
             heartbeat()
-            turn["ext"]["xg_go"]["approval"] = {"budget": request["config"]["budget"]}
+            turn["ext"]["xg_go"]["approval"] = {"budget": preview["budget"]}
             deadline = monotonic() + wait_seconds
             receipt = server.post("/sessions/turns", turn)
-            if receipt["status"] == "preparing":
+            if receipt["status"] == "preparing" and not receipt.get("run_id"):
                 print("status=preparing", flush=True)
-            while receipt["status"] == "preparing" and monotonic() < deadline:
+            while (
+                receipt["status"] == "preparing"
+                and not receipt.get("run_id")
+                and monotonic() < deadline
+            ):
                 sleep(2)
                 heartbeat()
                 receipt = server.post("/sessions/turns", turn)
-            if receipt["status"] != "accepted":
-                raise RuntimeError(f"Run start ended with status={receipt['status']}.")
             call = server.mcp(f"/sessions/{runtime_id}/mcp", client_id)
-            wait_for_result(call, receipt["run_id"], deadline, heartbeat, session=True)
+            wait_for_result(call, receipt, deadline, heartbeat, session=True)
     finally:
         closed = server.post("/sessions/close", claim)
         print(f"session_status={closed['status']}", flush=True)
@@ -218,7 +250,8 @@ def main():
         parser.error("Use HTTP on loopback or HTTPS for XG_SERVER_URL.")
     request = json.loads(args.request.read_text())
     request["start_key"] = "greeting-" + uuid4().hex
-    wait_seconds = request["config"]["budget"]["max_time_ms"] / 1000 + 300
+    max_time_ms = request["config"].get("budget", {}).get("max_time_ms")
+    wait_seconds = max_time_ms / 1000 + 300 if max_time_ms is not None else float("inf")
     server = Server(url, token)
     if args.entry == "mcp":
         run_mcp(server, request, wait_seconds)

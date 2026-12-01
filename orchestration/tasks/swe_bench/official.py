@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
-import shlex
-import uuid
-from xgovernor_tasks.common.benchmark_util import operation_key
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import uuid
+
+from xgovernor_tasks.common.benchmark_util import operation_key
 
 MODEL = "xiaoo-mcts"
 
@@ -38,45 +41,84 @@ with tempfile.TemporaryDirectory(prefix="swebench-instance-") as directory:
 """
 
 
+def official_image_key(instance_id: str, arch: str = "x86_64") -> str:
+    instance_key = instance_id.lower().replace("__", "_1776_")
+    return f"swebench/sweb.eval.{arch}.{instance_key}:latest"
+
+
+def official_outcome(status, *, resolved=None, reason=""):
+    return {"status": status, "resolved": resolved, "reason": reason}
+
+
+def inspect_image(instance_id, arch, inspect):
+    image = official_image_key(instance_id, arch)
+    try:
+        result = inspect(image)
+    except FileNotFoundError:
+        return None, official_outcome("not_run", reason="host Docker is unavailable")
+    if result.returncode:
+        detail = getattr(result, "stderr", None)
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        if detail and not any(message in detail.lower() for message in ("no such image", "no such object")):
+            return result, official_outcome("error", reason=f"could not inspect host task image: {image}")
+        return result, official_outcome("not_run", reason=f"host task image is unavailable: {image}")
+    return result, None
+
+
 def _run_id(node_id: str, branch_id: str) -> str:
     safe = node_id.replace("/", "__").replace(":", "_")
     return f"{safe}-{operation_key(branch_id, 'official', node_id).split(':')[-1]}"
 
 
 def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
-    import shutil
-    import subprocess
-
     status, patch = task.spec.artifact_reader_fn()(candidate_id, task, host=host, branch_id=branch_id, wait_job=wait_job)
     patch_file = out / "artifact.patch"
-    patch_file.write_text(patch, encoding="utf-8")
+    patch_file.write_bytes(patch.encode("utf-8"))
     (out / "status.txt").write_text(status, encoding="utf-8")
-    report = {"status": "not_run", "passed": None, "reason": ""}
 
-    def finish(reason=""):
-        report["reason"] = reason
-        task.official_status = report["status"]
-        task.official_reason = reason
+    def finish(evaluation):
+        # Preserve the task adapter verdict and the existing report fields.
+        verdict = evaluation["resolved"]
+        status = evaluation["status"]
+        if status == "evaluated":
+            status = "passed" if verdict else "failed"
+        task.official_status = status
+        task.official_reason = evaluation["reason"]
+        report = {"status": status, "passed": verdict, "reason": task.official_reason,
+                  "evaluation": evaluation}
         (out / "official_result.json").write_text(json.dumps(report), encoding="utf-8")
-        return report["passed"], patch_file
+        return verdict, patch_file
+
+    def not_run(reason):
+        return finish(official_outcome("not_run", reason=reason))
+
+    def error(reason):
+        return finish(official_outcome("error", reason=reason))
 
     if task.testbench not in {"sweverified", "swelite"}:
-        return finish(f"host harness is unavailable for {task.testbench}")
+        return not_run(f"host harness is unavailable for {task.testbench}")
     python = getattr(task, "official_python", None)
     if not python:
-        return finish("swebench_python is not configured")
+        return not_run("swebench_python is not configured")
     if not shutil.which("docker"):
-        return finish("host Docker is unavailable")
-    image = f"swebench/sweb.eval.x86_64.{task.instance_id.replace('__', '_1776_')}:latest"
-    check = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
-    if check.returncode:
-        return finish(f"host task image is unavailable: {image}")
+        return not_run("host Docker is unavailable")
+    try:
+        _, unavailable = inspect_image(
+            task.instance_id, "x86_64",
+            lambda image: subprocess.run(["docker", "image", "inspect", image],
+                                         capture_output=True, timeout=30),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return error(f"host Docker image inspection failed: {type(exc).__name__}")
+    if unavailable:
+        return finish(unavailable)
     try:
         check = subprocess.run([python, "-c", "import swebench.harness.run_evaluation"], capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
-        return finish("configured SWE-bench Python is unavailable")
+        return not_run("configured SWE-bench Python is unavailable")
     if check.returncode:
-        return finish("configured Python has no SWE-bench harness")
+        return not_run("configured Python has no SWE-bench harness")
     predictions = out / "predictions.jsonl"
     predictions.write_text(json.dumps({"instance_id": task.instance_id, "model_name_or_path": MODEL,
                                        "model_patch": patch}) + "\n", encoding="utf-8")
@@ -93,13 +135,15 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
     with (out / "official.stdout.log").open("wb") as stdout, (out / "official.stderr.log").open("wb") as stderr:
         try:
             result = subprocess.run(command, cwd=out, stdout=stdout, stderr=stderr,
-                                    timeout=660, env={**__import__("os").environ,
+                                    timeout=660, env={**os.environ,
                                                      "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return finish(f"host harness did not finish: {type(exc).__name__}")
+            return error(f"host harness did not finish: {type(exc).__name__}")
     (out / "official.exit_code.txt").write_text(str(result.returncode))
     if getattr(task, "verified_instance", False) and result.returncode == 66:
-        return finish("official SWE-bench instance differs from the verified solve source")
+        return not_run("official SWE-bench instance differs from the verified solve source")
+    if result.returncode:
+        return error(f"host harness exited with status {result.returncode}")
     passed = False
     found = False
     for path in out.rglob("*.json"):
@@ -118,9 +162,8 @@ def _host_evaluate(candidate_id, task, out, *, host, branch_id, wait_job):
         if isinstance(value, dict) and task.instance_id in value.get("unresolved_ids", []):
             found = True
     if not found:
-        return finish("host harness produced no verdict; inspect official stdout/stderr")
-    report.update(status="passed" if passed else "failed", passed=passed)
-    return finish()
+        return error("host harness produced no verdict; inspect official stdout/stderr")
+    return finish(official_outcome("evaluated", resolved=passed))
 
 
 def evaluate(candidate_id, task, output_root: Path, *, host, branch_id, wait_job):
@@ -130,19 +173,22 @@ def evaluate(candidate_id, task, output_root: Path, *, host, branch_id, wait_job
     return _host_evaluate(candidate_id, task, out.resolve(), host=host, branch_id=branch_id, wait_job=wait_job)
 
 
-def evaluate_instance(spec, row, prediction, folder, *, docker, cpus, memory_mb, timeout, save):
+def evaluate_instance(spec, row, prediction, folder, *, docker, arch, cpus, memory_mb, timeout, save):
     """Grade on the host with an existing immutable image and no container network."""
+    check, unavailable = inspect_image(
+        row["instance_id"], arch, lambda image: docker("image", "inspect", image, check=False),
+    )
+    if unavailable:
+        return unavailable
     from swebench.harness.grading import get_eval_report
+
     evaluation = folder / "evaluation"
     evaluation.mkdir()
-    check = docker("image", "inspect", spec.instance_image_key, check=False)
-    if check.returncode:
-        raise RuntimeError(f"host task image is unavailable: {spec.instance_image_key}")
     image = json.loads(check.stdout)[0]["Id"]
     name = "swe-eval-" + uuid.uuid4().hex[:24]
     (evaluation / "eval.sh").write_text(spec.eval_script)
-    (evaluation / "model.patch").write_text(prediction["model_patch"] or "")
-    save(evaluation / "image.json", {"name": spec.instance_image_key, "digest": image})
+    (evaluation / "model.patch").write_bytes((prediction["model_patch"] or "").encode("utf-8"))
+    save(evaluation / "image.json", {"name": official_image_key(row["instance_id"], arch), "digest": image})
     created = False
     try:
         docker("create", "--name", name, "--network", "none",
@@ -166,8 +212,8 @@ def evaluate_instance(spec, row, prediction, folder, *, docker, cpus, memory_mb,
         baseline_valid = (len(status.get("FAIL_TO_PASS", {}).get("failure", [])) == len(spec.FAIL_TO_PASS)
             and not status.get("PASS_TO_PASS", {}).get("failure", [])
             and detail.get("patch_successfully_applied", False))
-        output = {"resolved": bool(detail.get("resolved")), "eval_exit_code": result.returncode,
-                  "tests_status": status, "baseline_valid": baseline_valid}
+        output = official_outcome("evaluated", resolved=bool(detail.get("resolved")))
+        output.update(eval_exit_code=result.returncode, tests_status=status, baseline_valid=baseline_valid)
         save(folder / "result.json", output)
         return output
     finally:

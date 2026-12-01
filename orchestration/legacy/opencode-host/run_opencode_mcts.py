@@ -43,11 +43,9 @@ from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 from xgovernor_mcts.bridge.server import LifecycleServer
 from xgovernor_mcts.bridge.stdio_transport import StdioTransport
-from xgovernor_tasks.common.benchmark_util import (
-    completed_output,
-    wait_completed,
-)
 from xgovernor_tasks.common.mode import MODES
+from xgovernor_tasks.common.paths import WORKTREE_PATHS
+from xgovernor_tasks.generic.artifact import generic_files, generic_repo
 from xgovernor_tasks.generic.scorer import generic_test as opencode_generic_test
 from xgovernor_tasks.generic.task import GenericTask
 
@@ -73,139 +71,6 @@ DEFAULT_MAX_TOKENS = 3_000_000
 DEFAULT_PLUGIN_RPC_TIMEOUT_S = 30.0
 
 
-_ARTIFACT_SKIP_DIRS = (
-    "/node_modules/",
-    "/.venv/",
-    "/venv/",
-    "/__pycache__/",
-    "/target/",
-    "/dist/",
-    "/build/",
-    "/.mypy_cache/",
-    "/.pytest_cache/",
-)
-_MAX_ARTIFACT_FILE_CHARS = 64_000
-_MAX_ARTIFACT_TOTAL_CHARS = 512_000
-_MAX_ARTIFACT_FILE_BYTES = 512_000
-
-
-def opencode_generic_repo(
-    node: Any,
-    task: Any,
-    *,
-    host: Any,
-    branch_id: str,
-    wait_job: Any = None,
-    **kwargs: Any,
-) -> tuple[str, str]:
-    """OpenCode-local variant of ``generic_repo``.
-
-    The shared reader runs ``find /home/user/workspace/repo`` inside a shell,
-    which does not exist on the host. Here the adapter already maps ``cwd``, so
-    use ``find .`` and read relative paths through the same adapter.
-    """
-    del task, kwargs
-    if wait_job is None:
-        raise RuntimeError("opencode_generic_repo requires wait_job")
-    find_parts = ["find . -type f"]
-    for skipped in _ARTIFACT_SKIP_DIRS:
-        find_parts.append(f"-not -path '*{skipped}*'")
-    find_parts.append("-print | sort")
-    receipt = host.exec(
-        branch_id,
-        ["bash", "-lc", " ".join(find_parts)],
-        cwd="/home/user/workspace/repo",
-        timeout_ms=120_000,
-        idempotency_key=f"artifact:list:{node.node_id}",
-    )
-    listing = completed_output(wait_completed(receipt, wait_job))
-    paths = sorted({line.strip() for line in listing.splitlines() if line.strip()})
-
-    parts: list[str] = []
-    omitted: list[str] = []
-    total = 0
-    for path in paths:
-        try:
-            data = host.file_read(branch_id, path, timeout_ms=120_000)
-        except Exception:
-            continue
-        if b"\x00" in data:
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not text.strip():
-            continue
-        truncated = False
-        if len(text) > _MAX_ARTIFACT_FILE_CHARS:
-            text = text[:_MAX_ARTIFACT_FILE_CHARS] + "\n... (truncated)"
-            truncated = True
-        remaining = _MAX_ARTIFACT_TOTAL_CHARS - total
-        if remaining <= 0:
-            omitted.append(path)
-            continue
-        if len(text) > remaining:
-            text = text[:remaining] + "\n... (truncated)"
-            truncated = True
-        if truncated:
-            omitted.append(path)
-        parts.append(f"### {path}\n{text.rstrip()}")
-        total += len(text) + 8
-    status = f"{len(parts)} file(s)"
-    if omitted:
-        preview = ", ".join(omitted[:20])
-        status += f"; omitted/truncated: {preview}"
-    return status, "\n\n".join(parts)
-
-
-def opencode_generic_files(
-    node: Any,
-    task: Any,
-    *,
-    host: Any,
-    branch_id: str,
-    wait_job: Any = None,
-    **kwargs: Any,
-) -> dict[str, str]:
-    """OpenCode-local variant of ``generic_files`` for final artifact write-back."""
-    del task, kwargs
-    if wait_job is None:
-        raise RuntimeError("opencode_generic_files requires wait_job")
-    find_parts = ["find . -type f"]
-    for skipped in _ARTIFACT_SKIP_DIRS:
-        find_parts.append(f"-not -path '*{skipped}*'")
-    find_parts.append("-print | sort")
-    receipt = host.exec(
-        branch_id,
-        ["bash", "-lc", " ".join(find_parts)],
-        cwd="/home/user/workspace/repo",
-        timeout_ms=120_000,
-        idempotency_key=f"artifact-files:list:{node.node_id}",
-    )
-    listing = completed_output(wait_completed(receipt, wait_job))
-    files: dict[str, str] = {}
-    for line in listing.splitlines():
-        path = line.strip()
-        if not path:
-            continue
-        rel = path[2:] if path.startswith("./") else path
-        if not rel or rel in {".", ".."}:
-            continue
-        try:
-            data = host.file_read(branch_id, path, timeout_ms=120_000)
-        except Exception:
-            continue
-        if b"\x00" in data or len(data) > _MAX_ARTIFACT_FILE_BYTES:
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        files[rel] = text
-    return files
-
-
 class _OpenCodeGenericSpec:
     id = "opencode-generic"
     name = "OpenCode generic code task"
@@ -219,10 +84,10 @@ class _OpenCodeGenericSpec:
         return None
 
     def artifact_reader_fn(self):
-        return opencode_generic_repo
+        return generic_repo
 
     def artifact_files_fn(self):
-        return opencode_generic_files
+        return generic_files
 
 
 class OpenCodeGenericTask(GenericTask):
@@ -230,8 +95,7 @@ class OpenCodeGenericTask(GenericTask):
 
     Reuses the language-neutral ``verify.sh`` contract from the generic task
     plugin instead of the SWE-style ``testcases.py + pytest`` harness. The local
-    spec additionally swaps in OpenCode-safe artifact readers that use adapter
-    ``cwd`` mapping instead of sandbox-style absolute paths.
+    task uses worktree-relative paths when calling the host.
     """
 
     prompt_repo = "."
@@ -250,6 +114,7 @@ class OpenCodeGenericTask(GenericTask):
             MODES.get("generic"),
             task_id=(task_id or "opencode-local").strip() or "opencode-local",
             goal=(goal or "").strip() or "Solve the coding task in this repository.",
+            paths=WORKTREE_PATHS,
         )
         self.spec = _OpenCodeGenericSpec()
 

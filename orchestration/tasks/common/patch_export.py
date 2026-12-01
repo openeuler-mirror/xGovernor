@@ -16,8 +16,13 @@ _UNIFIED = r"--- [^\n]+\n\+\+\+ [^\n]+\n(?=@@ )"
 # Consume the unified header together with its Git header, when present.
 # A mode line alone also represents an empty file addition or deletion.
 _SECTION = re.compile(
-    rf"^diff --git {_GIT_PATH} (?P<git_path>{_GIT_PATH})\n"
-    rf"(?:(?P<mode>new|deleted) file mode [0-7]+\n|(?P<mode_change>old mode [0-7]+\nnew mode [0-7]+\n))?(?P<hunks>{_UNIFIED})?"
+    rf"^diff --git (?:a/(?P<plain_git_path>[^\n]+) b/(?P=plain_git_path)|{_GIT_PATH} (?P<git_path>{_GIT_PATH}))\n"
+    r"(?:(?P<mode>new|deleted) file mode [0-7]+\n"
+    r"|(?P<mode_change>old mode [0-7]+\nnew mode [0-7]+\n))?"
+    r"(?:index [^\n]+\n(?:"
+    r"(?P<git_binary>GIT binary patch\n(?=(?:literal|delta) [0-9]+\n))"
+    r"|(?P<git_summary>Binary files [^\n]+ differ\n))?)?"
+    rf"(?P<hunks>{_UNIFIED})?"
     r"|^--- (?P<old>[^\n]+)\n\+\+\+ (?P<new>[^\n]+)\n(?=@@ )"
     r"|^Binary files (?:/dev/null and (?P<binary_add>[^\n]+)"
     r"|a/(?P<binary_change>[^\n]+) and b/(?P=binary_change)"
@@ -47,10 +52,12 @@ def _relative_path(path: str) -> PurePosixPath:
 
 
 def _section_file(section: re.Match[str]) -> tuple[PurePosixPath, bool, bool]:
-    if section["git_path"]:
-        if not (section["mode"] or section["mode_change"] or section["hunks"]):
+    if git_path := section["git_path"] or section["plain_git_path"]:
+        binary = section["git_summary"] is not None
+        if not binary and not any(section[group] for group in ("mode", "mode_change", "hunks", "git_binary")):
             raise ValueError("backend workspace diff is missing a file header")
-        return _relative_path(section["git_path"]), section["mode"] == "new", False
+        path = PurePosixPath(git_path) if section["plain_git_path"] else _relative_path(git_path)
+        return path, section["mode"] == "new", binary
     if section["old"]:
         added = section["old"] == "/dev/null"
         return _relative_path(section["new"] if added else section["old"]), added, False
@@ -64,6 +71,7 @@ def _section_file(section: re.Match[str]) -> tuple[PurePosixPath, bool, bool]:
 
 def filter_workspace_patch(
     patch: str, *, oracle: str | None = None, reject_binary: bool = False,
+    skip_new_in_cache: bool = True,
 ) -> str:
     if not patch:
         return ""
@@ -74,12 +82,22 @@ def filter_workspace_patch(
     product = []
     for section, end in zip(sections, ends):
         path, added, binary = _section_file(section)
-        if str(path) == oracle or (added and any(part in SKIP_DIRS for part in path.parts[:-1])):
+        if str(path) == oracle or (
+            skip_new_in_cache and added and any(part in SKIP_DIRS for part in path.parts[:-1])
+        ):
             continue
-        if reject_binary and binary:
-            raise RuntimeError("backend workspace diff cannot export binary product changes")
-        product.append(patch[section.start():end])
+        content = patch[section.start():end]
+        if reject_binary and (binary or re.search(r"^Binary files .* differ$", content, re.MULTILINE)):
+            raise RuntimeError(f"cannot export binary product changes for {path}: Git binary patch unavailable")
+        product.append(content)
     return "".join(product)
+
+
+def task_patch(spec, patch: str) -> str:
+    return filter_workspace_patch(
+        patch, oracle=excluded_oracle(spec),
+        reject_binary=getattr(spec, "require_git_binary_patch", False),
+    )
 
 
 def main() -> None:
@@ -88,9 +106,9 @@ def main() -> None:
 
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     mode = {"swe_bench": "sweverified", "swe-bench": "sweverified", "deep_swe": "deepswe"}.get(mode, mode)
-    oracle = excluded_oracle(MODES.all().get(mode)) if mode else None
+    spec = MODES.all().get(mode) if mode else None
     patch = sys.stdin.buffer.read().decode("utf-8")
-    sys.stdout.buffer.write(filter_workspace_patch(patch, oracle=oracle).encode("utf-8"))
+    sys.stdout.buffer.write(task_patch(spec, patch).encode("utf-8"))
 
 
 if __name__ == "__main__":

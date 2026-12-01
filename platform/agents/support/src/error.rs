@@ -1,4 +1,4 @@
-use platform_contracts_agent::RuntimeError;
+use platform_contracts_agent::{ProtocolCode, RuntimeError};
 use thiserror::Error;
 
 // Keep the diagnostic text stable for worker failures that embed this error.
@@ -14,6 +14,12 @@ pub enum RuntimeHostError {
     UnsupportedCapability { capability: String },
     #[error("session unavailable: {message}")]
     Unavailable { message: String },
+    #[error("deadline exceeded: {message}")]
+    DeadlineExceeded { message: String },
+    #[error("runtime protocol error ({code:?}): {message}")]
+    Protocol { code: ProtocolCode, message: String },
+    #[error("{code}: {message}")]
+    OperationResultUnknown { code: String, message: String },
     #[error("internal session failure: {message}")]
     Internal { message: String },
 }
@@ -37,6 +43,11 @@ impl From<RuntimeHostError> for RuntimeError {
                 message,
                 retryable: true,
             },
+            RuntimeHostError::DeadlineExceeded { message } => Self::DeadlineExceeded { message },
+            RuntimeHostError::Protocol { code, message } => Self::Protocol { code, message },
+            RuntimeHostError::OperationResultUnknown { code, message } => {
+                Self::OperationResultUnknown { code, message }
+            }
             error @ RuntimeHostError::Internal { .. } => Self::Internal {
                 message: error.to_string(),
             },
@@ -55,6 +66,11 @@ impl From<RuntimeError> for RuntimeHostError {
                 Self::UnsupportedCapability { capability }
             }
             RuntimeError::WorkerUnavailable { message, .. } => Self::Unavailable { message },
+            RuntimeError::DeadlineExceeded { message } => Self::DeadlineExceeded { message },
+            RuntimeError::Protocol { code, message } => Self::Protocol { code, message },
+            RuntimeError::OperationResultUnknown { code, message } => {
+                Self::OperationResultUnknown { code, message }
+            }
             RuntimeError::Internal { message } => Self::Internal { message },
         }
     }

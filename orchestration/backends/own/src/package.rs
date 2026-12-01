@@ -48,7 +48,11 @@ impl OwnBackend {
         })
     }
 
-    pub(super) async fn prepare_package(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
+    pub(super) async fn prepare_package(
+        &self,
+        r: PrepareRootRequest,
+        deadline: Instant,
+    ) -> BackendResult<Snapshot> {
         if !self.supports_workspace_packages() {
             return Err(error(
                 ErrorCode::Unsupported,
@@ -121,7 +125,7 @@ impl OwnBackend {
             .mutation(&r.context, "host.prepare_root", &arguments, async move {
                 let branch = id();
                 let root = r.root.working_directory;
-                b.provision_root_inner(&branch, &root, selection, b.0.llm.clone())
+                b.provision_root_inner(&branch, &root, selection, b.0.llm.clone(), deadline)
                     .await?;
 
                 if let Err(failure) = b

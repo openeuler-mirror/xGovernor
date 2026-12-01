@@ -8,13 +8,12 @@ use crate::execution::{
     Capability, Failure, ForkRequest, Isolation, MutationContext, NetworkPolicy,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+/// Optional approved limits. An explicit zero is a zero allowance.
 pub struct BudgetLimits {
-    /// Explicit approved limits; zero is a zero allowance, not an environment
-    /// variable fallback. Stop admitting work at the limit and record tail usage.
-    pub max_tokens: u64,
-    pub max_time_ms: u64,
+    pub max_tokens: Option<u64>,
+    pub max_time_ms: Option<u64>,
     pub max_cost_microunits: Option<u64>,
 }
 
@@ -63,6 +62,7 @@ pub struct AlgorithmConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RunConfig {
+    #[serde(default)]
     pub budget: BudgetLimits,
     /// Effective task default or explicit override, persisted with the run.
     /// SWE-bench defaults offline; DeepSWE defaults allow internet.
@@ -126,6 +126,7 @@ pub struct WorkspaceApproval {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StartApproval {
     /// Must exactly match the requested limits, checked by the start endpoint.
+    #[serde(default)]
     pub budget: BudgetLimits,
     /// Required for package upload, bound to digest, manifest and selected target.
     pub workspace: Option<WorkspaceApproval>,
@@ -180,6 +181,8 @@ pub enum CleanupStatus {
 pub struct StartResponse {
     pub run_id: String,
     pub status: RunStatus,
+    #[serde(default)]
+    pub budget: BudgetLimits,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +206,8 @@ pub struct RunSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub run: RunSummary,
+    #[serde(default)]
+    pub patch_view: PatchView,
     pub events: Vec<crate::event::RunEvent>,
     /// Last sequence returned, or the requested cursor if no events were returned.
     pub next_sequence: u64,
@@ -259,9 +264,25 @@ pub struct RunResult {
     pub limitations: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PatchView {
+    Delivered {
+        bytes: u64,
+    },
+    Omitted {
+        bytes: u64,
+    },
+    #[default]
+    Unregistered,
+    Damaged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
     pub run: RunSummary,
+    #[serde(default)]
+    pub patch_view: PatchView,
     pub result: Option<RunResult>,
     pub failure: Option<Failure>,
 }

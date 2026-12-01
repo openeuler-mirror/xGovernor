@@ -4,14 +4,19 @@ use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_contract::execution::{
-    BackendCapabilities, EnvironmentRef, NetworkPolicy, RootDescription, WorkspaceSource,
+    BackendCapabilities, Capability, EnvironmentRef, Isolation, NetworkPolicy, RootDescription,
+    WorkspaceSource,
 };
 use orchestration_contract::run::{
-    BackendKind, BackendSelection, CodeSource, RunError, RunErrorCode, StartRequest,
-    WorkspaceApproval,
+    BackendKind, BackendSelection, BudgetLimits, CodeSource, ExecutionRequirements, RunError,
+    RunErrorCode, StartRequest, WorkspaceApproval,
 };
 use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
+use platform_contracts_agent::ResolvedModel;
+use platform_deployment::model::resolve_model;
 use serde::{Deserialize, Serialize};
+
+pub use platform_deployment::model::ModelEntry as ModelDescriptor;
 
 use crate::Result;
 
@@ -30,6 +35,8 @@ pub struct Configuration {
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
     pub models: BTreeMap<String, ModelDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<RunDefaults>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
     pub record_execution: bool,
@@ -39,7 +46,7 @@ pub struct Configuration {
     pub tasks: BTreeMap<String, TaskDescriptor>,
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
-    /// Maximum job and selected-result delivery call duration, clamped to the run deadline.
+    /// Maximum job and selected-result delivery call duration, clamped to the run deadline when set.
     #[serde(default = "default_job_timeout")]
     pub job_timeout_ms: u64,
     #[serde(default = "default_export_limit")]
@@ -50,15 +57,31 @@ pub struct Configuration {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelDescriptor {
-    pub provider: String,
-    pub model: String,
-    pub api_base: String,
-    /// Name resolved by the host adapter, never passed to an algorithm process.
-    pub credential_ref: String,
+pub struct RunDefaults {
+    pub budget: Option<BudgetLimits>,
 }
 
 impl Configuration {
+    pub fn run_budget(&self, max_tokens: Option<u64>, max_time_ms: Option<u64>) -> BudgetLimits {
+        let defaults = self
+            .defaults
+            .as_ref()
+            .and_then(|value| value.budget.as_ref());
+        BudgetLimits {
+            max_tokens: max_tokens.or_else(|| defaults.and_then(|budget| budget.max_tokens)),
+            max_time_ms: max_time_ms.or_else(|| defaults.and_then(|budget| budget.max_time_ms)),
+            max_cost_microunits: defaults.and_then(|budget| budget.max_cost_microunits),
+        }
+    }
+
+    pub fn resolve_model(&self, name: &str) -> Result<ResolvedModel> {
+        let entry = self
+            .models
+            .get(name)
+            .ok_or("configured backend model is missing")?;
+        Ok(resolve_model(name, entry)?)
+    }
+
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -93,13 +116,15 @@ impl Configuration {
         Ok(config)
     }
 
-    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: u64) -> u64 {
+    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: Option<u64>) -> u64 {
         let limit = match method {
             "host.agent_turn" | "host.exec" => self.job_timeout_ms,
             "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
             _ => 30_000,
         };
-        remaining_ms.min(limit).max(1)
+        remaining_ms
+            .map_or(limit, |remaining| remaining.min(limit))
+            .max(1)
     }
 
     pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
@@ -142,6 +167,35 @@ impl Configuration {
         }
         Ok(self.algorithms_dir.join(namespace).join("__main__.py"))
     }
+}
+
+/// Names that can be exposed as installed algorithm commands.
+pub fn installed_algorithms(config: &Configuration) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(&config.algorithms_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.path().join("__main__.py").is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        if let Some(name) = file_name.to_str().filter(|name| {
+            let valid_start = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            name.as_bytes().first().copied().is_some_and(valid_start)
+                && name.bytes().all(|b| valid_start(b) || b == b'-')
+                && *name != "xg-go"
+        }) {
+            names.push(name.to_owned());
+        } else {
+            eprintln!("Skipping algorithm with invalid or reserved name: {file_name:?}");
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
 }
 
 /// Actual provider/Agent capabilities supplied by the configured backend.
@@ -255,26 +309,6 @@ fn preferred_backend<'a, T>(
     })
 }
 
-/// The common StartRequest already contains a required effective policy.
-/// Human-facing callers use this resolver before constructing that request;
-/// a supplied policy in the common request is the explicit override.
-pub fn network_policy(
-    source: &CodeSource,
-    explicit: Option<NetworkPolicy>,
-) -> Result<NetworkPolicy> {
-    if let Some(policy) = explicit {
-        return Ok(policy);
-    }
-    match source {
-        CodeSource::Task { task, .. } => match task.as_str() {
-            "swe_bench" | "swe-bench" | "sweverified" => Ok(NetworkPolicy::Offline),
-            "deepswe" | "deep_swe" => Ok(NetworkPolicy::AllowInternet),
-            _ => Err("task has no registered network default; specify a policy".into()),
-        },
-        _ => Err("code source requires an explicit network policy".into()),
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackendDescriptor {
@@ -361,7 +395,8 @@ pub struct TaskDescriptor {
     /// Image naming pattern with {reference} replaced by the task instance ID.
     pub image: String,
     pub working_directory: String,
-    pub default_network_policy: NetworkPolicy,
+    #[serde(rename = "default_network_policy")]
+    pub(crate) network: NetworkPolicy,
     #[serde(default)]
     pub instances: BTreeMap<String, GitWorkspace>,
 }
@@ -385,38 +420,90 @@ fn default_python() -> PathBuf {
 fn default_export_limit() -> u64 {
     256 * 1024 * 1024
 }
+pub(crate) struct TaskRegistration {
+    aliases: &'static [&'static str],
+    pub mode: &'static str,
+    pub reference_argument: Option<&'static str>,
+    pub network: NetworkPolicy,
+    image: Option<&'static str>,
+}
+
+impl TaskRegistration {
+    pub fn requirements(&self) -> ExecutionRequirements {
+        use Capability::*;
+        ExecutionRequirements {
+            capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
+            isolation: Isolation::Sandbox,
+            joint_snapshots: true,
+            independent_branches: true,
+            can_reset_history: true,
+        }
+    }
+}
+
+const TASKS: &[TaskRegistration] = &[
+    TaskRegistration {
+        aliases: &["generic"],
+        mode: "generic",
+        reference_argument: None,
+        network: NetworkPolicy::Offline,
+        image: None,
+    },
+    TaskRegistration {
+        aliases: &["swe_bench", "swe-bench", "sweverified"],
+        mode: "sweverified",
+        reference_argument: Some("instance_id"),
+        network: NetworkPolicy::Offline,
+        image: Some("swebench/sweb.eval.x86_64.{reference}:latest"),
+    },
+    TaskRegistration {
+        aliases: &["deepswe", "deep_swe"],
+        mode: "deepswe",
+        reference_argument: Some("task_id"),
+        network: NetworkPolicy::AllowInternet,
+        image: Some("deepswe/{reference}:latest"),
+    },
+    TaskRegistration {
+        aliases: &["zsoft"],
+        mode: "zsoft",
+        reference_argument: Some("task_id"),
+        network: NetworkPolicy::Offline,
+        image: None,
+    },
+];
+
+pub(crate) fn task_registration(name: &str) -> Option<&'static TaskRegistration> {
+    TASKS.iter().find(|task| task.aliases.contains(&name))
+}
+
 fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
-    [
-        (
-            "swe_bench",
-            "swebench/sweb.eval.x86_64.{reference}:latest",
-            NetworkPolicy::Offline,
-        ),
-        (
-            "deepswe",
-            "deepswe/{reference}:latest",
-            NetworkPolicy::AllowInternet,
-        ),
-    ]
-    .into_iter()
-    .map(|(name, image, policy)| {
-        (
-            name.into(),
-            TaskDescriptor {
-                image: image.into(),
-                working_directory: "/testbed".into(),
-                default_network_policy: policy,
-                instances: BTreeMap::new(),
-            },
-        )
-    })
-    .collect()
+    TASKS
+        .iter()
+        .filter_map(|task| {
+            Some((
+                task.aliases[0].into(),
+                TaskDescriptor {
+                    image: task.image?.into(),
+                    working_directory: "/testbed".into(),
+                    network: task.network,
+                    instances: BTreeMap::new(),
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(crate) const PACKAGE_TEMPLATE: &str = "base";
 pub(crate) const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
 
 impl Configuration {
+    pub(crate) fn task(&self, name: &str) -> Option<&TaskDescriptor> {
+        self.tasks.get(name).or_else(|| {
+            let task = task_registration(name)?;
+            self.tasks.get(task.aliases[0])
+        })
+    }
+
     /// Prepare a content fixture for an injected execution backend. Live uploads
     /// use the signed approval path in entry.
     pub fn prepare_local_workspace(
@@ -489,7 +576,7 @@ impl Configuration {
             .parameters
             .get("task")
             .and_then(|task| task["arguments"]["instance_id"].as_str());
-        if !matches!(task.as_str(), "swe_bench" | "swe-bench" | "sweverified")
+        if !task_registration(task).is_some_and(|task| task.mode == "sweverified")
             || requested != Some(reference.as_str())
         {
             return Err(mismatch(
@@ -498,8 +585,7 @@ impl Configuration {
             .into());
         }
         let source = self
-            .tasks
-            .get(task)
+            .task(task)
             .and_then(|task| task.instances.get(reference))
             .ok_or_else(|| {
                 mismatch("SWE-bench instance repository and base commit are not configured")
@@ -518,8 +604,7 @@ impl Configuration {
             ),
             CodeSource::Task { task, reference } => {
                 let task = self
-                    .tasks
-                    .get(task)
+                    .task(task)
                     .ok_or("task description is not configured")?;
                 let source = task
                     .instances
@@ -606,16 +691,17 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", 3_600_000),
+            config.operation_timeout_ms("host.agent_turn", None),
             1_800_000
         );
         config.job_timeout_ms = 2_400_000;
+        assert_eq!(config.operation_timeout_ms("host.exec", None), 2_400_000);
         assert_eq!(
-            config.operation_timeout_ms("host.exec", 3_600_000),
+            config.operation_timeout_ms("host.exec", Some(3_600_000)),
             2_400_000
         );
         assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", 900_000),
+            config.operation_timeout_ms("host.agent_turn", Some(900_000)),
             900_000
         );
     }

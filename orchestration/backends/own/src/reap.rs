@@ -289,7 +289,7 @@ mod tests {
             let run_root = root.0.join(scenario);
             let config: Configuration = serde_json::from_value(json!({
                 "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
-                "tasks": {"fixture": {
+                "tasks": {"swe_bench": {
                     "image": "fixture-image", "working_directory": "/testbed",
                     "default_network_policy": "offline",
                     "instances": {"example": {
@@ -316,7 +316,7 @@ mod tests {
             let run = runs
                 .start_run(serde_json::from_value(json!({
                     "start_key": scenario, "goal": "repair", "content": "",
-                    "code_source": {"kind": "task", "task": "fixture", "reference": "example"},
+                    "code_source": {"kind": "task", "task": "swe_bench", "reference": "example"},
                     "config": {
                         "budget": {"max_tokens": 1, "max_time_ms": 180000},
                         "network_policy": "offline", "backend": {"selection": "auto"},
@@ -346,7 +346,7 @@ mod tests {
                 json!({"api_base": api_base, "api_key": "fixture-api-key", "timeout_secs": 3600});
             let descriptor = json!({"api_base": api_base});
             let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
-            let runtime = Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused"));
+            let runtime = crate::runtime::tests::provider_fixture_runtime(true);
             let backend = OwnBackend::open_for_environment(
                 &store_path,
                 runtime.clone(),
@@ -578,6 +578,136 @@ mod tests {
                 );
             }
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_release_reaps_only_with_confirmed_provider_cleanup() {
+        let owner = "owner";
+        for (scenario, expected) in [
+            ("absent", ReclaimStatus::Complete),
+            ("present", ReclaimStatus::Unknown),
+            ("query_failed", ReclaimStatus::Unknown),
+        ] {
+            let dir = Scratch(std::env::temp_dir().join(id()));
+            fs::create_dir(&dir.0).unwrap();
+            let run = id();
+            let branch = id();
+            let store = store::Store::open(&dir.0.join("backend.sqlite")).unwrap();
+            let admission = json!({
+                "run":run, "plugin":"test", "owner":owner, "grants":[],
+                "network_policy":"offline", "execution_version":1
+            });
+            store.put("admission", "run", &admission).unwrap();
+            let lease = json!({"expires_at":"2000-01-01T00:00:00Z","reclaiming":true});
+            store.put("lease", "run", &lease).unwrap();
+            store
+                .put(
+                    "branch",
+                    &branch,
+                    &json!({"released":false,"output":"","root":false}),
+                )
+                .unwrap();
+            let operation = OperationIdentity {
+                run_id: run.clone(),
+                method: "host.release".into(),
+                idempotency_key: "release:one".into(),
+            };
+            let args = json!({"branch_id":branch});
+            let original = Err(unknown(&operation));
+            store
+                .begin(&operation.method, &operation.idempotency_key, args.clone())
+                .unwrap();
+            store.finish(&operation, &original).unwrap();
+
+            let deployment = dir.0.join("deployment.sqlite");
+            let ledger = SqliteProviderInstanceLedger::open_with_deployment_quota(
+                &dir.0.join("platform.sqlite"),
+                &deployment,
+                &run,
+            )
+            .unwrap();
+            let kind = ProviderKind("e2b".into());
+            let generation = ledger
+                .reserve_capacity(&kind, &branch, owner, 3, None)
+                .await
+                .unwrap();
+            let intent = json!({
+                "kind":"create", "started_ms":0, "request_finished_ms":0,
+                "absent_since_ms":0, "observed_generation":generation,
+            });
+            store.put("provision", &branch, &intent).unwrap();
+            let inventory = json!([{
+                "sandboxID":"sandbox","templateID":"base","state":"running",
+                "metadata":{"xgovernor_backend_id":"e2b","xgovernor_owner_ref":owner,
+                    "xgovernor_create_request":format!("create:{branch}")},
+            }])
+            .to_string();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut first = String::new();
+                    socket.read_line(&mut first).await.unwrap();
+                    let mut line = String::new();
+                    while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let (status, body) = if first.starts_with("GET /v2/sandboxes?") {
+                        match scenario {
+                            "present" => ("200 OK", inventory.as_str()),
+                            "query_failed" => ("503 Service Unavailable", "{}"),
+                            _ => ("200 OK", "[]"),
+                        }
+                    } else {
+                        assert!(
+                            scenario == "present"
+                                && first.starts_with("DELETE /sandboxes/sandbox "),
+                            "{first}"
+                        );
+                        ("409 Conflict", "{}")
+                    };
+                    socket
+                        .get_mut()
+                        .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+            let provider = E2bProvider::new()
+                .with_cleanup_options(json!({"api_base":api_base,"api_key":"fixture"}));
+            let result = OwnBackend::reap_expired_e2b(
+                &dir.0,
+                &deployment,
+                &run,
+                owner,
+                &json!({"api_base":api_base}),
+                Arc::new(provider),
+                crate::runtime::tests::provider_fixture_runtime(true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.abort();
+            assert_eq!(result.status, expected, "{scenario}: {result:?}");
+            assert_eq!(store.unresolved().unwrap().is_empty(), scenario == "absent");
+            if scenario != "absent" {
+                assert!(result
+                    .message
+                    .contains(if scenario == "present" { "409" } else { "503" }));
+            }
+            assert_eq!(
+                store
+                    .begin(&operation.method, &operation.idempotency_key, args)
+                    .unwrap(),
+                Some(original)
+            );
+            assert!(matches!(
+                store.resolution(&operation).unwrap(),
+                OperationResolution::Unknown
+            ));
         }
     }
 

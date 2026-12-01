@@ -27,23 +27,6 @@ pub struct LlmCapabilities {
     pub max_tokens: Option<u32>,
 }
 
-impl LlmCapabilities {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.input.as_ref().is_some_and(Vec::is_empty) {
-            return Err("llm.capabilities.input must not be empty".into());
-        }
-        if self.context_window == Some(0) || self.max_tokens == Some(0) {
-            return Err("model token limits must be positive".into());
-        }
-        if let (Some(context), Some(output)) = (self.context_window, self.max_tokens) {
-            if output > context {
-                return Err("max_tokens must not exceed context_window".into());
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Safe response/persistence projection: a key value cannot be represented.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedLlmDescriptor {

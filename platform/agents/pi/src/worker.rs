@@ -2,9 +2,16 @@ use super::{
     configure_pi_launch, extract_usage, map_answer_to_pi_value, read_role, write_role, PiLlmConfig,
     PiRoleConfig, DIALOG_METHODS, EXT_NAMESPACE, PI_ROLE_FILE,
 };
-use platform_agent_support::RuntimeHostError;
+use platform_agent_support::{
+    process::{
+        create_private_dir, isolated_command, private_tempdir, probe_work_deadline,
+        ControlledChild, ProcessGroup,
+    },
+    redact::{read_stderr, StreamingRedactor},
+    RuntimeHostError,
+};
 use platform_contracts_agent::{
-    encode_worker_response, RuntimeError, RuntimeEvent, RuntimeFailure, WorkerRequest,
+    decode_worker_response, RuntimeError, RuntimeEvent, RuntimeFailure, WorkerRequest,
     WorkerResponse,
 };
 use platform_contracts_agent::{
@@ -19,7 +26,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -51,12 +58,25 @@ pub(crate) struct PiWorkerConfig {
     pub llm: Option<PiLlmConfig>,
 }
 
+impl PiWorkerConfig {
+    fn stderr_secrets(&self) -> Vec<String> {
+        let mut secrets = vec![self.bridge_token.clone()];
+        if let Some(key) = self.llm.as_ref().and_then(|config| config.api_key.as_ref()) {
+            secrets.push(key.clone());
+        }
+        secrets
+    }
+}
+
 struct ActiveTurn {
     turn_id: String,
     aborted: bool,
     pending_interactions: HashMap<String, String>,
     output_sequence: u64,
+    output: [StreamingRedactor; 2],
     usage: RuntimeUsage,
+    usage_observed: bool,
+    usage_incomplete: bool,
     model_error: Option<String>,
 }
 
@@ -70,8 +90,10 @@ impl ActiveTurn {
 
 struct NativePi {
     runtime_id: String,
+    credentials: Arc<WorkerCredentials>,
     stdin: Mutex<ChildStdin>,
-    child: Mutex<Child>,
+    child: Mutex<ControlledChild>,
+    stderr: Mutex<Option<tokio::task::JoinHandle<()>>>,
     active_turn: Mutex<Option<ActiveTurn>>,
     pending_responses: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     model_control: Mutex<TcpStream>,
@@ -79,10 +101,165 @@ struct NativePi {
     session_dir: PathBuf,
 }
 
+const REDACTION_MARKER: &str = "[redacted]";
+const CREDENTIAL_CONFIGURATION_ERROR: &str =
+    "Pi worker credentials require at least eight characters and cannot be substrings of the mask";
+
+struct WorkerCredentials {
+    literal: Vec<String>,
+    rendered: Vec<String>,
+}
+
+impl WorkerCredentials {
+    fn matchable(value: &str) -> bool {
+        value.chars().count() >= 8
+    }
+
+    fn validate(literal: &[String]) -> Result<(), &'static str> {
+        if literal
+            .iter()
+            .any(|value| Self::matchable(value) && REDACTION_MARKER.contains(value))
+        {
+            return Err(CREDENTIAL_CONFIGURATION_ERROR);
+        }
+        Ok(())
+    }
+
+    fn new(mut literal: Vec<String>) -> Result<Self, &'static str> {
+        Self::validate(&literal)?;
+        literal.retain(|value| Self::matchable(value));
+        // Some diagnostics already contain JSON or Debug formatted strings.
+        let rendered = literal
+            .iter()
+            .flat_map(|value| {
+                [
+                    serde_json::to_string(value).expect("credential serializes"),
+                    format!("{value:?}"),
+                ]
+                .into_iter()
+                .map(|quoted| quoted[1..quoted.len() - 1].to_owned())
+            })
+            .collect();
+        Ok(Self { literal, rendered })
+    }
+
+    fn redactor(&self) -> StreamingRedactor {
+        let secrets: Vec<_> = self.literal.iter().map(String::as_str).collect();
+        StreamingRedactor::new(&secrets)
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let secrets: Vec<_> = self
+            .literal
+            .iter()
+            .chain(&self.rendered)
+            .map(String::as_str)
+            .collect();
+        let mut redactor = StreamingRedactor::new(&secrets);
+        let mut redacted = redactor.push(text.as_bytes());
+        redacted.extend(redactor.finish());
+        String::from_utf8_lossy(&redacted).into_owned()
+    }
+
+    fn redact_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.redact(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.redact_value(item)),
+            Value::Object(fields) => {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, mut value)| {
+                        self.redact_value(&mut value);
+                        (self.redact(&key), value)
+                    })
+                    .collect();
+            }
+            Value::Number(_) | Value::Bool(_) => {
+                if self.literal.contains(&value.to_string()) {
+                    *value = Value::String(REDACTION_MARKER.into());
+                }
+            }
+            Value::Null => {}
+        }
+    }
+
+    fn response_line(&self, response: WorkerResponse) -> Result<String, String> {
+        let invalid = |_| "Pi worker response conflicts with credential redaction".to_string();
+        let mut value = serde_json::to_value(response).map_err(invalid)?;
+        self.redact_value(&mut value);
+        let line = value.to_string();
+        // A credential that overlaps a reserved field can invalidate the wire shape.
+        let decoded = decode_worker_response(&line).map_err(invalid)?;
+        if serde_json::to_value(decoded).map_err(invalid)? != value {
+            return Err("Pi worker response conflicts with credential redaction".into());
+        }
+        Ok(line + "\n")
+    }
+}
+
+#[test]
+fn response_redaction_handles_booleans_and_reserved_collisions() {
+    let credentials = WorkerCredentials {
+        literal: vec!["true".into(), "ready".into()],
+        rendered: Vec::new(),
+    };
+    let mut payload = json!({"probe":true});
+    credentials.redact_value(&mut payload);
+    assert_eq!(payload, json!({"probe":"[redacted]"}));
+    assert!(credentials.response_line(WorkerResponse::Ready).is_err());
+}
+
+#[tokio::test]
+async fn worker_accepts_short_credentials_and_rejects_marker_substrings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = PiWorkerConfig {
+        runtime_id: String::new(),
+        executable: PathBuf::new(),
+        extension_dir: PathBuf::new(),
+        node_bin: None,
+        session_dir: directory.path().into(),
+        resume_session_file: None,
+        bridge_url: String::new(),
+        bridge_token: String::new(),
+        workspace_root: String::new(),
+        llm: None,
+    };
+    for secret in ["redacted", "[redacted", "redacted]", "[redacted]"] {
+        config.bridge_token = secret.into();
+        assert!(WorkerCredentials::new(config.stderr_secrets()).is_err());
+        assert!(matches!(
+            spawn_worker_process(&PathBuf::new(), &config, None).await,
+            Err(RuntimeHostError::InvalidRequest { message }) if message == CREDENTIAL_CONFIGURATION_ERROR
+        ));
+    }
+    assert!(!directory.path().join(PROCESS_DIRECTORY).exists());
+    let credentials =
+        WorkerCredentials::new(["EMPTY", "ready", "12345678"].map(String::from).to_vec()).unwrap();
+    assert_eq!(credentials.redact("EMPTY 12345678"), "EMPTY [redacted]");
+    assert!(credentials.response_line(WorkerResponse::Ready).is_ok());
+    config.bridge_token = "EMPTY".into();
+    let executable = directory.path().join("fake-worker");
+    let script = "#!/bin/sh\nprintf '%s\\n' '{\"kind\":\"ready\"}'\n";
+    std::fs::write(&executable, script).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut child, _, _) = spawn_worker_process(&executable, &config, None)
+        .await
+        .unwrap();
+    assert!(child.wait().await.unwrap().success());
+}
+
 pub(crate) async fn spawn_worker_process(
     worker_executable: &PathBuf,
     config: &PiWorkerConfig,
-) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), RuntimeHostError> {
+    probe_deadline: Option<std::time::Instant>,
+) -> Result<(ControlledChild, ChildStdin, BufReader<ChildStdout>), RuntimeHostError> {
+    WorkerCredentials::validate(&config.stderr_secrets()).map_err(|message| {
+        RuntimeHostError::InvalidRequest {
+            message: message.into(),
+        }
+    })?;
     let config_json =
         serde_json::to_string(config).map_err(|error| RuntimeHostError::Internal {
             message: format!("failed to serialize Pi worker config: {error}"),
@@ -93,39 +270,61 @@ pub(crate) async fn spawn_worker_process(
         .map_err(|error| RuntimeHostError::Unavailable {
             message: format!("could not prepare private Pi process directory: {error}"),
         })?;
-    let mut command = Command::new(worker_executable);
-    isolate_pi_process(&mut command, &process_dir, config.node_bin.as_deref()).map_err(
-        |error| RuntimeHostError::Unavailable {
-            message: error.to_string(),
-        },
-    )?;
+    let mut command =
+        isolated_pi_command(worker_executable, &process_dir, config.node_bin.as_deref()).map_err(
+            |error| RuntimeHostError::Unavailable {
+                message: error.to_string(),
+            },
+        )?;
     command
         .arg("--pi-worker")
         .env(CONFIG_ENV, config_json)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    // The worker owns a nested `pi --mode rpc` child. Put the worker in its
-    // own process group so a forced cancel can kill the whole tree (worker +
-    // pi + the in-flight LLM socket) instead of orphaning pi when the worker
-    // itself is SIGKILLed. The native pi inherits the group.
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|error| RuntimeHostError::Unavailable {
+        .stderr(Stdio::piped());
+    // The worker owns the group so cancellation also reaches native Pi.
+    let mut child = ControlledChild::spawn(&mut command, ProcessGroup::Own).map_err(|error| {
+        RuntimeHostError::Unavailable {
             message: format!(
                 "failed to spawn Pi worker '{}': {error}",
                 worker_executable.display()
             ),
-        })?;
+        }
+    })?;
     let stdin = child.stdin.take().expect("Pi worker stdin was piped");
     let stdout = child.stdout.take().expect("Pi worker stdout was piped");
+    let stderr = child.stderr.take().expect("Pi worker stderr was piped");
+    let mut secrets = config.stderr_secrets();
+    secrets.retain(|value| WorkerCredentials::matchable(value));
+    tokio::spawn(async move {
+        let secrets = secrets.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Ok(output) = read_stderr(stderr, &secrets).await {
+            if !output.is_empty() {
+                tracing::debug!(%output, "Pi worker stderr");
+            }
+        }
+    });
     let mut stdout = BufReader::new(stdout);
     let mut ready = String::new();
-    timeout(Duration::from_secs(20), stdout.read_line(&mut ready))
-        .await
+    let timeout_at = probe_deadline.map_or_else(
+        || std::time::Instant::now() + Duration::from_secs(20),
+        probe_work_deadline,
+    );
+    let readiness = tokio::time::timeout_at(timeout_at.into(), stdout.read_line(&mut ready)).await;
+    if let Some(deadline) = probe_deadline {
+        if !matches!(readiness, Ok(Ok(_)))
+            || !matches!(
+                platform_contracts_agent::decode_worker_response(&ready),
+                Ok(WorkerResponse::Ready)
+            )
+        {
+            child
+                .reap_probe(deadline)
+                .await
+                .map_err(RuntimeHostError::from)?;
+        }
+    }
+    readiness
         .map_err(|_| RuntimeHostError::Unavailable {
             message: "Pi worker readiness timed out".into(),
         })?
@@ -150,8 +349,12 @@ pub async fn run_worker_from_env() -> Result<(), String> {
     let raw = std::env::var(CONFIG_ENV).map_err(|error| error.to_string())?;
     let config: PiWorkerConfig = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     let (response_tx, response_rx) = mpsc::unbounded_channel();
-    let writer = tokio::spawn(write_responses(response_rx));
-    let native = match spawn_native_pi(&config, response_tx.clone()).await {
+    let token = Uuid::new_v4().to_string();
+    let mut secrets = config.stderr_secrets();
+    secrets.push(token.clone());
+    let credentials = Arc::new(WorkerCredentials::new(secrets).map_err(str::to_owned)?);
+    let mut writer = tokio::spawn(write_responses(response_rx, credentials.clone()));
+    let native = match spawn_native_pi(&config, response_tx.clone(), credentials, &token).await {
         Ok(native) => native,
         Err(message) => {
             let _ = response_tx.send(WorkerResponse::Error {
@@ -196,8 +399,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
         });
         {
             let mut child = native.child.lock().await;
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            child.terminate().await;
         }
         let _ = reader.await;
         drop(native);
@@ -207,7 +409,12 @@ pub async fn run_worker_from_env() -> Result<(), String> {
     let _ = response_tx.send(WorkerResponse::Ready);
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let writer_exit = loop {
+        let line = tokio::select! {
+            result = &mut writer => break Some(result),
+            line = lines.next_line() => line,
+        };
+        let Ok(Some(line)) = line else { break None };
         let request = match serde_json::from_str(&line) {
             Ok(request) => request,
             Err(_) => {
@@ -225,28 +432,32 @@ pub async fn run_worker_from_env() -> Result<(), String> {
             emit_error(&native, error);
         }
         if shutdown {
-            break;
+            break None;
         }
-    }
+    };
 
     native.active_turn.lock().await.take();
     {
         let mut child = native.child.lock().await;
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+        child.terminate().await;
     }
     let _ = reader.await;
     drop(native);
     drop(response_tx);
-    writer.await.map_err(|error| error.to_string())?
+    match writer_exit {
+        Some(result) => result,
+        None => writer.await,
+    }
+    .map_err(|error| error.to_string())?
 }
 
 async fn write_responses(
     mut responses: mpsc::UnboundedReceiver<WorkerResponse>,
+    credentials: Arc<WorkerCredentials>,
 ) -> Result<(), String> {
     let mut stdout = tokio::io::stdout();
     while let Some(response) = responses.recv().await {
-        let line = encode_worker_response(&response).map_err(|error| error.to_string())?;
+        let line = credentials.response_line(response)?;
         stdout
             .write_all(line.as_bytes())
             .await
@@ -257,10 +468,7 @@ async fn write_responses(
 }
 
 async fn create_private_process_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = tokio::fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    match builder.create(path).await {
+    match create_private_dir(path).await {
         Ok(()) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
@@ -278,28 +486,26 @@ async fn create_private_process_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn isolate_pi_process(
-    command: &mut Command,
+pub(crate) fn isolated_pi_command(
+    executable: &Path,
     directory: &Path,
     node_bin: Option<&Path>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Command> {
     let path = std::env::join_paths(node_bin.into_iter().chain([
         Path::new("/usr/local/bin"),
         Path::new("/usr/bin"),
         Path::new("/bin"),
     ]))
     .map_err(std::io::Error::other)?;
+    let mut command = isolated_command(executable, directory, path);
     command
-        .env_clear()
-        .current_dir(directory)
-        .env("PATH", path)
         .env("HOME", directory)
         .env("XDG_CONFIG_HOME", directory)
         .env("XDG_CACHE_HOME", directory)
         .env("XDG_DATA_HOME", directory)
         .env("XDG_STATE_HOME", directory)
         .env("PI_OFFLINE", "1");
-    Ok(())
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -312,17 +518,31 @@ async fn isolated_launcher_finds_the_pinned_user_node() {
     std::fs::write(&node, "#!/bin/sh\nprintf '%s' pinned-node\n").unwrap();
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = tempfile::tempdir().unwrap();
-    let mut command = Command::new("/usr/bin/env");
-    command.arg("node");
-    isolate_pi_process(&mut command, home.path(), Some(user_bin.path())).unwrap();
-    let output = command.output().await.unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"pinned-node");
+    let mut command = isolated_pi_command(
+        Path::new("/usr/bin/env"),
+        home.path(),
+        Some(user_bin.path()),
+    )
+    .unwrap();
+    command.arg("node").stdout(Stdio::piped());
+    let mut child = ControlledChild::spawn(&mut command, ProcessGroup::Own).unwrap();
+    let mut output = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut output)
+        .await
+        .unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(output, b"pinned-node");
 }
 
 async fn spawn_native_pi(
     config: &PiWorkerConfig,
     responses: mpsc::UnboundedSender<WorkerResponse>,
+    credentials: Arc<WorkerCredentials>,
+    token: &str,
 ) -> Result<Arc<NativePi>, String> {
     read_role(&config.session_dir)
         .await
@@ -333,10 +553,8 @@ async fn spawn_native_pi(
     let address = listener
         .local_addr()
         .map_err(|_| "could not determine Pi model control address".to_string())?;
-    let token = Uuid::new_v4().to_string();
-    let mut command = Command::new(&config.executable);
-    isolate_pi_process(
-        &mut command,
+    let mut command = isolated_pi_command(
+        &config.executable,
         &config.session_dir.join(PROCESS_DIRECTORY),
         config.node_bin.as_deref(),
     )
@@ -350,7 +568,7 @@ async fn spawn_native_pi(
         .arg("--session-dir")
         .arg(&config.session_dir)
         .env(MODEL_CONTROL_PORT, address.port().to_string())
-        .env(MODEL_CONTROL_TOKEN, &token)
+        .env(MODEL_CONTROL_TOKEN, token)
         .env("XGOVERNOR_BRIDGE_URL", &config.bridge_url)
         .env("XGOVERNOR_BRIDGE_TOKEN", &config.bridge_token)
         .env("XGOVERNOR_WORKSPACE_ROOT", &config.workspace_root)
@@ -361,23 +579,38 @@ async fn spawn_native_pi(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if let Some(session_file) = &config.resume_session_file {
         command.arg("--session").arg(session_file);
     }
     configure_pi_launch(&mut command, &config.session_dir, config.llm.as_ref(), true)
         .await
         .map_err(|error| error.to_string())?;
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "failed to spawn Pi executable '{}': {error}",
-            config.executable.display()
-        )
-    })?;
+    let mut child =
+        ControlledChild::spawn(&mut command, ProcessGroup::Inherited).map_err(|error| {
+            format!(
+                "failed to spawn Pi executable '{}': {error}",
+                config.executable.display()
+            )
+        })?;
     // Tokio closes the child's owned stdin when wait starts. The protocol
     // needs the pipe after control authentication wins the race.
     let stdin = child.stdin.take().expect("Pi stdin was piped");
+    let stderr = child.stderr.take().expect("Pi stderr was piped");
+    let stderr_credentials = credentials.clone();
+    let stderr = tokio::spawn(async move {
+        let secrets: Vec<_> = stderr_credentials
+            .literal
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Ok(output) = read_stderr(stderr, &secrets).await {
+            if !output.is_empty() {
+                // This worker's stderr is itself piped to the supervisor.
+                let _ = tokio::io::stderr().write_all(output.as_bytes()).await;
+            }
+        }
+    });
     let connect_control = timeout(RPC_RESPONSE_TIMEOUT, async {
         loop {
             let (mut stream, _) = listener.accept().await.ok()?;
@@ -400,8 +633,10 @@ async fn spawn_native_pi(
     };
     Ok(Arc::new(NativePi {
         runtime_id: config.runtime_id.clone(),
+        credentials,
         stdin: Mutex::new(stdin),
         child: Mutex::new(child),
+        stderr: Mutex::new(Some(stderr)),
         active_turn: Mutex::new(None),
         pending_responses: Mutex::new(HashMap::new()),
         model_control: Mutex::new(model_control),
@@ -490,7 +725,10 @@ async fn handle_worker_request(
                     aborted: false,
                     pending_interactions: HashMap::new(),
                     output_sequence: 0,
+                    output: [native.credentials.redactor(), native.credentials.redactor()],
                     usage: RuntimeUsage::default(),
+                    usage_observed: false,
+                    usage_incomplete: false,
                     model_error: None,
                 });
                 drop(active);
@@ -613,11 +851,10 @@ async fn write_native_for_response(native: &NativePi, command: Value) -> Result<
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return Err(response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Pi rejected model configuration")
-            .to_string());
+        let message = response["error"]
+            .as_str()
+            .unwrap_or("Pi rejected model configuration");
+        return Err(message.into());
     }
     Ok(response)
 }
@@ -663,6 +900,11 @@ async fn read_native_events(native: Arc<NativePi>, stdout: ChildStdout) {
         }
         if let Ok(message) = serde_json::from_str::<Value>(&line) {
             handle_native_message(&native, message).await;
+        }
+    }
+    if let Some(mut stderr) = native.stderr.lock().await.take() {
+        if timeout(Duration::from_secs(1), &mut stderr).await.is_err() {
+            stderr.abort();
         }
     }
     native.pending_responses.lock().await.clear();
@@ -727,6 +969,19 @@ fn emit_event(native: &NativePi, event: RuntimeEvent) {
     let _ = native.responses.send(WorkerResponse::Event { event });
 }
 
+fn emit_text(native: &NativePi, turn: &mut ActiveTurn, thought: bool, bytes: Vec<u8>) {
+    if !bytes.is_empty() {
+        emit_event(
+            native,
+            RuntimeEvent::OutputDelta {
+                stream_id: if thought { "thinking" } else { "assistant" }.into(),
+                sequence: turn.next_sequence(),
+                delta: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+        );
+    }
+}
+
 async fn handle_response(native: &NativePi, message: &Value) {
     if let Some(id) = message.get("id").and_then(Value::as_str) {
         if let Some(waiter) = native.pending_responses.lock().await.remove(id) {
@@ -783,7 +1038,11 @@ async fn handle_message_end(native: &NativePi, event: &Value) {
     } else {
         None
     };
-    let usage = extract_usage(message);
+    let Some(usage) = extract_usage(message) else {
+        turn.usage_incomplete = true;
+        return;
+    };
+    turn.usage_observed = true;
     turn.usage.input_tokens = turn.usage.input_tokens.saturating_add(usage.input_tokens);
     turn.usage.output_tokens = turn.usage.output_tokens.saturating_add(usage.output_tokens);
     turn.usage.total_tokens = turn.usage.total_tokens.saturating_add(usage.total_tokens);
@@ -802,20 +1061,9 @@ async fn handle_message_update(native: &NativePi, message: &Value) {
     }
     let mut active = native.active_turn.lock().await;
     let Some(turn) = active.as_mut() else { return };
-    let sequence = turn.next_sequence();
-    emit_event(
-        native,
-        RuntimeEvent::OutputDelta {
-            stream_id: if kind == "thinking_delta" {
-                "thinking"
-            } else {
-                "assistant"
-            }
-            .into(),
-            sequence,
-            delta: delta.into(),
-        },
-    );
+    let thought = kind == "thinking_delta";
+    let bytes = turn.output[usize::from(thought)].push(delta.as_bytes());
+    emit_text(native, turn, thought, bytes);
 }
 
 async fn handle_tool_start(native: &NativePi, message: &Value) {
@@ -948,28 +1196,55 @@ async fn handle_interaction(native: &NativePi, message: &Value) {
 }
 
 async fn handle_settled(native: &NativePi, message: &Value) {
-    let Some(turn) = native.active_turn.lock().await.take() else {
+    let Some(mut turn) = native.active_turn.lock().await.take() else {
         return;
     };
+    for thought in [false, true] {
+        let bytes = turn.output[usize::from(thought)].finish();
+        emit_text(native, &mut turn, thought, bytes);
+    }
     let usage = turn.usage;
     let model_error = turn.model_error.map(Value::String);
-    if let Some(error) = message
+    let error = message
         .get("error")
         .filter(|value| !value.is_null())
-        .or(model_error.as_ref())
-        .filter(|_| !turn.aborted)
-    {
+        .cloned()
+        .or(model_error)
+        .filter(|_| !turn.aborted);
+    let complete = turn.usage_observed && !turn.usage_incomplete;
+    if error.is_some() || !complete {
+        let (code, reason) = match (turn.aborted, error.as_ref()) {
+            (true, _) => (
+                "cancelled",
+                "Pi turn cancelled before reporting final usage".into(),
+            ),
+            (_, Some(error)) => (
+                "pi_agent_error",
+                error
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string()),
+            ),
+            _ => (
+                "pi_usage_incomplete",
+                "Pi did not report complete turn usage".into(),
+            ),
+        };
+        let mut details = error.unwrap_or(Value::Null);
+        if !complete {
+            details = json!({"usage_complete": false});
+            if turn.usage_observed {
+                details["observed_usage"] = json!(usage);
+            }
+        }
         emit_event(
             native,
             RuntimeEvent::Failed {
                 error: RuntimeFailure {
-                    code: "pi_agent_error".into(),
-                    message: error
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| error.to_string()),
+                    code: code.into(),
+                    message: reason,
                     retryable: false,
-                    details: error.clone(),
+                    details,
                 },
                 usage,
             },
@@ -996,14 +1271,14 @@ pub(crate) async fn probe_llm(
     extension_dir: &Path,
     node_bin: Option<&Path>,
     config: &PiLlmConfig,
+    deadline: std::time::Instant,
 ) -> Result<(), RuntimeError> {
     let setup_error = |_| RuntimeError::InvalidRequest {
         code: "llm_config".into(),
         message: "Failed to start isolated Pi model probe".into(),
     };
-    let dir = tempfile::tempdir().map_err(setup_error)?;
-    let mut command = Command::new(executable);
-    isolate_pi_process(&mut command, dir.path(), node_bin).map_err(setup_error)?;
+    let dir = private_tempdir("pi-probe-", None).map_err(setup_error)?;
+    let mut command = isolated_pi_command(executable, dir.path(), node_bin).map_err(setup_error)?;
     command
         .args(["--mode", "rpc", "--no-session", "--no-tools"])
         .args(NO_DISCOVERY_FLAGS)
@@ -1012,8 +1287,7 @@ pub(crate) async fn probe_llm(
         .env("XGOVERNOR_PI_PROBE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     configure_pi_launch(&mut command, dir.path(), Some(config), false)
         .await
         .map_err(super::RuntimeError::from)?;
@@ -1027,9 +1301,9 @@ pub(crate) async fn probe_llm(
     .await
     .map_err(super::RuntimeError::from)?;
     command.env("XGOVERNOR_PI_LLM_CONFIG", input_path);
-    let mut child = command.spawn().map_err(setup_error)?;
+    let mut child = ControlledChild::spawn(&mut command, ProcessGroup::Own).map_err(setup_error)?;
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let result = timeout(Duration::from_secs(60), async {
+    let probe = async {
         while let Some(line) = lines.next_line().await.map_err(setup_error)? {
             let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -1050,6 +1324,8 @@ pub(crate) async fn probe_llm(
                 Some("llm_model") => ("llm_model", "Model not found or unavailable"),
                 Some("llm_timeout") => ("llm_timeout", "Model request timed out"),
                 Some("llm_connection") => ("llm_connection", "Model endpoint connection failed"),
+                Some("llm_rate_limit") => ("llm_rate_limit", "Model endpoint rate limited"),
+                Some("llm_unavailable") => ("llm_unavailable", "Model endpoint unavailable"),
                 Some("llm_config") => ("llm_config", "Invalid model protocol or capabilities"),
                 _ => ("llm_provider", "Model provider request failed"),
             };
@@ -1062,15 +1338,18 @@ pub(crate) async fn probe_llm(
             code: "llm_config".into(),
             message: "Pi exited without a model probe result".into(),
         })
-    })
-    .await
+    };
+    platform_agent_support::process::run_probe(
+        &mut child,
+        deadline,
+        async |_| probe.await,
+        ControlledChild::reap_probe,
+    )
+    .await?
     .unwrap_or_else(|_| {
         Err(RuntimeError::InvalidRequest {
             code: "llm_timeout".into(),
             message: "Pi model probe timed out".into(),
         })
-    });
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    result
+    })
 }

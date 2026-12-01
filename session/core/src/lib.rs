@@ -8,7 +8,6 @@ mod environment;
 pub mod orphan_reaper;
 pub mod projection;
 mod provider_options;
-pub use platform_contracts_agent::prompt_utils;
 pub mod reclaim_sweeper;
 mod run_checkpoint;
 mod runtime_types;
@@ -30,9 +29,6 @@ pub use domain::*;
 pub use environment::SessionEnvironment;
 pub use orphan_reaper::{spawn_orphan_reaper, spawn_orphan_reaper_with_config, OrphanReaperConfig};
 pub use projection::{project_session, project_session_error, project_session_summary};
-pub use prompt_utils::{
-    compose_subagent_delegation_rules, generate_skills_dirs_table, SubagentRoleRecord,
-};
 pub use reclaim_sweeper::{
     spawn_reclaim_sweeper, spawn_reclaim_sweeper_with_config, ReclaimSweeperConfig,
 };

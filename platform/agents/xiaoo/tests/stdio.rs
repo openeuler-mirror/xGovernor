@@ -28,7 +28,6 @@ const SCRIPT: &str = r#"#!/usr/bin/python3
 import json, os, sys, tomllib, urllib.request
 assert sys.argv[1:3] == ["acp", "--config"] and len(sys.argv) == 4
 assert os.path.isabs(sys.argv[3])
-assert [key for key in os.environ if key.startswith("XGOVERNOR_ACP_MODEL_KEY")] == ["XGOVERNOR_ACP_MODEL_KEY"]
 session = f"session-{os.getpid()}"
 config = tomllib.load(open(sys.argv[3], "rb"))
 coding = config["delegation"]["exclusive_writer"]
@@ -41,7 +40,9 @@ if selected["provider"] == "openai":
     name = selected["model"]
     assert selected["api_base"] == f"https://{name}.models.invalid/v1"
     expected_key = f"{name}-{expected_key}"
-assert os.environ["XGOVERNOR_ACP_MODEL_KEY"] == expected_key
+keys = [key for key in os.environ if key.startswith("XGOVERNOR_ACP_MODEL_KEY")]
+assert keys == ([] if model == "probe" else ["XGOVERNOR_ACP_MODEL_KEY"])
+assert model == "probe" or os.environ["XGOVERNOR_ACP_MODEL_KEY"] == expected_key
 reasoning = "default"
 profile = "org.openeuler.xiaoo/acp"
 history = []
@@ -113,12 +114,17 @@ for line in sys.stdin:
                 request = urllib.request.Request(url, data=b"{}", headers={
                     "Authorization": "Bearer " + os.environ["XGOVERNOR_ACP_MODEL_KEY"]})
                 try:
-                    with urllib.request.urlopen(request, timeout=3):
-                        pass
+                    with urllib.request.urlopen(request, timeout=3) as response:
+                        for line in response:
+                            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                                choice = json.loads(line[6:])["choices"][0]
+                                if thought := choice["delta"].get("reasoning_content"):
+                                    update("agent_thought_chunk", thought)
+                                if choice["finish_reason"] == "length":
+                                    stop = "max_tokens"
                 except urllib.error.HTTPError:
                     send(id=req["id"], error={"code":-32000,"message":"prompt failed"})
                     continue
-                update("agent_message_chunk", "OK")
             elif text == "settings":
                 update("agent_message_chunk", config["models"][model]["model"] + "/" + reasoning)
             elif text == "tools":
@@ -177,7 +183,7 @@ fn resolved_model(name: &str) -> ResolvedModel {
 }
 
 fn test_binding() -> DeploymentBinding {
-    DeploymentBinding::from_description(
+    platform_deployment::model::deployment_binding(
         Some(&resolved_model("scripted")),
         "local",
         None,
@@ -358,7 +364,7 @@ async fn stdio_turn_cancel_and_independent_restores() {
 }
 
 #[tokio::test]
-async fn caller_deadline_outlives_the_session_fallback() {
+async fn caller_deadline_stops_the_native_turn() {
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::{advance, pause, resume, timeout};
 
@@ -366,10 +372,10 @@ async fn caller_deadline_outlives_the_session_fallback() {
     let binary = dir.path().join("xiaoo");
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
     let solver = XiaooRuntime::with_caller_deadline(&binary);
-    let session = XiaooRuntime::with_executable(&binary);
+    let session = Arc::new(XiaooRuntime::with_executable(&binary));
 
     let mut pending = Vec::new();
-    for (id, runtime) in [("solver", &solver), ("session", &session)] {
+    for (id, runtime) in [("solver", &solver), ("session", session.as_ref())] {
         let context = RuntimeExecutionContext {
             operation_backend: platform_sandbox::local::local_backend(
                 dir.path().into(),
@@ -389,23 +395,43 @@ async fn caller_deadline_outlives_the_session_fallback() {
         );
         pending.push(events);
     }
-    let session_events = pending.pop().unwrap();
+    let mut session_events = pending.pop().unwrap();
     let mut solver_events = pending.pop().unwrap();
 
     pause();
     advance(Duration::from_secs(601)).await;
+    assert!(matches!(
+        session_events.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    assert!(matches!(solver_events.try_recv(), Err(TryRecvError::Empty)));
+
+    let gate = Arc::new(platform_execution::TurnGate::default());
+    gate.claim("session", "wait").unwrap();
+    gate.time_turn(
+        "session",
+        "wait",
+        (Duration::from_secs(299), Duration::from_secs(1800)),
+    );
+    let (sender, events) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(platform_execution::forward_turn(
+        gate,
+        session.clone(),
+        "session".into(),
+        "wait".into(),
+        session_events,
+        sender,
+        |event| async { event },
+        || panic!("missing terminal event"),
+    ));
+    advance(Duration::from_secs(299)).await;
     resume();
 
-    let (_, terminal) = terminal_output(session_events).await;
+    let (_, terminal) = terminal_output(events).await;
     assert!(matches!(terminal, RuntimeEvent::Failed { error, .. }
         if error.code == "deadline_exceeded"
             && error.details["observed_usage"]["input_tokens"] == 7));
     assert!(session.check_alive("session").await.unwrap());
-    assert!(matches!(solver_events.try_recv(), Err(TryRecvError::Empty)));
-
-    pause();
-    advance(Duration::from_secs(299)).await;
-    resume();
 
     solver
         .cancel(RuntimeCancelRequest {
@@ -797,7 +823,7 @@ async fn deployment_model_switch_imports_history_with_one_credential() {
         credential: ModelCredential::new(format!("{name}-{KEY}").into_bytes()),
     };
     let original = model("solver");
-    let binding = DeploymentBinding::from_description(
+    let binding = platform_deployment::model::deployment_binding(
         Some(&original),
         "docker",
         Some("isolated"),
@@ -857,4 +883,153 @@ async fn legacy_worker_snapshot_is_rejected_before_launch() {
     assert!(
         matches!(result, Err(RuntimeError::StateCorrupt { message }) if message.contains("state schema version 1"))
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_the_worker_terminates_the_private_acp_process() {
+    use std::{path::PathBuf, process::Stdio};
+    use tokio::process::Command;
+
+    const FIXTURE: &str = "XG_TEST_XIAOO_WORKER";
+    const TEST: &str = "killing_the_worker_terminates_the_private_acp_process";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let outcome = XiaooRuntime::with_executable(PathBuf::from(dir).join("xiaoo"))
+            .probe_executable(std::time::Instant::now() + Duration::from_secs(10))
+            .await;
+        panic!("ACP fixture exited unexpectedly: {outcome:?}");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("xiaoo");
+    fs::write(
+        &executable,
+        "#!/usr/bin/python3\nimport os, pathlib, time\npathlib.Path('pid').write_text(str(os.getpid()))\ntime.sleep(60)\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut worker = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(FIXTURE, root.path())
+        .env("TMPDIR", root.path())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (private, pid) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for entry in fs::read_dir(root.path()).unwrap().flatten() {
+                if let Ok(pid) = fs::read_to_string(entry.path().join("pid")) {
+                    if let Ok(pid) = pid.parse::<u32>() {
+                        return (entry.path(), pid);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&private), 0o700);
+    assert_eq!(mode(&private.join("acp.toml")), 0o600);
+    let alive = || {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')').unwrap().1.split_whitespace().next() != Some("Z")
+        })
+    };
+    assert!(alive());
+    worker.kill().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn model_probe_sends_one_prompt_and_leaves_native_failures_unclassified() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../support/tests/fixtures/model_probe_cases.json"
+    ))
+    .unwrap();
+    cases.push(json!({"name":"rate limit","status":429,"body":""}));
+    for case in cases {
+        let status = case["status"].as_u64().unwrap();
+        let body = case["body"].as_str().unwrap().to_owned();
+        let content_type = case["content_type"]
+            .as_str()
+            .unwrap_or("text/plain")
+            .to_owned();
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("xiaoo");
+        let script = SCRIPT
+            .replace("@VERSION@", platform_agent_xiaoo::SUPPORTED_VERSION)
+            .replace("@COMMIT@", platform_agent_xiaoo::SUPPORTED_BUILD_COMMIT)
+            .replace(
+                "if text == \"Reply with OK.\":",
+                "if text == \"Reply with OK.\":\n                with open(sys.argv[0] + '.prompts', 'a') as count:\n                    count.write('prompt\\n')",
+            );
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/probe", listener.local_addr().unwrap());
+        let model = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let runtime = XiaooRuntime::with_executable(&executable);
+        let mut request = start("probe", None);
+        request.model.as_mut().unwrap().api_base = url;
+        let driver = runtime.agent_driver().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let material = driver
+            .prepare_start(
+                &AdmissionRequest {
+                    purpose: AdmissionPurpose::SessionOpen,
+                    restore_mode: None,
+                    start: &request,
+                },
+                None,
+                deadline,
+            )
+            .await
+            .unwrap()
+            .material;
+        let result = driver.probe_model(material.as_ref(), deadline).await;
+        if status == 200 {
+            assert!(matches!(result, ModelProbeResult::Verified), "{result:?}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    ModelProbeResult::Rejected {
+                        kind: ProbeRejection::Unclassified,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+        }
+        model.await.unwrap();
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("prompts")).unwrap(),
+            "prompt\n"
+        );
+    }
 }

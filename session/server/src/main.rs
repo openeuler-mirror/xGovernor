@@ -1,6 +1,7 @@
 use platform_agent_pi::{PiEnvironment, PiRuntime};
 use platform_agent_xiaoo::{XiaooEnvironment, XiaooRuntime};
 use platform_contracts_sandbox::{ProviderControlError, ProviderKind};
+use platform_deployment::credential::{resolve_credential_ref, CredentialPurpose};
 use platform_sandbox::docker::{DockerConfig, DockerProvider};
 use platform_sandbox::e2b::E2bProvider;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
@@ -404,6 +405,10 @@ async fn main() {
     let default_workspace_root = std::env::var("XGOVERNOR_DEFAULT_WORKSPACE_ROOT")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
 
+    let deployment = Arc::new(SessionDeployment::from_env().unwrap_or_else(|error| {
+        eprintln!("refusing to start: {error}");
+        std::process::exit(1);
+    }));
     let db_path = xgovernor_db_path();
     let session_repository = SqliteSessionRepository::open(&db_path).unwrap_or_else(|error| {
         eprintln!(
@@ -413,7 +418,6 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let deployment = Arc::new(SessionDeployment::from_env());
     let session_configured = deployment.model_configuration_error().is_none();
     if let Some(message) = deployment.template_configuration_error() {
         tracing::warn!("{message}");
@@ -427,7 +431,7 @@ async fn main() {
     let e2b_configured = session_configured
         && deployment.has_e2b_templates()
         && std::env::var("E2B_API_URL").is_ok_and(|url| is_https_endpoint(&url))
-        && std::env::var("E2B_API_KEY").is_ok_and(|key| !key.trim().is_empty());
+        && resolve_credential_ref("env:E2B_API_KEY", CredentialPurpose::E2b).is_ok();
     let _e2b_retry_loop = if e2b_configured {
         let e2b_manager = build_e2b_instance_manager(&db_path, &deployment);
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
@@ -542,6 +546,7 @@ async fn main() {
     .with_docker_snapshots(docker_snapshots);
     let xiaoo_environment = XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
         .with_docker_snapshots(docker_snapshots);
+    let (turn_timeout, interaction_timeout) = deployment.turn_timeouts();
     let application = SessionApplication::with_runtime_registry(
         "pi",
         [
@@ -566,6 +571,7 @@ async fn main() {
         std::process::exit(1);
     })
     .with_deployment_policy(deployment.clone())
+    .with_turn_timeouts(turn_timeout, interaction_timeout)
     .with_lease_table(lease_table.clone());
     let snapshot_recovery = application.clone();
     let _snapshot_recovery = tokio::spawn(async move {

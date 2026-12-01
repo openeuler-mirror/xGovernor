@@ -2,11 +2,10 @@ use axum::extract::{rejection::JsonRejection, FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value};
+pub(super) use orchestration_mcp::UniqueJson;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use session_contract::SessionWireError;
-use std::fmt;
 
 use super::response::session_error;
 
@@ -44,64 +43,4 @@ fn reject_json(rejection: JsonRejection) -> Response {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(error)).into_response();
     }
     session_error(error)
-}
-
-pub(super) struct UniqueJson(pub Value);
-
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(UniqueVisitor)
-    }
-}
-
-struct UniqueVisitor;
-
-impl<'de> Visitor<'de> for UniqueVisitor {
-    type Value = UniqueJson;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("JSON without duplicate object keys")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut values = Map::new();
-        while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
-            if values.insert(key, value).is_some() {
-                return Err(de::Error::custom("duplicate object key"));
-            }
-        }
-        Ok(UniqueJson(Value::Object(values)))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut values = Vec::new();
-        while let Some(UniqueJson(value)) = seq.next_element()? {
-            values.push(value);
-        }
-        Ok(UniqueJson(Value::Array(values)))
-    }
-
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(UniqueJson(value.into()))
-    }
-
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(UniqueJson(value.into()))
-    }
-
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(UniqueJson(value.into()))
-    }
-
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(UniqueJson(value.into()))
-    }
-
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(UniqueJson(value.into()))
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(UniqueJson(Value::Null))
-    }
 }

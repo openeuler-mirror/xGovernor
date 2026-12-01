@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 import pkgutil
@@ -54,19 +54,18 @@ class ModeSpec:
     # 已注册的 loader 名（构造任务对象）。
     load_task: str
     # 已注册的 scorer / materializer / artifact reader / official 名。
-    scorer: str = "pytest"
-    materialize: str = "swe-instance"
-    artifact_reader: str = "git_diff"
+    scorer: str
+    materialize: str
+    artifact_reader: str
+    oracle_rel_path: str
+    oracle_host_name: str
     artifact_files_reader: str = ""
     official_eval: str | None = None
     # 沙箱内 oracle 文件（相对 repo 根）；host 侧暂存文件名。
-    oracle_rel_path: str = "testcases.py"
-    oracle_host_name: str = "testcases.py"
     exclude_oracle_from_patch: bool = False
+    require_git_binary_patch: bool = False
     # 产物文件（相对 repo 根）；"" 表示产物是整个 repo 的 git diff（SWE 风格）。
     artifact_rel_path: str = ""
-    # 模式级环境变量（如 E2B_TEMPLATE_NAME），主程序启动时设置。
-    env: dict[str, str] = field(default_factory=dict)
     # 根状态与分支由 e2b、docker 或 OpenCode 宿主提供。
     runtime_backend: str = "e2b"
     configure_cli: Callable[[Any], None] | None = None

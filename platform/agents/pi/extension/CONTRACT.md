@@ -28,6 +28,9 @@ All endpoints are `POST`, JSON request/response bodies, binary content
 base64-encoded. Non-2xx responses use `{"error": {"kind": string, "message": string}}`.
 `index.ts`'s `BridgeClient.post()` turns any non-2xx response into a thrown
 `Error` whose message includes both `kind` and `message`.
+Tool requests require non-empty `x-xgovernor-turn` and
+`x-xgovernor-operation` headers. The authenticated workspace-root lookup
+is available during startup.
 
 ### `POST /v1/workspace-root`
 No body. Response: `{"path": string}`. Implemented for completeness /
@@ -208,6 +211,6 @@ errors. The Rust launcher bounds the probe process to 60 seconds and reaps
 it before removing its temporary directory.
 
 Validation: `npm run typecheck`, `npm test`, `npm run test:integration` (requires
-Pi 0.84.2 and local loopback access). Full runtime integration:
+Pi 1.2.0 and local loopback access). Full runtime integration:
 `cargo test -p platform-agent-pi --test real_pi -- --ignored`.
 All integration requests use local mock providers, not paid APIs.

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FORMAT = "urn:xgovernor:run-record:1"
-PATCH_LIMIT = 8 * 1024 * 1024
+_MAX_PATCH_BYTES = 8 * 1024 * 1024
 TERMINAL = {"completed", "cancelled", "failed", "interrupted"}
 _RUN_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -17,7 +17,7 @@ class NotFound(Exception):
     pass
 
 
-def _read(path):
+def _read(path, limit=-1):
     """Bytes of a regular file inside the run directory; symlinks count as missing."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -26,7 +26,7 @@ def _read(path):
     with os.fdopen(descriptor, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             return None
-        return handle.read()
+        return handle.read(limit)
 
 
 def _size(path):
@@ -104,7 +104,8 @@ def list_runs(runs_dir):
         state = _json(Path(entry.path) / "state.json")
         if not isinstance(state, dict):
             continue
-        request = _json(Path(entry.path) / "config.json")
+        record = state.get("record") or {}
+        request = record.get("request") if "request" in record else _json(Path(entry.path) / "config.json")
         modified = max(
             os.lstat(Path(entry.path) / name).st_mtime
             for name in ("state.json", "events.jsonl")
@@ -128,26 +129,48 @@ def read_record(runs_dir, run_id, after=0):
     directory = run_directory(runs_dir, run_id)
     omitted = []
     patch = None
-    size = _size(directory / "selected.patch")
-    if size is not None and size > PATCH_LIMIT:
+    state = _json(directory / "state.json")
+    projection = (state.pop("record", None) or {}) if isinstance(state, dict) else {}
+    patch_view = state.pop("patch_view", None) if isinstance(state, dict) else None
+    if not isinstance(patch_view, dict):
+        patch_view = {"status": "unregistered"}
+    status, size = patch_view.get("status"), patch_view.get("bytes")
+    if status == "delivered":
+        try:
+            if isinstance(size, int) and 0 <= size <= _MAX_PATCH_BYTES:
+                raw = _read(directory / "selected.patch", size + 1)
+                if raw is not None and len(raw) == size:
+                    patch = raw.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            pass
+        if patch is None:
+            status = "damaged"
+            patch_view = {"status": status}
+    if status == "omitted":
         omitted.append({"artifact_id": "selected.patch", "bytes": size, "reason": "size_limit"})
-    elif size is not None:
-        raw = _read(directory / "selected.patch")
-        patch = None if raw is None else raw.decode("utf-8", "replace")
+    elif status == "damaged":
+        omitted.append({"artifact_id": "selected.patch", "bytes": 0, "reason": "damaged"})
     archive = _size(directory / "workspace.tar")
     if archive is not None:
         omitted.append({"artifact_id": "workspace.tar", "bytes": archive, "reason": "binary"})
+    def projected(field, name):
+        return projection[field] if field in projection else _json(directory / name)
+
+    events = _events(directory / "events.jsonl", after)
+    if isinstance(last_sequence := projection.get("last_sequence"), int):
+        events = [event for event in events if event["sequence"] <= last_sequence]
     return {
         "format": FORMAT,
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "run": _json(directory / "state.json"),
-        "request": _json(directory / "config.json"),
-        "usage": _json(directory / "usage.json"),
-        "result": _json(directory / "result.json"),
-        "failure": _json(directory / "failure.json"),
-        "events": _events(directory / "events.jsonl", after),
+        "run": state,
+        "request": projected("request", "config.json"),
+        "usage": projected("usage", "usage.json"),
+        "result": projected("result", "result.json"),
+        "failure": projected("failure", "failure.json"),
+        "events": events,
         "selection": _json(directory / "selection.json"),
         "patch": patch,
+        "patch_view": patch_view,
         "cleanup": _json(directory / "cleanup.json"),
         "omitted": omitted,
     }

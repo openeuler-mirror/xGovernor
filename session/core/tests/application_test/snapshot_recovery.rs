@@ -1,7 +1,9 @@
 //! Durable snapshot intent recovery using real SQLite reopen boundaries.
 //! Snapshot and archive deletion are recorded fixtures, not full content recovery.
 use super::*;
+use platform_contracts_agent as agent;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{path::Path, time::Instant};
 
 struct RecoveryClock(AtomicU64);
 
@@ -19,12 +21,21 @@ struct RecoveryRuntime {
     fail_archive_delete: AtomicBool,
     reject_restore: AtomicBool,
     probes: AtomicU64,
+    admission: Option<(&'static str, u8)>,
 }
 
 #[async_trait]
 impl AgentRuntime for RecoveryRuntime {
     fn runtime_kind(&self) -> &str {
-        "test"
+        self.admission.map_or("test", |(kind, _)| kind)
+    }
+
+    fn agent_driver(&self) -> Result<Box<dyn agent::AgentDriver + '_>, RuntimeError> {
+        self.admission
+            .map(|(_, fault)| Box::new(AdmissionDriver(self, fault)) as Box<dyn agent::AgentDriver>)
+            .ok_or_else(|| RuntimeError::UnsupportedCapability {
+                capability: "instance_admission".into(),
+            })
     }
 
     fn capabilities(&self) -> BTreeSet<platform_contracts_agent::RuntimeCapability> {
@@ -45,11 +56,6 @@ impl AgentRuntime for RecoveryRuntime {
         Ok(())
     }
 
-    async fn probe_llm(&self, _request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
-        self.probes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
     async fn start(
         &self,
         request: RuntimeStartRequest,
@@ -63,6 +69,11 @@ impl AgentRuntime for RecoveryRuntime {
         runtime_id: &str,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
+        if self.admission.is_some() && self.reject_restore.load(Ordering::SeqCst) {
+            return Err(RuntimeError::NotFound {
+                runtime_id: runtime_id.into(),
+            });
+        }
         self.inner.attach(runtime_id, context).await
     }
 
@@ -72,6 +83,9 @@ impl AgentRuntime for RecoveryRuntime {
     }
 
     async fn check_alive(&self, runtime_id: &str) -> Result<bool, RuntimeError> {
+        if self.admission.is_some() && self.reject_restore.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         self.inner.check_alive(runtime_id).await
     }
 
@@ -93,11 +107,28 @@ impl AgentRuntime for RecoveryRuntime {
         self.inner.cancel(request).await
     }
 
+    async fn export_state(&self, _id: &str) -> Result<agent::RuntimeStateSnapshot, RuntimeError> {
+        if !matches!(self.admission, Some((_, 5))) {
+            return Err(RuntimeError::UnsupportedCapability {
+                capability: "state_export".into(),
+            });
+        }
+        Ok(agent::RuntimeStateSnapshot {
+            runtime_kind: self.runtime_kind().into(),
+            schema_version: 1,
+            state: serde_json::json!({"fresh":true}),
+        })
+    }
+
     async fn export_checkpoint_state(
         &self,
         _id: &str,
     ) -> Result<platform_contracts_agent::RuntimeStateSnapshot, RuntimeError> {
-        Ok(checkpoint_manager_record().runtime_state)
+        let mut state = checkpoint_manager_record().runtime_state;
+        if self.admission.is_some() {
+            state.state = serde_json::json!({"checkpoint":true});
+        }
+        Ok(state)
     }
 
     async fn delete_checkpoint_state(
@@ -113,6 +144,276 @@ impl AgentRuntime for RecoveryRuntime {
         }
         Ok(())
     }
+}
+
+struct AdmissionDriver<'a>(&'a RecoveryRuntime, u8);
+struct PreparedRequest;
+impl agent::PreparedAgentStart for PreparedRequest {}
+
+#[async_trait]
+impl agent::ExecutableProbe for AdmissionDriver<'_> {
+    fn executable_path(&self) -> &Path {
+        Path::new("/proc/self/exe")
+    }
+
+    async fn probe_executable(
+        &self,
+        _: Instant,
+    ) -> Result<agent::ExecutableIdentity, RuntimeError> {
+        if self.1 == 2 {
+            return Err(runtime_rejection("installation"));
+        }
+        Ok(agent::ExecutableIdentity {
+            version: "fixture".into(),
+            build_commit: None,
+        })
+    }
+}
+
+fn runtime_rejection(code: &str) -> RuntimeError {
+    RuntimeError::InvalidRequest {
+        code: code.into(),
+        message: code.into(),
+    }
+}
+
+#[async_trait]
+impl agent::AgentDriver for AdmissionDriver<'_> {
+    fn runtime_kind(&self) -> &str {
+        self.0.runtime_kind()
+    }
+    fn capabilities(&self) -> agent::RuntimeCapabilities {
+        agent::RuntimeCapabilities {
+            features: BTreeSet::new(),
+            cancel_reuse: agent::CancelReuse::Unspecified,
+            checkpoint: agent::CheckpointCapability::Unsupported,
+        }
+    }
+
+    async fn prepare_start(
+        &self,
+        request: &agent::AdmissionRequest<'_>,
+        _: Option<Box<dyn agent::VerifiedAgentState>>,
+        _: Instant,
+    ) -> Result<agent::PreparedAdmission, RuntimeError> {
+        if self.1 == 1 {
+            return Err(runtime_rejection("static"));
+        }
+        let model_probe = if self.1 == 5 {
+            assert_eq!(request.purpose, agent::AdmissionPurpose::Restore);
+            assert_eq!(
+                request.restore_mode,
+                Some(agent::RestoreMode::FilesystemOnly)
+            );
+            assert!(request.start.model.is_none());
+            assert!(request.start.state.is_none());
+            if self.runtime_kind() != "pi" {
+                return Err(runtime_rejection("model_required"));
+            }
+            agent::ModelProbeTarget::Unconfigured
+        } else {
+            agent::ModelProbeTarget::Configured
+        };
+        Ok(agent::PreparedAdmission {
+            features: self.capabilities(),
+            model_probe,
+            probe_key: None,
+            material: Box::new(PreparedRequest),
+        })
+    }
+
+    async fn probe_model(
+        &self,
+        _: &dyn agent::PreparedAgentStart,
+        _: Instant,
+    ) -> agent::ModelProbeResult {
+        use agent::{ModelProbeResult::*, ProbeRejection, ProbeTransient};
+        let attempt = self.0.probes.fetch_add(1, Ordering::SeqCst);
+        match (self.1, attempt, self.runtime_kind()) {
+            (3, _, _) | (4, 0, "xiaoo") => Rejected {
+                kind: ProbeRejection::Unclassified,
+                error: runtime_rejection("model"),
+            },
+            (4, 0, _) => Transient {
+                kind: ProbeTransient::RateLimited,
+                retry_after: None,
+                error: runtime_rejection("rate_limited"),
+            },
+            _ => Verified,
+        }
+    }
+
+    async fn start(
+        &self,
+        _: Box<dyn agent::PreparedAgentStart>,
+        _: agent::DriverExecutionContext,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn open_checks_all_driver_dispositions_before_target_provider_dispatch() {
+    // xiaoO-需求-ACP提示错误分类与单次模型请求.md
+    for kind in ["opencode", "pi", "xiaoo"] {
+        for fault in 0..=4 {
+            let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+            let runtime = Arc::new(RecoveryRuntime {
+                admission: Some((kind, fault)),
+                ..Default::default()
+            });
+            let faults = Arc::new(IntentFaults::default());
+            let app_providers = intent_fault_managers(faults.clone());
+            let app = recovery_application(
+                records.clone(),
+                runtime.clone(),
+                app_providers.clone(),
+                Arc::new(RecoveryClock(AtomicU64::new(100))),
+            );
+            let result = app
+                .open(&service_ctx(), sandbox_request("admission", "e2b"))
+                .await;
+            let accepted = fault == 0 || fault == 4 && kind != "xiaoo";
+            assert_eq!(result.is_ok(), accepted, "{kind}/{fault}: {result:?}");
+            assert_eq!(faults.created.lock().await.len(), usize::from(accepted));
+            assert_eq!(
+                runtime.probes.load(Ordering::SeqCst),
+                if fault == 4 && kind != "xiaoo" {
+                    2
+                } else {
+                    u64::from(fault != 1 && fault != 2)
+                }
+            );
+            assert!(records.operation_intents().await.unwrap().is_empty());
+            if accepted && fault == 0 {
+                let manager = &app_providers["e2b"];
+                let before = manager.backend_for("admission").unwrap();
+                let mut record = records.get("admission").await.unwrap().unwrap();
+                record.runtime.state = serde_json::json!({"history":[]});
+                records.save(record).await.unwrap();
+                runtime.reject_restore.store(true, Ordering::SeqCst);
+                let mut turn = plain_turn_request(None);
+                turn.runtime_id = "admission".into();
+                let ctx = service_ctx();
+                let turn = app.submit_turn(&ctx, turn);
+                if kind == "pi" {
+                    let result =
+                        session_core::application::with_request_deadline(Instant::now(), turn)
+                            .await;
+                    assert!(matches!(
+                        result,
+                        Err(SessionDomainError::Unavailable { message })
+                            if message == "Agent instance admission timed out"
+                    ));
+                } else {
+                    assert!(matches!(
+                        turn.await,
+                        Err(SessionDomainError::UnsupportedCapability { capability, .. })
+                            if capability == "unsupported_capability"
+                    ));
+                }
+                assert!(Arc::ptr_eq(
+                    &before,
+                    &manager.backend_for("admission").unwrap()
+                ));
+                assert_eq!(faults.created.lock().await.len(), 1);
+                assert!(runtime.stops.lock().await.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fresh_load_without_model_admits_only_pi() {
+    for kind in ["pi", "opencode", "xiaoo"] {
+        let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+        let mut checkpoint = checkpoint_manager_record();
+        checkpoint.workspace.root = std::env::current_dir().unwrap().display().to_string();
+        checkpoint.runtime_state.runtime_kind = kind.into();
+        checkpoint.runtime_state.state = serde_json::json!({"incompatible_history":true});
+        records.save_checkpoint(checkpoint).await.unwrap();
+        let runtime = Arc::new(RecoveryRuntime {
+            reject_restore: AtomicBool::new(true),
+            admission: Some((kind, 5)),
+            ..Default::default()
+        });
+        let app = recovery_application(
+            records.clone(),
+            runtime.clone(),
+            snapshot_provider_managers(false),
+            Arc::new(RecoveryClock(AtomicU64::new(100))),
+        );
+        let load = serde_json::from_value(serde_json::json!({
+            "checkpoint_id": "checkpoint-1", "runtime_id": "fresh",
+        }))
+        .unwrap();
+        let result = app
+            .load_checkpoint_with_fresh_runtime(&service_ctx(), load, Some(Default::default()))
+            .await;
+        if kind == "pi" {
+            assert!(result.is_ok(), "{result:?}");
+            let fresh = records.get("fresh").await.unwrap().unwrap();
+            assert_eq!(fresh.runtime.state, serde_json::json!({"fresh":true}));
+        } else {
+            assert!(
+                matches!(result, Err(SessionDomainError::InvalidRequest { message })
+                if message == "model_required")
+            );
+            assert!(records.get("fresh").await.unwrap().is_none());
+        }
+        assert_eq!(runtime.probes.load(Ordering::SeqCst), 0);
+        assert!(records.operation_intents().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fork_preflight_rejection_retires_its_unpublished_snapshot_and_attachment() {
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    let mut parent = test_record();
+    parent.workspace.root = std::env::current_dir().unwrap().display().to_string();
+    parent
+        .capabilities
+        .sandbox
+        .insert(SandboxCapability::Snapshot);
+    parent
+        .capabilities
+        .runtime
+        .extend([RuntimeCapability::StateExport, RuntimeCapability::Fork]);
+    records.save(parent).await.unwrap();
+    let runtime = Arc::new(RecoveryRuntime {
+        admission: Some(("test", 1)),
+        ..Default::default()
+    });
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let providers = snapshot_provider_managers_with_deletes(false, Some(deletes.clone()));
+    start_test_provider(&providers, "runtime-1").await;
+    let before = providers["local"].backend_for("runtime-1").unwrap();
+    let app = recovery_application(
+        records.clone(),
+        runtime.clone(),
+        providers.clone(),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+
+    let request = serde_json::from_value(serde_json::json!({
+        "parent_runtime_id": "runtime-1", "runtime_id": "fork-target",
+    }))
+    .unwrap();
+    let result = app.fork(&service_ctx(), request).await;
+    assert!(matches!(
+        result,
+        Err(SessionDomainError::UnsupportedCapability { capability, .. })
+            if capability == "unsupported_capability"
+    ));
+    assert!(records.operation_intents().await.unwrap().is_empty());
+    assert_eq!(deletes.lock().await.len(), 1);
+    assert_eq!(runtime.archive_deletes.lock().await.len(), 1);
+    assert!(providers["local"].backend_for("fork-target").is_err());
+    assert!(Arc::ptr_eq(
+        &before,
+        &providers["local"].backend_for("runtime-1").unwrap()
+    ));
+    assert!(runtime.stops.lock().await.is_empty());
 }
 
 fn recovery_application(
@@ -173,10 +474,7 @@ async fn rejected_restore_keeps_the_original_session_and_provider() {
             },
             state: Some(checkpoint),
             model: None,
-            binding: platform_contracts_agent::DeploymentBinding {
-                version: 1,
-                ..Default::default()
-            },
+            binding: Default::default(),
             ext: Default::default(),
         },
     )
@@ -210,14 +508,12 @@ impl session_core::SessionDeploymentPolicy for RecoveryDeployment {
         template: Option<&str>,
         _profile: Option<&str>,
     ) -> Result<platform_contracts_agent::DeploymentBinding, SessionDomainError> {
-        Ok(
-            platform_contracts_agent::DeploymentBinding::from_description(
-                None,
-                backend,
-                template,
-                &serde_json::json!({"endpoint":"current"}),
-            ),
-        )
+        Ok(platform_deployment::model::deployment_binding(
+            None,
+            backend,
+            template,
+            &serde_json::json!({"endpoint":"current"}),
+        ))
     }
 }
 
@@ -233,7 +529,7 @@ async fn foreground_retry_preserves_an_isolated_intent_without_probing() {
         Arc::new(RecoveryClock(AtomicU64::new(100))),
     )
     .with_deployment_policy(Arc::new(RecoveryDeployment));
-    let old_binding = platform_contracts_agent::DeploymentBinding::from_description(
+    let old_binding = platform_deployment::model::deployment_binding(
         None,
         "e2b",
         None,
@@ -700,7 +996,7 @@ struct FencedBackend(
 #[async_trait]
 impl platform_contracts_operation::OperationBackend for FencedBackend {
     fn backend_id(&self) -> &str {
-        self.0.backend_id()
+        "e2b"
     }
     fn capabilities(&self) -> platform_contracts_operation::OperationBackendCapabilities {
         self.0.capabilities()

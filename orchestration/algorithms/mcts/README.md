@@ -32,12 +32,12 @@ Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
 The parameter schema is [run-config-v1.schema.json](resources/run-config-v1.schema.json).
 Task arguments go to the task loader. The generic task uses the run goal.
 
-Run management owns the budget. In managed runs, remaining tokens equal the
+Run management owns the public limits. When a token limit is set, remaining tokens equal the
 `plugin.start` budget minus usage from distinct `host.job.completed/failed`
 notifications, the same source used by the manager. Each managed job has one
 immutable terminal usage record, so its job ID is charged once even if the
-notification or receipt is replayed; legacy hosts retain sequence-based accounting. There is no environment
-fallback or separate algorithm token allowance. Expansion stops when remaining
+notification or receipt is replayed; legacy hosts retain sequence-based accounting.
+Managed runs can omit either limit. Expansion stops when remaining
 tokens or remaining time reach the finishing reserve (default 10% of each
 starting allowance, configurable from 0 to 1 via `finish_reserve_ratio`). The
 manager subtracts root preparation and startup time before sending the time
@@ -61,8 +61,9 @@ MCTS expansion, oracle revisions and stop details use version 1 of the
 notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
-Managed host call deadlines are bounded by the run's remaining time: forks and
-snapshots allow up to 120 seconds and other short calls up to 30 seconds.
+Managed host call deadlines are bounded by remaining time when a run has a
+time limit. Forks and snapshots allow up to 120 seconds, and other short calls
+allow up to 30 seconds.
 Agent turns and exec jobs use the manager's `job_timeout_ms` ceiling (default
 1800000, 30 minutes), with no additional algorithm-side ten-minute cap.
 Accepted jobs still run under the overall time budget.

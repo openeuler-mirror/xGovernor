@@ -132,7 +132,7 @@ def collect_candidates(
 ) -> list[Candidate]:
     unique: dict[str, Candidate] = {}
     for node in _iter_tree(root):
-        if not node.state_id or _node_score(node) < min_score:
+        if node is root or not node.state_id or _node_score(node) < min_score:
             continue
         if len(unique) >= MAX_CANDIDATES:
             break

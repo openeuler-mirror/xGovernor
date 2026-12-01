@@ -2,6 +2,7 @@
 //! as evidence of success: reattachment first retires the entire container.
 use super::{args, transport, DockerConfig};
 use platform_contracts_sandbox::ProviderControlError;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::{
@@ -22,10 +23,13 @@ impl Journal {
                 .join(format!("{}.sqlite", config.deployment)),
         )
         .map_err(transport)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(transport)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS docker_control (
+        configure_connection(
+            &db,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(transport)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS docker_control (
                 identity TEXT PRIMARY KEY, state TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
                 updated_ms INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
             PRAGMA user_version=1;").map_err(transport)?;

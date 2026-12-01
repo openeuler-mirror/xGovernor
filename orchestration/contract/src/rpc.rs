@@ -326,8 +326,10 @@ pub struct InitializeResult {
 pub struct WireBudget {
     pub max_iters: std::num::NonZeroU64,
     pub branching: std::num::NonZeroU64,
-    pub max_time_ms: u64,
-    pub max_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
 }
 
 impl WireBudget {
@@ -338,9 +340,10 @@ impl WireBudget {
                 values.insert(key.to_owned(), value.clone());
             }
         }
-        values.insert("max_time_ms".into(), Value::from(config.budget.max_time_ms));
-        values.insert("max_tokens".into(), Value::from(config.budget.max_tokens));
-        serde_json::from_value(serde_json::to_value(values)?)
+        let mut budget: Self = serde_json::from_value(serde_json::to_value(values)?)?;
+        budget.max_time_ms = config.budget.max_time_ms;
+        budget.max_tokens = config.budget.max_tokens;
+        Ok(budget)
     }
 }
 

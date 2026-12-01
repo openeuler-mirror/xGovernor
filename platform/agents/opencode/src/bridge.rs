@@ -8,7 +8,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use platform_agent_support::with_operation_context;
-use platform_contracts_agent::RuntimeUsage;
+use platform_contracts_agent::{ModelProbeResult, ProbeRejection, ProbeTransient, RuntimeUsage};
 use platform_contracts_operation::{
     capability::{
         exec::ExecRequest,
@@ -23,12 +23,14 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 pub(crate) const TOOLS: &[&str] = &["shell", "read", "write", "edit", "glob", "grep"];
 
 pub(crate) struct Bridge {
-    pub backend: Arc<dyn OperationBackend>,
+    pub backend: Option<Arc<dyn OperationBackend>>,
+    probe_result: Mutex<Option<ModelProbeResult>>,
+    probe_ready: Notify,
     pub token: String,
     pub session: RwLock<String>,
     pub turn: RwLock<Option<String>>,
@@ -69,8 +71,18 @@ impl Bridge {
         base: String,
         control_password: String,
     ) -> Arc<Self> {
+        Self::with_backend(Some(backend), key, base, control_password)
+    }
+    pub(super) fn with_backend(
+        backend: Option<Arc<dyn OperationBackend>>,
+        key: String,
+        base: String,
+        control_password: String,
+    ) -> Arc<Self> {
         Arc::new(Self {
             backend,
+            probe_result: Mutex::new(None),
+            probe_ready: Notify::new(),
             token: uuid::Uuid::new_v4().to_string(),
             session: RwLock::new(String::new()),
             turn: RwLock::new(None),
@@ -94,6 +106,16 @@ impl Bridge {
             client: model_http_client(),
         })
     }
+    async fn report_probe(&self, result: ModelProbeResult) {
+        *self.probe_result.lock().await = Some(result);
+        self.probe_ready.notify_one();
+    }
+
+    pub(super) async fn wait_probe(&self) -> ModelProbeResult {
+        self.probe_ready.notified().await;
+        self.probe_result.lock().await.take().expect("probe result")
+    }
+
     pub async fn listen(
         self: &Arc<Self>,
     ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
@@ -127,6 +149,8 @@ impl Bridge {
     }
     async fn path(&self, raw: &str) -> Result<BackendPath, String> {
         self.backend
+            .as_ref()
+            .ok_or("Tool is disabled")?
             .paths()
             .resolve_path(ResolvePathRequest {
                 raw_path: raw.into(),
@@ -136,6 +160,7 @@ impl Bridge {
             .map_err(|_| "Sandbox path could not be resolved".into())
     }
     async fn execute(&self, name: &str, args: &Value) -> Result<String, String> {
+        let backend = self.backend.as_ref().ok_or("Tool is disabled")?;
         let text = |k: &str| {
             args[k]
                 .as_str()
@@ -149,7 +174,7 @@ impl Bridge {
                     return Err("Background commands are disabled".into());
                 }
                 let cwd = self.path(args["workdir"].as_str().unwrap_or(".")).await?;
-                self.backend
+                backend
                     .exec()
                     .exec(ExecRequest {
                         command: text("command")?,
@@ -173,8 +198,7 @@ impl Bridge {
             }
             "read" => {
                 let path = self.path(&text("path")?).await?;
-                if self
-                    .backend
+                if backend
                     .files()
                     .stat(&path)
                     .await
@@ -182,7 +206,7 @@ impl Bridge {
                     .kind
                     == Some(PathKind::Directory)
                 {
-                    self.backend
+                    backend
                         .search()
                         .glob(GlobRequest {
                             pattern: "*".into(),
@@ -192,7 +216,7 @@ impl Bridge {
                         .await
                         .map(|p| p.into_iter().map(|p| p.0).collect::<Vec<_>>().join("\n"))
                 } else {
-                    self.backend
+                    backend
                         .files()
                         .read_bytes(ReadBytesRequest { path })
                         .await
@@ -217,8 +241,7 @@ impl Bridge {
                 let content = if name == "write" {
                     text("content")?
                 } else {
-                    let bytes = self
-                        .backend
+                    let bytes = backend
                         .files()
                         .read_bytes(ReadBytesRequest { path: path.clone() })
                         .await
@@ -240,12 +263,12 @@ impl Bridge {
                         source.replacen(&old, &new, 1)
                     }
                 };
-                self.backend
+                backend
                     .files()
                     .write_bytes(WriteBytesRequest {
                         path,
                         content: content.into_bytes(),
-                        mode: if self.backend.capabilities().supports_atomic_write {
+                        mode: if backend.capabilities().supports_atomic_write {
                             WriteMode::AtomicOverwrite
                         } else {
                             WriteMode::Overwrite
@@ -254,8 +277,7 @@ impl Bridge {
                     .await
                     .map(|_| "File updated".into())
             }
-            "glob" => self
-                .backend
+            "glob" => backend
                 .search()
                 .glob(GlobRequest {
                     pattern: text("pattern")?,
@@ -264,8 +286,7 @@ impl Bridge {
                 })
                 .await
                 .map(|v| v.into_iter().map(|p| p.0).collect::<Vec<_>>().join("\n")),
-            "grep" => self
-                .backend
+            "grep" => backend
                 .search()
                 .grep(GrepRequest {
                     query: text("pattern")?,
@@ -394,6 +415,12 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
         )
             .into_response();
     }
+    let probe = b.backend.is_none();
+    if probe {
+        let request = value.as_object_mut().expect("model request is an object");
+        request.remove("tools");
+        request.remove("tool_choice");
+    }
     let names: Vec<&str> = value["tools"]
         .as_array()
         .into_iter()
@@ -444,7 +471,17 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
     }
     // Count logical requests, not rate-limit retries. The native final step may
     // request continuations after truncated output; those must not extend a turn.
-    let count = b.model_requests.fetch_add(1, Ordering::AcqRel) + 1;
+    let count = if probe {
+        if b.model_requests
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return (StatusCode::CONFLICT, "Model probe already dispatched").into_response();
+        }
+        1
+    } else {
+        b.model_requests.fetch_add(1, Ordering::AcqRel) + 1
+    };
     let max = b.max_requests.load(Ordering::Acquire);
     if count >= max {
         b.limit_reached.store(true, Ordering::Release);
@@ -478,7 +515,7 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
             .send()
             .await;
         if let Ok(r) = &result {
-            if r.status() == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
+            if !probe && r.status() == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
                 let delay = r
                     .headers()
                     .get(header::RETRY_AFTER)
@@ -496,6 +533,40 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
         }
         break result;
     };
+    if probe {
+        use std::time::Duration;
+        let error = || super::failure("OpenCode model request failed");
+        let rejection = |kind| ModelProbeResult::Rejected {
+            kind,
+            error: error(),
+        };
+        let transient = |kind, retry_after| ModelProbeResult::Transient {
+            kind,
+            retry_after,
+            error: error(),
+        };
+        let result = match &response {
+            Ok(r) if r.status().is_success() => None,
+            Ok(r) => Some(match r.status().as_u16() {
+                401 | 403 => rejection(ProbeRejection::Authentication),
+                404 => rejection(ProbeRejection::ModelUnavailable),
+                429 => transient(
+                    ProbeTransient::RateLimited,
+                    r.headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse().ok())
+                        .map(Duration::from_secs),
+                ),
+                500..=599 => transient(ProbeTransient::ProviderUnavailable, None),
+                _ => rejection(ProbeRejection::Unclassified),
+            }),
+            Err(error) => Some(probe_transport_error(error)),
+        };
+        if let Some(result) = result {
+            b.report_probe(result).await;
+        }
+    }
     match response {
         Ok(r) if r.status().is_success() => {
             let content_type = r.headers().get(header::CONTENT_TYPE).cloned();
@@ -506,12 +577,24 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                 let mut reported = None;
                 let mut forwarding = Some(tx);
                 while let Some(chunk) = stream.next().await {
+                    if probe {
+                        if let Err(error) = &chunk {
+                            b.report_probe(probe_transport_error(error)).await;
+                            return;
+                        }
+                    }
                     if let Ok(bytes) = &chunk {
                         pending.extend_from_slice(bytes);
                         while let Some(end) = pending.iter().position(|c| *c == b'\n') {
                             let line: Vec<u8> = pending.drain(..=end).collect();
-                            let data = line.strip_prefix(b"data: ").unwrap_or(&line);
+                            let data = line.strip_prefix(b"data:").unwrap_or(&line);
                             if let Ok(v) = serde_json::from_slice::<Value>(data) {
+                                if probe {
+                                    if let Some(result) = probe_frame(&v) {
+                                        b.report_probe(result).await;
+                                        return;
+                                    }
+                                }
                                 if let Some(u) = provider_usage(&v) {
                                     reported = Some(u);
                                 }
@@ -536,6 +619,16 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
                         }
                     }
                 }
+                if probe {
+                    let data = pending.strip_prefix(b"data:").unwrap_or(&pending);
+                    let result = serde_json::from_slice(data)
+                        .ok()
+                        .as_ref()
+                        .and_then(probe_frame)
+                        .unwrap_or_else(incomplete_probe);
+                    b.report_probe(result).await;
+                    return;
+                }
                 if let Ok(v) = serde_json::from_slice::<Value>(&pending) {
                     if let Some(u) = provider_usage(&v) {
                         reported = Some(u);
@@ -555,6 +648,38 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
             out
         }
         _ => (StatusCode::BAD_GATEWAY, "Model request failed").into_response(),
+    }
+}
+
+fn probe_frame(value: &Value) -> Option<ModelProbeResult> {
+    if !value["error"].is_null() {
+        return Some(incomplete_probe());
+    }
+    match value["choices"][0]["finish_reason"].as_str()? {
+        "stop" | "length" => Some(ModelProbeResult::Verified),
+        _ => Some(incomplete_probe()),
+    }
+}
+
+fn incomplete_probe() -> ModelProbeResult {
+    ModelProbeResult::Rejected {
+        kind: ProbeRejection::Unclassified,
+        error: super::failure("OpenCode model probe did not receive a normal terminal frame"),
+    }
+}
+
+fn probe_transport_error(error: &reqwest::Error) -> ModelProbeResult {
+    let kind = if error.is_timeout() {
+        ProbeTransient::Deadline
+    } else if error.is_connect() {
+        ProbeTransient::Connection
+    } else {
+        return incomplete_probe();
+    };
+    ModelProbeResult::Transient {
+        kind,
+        retry_after: None,
+        error: super::failure("OpenCode model request failed"),
     }
 }
 

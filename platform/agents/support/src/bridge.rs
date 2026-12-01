@@ -110,7 +110,6 @@ impl Bridge {
 
 fn router(bridge: Arc<Bridge>) -> Router {
     Router::new()
-        .route("/v1/workspace-root", post(workspace_root_handler))
         .route("/v1/resolve", post(resolve_handler))
         .route("/v1/stat", post(stat_handler))
         .route("/v1/read", post(read_handler))
@@ -120,8 +119,10 @@ fn router(bridge: Arc<Bridge>) -> Router {
         .route("/v1/exec", post(exec_handler))
         .route("/v1/glob", post(glob_handler))
         .route("/v1/grep", post(grep_handler))
+        .route_layer(axum::middleware::from_fn(operation_context))
+        // Startup only needs authenticated workspace metadata, without a turn.
+        .route("/v1/workspace-root", post(workspace_root_handler))
         .layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024))
-        .layer(axum::middleware::from_fn(operation_context))
         .with_state(bridge)
 }
 
@@ -140,7 +141,9 @@ async fn operation_context(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     match (turn, operation) {
-        (Some(turn_id), Some(operation_id)) if !turn_id.is_empty() && !operation_id.is_empty() => {
+        (Some(turn_id), Some(operation_id))
+            if !turn_id.trim().is_empty() && !operation_id.trim().is_empty() =>
+        {
             crate::with_operation_context(
                 platform_contracts_operation::OperationContext {
                     turn_id,
@@ -150,7 +153,7 @@ async fn operation_context(
             )
             .await
         }
-        _ => next.run(request).await,
+        _ => bad_request_response("agent tools require a turn and operation identifier".into()),
     }
 }
 

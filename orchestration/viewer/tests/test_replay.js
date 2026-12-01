@@ -74,6 +74,25 @@ test("reads run-directory files", () => {
   assert.equal(rec.run.status, "completed");
 });
 
+test("checks projected patch byte length and UTF-8 before delivery", () => {
+  const state = JSON.stringify({ patch_view: { status: "delivered", bytes: 2 } });
+  const read = (bytes) => R.fromFiles({ "state.json": state, "selected.patch": bytes });
+  assert.equal(read(Buffer.from("é")).patch, "é");
+  const bomPatch = Buffer.from("\ufeff\ufeff+change\n");
+  const withBOM = R.fromFiles({
+    "state.json": JSON.stringify({ patch_view: { status: "delivered", bytes: bomPatch.length } }),
+    "selected.patch": bomPatch,
+  });
+  assert.equal(withBOM.patch, "\ufeff+change\n");
+  assert.equal(read(bomPatch).patch_view.status, "damaged");
+  for (const bytes of [undefined, Buffer.from("éx"), Buffer.from([0xff, 0xfe])]) {
+    const record = read(bytes);
+    assert.equal(record.patch, null);
+    assert.equal(record.patch_view.status, "damaged");
+    assert.equal(record.omitted[0].reason, "damaged");
+  }
+});
+
 test("places nodes caught in a parent cycle and replays by sequence, not position", () => {
   const cyc = R.normalize({ events: [
     { sequence: 10, type: "node", payload: { node_id: "x", parents: ["y"], role: "r", status: "s" } },
@@ -91,4 +110,29 @@ test("unwraps a saved result response", () => {
   assert.equal(rec.result.answer, "a");
   assert.equal(rec.failure.code, "c");
   assert.equal(rec.run.status, "failed");
+});
+
+test("collects MCTS author rounds and keeps the author out of the search tree", () => {
+  sequence = 0;
+  const run = R.normalize({ format: R.FORMAT, events: [
+    ev("node", { node_id: "root", parents: [], role: "root", status: "prepared" }),
+    ev("node", { node_id: "author", parents: ["root"], role: "author", status: "running" }),
+    ev("node", { node_id: "root/c0", parents: ["root"], role: "solver", status: "running" }),
+    ev("node", { node_id: "author", parents: ["root"], role: "author", status: "completed" }),
+    mcts("oracle", { node_id: "author", revision: 0 }),
+    mcts("oracle", { node_id: "root/c0", revision: 0 }),
+    mcts("oracle", { node_id: "author", revision: 1 }),
+    ev("node", { node_id: "author", parents: ["root"], role: "author", status: "running" }),
+    ev("node", { node_id: "author", parents: ["root"], role: "author", status: "failed" }),
+  ] });
+  const early = R.project(run, 2);
+  assert.equal(early.algorithm, null);
+  assert.deepEqual(early.authorRounds.map((r) => [r.version, r.end, r.failed]), [[null, null, false]]);
+  const state = R.project(run);
+  assert.equal(state.algorithm, "mcts");
+  assert.deepEqual(state.authorRounds.map((r) => [r.version, r.revision, r.failed, r.end !== null]),
+    [[0, false, false, true], [1, true, false, true], [null, true, true, true]]);
+  const { positions, edges } = R.layout(state, new Set(["author"]));
+  assert.deepEqual(Array.from(positions.keys()).sort(), ["root", "root/c0"]);
+  assert.ok(edges.every((edge) => edge.to !== "author" && edge.from !== "author"));
 });

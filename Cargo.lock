@@ -1071,8 +1071,10 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-execution",
  "platform-sandbox",
+ "platform-storage",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1153,8 +1155,10 @@ dependencies = [
  "platform-agent-xiaoo",
  "platform-contracts-agent",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-execution",
  "platform-sandbox",
+ "platform-storage",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1206,6 +1210,7 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-execution",
  "platform-sandbox",
  "reqwest",
  "serde",
@@ -1227,6 +1232,7 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-sandbox",
  "reqwest",
  "serde",
@@ -1245,14 +1251,17 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "libc",
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-execution",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -1265,6 +1274,7 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-execution",
  "platform-sandbox",
  "reqwest",
@@ -1278,6 +1288,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "platform-compat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "platform-agent-opencode",
+ "platform-agent-pi",
+ "platform-agent-xiaoo",
+ "platform-contracts-agent",
+ "platform-contracts-sandbox",
+ "platform-execution",
+ "platform-sandbox",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "platform-contracts-agent"
 version = "0.1.0"
 dependencies = [
@@ -1285,7 +1315,6 @@ dependencies = [
  "platform-contracts-operation",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
 ]
 
@@ -1311,6 +1340,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "platform-deployment"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "platform-contracts-agent",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "url",
+]
+
+[[package]]
 name = "platform-execution"
 version = "0.1.0"
 dependencies = [
@@ -1323,6 +1365,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1338,6 +1381,8 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
+ "platform-storage",
  "rand 0.8.7",
  "reqwest",
  "rusqlite",
@@ -1350,6 +1395,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "platform-storage"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]
@@ -1850,8 +1902,10 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-execution",
  "platform-sandbox",
+ "platform-storage",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1881,7 +1935,9 @@ dependencies = [
  "platform-contracts-agent",
  "platform-contracts-operation",
  "platform-contracts-sandbox",
+ "platform-deployment",
  "platform-sandbox",
+ "platform-storage",
  "reqwest",
  "rusqlite",
  "serde",

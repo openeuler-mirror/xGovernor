@@ -1,0 +1,11 @@
+[Unit]
+Description=xGovernor session service
+After=network.target
+
+[Service]
+EnvironmentFile=%h/.config/xg-server/server.env
+ExecStart=%h/.local/share/xg-server/bin/xg-server
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

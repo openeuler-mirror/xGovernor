@@ -1,15 +1,44 @@
 //! Run lease maintenance alongside the worker's asynchronous operations.
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use orchestration_contract::execution::{
     BackendError, CallContext, Capability, ExecutionBackend, MutationContext, MutationResult,
     OperationIdentity, OperationResolution, RenewRunLeaseRequest,
 };
-use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
+use tokio::{
+    sync::oneshot,
+    task::JoinHandle,
+    time::{interval_at, timeout, Instant, MissedTickBehavior},
+};
 
 use crate::Result;
 
 const METHOD: &str = "host.renew_run_lease";
+
+type LeaseError = Box<dyn std::error::Error + Send + Sync>;
+
+pub(crate) struct LeaseMonitor {
+    stop: oneshot::Sender<()>,
+    failed: oneshot::Receiver<LeaseError>,
+    task: JoinHandle<()>,
+}
+
+impl LeaseMonitor {
+    pub(crate) async fn failure(&mut self) -> LeaseError {
+        (&mut self.failed)
+            .await
+            .unwrap_or_else(|_| "run lease monitor stopped".into())
+    }
+
+    pub(crate) async fn stop(mut self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.task.await?;
+        match self.failed.try_recv() {
+            Ok(error) => Err(error),
+            Err(_) => Ok(()),
+        }
+    }
+}
 
 pub(crate) struct Heartbeat {
     backend: Arc<dyn ExecutionBackend>,
@@ -49,17 +78,31 @@ impl Heartbeat {
         Ok(heartbeat)
     }
 
-    pub(crate) async fn failure(mut self) -> Box<dyn std::error::Error + Send + Sync> {
+    pub(crate) fn monitor(self) -> Option<LeaseMonitor> {
         if !self.enabled {
-            return pending().await;
+            return None;
         }
+        let (stop, shutdown) = oneshot::channel();
+        let (report, failed) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Err(error) = self.run(shutdown).await {
+                let _ = report.send(error);
+            }
+        });
+        Some(LeaseMonitor { stop, failed, task })
+    }
+
+    async fn run(mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
         let mut tick = interval_at(self.next, self.period);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
-            if let Err(error) = self.renew().await {
-                return error;
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                _ = tick.tick() => {}
             }
+            // Stop between renewals so an active mutation can finish or reconcile.
+            self.renew().await?;
         }
     }
 

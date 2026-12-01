@@ -3,6 +3,7 @@ use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use platform_contracts_sandbox::BackendId;
+use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -101,14 +102,19 @@ impl Ledger {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
         let db = Connection::open_with_flags(root.join("ledger.sqlite"), flags).map_err(io)?;
+        configure_connection(
+            &db,
+            ConnectionMode::Write,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(io)?;
         Ok(Self { db, _lock: lock })
     }
 
     pub fn initialize(&self, source: &Path, source_exists: bool) -> Result<()> {
         self.db
             .execute_batch(
-                "PRAGMA synchronous=FULL;
-                 CREATE TABLE IF NOT EXISTS source (id INTEGER PRIMARY KEY CHECK (id=1), path TEXT NOT NULL);
+                "CREATE TABLE IF NOT EXISTS source (id INTEGER PRIMARY KEY CHECK (id=1), path TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, body TEXT NOT NULL);",
             )
             .map_err(io)?;

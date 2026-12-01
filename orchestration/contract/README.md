@@ -108,9 +108,10 @@ stream name. Backend cancellation distinguishes cancelling, stopped, completed
 and failed; the wire maps stopped to failed (confirmed cancellation), preserves
 completed for a job that already finished, and never sends `stopped`.
 
-`WireBudget` is the closed existing four-field shape: positive `max_iters` and
-`branching`, plus `max_time_ms` and `max_tokens`. The two search settings are
-read from algorithm parameters and never added to common run configuration.
+`WireBudget` contains positive `max_iters` and `branching` from algorithm
+parameters. The manager sends `max_time_ms` and `max_tokens` only when the
+approved public budget sets them. Public budget fields use `null` for an
+unset limit.
 Algorithm lifecycle response types retain their existing status vocabulary;
 `AlgorithmRunStatus` excludes the manager-only interrupted state. Wait results
 preserve optional reason, findings and required_input.
@@ -137,9 +138,10 @@ host-only capability. The worker supplies an optional positive `token_budget`
 in the backend request, charged against total input and output tokens.
 Algorithm RPC requests cannot set it. Backends without the capability reject
 a supplied budget as unsupported. Run management records the soft limit mode
-when dispatching through a backend that omits the capability.
+when a token limit is set and the backend omits the capability.
 
-Reserve from the run's remaining tokens before dispatch, excluding other
+With a token limit and a capable backend, reserve from the run's remaining
+tokens before dispatch, excluding other
 in-flight reservations. Reuse the original reservation on an idempotent retry.
 A confirmed rejection releases it. An unknown outcome retains it until
 reconciliation. Settle known usage once per accepted job. The worker can

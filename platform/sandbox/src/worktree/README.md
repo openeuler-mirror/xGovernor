@@ -1,7 +1,7 @@
 # Worktree provider
 
 Use E2B in production. Worktree is experimental. The
-[installation guide](../../../../docs/install.md#实验后端) describes when
+[installation guide](../../../../docs/deploy.md#实验后端) describes when
 to use the experimental backends.
 
 ## Supported features

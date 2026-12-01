@@ -361,9 +361,10 @@ class Runner:
             save(folder / "turn-result.json", terminal)
             if terminal.get("kind") != "turn_completed" or terminal.get("outcome") != "complete":
                 raise RuntimeError(f"Agent did not complete successfully: {terminal}")
-            # HEAD includes staged changes; intent-to-add includes new non-ignored files.
-            patch = execute("cd /testbed && git add -N -- . && git diff --binary HEAD -- .")
-            (folder / "model.patch").write_text(patch)
+            from xgovernor_tasks.swe_bench.artifact import git_patch_script
+
+            patch = execute("cd /testbed\n" + git_patch_script())
+            (folder / "model.patch").write_bytes(patch.encode("utf-8"))
             prediction = {"instance_id": row["instance_id"], "model_name_or_path": self.args.model,
                           "model_patch": patch}
             save(folder / "prediction.json", prediction)
@@ -424,7 +425,7 @@ class Runner:
         from xgovernor_tasks.swe_bench.official import evaluate_instance
 
         return evaluate_instance(
-            spec, row, prediction, folder, docker=self.docker_cmd, cpus=self.args.cpus,
+            spec, row, prediction, folder, docker=self.docker_cmd, arch=self.args.arch, cpus=self.args.cpus,
             memory_mb=self.args.memory_mb, timeout=self.args.test_timeout, save=save,
         )
 
@@ -537,18 +538,24 @@ def main(argv=None):
         raise ValueError("--run-id must be a simple directory name")
     root = args.output_dir.expanduser().absolute() / name
     runner = Runner(args, root, key)
-    runner.docker_cmd("info", "--format", "{{.OSType}}", timeout=30)
+    docker_available = True
+    try:
+        runner.docker_cmd("info", "--format", "{{.OSType}}", timeout=30)
+    except FileNotFoundError:
+        docker_available = False
     root.mkdir(parents=True, mode=0o700, exist_ok=False)
     log(f"Context output: {root}")
     try:
-        return run_batch(args, root, runner, rows, ids, predictions, make_test_spec)
+        return run_batch(args, root, runner, rows, ids, predictions, make_test_spec, docker_available=docker_available)
     finally:
         # Evaluation-only and pre-agent failures have no context to retain.
         with contextlib.suppress(OSError):
             root.rmdir()
 
 
-def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
+def run_batch(args, root, runner, rows, ids, predictions, make_test_spec, *, docker_available=True):
+    from xgovernor_tasks.swe_bench.official import official_image_key, official_outcome
+
     batch_start = time.monotonic()
     results = {}
     completed = 0
@@ -558,21 +565,29 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
         row = rows[iid]
         log(f"[{index}/{len(ids)}] {iid}")
         start = time.monotonic()
-        result = {"instance_id": iid, "status": "error", "resolved": False}
+        if not docker_available:
+            evaluation = official_outcome("not_run", reason="host Docker is unavailable")
+            return {"instance_id": iid, **evaluation, "evaluation": evaluation}
+        result = {"instance_id": iid, "status": "error", "resolved": None}
         # Each concurrent case owns its daemon state, temp directory, and trace path.
         with tempfile.TemporaryDirectory(prefix="xgovernor-swe-") as temporary:
             folder = Path(temporary)
             try:
                 spec = make_test_spec(row, namespace="swebench", arch=args.arch)
                 if args.mode == "run":
-                    image = runner.ensure_image(spec.instance_image_key, folder)
+                    image = runner.ensure_image(official_image_key(iid, args.arch), folder)
                     prediction = runner.run_agent(row, image, folder)
                 else:
                     prediction = predictions.get(iid) or {"instance_id": iid, "model_name_or_path": args.mode,
-                        "model_patch": args.patch.read_text() if args.patch else ""}
-                result.update(runner.evaluate(spec, row, prediction, folder))
-                passed = result["baseline_valid"] if args.mode == "baseline" else result["resolved"]
-                result["status"] = "baseline_verified" if args.mode == "baseline" and passed else "resolved" if passed else "unresolved"
+                        "model_patch": args.patch.read_bytes().decode("utf-8") if args.patch else ""}
+                evaluation = runner.evaluate(spec, row, prediction, folder)
+                result.update(evaluation, evaluation=evaluation)
+                if evaluation["status"] == "evaluated":
+                    passed = result["baseline_valid"] if args.mode == "baseline" else result["resolved"]
+                    if args.mode == "baseline" and passed:
+                        result["status"] = "baseline_verified"
+                    else:
+                        result["status"] = "resolved" if passed else "unresolved"
                 cleanup = folder / "cleanup.json"
                 if cleanup.exists() and (errors := json.loads(cleanup.read_text())["errors"]):
                     result["status"] = "error"
@@ -581,7 +596,8 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
                 result.update(status="interrupted", error="Interrupted by user")
                 interruption.set()
             except Exception as exc:
-                result["error"] = redact(str(exc))
+                reason = redact(str(exc))
+                result.update(error=reason, evaluation=official_outcome("error", reason=reason))
             finally:
                 trace = folder / "trace.jsonl"
                 if trace.is_file():
@@ -612,26 +628,27 @@ def run_batch(args, root, runner, rows, ids, predictions, make_test_spec):
                 results[iid] = {"instance_id": iid, "status": "interrupted", "error": "Interrupted by user"}
                 raise
             except Exception as exc:
-                results[iid] = {"instance_id": iid, "status": "error", "resolved": False,
+                results[iid] = {"instance_id": iid, "status": "error", "resolved": None,
                                 "error": redact(str(exc))}
             completed += 1
             item = results[iid]
+            detail = item.get("error") or item.get("reason")
             log(f"[{completed}/{len(ids)} done] {iid}: {item['status']} ({item.get('elapsed_seconds', 0)}s)"
-                + (f": {item['error']}" if "error" in item else ""))
+                + (f": {detail}" if detail else ""))
             if interruption.is_set():
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
         interrupted = True
         for future, iid in futures.items():
             if future.cancel():
-                results[iid] = {"instance_id": iid, "status": "not_run", "resolved": False}
+                results[iid] = {"instance_id": iid, "status": "not_run", "resolved": None}
     finally:
         pool.shutdown(wait=True, cancel_futures=interrupted)
     if interrupted:
         for iid in ids:
-            results.setdefault(iid, {"instance_id": iid, "status": "not_run", "resolved": False})
+            results.setdefault(iid, {"instance_id": iid, "status": "not_run", "resolved": None})
 
-    ordered = [results.get(iid, {"instance_id": iid, "status": "not_run", "resolved": False}) for iid in ids]
+    ordered = [results.get(iid, {"instance_id": iid, "status": "not_run", "resolved": None}) for iid in ids]
     passed = sum(r["status"] in ("resolved", "baseline_verified") for r in ordered)
     batch_elapsed = round(time.monotonic() - batch_start, 2)
     summary = {
@@ -662,7 +679,7 @@ def write_summary_markdown(path, summary):
              f"- Wall time: **{summary['elapsed_seconds']} s**", "",
              "| Instance | Status | Time (s) | Error |", "|---|---|---:|---|"]
     for case in summary["cases"]:
-        error = redact(str(case.get("error", ""))).replace("|", "\\|").replace("\n", " ")
+        error = redact(str(case.get("error") or case.get("reason", ""))).replace("|", "\\|").replace("\n", " ")
         lines.append(f"| `{case['instance_id']}` | {case['status']} | "
                      f"{case.get('elapsed_seconds', '')} | {error} |")
     Path(path).write_text("\n".join(lines) + "\n")
