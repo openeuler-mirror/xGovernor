@@ -178,6 +178,13 @@
         },
         "name": {
           "enum": [
+            "author_round",
+            "node_stage",
+            "branch_message",
+            "parent_choice",
+            "retry",
+            "evaluation",
+            "official_evaluation",
             "expansion",
             "oracle",
             "turn_failed",
@@ -190,7 +197,12 @@
           ]
         },
         "data": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "tokens": {"type": "integer"},
+            "truncated": {"type": "boolean"},
+            "detail_artifact": {"type": "string"}
+          }
         }
       },
       "required": [
@@ -202,6 +214,105 @@
       ],
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": {"properties": {"name": {"const": "author_round"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "round", "phase", "trigger_nodes"],
+            "properties": {
+              "reason": {"type": "string"},
+              "revision_diff": {"type": "string"},
+              "node_id": {"type": "string"},
+              "round": {"type": "integer"},
+              "phase": {"type": "string"},
+              "base_revision": {"type": "integer"},
+              "trigger_nodes": {"type": "array", "items": {"type": "string"}},
+              "revision": {"type": "integer"},
+              "digest": {"type": "string"},
+              "state_ref": {"type": "string"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "node_stage"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "stage"],
+            "properties": {
+              "parent_id": {"type": "string"},
+              "fork_source": {"type": "string"},
+              "error_class": {"type": "string"},
+              "node_id": {"type": "string"},
+              "stage": {"type": "string"},
+              "state_ref": {"type": "string"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "branch_message"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "role", "summary"],
+            "properties": {
+              "attempt": {"type": "integer"},
+              "stop_reason": {"enum": ["max_turns", "model_output_limit"]},
+              "job_id": {"type": ["string", "null"]},
+              "node_id": {"type": "string"},
+              "role": {"type": "string"},
+              "summary": {"type": "string"},
+              "query": {"type": "string"},
+              "tools": {"type": "array", "items": {"type": "string"}}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "parent_choice"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "round", "visits", "uct"],
+            "properties": {
+              "candidates": {"type": "array"},
+              "node_id": {"type": "string"},
+              "round": {"type": "integer"},
+              "visits": {"type": "integer"},
+              "uct": {"type": ["number", "null"]}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "retry"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "attempt", "reason"],
+            "properties": {
+              "node_id": {"type": "string"},
+              "attempt": {"type": "integer"},
+              "reason": {"type": "string"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "evaluation"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "feedback", "revision", "score", "purpose"],
+            "properties": {
+              "checks": {"type": "array"},
+              "node_id": {"type": "string"},
+              "feedback": {"type": "string"},
+              "revision": {"type": ["integer", "null"]},
+              "score": {"type": "number"},
+              "purpose": {"type": "string"},
+              "state_ref": {"type": "string"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "official_evaluation"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "status"],
+            "properties": {
+              "node_id": {"type": "string"},
+              "status": {"type": "string"},
+              "reason": {"type": "string"},
+              "tests": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}}}
+            }
+          }}}
+        },
         {
           "if": {
             "properties": {
@@ -261,7 +372,8 @@
                 "required": ["node_id", "reason"],
                 "properties": {
                   "node_id": {"type": "string"},
-                  "reason": {"type": "string"}
+                  "reason": {"type": "string"},
+                  "partial_output": {"type": "string"}
                 },
                 "additionalProperties": false
               }

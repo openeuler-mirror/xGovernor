@@ -30,5 +30,7 @@ MODES.register(
         exclude_oracle_from_patch=True,
         require_git_binary_patch=True,
         configure_cli=configure_cli,
+        snapshot_scoring_oracle=True,
+        evaluation_checks=scorer.checks,
     )
 )

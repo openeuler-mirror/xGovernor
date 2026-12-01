@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import json
 import os
 from dataclasses import dataclass
@@ -160,7 +161,7 @@ class ZSoftTask:
 
     def bootstrap_prepare(self, host, branch_id) -> None:
         """ZSoft 在物化前把反作弊 bundle 上传进沙箱。"""
-        host.file_write(branch_id, SANDBOX_BUNDLE_TAR, self.bundle_bytes(), timeout_ms=120000, idempotency_key=f"zsoft:bundle:{branch_id}")
+        host.file_write(branch_id, SANDBOX_BUNDLE_TAR, self.bundle_bytes(), timeout_ms=limits.operation_ms(), idempotency_key=f"zsoft:bundle:{branch_id}")
 
     def bootstrap_post(self, host, branch_id, *, wait_job) -> None:
         """ZSoft 在物化成功后对纯净 repo 打快照（供 verify/预检替换 /workspace/code）。"""

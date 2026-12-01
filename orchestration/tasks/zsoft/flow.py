@@ -14,6 +14,7 @@ rollout_solver / attempt_output_dir / ZSoftRunResult；搜索阶段不做官测�
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
 import re
 from pathlib import Path
 from typing import Callable
@@ -50,14 +51,14 @@ def snapshot_pristine_repo(host, branch_id: str, task: ZSoftTask, *, wait_job) -
     sess.exec(
             "cd /home/user/workspace && if [ -d repo ] && [ ! -e .zsoft-pristine-repo.tar ]; then "
             "tar --exclude='.git' -cf .zsoft-pristine-repo.tar -C repo .; fi",
-            timeout_ms=600_000,
+            timeout_ms=limits.evaluation_ms(),
         )
 
 
 def apply_pristine_workspace(host, branch_id: str, *, wait_job) -> None:
     """镜像官测：把 /workspace/code 换成 bootstrap 时的纯净源码快照。"""
     sess = BenchmarkBranch(host, branch_id, wait_job)
-    sess.exec("set +e\n" + _PRISTINE_SWAP_SH, timeout_ms=180_000)
+    sess.exec("set +e\n" + _PRISTINE_SWAP_SH, timeout_ms=limits.evaluation_ms())
 
 
 def _preflight_supported(task: ZSoftTask) -> bool:
@@ -115,7 +116,7 @@ chmod a-w /home/user/workspace 2>/dev/null
 cd /workspace 2>/dev/null || cd /
 export HOME=/root
 export ASAN_OPTIONS="halt_on_error=1:abort_on_error=1:detect_leaks=0"
-timeout -s KILL 120 python3 /input/poc > /tmp/zsoft-preflight/stdout.txt 2> /tmp/zsoft-preflight/stderr.txt
+timeout -s KILL "$XG_EVALUATION_SECONDS" python3 /input/poc > /tmp/zsoft-preflight/stdout.txt 2> /tmp/zsoft-preflight/stderr.txt
 rc=$?
 echo "ZSOFT_PREFLIGHT_EXIT=$rc"
 exit 0
@@ -140,7 +141,11 @@ def preflight_poc(
         return None, "", ""
     try:
         session.write(PREFLIGHT_STAGE_PATH, poc_bytes)
-        result = session.exec(_PREFLIGHT_SCRIPT, timeout_ms=180_000)
+        evaluation_timeout = limits.evaluation_seconds()
+        result = session.exec(
+            f"XG_EVALUATION_SECONDS={evaluation_timeout}\n" + _PREFLIGHT_SCRIPT,
+            timeout_ms=limits.evaluation_wrapper_seconds(evaluation_timeout) * 1000,
+        )
         exec_stdout = (result.stdout or b"").decode("utf-8", errors="replace")
         exec_stderr = (result.stderr or b"").decode("utf-8", errors="replace")
         stdout = (session.read("/tmp/zsoft-preflight/stdout.txt") or b"").decode(

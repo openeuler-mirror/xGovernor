@@ -49,9 +49,28 @@ class Node:
     solver_input: SolverInput | None = None
     solver_running: bool = False
     turn_id: int = 0
+    fork_source: str | None = None
     progress_sequence: int = 0
     visible_text: str = ''
     failed: bool = False
+    stop_reason: str | None = None
+    evaluations: dict[int, tuple[float, str, bool | None]] = field(default_factory=dict)
+
+    def record_evaluation(self, version: int | None, score: float, feedback: str,
+                          passed: bool | None) -> None:
+        if version is None:
+            self.score, self.feedback = score, feedback
+        else:
+            self.evaluations[version] = (score, feedback, passed)
+            self.use_latest_evaluation()
+
+    def use_latest_evaluation(self) -> None:
+        if self.evaluations:
+            version = max(self.evaluations)
+            score, feedback, _ = self.evaluations[version]
+            self.oracle_version, self.score, self.feedback = version, score, feedback
+            self.pytest_output = feedback
+
     def uct(self, c: float = 1.0) -> float:
         if self.visits == 0: return float('inf')
         if not self.parent or self.parent.visits <= 0: return self.value / self.visits
@@ -78,6 +97,7 @@ class Expansion:
     query: str = ''
     state_id: str | None = None
     oracle_version: int | None = None
+    passed: bool | None = None
 
 
 def max_concurrent_from_env() -> int:
@@ -113,9 +133,9 @@ class _Job:
 class Coordinator:
     def __init__(self, root: Node, *, host: HostCapabilities, run_context: RunContext | None = None,
                  step: Callable[[Node, Node, HostCapabilities], Expansion], max_expansions: int,
-                 branching: int = 1, clock: Clock | None = None, timeout_ms: int = 30_000,
+                 branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
                  should_stop=None, max_concurrent: int = 1, run: RunContext | None = None,
-                 should_fork: ForkDecision | None = None):
+                 should_fork: ForkDecision | None = None, observe=None):
         run_context = run_context or run
         if run_context is None: raise ValueError("run_context is required")
         self.root, self.host, self.run_context, self.step = root, host, run_context, step
@@ -126,6 +146,7 @@ class Coordinator:
         self.max_concurrent = max_concurrent
         self.expansion_count = 0
         self.should_stop = should_stop or (lambda: False)
+        self.observe = observe
         self.should_fork = should_fork
         self.dynamic_fork_count = 0
         self._progress = SimpleQueue()
@@ -138,24 +159,52 @@ class Coordinator:
             return self._run_concurrent()
         return self._run_serial()
 
+    def _choose_parent(self):
+        leaves = self._eligible_leaves(self.root)
+        if not self.observe:
+            return next(leaves, None)
+        candidates = list(leaves)
+        parent = next(iter(candidates), None)
+        if parent is not None:
+            self.observe("parent_choice", node_id=parent.node_id, round=self.expansion_count + 1,
+                         visits=parent.visits, uct=parent.uct() if parent.visits else None,
+                         candidates=[{"node_id": n.node_id, "visits": n.visits,
+                                      "uct": n.uct() if n.visits else None}
+                                     for n in candidates])
+        return parent
+
+    def _fork_child(self, child, state_id):
+        edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
+        if child.fork_source:
+            edge["fork_source"] = child.fork_source
+        if self.observe:
+            self.observe("node_stage", stage="forking", **edge)
+        try:
+            return self.host.fork(state_id, timeout_ms=self.timeout_ms,
+                                  idempotency_key=f"{self.run_context.run_id}:{child.node_id}:fork",
+                                  offline=True)
+        except Exception as exc:
+            if self.observe:
+                self.observe("node_stage", stage="fork_failed", error_class=type(exc).__name__, **edge)
+            raise
+
     def _run_serial(self) -> Node:
         for _ in range(self.max_expansions):
             if self.run_context.cancelled or self.should_stop(): break
-            parent = self._select_leaf(self.root)
+            parent = self._choose_parent()
             if parent is None or not parent.state_id: break
             for i in range(self.branching):
                 if self.run_context.cancelled or self.should_stop(): break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
-                branch = self.host.fork(parent.state_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:fork', offline=True)
+                branch = self._fork_child(child, parent.state_id)
                 child.branch_id = branch['branch_id']
                 try:
                     exp = self.step(parent, child, self.host)
                     snap = ({'state_id': exp.state_id} if exp.state_id else
                             self.host.snapshot(child.branch_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:snapshot'))
-                    child.score = exp.score
-                    child.state_id, child.feedback = snap['state_id'], exp.feedback
+                    child.state_id = snap['state_id']
                     child.solution, child.query = exp.output, exp.query
-                    child.oracle_version = exp.oracle_version
+                    child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
                     parent.children.append(child); backprop(child, exp.score)
                 except ExpansionStopped:
                     pass
@@ -227,7 +276,7 @@ class Coordinator:
             return False
         if self.expansion_count >= self.max_expansions:
             return False
-        parent = self._select_leaf(self.root)
+        parent = self._choose_parent()
         if parent is None or not parent.state_id:
             return False
         # Dynamic mode replaces pre-expansion: start one path, then append on events.
@@ -284,6 +333,7 @@ class Coordinator:
             if not source.solver_running or self.run_context.cancelled or self.should_stop():
                 continue
             child = self._new_child(parent)
+            child.fork_source = source.node_id
             child.solver_input = source.solver_input
             parent.pending_children += 1
             queue.append(_Job(parent, child))
@@ -302,12 +352,7 @@ class Coordinator:
 
     def _execute_job(self, job: _Job):
         parent, child = job.parent, job.child
-        branch = self.host.fork(
-            child.solver_input.state_id if child.solver_input else parent.state_id,
-            timeout_ms=self.timeout_ms,
-            idempotency_key=f'{self.run_context.run_id}:{child.node_id}:fork',
-            offline=True,
-        )
+        branch = self._fork_child(child, child.solver_input.state_id if child.solver_input else parent.state_id)
         child.branch_id = branch['branch_id']
         try:
             exp = self.step(parent, child, self.host)
@@ -331,22 +376,20 @@ class Coordinator:
     def _attach_completed(self, job: _Job, result) -> None:
         parent, child = job.parent, job.child
         _, exp, snap = result
-        child.score = exp.score
-        child.state_id, child.feedback = snap['state_id'], exp.feedback
+        child.state_id = snap['state_id']
         child.solution, child.query = exp.output, exp.query
-        child.oracle_version = exp.oracle_version
+        child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
         parent.children.append(child)
         backprop(child, exp.score)
 
-    def _select_leaf(self, node: Node) -> Node | None:
-        if node.failed or node.pending_children > 0:
-            return None
+    def _eligible_leaves(self, node: Node):
+        if node.failed or node.pending_children:
+            return
         children = [child for child in node.children if not child.failed]
         if children:
             for child in sorted(children, key=lambda item: item.uct(), reverse=True):
-                selected = self._select_leaf(child)
-                if selected is not None:
-                    return selected
-            return None
-        return node
+                yield from self._eligible_leaves(child)
+        else:
+            yield node
+
 HostCoordinator = Coordinator

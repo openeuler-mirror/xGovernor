@@ -329,7 +329,7 @@ class Runner:
             save(folder / "container.json", verified)
             expected_mounts = {
                 f"/opt/xgovernor-bootstrap/{name}"
-                for name in ("bootstrap.py", "helper.py")
+                for name in ("bootstrap.py", "helper.py", "command_tree.py")
             }
             mounts = verified["mounts"]
             approved_mounts = (

@@ -1,6 +1,6 @@
 # Per-instance token fuse: stop exploration and submit the best node so far.
 # token_budget.py 是 token 用量监控与熔断器，用于累计用量达到阈值后停止搜索、提交当前候选。
-# - 默认阈值： 3000 万 token。
+# - 未配置时关闭。
 # - 配置方式： --token-fuse-limit 或环境变量 XIAOO_MCTS_TOKEN_FUSE_LIMIT，设为 0 禁用。
 # - 计数来源：本次 host job 终止事件的 usage（含 Author/Solver、memory、selector）。
 # - 触发行为： 通知 Coordinator 收尾，经过 selector 选优，再执行一次官测。
@@ -9,24 +9,10 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 
-
-DEFAULT_TOKEN_FUSE_LIMIT = 30_000_000
-
-
-def token_fuse_limit_from_env() -> int:
-    raw = os.environ.get("XIAOO_MCTS_TOKEN_FUSE_LIMIT")
-    if raw is None or raw == "":
-        return DEFAULT_TOKEN_FUSE_LIMIT
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"XIAOO_MCTS_TOKEN_FUSE_LIMIT must be an integer token count, got {raw!r}"
-        ) from exc
+from xgovernor_mcts.limits import token_fuse_limit_from_env
 
 
 class TokenBudget:

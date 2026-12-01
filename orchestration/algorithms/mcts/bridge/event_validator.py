@@ -7,18 +7,20 @@ import sys
 
 import jsonschema
 
+from xgovernor_sdk.stdio_transport import receive
+
 
 def main():
     schema = json.loads((Path(__file__).resolve().parents[1] /
                          "resources" / "events-v1.schema.json").read_text())
     validator = jsonschema.Draft202012Validator(schema)
     validator.check_schema(schema)
-    for line in sys.stdin:
+    while (line := receive(sys.stdin.buffer)) is not None:
         try:
             validator.validate(json.loads(line))
             response = {"valid": True}
-        except (ValueError, jsonschema.ValidationError) as exc:
-            response = {"valid": False, "error": str(exc)}
+        except (ValueError, jsonschema.ValidationError):
+            response = {"valid": False}
         print(json.dumps(response), flush=True)
 
 

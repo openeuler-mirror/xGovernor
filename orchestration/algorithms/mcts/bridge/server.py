@@ -14,7 +14,7 @@ class LifecycleServer:
         self._send_lock=threading.Lock()
     def _emit(self, run_id, method, payload):
         with self._send_lock:
-            run=self.registry.runs[run_id]
+            run = self.registry.runs[run_id]
             params={'plugin_id':self.registry.manifest.plugin_id,'run_id':run_id,'sequence':run.sequence+1,**payload}
             event=self.registry.emit(method, params)
             self.transport.send(event)

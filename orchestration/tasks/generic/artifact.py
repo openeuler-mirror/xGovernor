@@ -8,12 +8,14 @@ therefore this reader lists and reads files instead of relying on ``git diff``.
 
 from __future__ import annotations
 
+from xgovernor_tasks import limits
+import base64
+import hashlib
 import posixpath
-import shlex
 import warnings
 from typing import Any
 
-from xgovernor_tasks.common.benchmark_util import completed_output, operation_key, wait_completed
+from xgovernor_tasks.common.benchmark_util import completed_exit_code, completed_output, operation_key, wait_completed
 from xgovernor_tasks.common.mode import ARTIFACT_FILES_READERS, ARTIFACT_READERS, register
 from xgovernor_tasks.common.patch_export import SKIP_DIRS
 from xgovernor_tasks.common.paths import paths_for
@@ -21,9 +23,6 @@ from xgovernor_tasks.common.paths import paths_for
 # Keep the artifact bounded for all consumers (selector prompt, result.answer,
 # artifact.txt). Heavy dependency/cache directories are never part of a code
 # deliverable; binary files are skipped; large files are truncated.
-_MAX_FILE_CHARS = 64_000
-_MAX_TOTAL_CHARS = 512_000
-_MAX_FILE_BYTES = 512_000
 _OMIT_PREVIEW = 20
 
 
@@ -37,18 +36,30 @@ class FileArtifact(dict[str, str]):
 
 def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     repo = paths_for(task).repository
-    find_parts = ["find", shlex.quote(repo), "-type f"]
+    argv = [repo, "-type", "f"]
     for skipped in SKIP_DIRS:
-        find_parts.extend(["-not", "-path", shlex.quote(f"*/{skipped}/*")])
-    find_parts.append("-print | sort")
+        argv.extend(["-not", "-path", f"*/{skipped}/*"])
+    argv.append("-print0")
     receipt = host.exec(
         branch_id,
-        ["bash", "-lc", " ".join(find_parts)],
+        ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "-o", "pipefail",
+         "-c", 'find "$@" | base64 -w0', "find", *argv],
         cwd=repo,
-        timeout_ms=120_000,
+        timeout_ms=limits.operation_ms(),
         idempotency_key=operation_key(branch_id, operation, candidate_id),
     )
-    return completed_output(wait_completed(receipt, wait_job))
+    job = wait_completed(receipt, wait_job)
+    status = completed_exit_code(job)
+    output = completed_output(job)
+    if status != 0:
+        raise RuntimeError(f"file enumeration exited with {status}: {output}")
+    truncated = job.get("truncated") if isinstance(job, dict) else getattr(job, "truncated", False)
+    if truncated:
+        raise RuntimeError("file enumeration output was truncated")
+    paths = base64.b64decode(output, validate=True).decode("utf-8")
+    if paths and not paths.endswith("\0"):
+        raise RuntimeError("file enumeration returned an incomplete path")
+    return sorted(set(paths.split("\0")[:-1]))
 
 
 @register(ARTIFACT_READERS, "generic_repo")
@@ -59,42 +70,57 @@ def generic_repo(
     host: Any,
     branch_id: str,
     wait_job: Any = None,
+    with_identity: bool = False,
     **kwargs: Any,
-) -> tuple[str, str]:
+) -> tuple[str, str] | tuple[str, str, str]:
     """Export the repository as a bounded, readable text artifact."""
     if wait_job is None:
         raise RuntimeError("generic_repo requires wait_job for host command receipts")
-    listing = _list_files(task, host, branch_id, candidate_id, "artifact:list", wait_job)
-    paths = sorted({line.strip() for line in listing.splitlines() if line.strip()})
+    paths = _list_files(task, host, branch_id, candidate_id, "artifact:list", wait_job)
 
     parts: list[str] = []
     omitted: list[str] = []
     unreadable: list[str] = []
     total = 0
+    identity = hashlib.sha256()
     for path in paths:
         try:
-            data = host.file_read(branch_id, path, timeout_ms=120_000)
-        except Exception:
+            data = host.file_read(branch_id, path, timeout_ms=limits.operation_ms())
+        except Exception as exc:
+            if with_identity:
+                raise RuntimeError(f"{path}: {exc}") from exc
             unreadable.append(path)
             continue
+        if with_identity:
+            name = path.encode()
+            for part in (name, data):
+                identity.update(len(part).to_bytes(8, "big"))
+                identity.update(part)
+        byte_limit = limits.candidate_file_bytes()
+        if byte_limit is not None and len(data) > byte_limit:
+            raise RuntimeError(f"{path}: candidate_file_max_bytes={byte_limit}, actual={len(data)}")
         if b"\x00" in data:
+            omitted.append(path)
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
+            omitted.append(path)
             continue
         if not text.strip():
             continue
 
         truncated = False
-        if len(text) > _MAX_FILE_CHARS:
-            text = text[:_MAX_FILE_CHARS] + "\n... (truncated)"
+        file_limit = limits.candidate_file_chars()
+        if file_limit is not None and len(text) > file_limit:
+            text = text[:file_limit] + "\n... (truncated)"
             truncated = True
-        remaining = _MAX_TOTAL_CHARS - total
-        if remaining <= 0:
+        total_limit = limits.candidate_total_chars()
+        remaining = None if total_limit is None else total_limit - total
+        if remaining is not None and remaining <= 0:
             omitted.append(path)
             continue
-        if len(text) > remaining:
+        if remaining is not None and len(text) > remaining:
             text = text[:remaining] + "\n... (truncated)"
             truncated = True
         if truncated:
@@ -112,7 +138,8 @@ def generic_repo(
     if omitted:
         preview = ", ".join(omitted[:_OMIT_PREVIEW])
         status += f"; omitted/truncated: {preview}"
-    return status, "\n\n".join(parts)
+    artifact = "\n\n".join(parts)
+    return (status, artifact, identity.hexdigest()) if with_identity else (status, artifact)
 
 
 @register(ARTIFACT_FILES_READERS, "generic_files")
@@ -136,28 +163,28 @@ def generic_files(
     """
     if wait_job is None:
         raise RuntimeError("generic_files requires wait_job for host command receipts")
-    listing = _list_files(task, host, branch_id, candidate_id, "artifact-files:list", wait_job)
+    paths = _list_files(task, host, branch_id, candidate_id, "artifact-files:list", wait_job)
 
     workspace = paths_for(task).workspace
     files = FileArtifact()
-    for line in listing.splitlines():
-        path = line.strip()
-        if not path:
-            continue
+    for path in paths:
         rel = posixpath.relpath(path, workspace)
-        if not rel or rel == "." or rel.startswith(".."):
+        if not rel or rel == "." or rel == ".." or rel.startswith("../"):
             continue
         try:
-            data = host.file_read(branch_id, path, timeout_ms=120_000)
+            data = host.file_read(branch_id, path, timeout_ms=limits.operation_ms())
         except Exception:
             files.omitted.append(rel)
             warnings.warn(f"Omitted {rel}: file read failed", RuntimeWarning, stacklevel=2)
             continue
-        if b"\x00" in data or len(data) > _MAX_FILE_BYTES:
+        file_limit = limits.candidate_file_bytes()
+        if b"\x00" in data or (file_limit is not None and len(data) > file_limit):
+            files.omitted.append(rel)
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
+            files.omitted.append(rel)
             continue
         files[rel] = text
     return files

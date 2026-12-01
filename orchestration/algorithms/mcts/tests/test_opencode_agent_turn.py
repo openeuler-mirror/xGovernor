@@ -1,6 +1,7 @@
 """OpenCode harness tests: agent_turn, exec, path mapping, dual-tower expand."""
 from __future__ import annotations
 
+from base64 import b64encode
 import subprocess
 import tempfile
 import threading
@@ -246,13 +247,15 @@ class AgentTurnExecTests(unittest.TestCase):
                 inherit_scoring_history=False,
             )
             strategy.search_root_state_id = state
-            strategy.oracle_bytes = task.oracle_host_path.read_bytes()
-            strategy.oracle_version = 0
+            strategy._published_oracle = (0, task.oracle_host_path.read_bytes(), None)
             # This test pre-materializes an oracle and calls expand() directly;
             # it never runs the background _author_init thread.
             strategy.oracle_ready.set()
 
             class _Exec:
+                def extension(self, name, **data):
+                    self.emit("plugin.progress", {"summary": name, "detail": data})
+
                 def __init__(self) -> None:
                     self.params = {
                         "goal": "make tests pass",
@@ -315,7 +318,7 @@ class AgentTurnExecTests(unittest.TestCase):
             child.pytest_output = expansion.feedback
             child.state_id = expansion.state_id
             child.oracle_version = expansion.oracle_version
-            strategy.oracle_version += 1
+            strategy._published_oracle = (strategy.oracle_version + 1, strategy.oracle_bytes, strategy.author_state_id)
             child2 = Node("root/c0/c0", parent=child, depth=2)
             child2.branch_id = adapter.fork(
                 expansion.state_id, timeout_ms=1000, idempotency_key="f2", run_id="run"
@@ -415,7 +418,7 @@ class AgentTurnExecTests(unittest.TestCase):
             task = OpenCodeGenericTask(goal="fix app", oracle_dir=root / "oracles")
             selected = select_node(
                 tree, task, candidate, min_score=0.0, host=host,
-                wait_job=lambda _: {"output": "./app.py"},
+                wait_job=lambda _: {"exit_code": 0, "output": b64encode(b"./app.py\0").decode()},
             )
             self.assertEqual(selected.node_id, "root/c0")
 

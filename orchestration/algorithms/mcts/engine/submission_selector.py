@@ -19,14 +19,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from xgovernor_mcts import limits
 from xgovernor_mcts.bridge.launch_spec import LaunchSpecError, resolve_profile_source
+from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key
 
 
 PROFILE_ID = "submission-selector"
-MAX_ARTIFACT_CHARS = 60_000
-MAX_TOTAL_ARTIFACT_CHARS = 360_000
 MAX_CANDIDATES = 10
 
 _DIMENSIONS_RE = re.compile(
@@ -104,52 +104,62 @@ def _dimensions(task: Any = None) -> list[tuple[str, float]]:
     return dims or _DEFAULT_DIMENSIONS
 
 
-def _read_artifact(node: Any, task: Any, host=None, wait_job=None) -> tuple[str, str]:
-    """从节点不可变 state 读候选产物，交给模式注册的 artifact reader。"""
-    if host is None: raise RuntimeError("HostCapabilities is required")
-    if not node.state_id:
-        raise RuntimeError(f"candidate {node.node_id} has no immutable state")
-    # Coordinator releases expansion branches after every step.  Materialize a
-    # short-lived branch from the immutable candidate state for artifact reads;
-    # selector must never depend on a released node.branch_id.
-    branch = host.fork(node.state_id, timeout_ms=120_000,
-                       idempotency_key=f"selector:{node.node_id}:artifact-fork")
+def _read_artifact(node, task, host, wait_job, report=None):
+    try:
+        branch = host.fork(node.state_id, timeout_ms=limits.host_operation_ms(),
+                           idempotency_key=f"selector:{node.node_id}:artifact-fork")
+    except Exception as exc:
+        raise RuntimeError(f"fork: {exc}") from exc
     branch_id = branch["branch_id"]
     try:
-        status, artifact = task_ops.export(
+        material = task_ops.export(
             task, node.node_id, host=host, branch_id=branch_id, wait_job=wait_job,
+            with_identity=True,
         )
-        if not artifact.strip():
-            raise RuntimeError(f"empty artifact for {node.node_id}")
-        return status, artifact
+        if not material[1].strip():
+            raise RuntimeError("empty artifact")
+        return material
     finally:
-        host.release(branch_id, timeout_ms=30_000,
-                     idempotency_key=f"selector:{node.node_id}:artifact-release")
+        try:
+            host.release(branch_id, timeout_ms=limits.host_operation_ms(),
+                         idempotency_key=f"selector:{node.node_id}:artifact-release")
+        except Exception as exc:
+            if report:
+                report(f"Candidate {node.node_id}: cleanup failed: {exc}")
+            else:
+                raise
+
+
+def candidate_eligible(node: Any) -> bool:
+    if not getattr(node, "stop_reason", None):
+        return True
+    evaluation = node.evaluations.get(node.oracle_version)
+    return evaluation is not None and evaluation[2] is True
 
 
 def collect_candidates(
-    root: Any, task: Any, *, min_score: float = 1.0, host=None, wait_job=None
+    root: Any, task: Any, *, min_score: float = 1.0, host=None, wait_job=None,
+    on_exclusion=None,
 ) -> list[Candidate]:
+    report = on_exclusion or (lambda _: None)
     unique: dict[str, Candidate] = {}
     for node in _iter_tree(root):
-        if node is root or not node.state_id or _node_score(node) < min_score:
+        if node is root or not node.state_id or not candidate_eligible(node) or _node_score(node) < min_score:
             continue
         if len(unique) >= MAX_CANDIDATES:
-            break
-        try:
-            status, artifact = _read_artifact(node, task, host, wait_job)
-        except Exception:
-            # 读不到的节点绝不能让选择流程卡死；跳过。
+            report(f"Candidate {node.node_id}: candidate count reached ({MAX_CANDIDATES})")
             continue
-        digest = hashlib.sha256((status + "\0" + artifact).encode("utf-8")).hexdigest()
-        if digest not in unique:
-            unique[digest] = Candidate(
-                label=f"candidate_{len(unique) + 1:02d}",
-                node=node,
-                artifact_sha256=digest,
-                status=status,
-                artifact=artifact,
-            )
+        try:
+            status, artifact, *identity = _read_artifact(node, task, host, wait_job, report)
+        except Exception as exc:
+            report(f"Candidate {node.node_id} excluded: artifact {exc}")
+            continue
+        digest = identity[0] if identity else hashlib.sha256(artifact.encode()).hexdigest()
+        if digest in unique:
+            report(f"Candidate {node.node_id} duplicates {unique[digest].node.node_id}")
+        else:
+            unique[digest] = Candidate(f"candidate_{len(unique) + 1:02d}", node, digest,
+                                       status, artifact)
     return list(unique.values())
 
 
@@ -165,18 +175,22 @@ def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
         f"Score independently (total sums to 100): {dim_desc}.",
         "\n[TASK]\n" + task_ops.describe(task),
     ]
-    used = 0
+    remaining = limits.selection_material_chars()
     for candidate in candidates:
-        remaining = MAX_TOTAL_ARTIFACT_CHARS - used
-        if remaining <= 0:
-            break
         artifact = candidate.artifact[:remaining]
-        used += len(artifact)
+        if remaining is not None:
+            if len(artifact) < len(candidate.artifact):
+                suffix = "\n... (material limit reached)"
+                artifact = (artifact[:max(0, remaining - len(suffix))] + suffix)[:remaining]
+            remaining -= len(artifact)
+        label = "artifact omitted (material limit reached)" if candidate.artifact and not artifact else "artifact"
         parts.append(
             f"\n[{candidate.label}]\n"
             f"node={candidate.node.node_id}\n"
+            + (f"stop_reason={candidate.node.stop_reason}\n" if getattr(candidate.node, "stop_reason", None) else "")
+            +
             f"status:\n{candidate.status or '(clean except shown artifact)'}\n"
-            f"artifact:\n{artifact or '(empty artifact)'}"
+            f"{label}:\n{artifact if candidate.artifact else '(empty artifact)'}"
         )
     schema_fields = ", ".join(f'"{name}":0' for name in dim_names)
     parts.append(
@@ -279,13 +293,26 @@ def select_node(
     host=None,
     wait_job=None,
     on_event: Callable[[str, dict], None] | None = None,
+    on_exclusion: Callable[[str], None] | None = None,
+    allow_model: bool = True,
 ) -> Any:
-    """返回 LLM 选中的节点；任何失败都回退到 fallback。"""
+    """Choose from verified material, with a stable fallback if review cannot run."""
+    if host is None or wait_job is None:
+        return fallback
+    gate = 1.0 if min_score is None else min_score
+    notes = []
+    candidates = collect_candidates(
+        root, task, min_score=gate, host=host, wait_job=wait_job, on_exclusion=notes.append,
+    )
+    if on_exclusion:
+        for note in notes:
+            on_exclusion(note)
+    if not candidates:
+        raise RuntimeError("No eligible candidate material could be read: " + "; ".join(notes))
+    fallback = min((candidate.node for candidate in candidates), key=lambda node: node.node_id)
+    if not allow_model or len(candidates) == 1:
+        return fallback
     try:
-        gate = 1.0 if min_score is None else min_score
-        if host is None or wait_job is None:
-            return fallback
-        candidates = collect_candidates(root, task, min_score=gate, host=host, wait_job=wait_job)
         if on_event:
             on_event("plugin.progress", {
                 "summary": (
@@ -293,24 +320,29 @@ def select_node(
                     f"min_score={gate} nodes={[c.node.node_id for c in candidates]}"
                 ),
             })
-        if not candidates:
-            return fallback
-        if len(candidates) == 1:
-            return candidates[0].node
+        material_limit = limits.selection_material_chars()
+        material_size = sum(len(candidate.artifact) for candidate in candidates)
+        if on_exclusion and material_limit is not None and material_size > material_limit:
+            on_exclusion(f"selection_max_chars={material_limit}, actual={material_size}")
         prompt = _build_prompt(task, candidates)
         if not getattr(fallback, "state_id", None):
             return fallback
         state = {"state_id": fallback.state_id}
-        branch = host.fork(state["state_id"], timeout_ms=300_000, idempotency_key=operation_key(state["state_id"], "selector:fork", prompt))
+        branch = host.fork(state["state_id"], timeout_ms=limits.host_operation_ms(), idempotency_key=operation_key(state["state_id"], "selector:fork", prompt))
         try:
             receipt = host.agent_turn(branch["branch_id"], prompt, profile=PROFILE_ID,
-                                      timeout_ms=300_000, idempotency_key=operation_key(branch["branch_id"], "selector:turn", prompt))
+                                      timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:turn", prompt))
             completed = wait_job(receipt)
+            outcome = completed.get("outcome") if isinstance(completed, dict) else getattr(completed, "outcome", None)
+            if outcome in INCOMPLETE_TURN_OUTCOMES:
+                if on_exclusion:
+                    on_exclusion(f"Selector stopped with {outcome}; fallback={fallback.node_id}")
+                return fallback
             raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
             winner = _parse_winner(raw, {c.label for c in candidates}, task=task)
         finally:
             try:
-                host.release(branch["branch_id"], timeout_ms=30000, idempotency_key=operation_key(branch["branch_id"], "selector:release"))
+                host.release(branch["branch_id"], timeout_ms=limits.host_operation_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:release"))
             except Exception:
                 pass
         selected = next(c for c in candidates if c.label == winner).node

@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 import threading
 import time
 from pathlib import Path
@@ -238,9 +239,9 @@ def serve_plugin(args: argparse.Namespace) -> int:
         )
 
     LifecycleServer(
-        StdioTransport(),
+        StdioTransport(reader=sys.stdin, writer=sys.stdout),
         RunRegistry(),
-        executor_factory=RunExecutor,
+        executor_factory=partial(RunExecutor, legacy_host_timeouts=True),
         strategy_factory=strategy_factory,
     ).serve_forever()
     return 0

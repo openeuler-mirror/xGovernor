@@ -1,4 +1,5 @@
 """Export candidate changes without writing to the candidate repository."""
+from xgovernor_tasks import limits
 import shlex
 
 from xgovernor_tasks.common.benchmark_util import login_script, operation_key
@@ -52,14 +53,14 @@ def _output(job, action):
 def git_diff(candidate_id, task, *, host, branch_id, wait_job=None, **kwargs):
     base_state_id = getattr(task, "historyless_base_state_id", None)
     if base_state_id is not None:
-        patch = host.diff(branch_id, base_state_id, timeout_ms=60_000)
+        patch = host.diff(branch_id, base_state_id, timeout_ms=limits.operation_ms())
         return f"Base commit: {task.row['base_commit']}\n", task_patch(task.spec, patch)
     if wait_job is None:
         raise RuntimeError("git_diff requires wait_job for host command receipts")
     status = wait_job(host.exec(branch_id, ["bash", "-lc", "GIT_OPTIONAL_LOCKS=0 git status --short"], cwd=REPO,
-                               timeout_ms=60000, idempotency_key=operation_key(branch_id, "artifact:status")))
+                               timeout_ms=limits.operation_ms(), idempotency_key=operation_key(branch_id, "artifact:status")))
     status = _output(status, "read product status")
     script = git_patch_script(task.spec.oracle_rel_path)
     diff = wait_job(host.exec(branch_id, login_script(script), cwd=REPO,
-                             timeout_ms=60000, idempotency_key=operation_key(branch_id, "artifact:diff", task.spec.oracle_rel_path)))
+                             timeout_ms=limits.operation_ms(), idempotency_key=operation_key(branch_id, "artifact:diff", task.spec.oracle_rel_path)))
     return status, _output(diff, "export product diff")

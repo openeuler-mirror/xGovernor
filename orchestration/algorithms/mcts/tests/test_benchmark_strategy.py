@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.mcts_coordinator import Node
-from xgovernor_mcts.engine.executor import BenchmarkStrategy
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from mock_host import FakeHostCapabilities
+from xgovernor_tasks.common.benchmark_util import Evaluation
 from xgovernor_tasks.swe_bench.scorer import pytest as swe_pytest
 
 
@@ -79,6 +80,8 @@ class ExecutorStub:
     def check(self): pass
     def emit(self, method, params): self.events.append((method, params))
 
+    def extension(self, name, **data): self.events.append((name, data))
+
     def wait_job(self, receipt):
         self.assert_valid_receipt(receipt)
         kind, branch_id, payload, extra = self.host.job_data[receipt["job_id"]]
@@ -106,6 +109,30 @@ class ExecutorStub:
 
 
 class BenchmarkStrategyTests(unittest.TestCase):
+    def test_invalid_author_reply_reaches_recording_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Task(Path(tmp) / "testcases.py")
+            host = ScriptedHost()
+            strategy = BenchmarkStrategy(task, oracle=task.oracle_host_path)
+            strategy.search_root_state_id = "state-root"
+            executor = object.__new__(RunExecutor)
+            executor.host = host
+            executor.context = ExecutorStub(host).context
+            executor.remaining_ms = lambda: 1000
+            executor.managed_parameters = {}
+            executor.tokens = 0
+            notifications = []
+            executor._emit = lambda method, data: notifications.append((method, data))
+            executor.wait_job = lambda receipt: {"job_id": receipt["job_id"], "output": "Invalid reply: db_password=fixture-author-value"}
+            with patch.object(host, "file_read", side_effect=RuntimeError("api_key=fixture-read-value")), \
+                 patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=0):
+                with self.assertRaisesRegex(RuntimeError, "did not create valid oracle"):
+                    strategy._author_init_once(executor)
+            self.assertIn(("plugin.progress", {"summary": "Author produced no valid oracle."}), notifications)
+            self.assertIn("branch_message", str(notifications))
+            self.assertIn("fixture-author-value", str(notifications))
+            self.assertIn("fixture-read-value", str(notifications))
+
     def test_last_repair_files_written_before_cutoff_are_used(self):
         with tempfile.TemporaryDirectory() as tmp:
             oracle = Path(tmp) / "testcases.py"
@@ -142,6 +169,42 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertEqual(candidate.score, 1.0)
             self.assertEqual(host.snapshots[candidate.state_id][task.poc_sandbox_path], product)
             self.assertEqual(sum(method == "agent_turn" for method, _ in host.calls), 4)
+
+    def test_incomplete_solver_requires_a_scored_workspace_deliverable(self):
+        for has_file in (False, True):
+            with self.subTest(has_file=has_file), tempfile.TemporaryDirectory() as tmp:
+                oracle = Path(tmp) / "testcases.py"
+                task = Task(oracle)
+                task.poc_sandbox_path = "/home/user/workspace/repo/answer.py"
+                host = ScriptedHost()
+                executor = ExecutorStub(host)
+                strategy = BenchmarkStrategy(task, lambda *a, **kw: Evaluation(1.0, "checked", True), oracle=oracle)
+                strategy.initialize(executor)
+                original_wait = executor.wait_job
+
+                def complete(receipt):
+                    kind, branch_id, prompt, profile = host.job_data[receipt["job_id"]]
+                    if kind != "agent" or profile != "solver-init":
+                        return original_wait(receipt)
+                    if has_file:
+                        host.files[branch_id, task.poc_sandbox_path] = b"answer = 42"
+                    return {"output": "```python\nanswer = 42\n```", "outcome": "model_output_limit"}
+
+                executor.wait_job = complete
+                root = Node("root", state_id=strategy.search_root_state_id)
+                branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="child")
+                child = Node("root/c0", branch_id=branch["branch_id"], parent=root)
+                if has_file:
+                    product_patch = "--- /dev/null\n+++ b/answer.py\n@@ -0,0 +1 @@\n+answer = 42\n"
+                    with patch.object(host, "diff", return_value=product_patch):
+                        candidate = strategy.expand(executor, root, child, host)
+                    self.assertEqual(candidate.score, 1.0)
+                    self.assertEqual(child.stop_reason, "model_output_limit")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "without a deliverable"):
+                        strategy.expand(executor, root, child, host)
+                    self.assertNotIn((child.branch_id, task.poc_sandbox_path), host.files)
+                strategy.stop_author_worker(executor)
 
     def test_author_solver_and_pytest_scoring_use_isolated_branches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,9 +249,8 @@ class BenchmarkStrategyTests(unittest.TestCase):
             first.state_id, first.score, first.feedback = result.state_id, result.score, result.feedback
             first.oracle_version = result.oracle_version
 
-            strategy.oracle_version = 1
             oracle.write_bytes(b"# xiaoo-testcases-version: 1\ndef test_updated(): assert True\n")
-            strategy.oracle_bytes = oracle.read_bytes()
+            strategy._published_oracle = (1, oracle.read_bytes(), strategy.author_state_id)
             second_branch = host.fork(first.state_id, timeout_ms=1000, idempotency_key="second-child")
             second = Node("root/c0/c0", parent=first, branch_id=second_branch["branch_id"])
             strategy.expand(executor, first, second, host)
@@ -198,6 +260,53 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertEqual(first.oracle_version, 1)
             solver_prompts = [args["input"] for name, args in host.calls if name == "agent_turn" and args.get("profile") == "solver-step"]
             self.assertIn("Test result", solver_prompts[-1])
+
+    def test_revision_during_scoring_keeps_the_observed_script_and_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "testcases.py"
+            task = Task(path)
+            task.spec = Spec()
+            task.spec.snapshot_scoring_oracle = True
+            host = ScriptedHost()
+            executor = ExecutorStub(host)
+            observed = []
+            wait = executor.wait_job
+
+            def revise(receipt):
+                job = wait(receipt)
+                kind, branch, _, profile = host.job_data[receipt["job_id"]]
+                if kind == "agent" and profile == "author-step":
+                    script = f"def test_revision(): assert {len(observed) + 1} > 0\n"
+                    host.files[branch, "/home/user/workspace/repo/testcases.py"] = script.encode()
+                return job
+
+            executor.wait_job = revise
+
+            def score(host, branch, task, oracle, *, wait_job):
+                previous = path.read_bytes()
+                strategy._sync_author(executor, "revise the checks")
+                observed.append(oracle)
+                self.assertEqual(oracle, previous)
+                return 1.0, "checked"
+
+            strategy = BenchmarkStrategy(task, score, oracle=path)
+            with patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False):
+                strategy.initialize(executor)
+                root = Node("root", state_id=strategy.search_root_state_id)
+                first = Node("first", parent=root, branch_id=host.fork(
+                    root.state_id, timeout_ms=1000, idempotency_key="first")["branch_id"])
+                result = strategy.expand(executor, root, first, host)
+                self.assertEqual(result.oracle_version, 0)
+                self.assertNotEqual(observed[0], path.read_bytes())
+                first.state_id, first.oracle_version = result.state_id, result.oracle_version
+                second = Node("second", parent=first, branch_id=host.fork(
+                    first.state_id, timeout_ms=1000, idempotency_key="second")["branch_id"])
+                result = strategy.expand(executor, first, second, host)
+                retest, = [data for name, data in executor.events
+                           if name == "evaluation" and data["purpose"] == "parent_retest"]
+                self.assertEqual((retest["revision"], result.oracle_version), (1, 2))
+                self.assertEqual(strategy.oracle_version, 3)
+                self.assertEqual(len(set(observed + [path.read_bytes()])), 4)
 
     def test_job_receipt_is_not_a_command_result(self):
         from xgovernor_tasks.common.host_benchmark import BenchmarkBranch
@@ -233,9 +342,8 @@ class BenchmarkStrategyTests(unittest.TestCase):
             result = strategy.expand(executor, root, first, host)
             first.state_id, first.score, first.feedback = result.state_id, result.score, result.feedback
             first.oracle_version = result.oracle_version
-            strategy.oracle_version = 1
             oracle.write_bytes(b"# xiaoo-testcases-version: 1\ndef test_updated(): assert True\n")
-            strategy.oracle_bytes = oracle.read_bytes()
+            strategy._published_oracle = (1, oracle.read_bytes(), strategy.author_state_id)
             second_branch = host.fork(first.state_id, timeout_ms=1000, idempotency_key="second-child")
             second = Node("root/c0/c0", parent=first, branch_id=second_branch["branch_id"])
             strategy.expand(executor, first, second, host)

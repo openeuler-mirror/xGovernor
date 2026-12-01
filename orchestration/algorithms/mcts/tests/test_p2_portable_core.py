@@ -8,6 +8,20 @@ from mock_host import FakeHostCapabilities
 
 
 class P2PortableCoreTests(unittest.TestCase):
+    def test_parent_with_only_failed_children_is_a_selection_candidate(self):
+        host = FakeHostCapabilities()
+        root = Node("root", state_id="state-root")
+        root.children.append(Node("failed-child", parent=root, failed=True))
+        choices = []
+        coordinator = HostCoordinator(
+            root, host=host, run=RunContext("mcts", "run", root.state_id, set(host.granted)),
+            step=lambda *_: Expansion(1.0, "done"), max_expansions=1, branching=1,
+            observe=lambda kind, **fields: choices.append(fields) if kind == "parent_choice" else None,
+        )
+        coordinator.run()
+        self.assertEqual(choices[0]["node_id"], root.node_id)
+        self.assertEqual([item["node_id"] for item in choices[0]["candidates"]], [root.node_id])
+
     def test_fake_host_runs_without_xgovernor_or_http(self):
         host = FakeHostCapabilities()
         root = Node("root", state_id="state-root")

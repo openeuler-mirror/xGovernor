@@ -374,7 +374,7 @@ class AgentLifecycleTests(unittest.TestCase):
                 mounts = [
                     {"Type": "bind", "RW": False, "Propagation": "rprivate",
                      "Source": f"/deployment/share/docker-bootstrap/{name}", "Destination": f"/opt/xgovernor-bootstrap/{name}"}
-                    for name in ("bootstrap.py", "helper.py")
+                    for name in ("bootstrap.py", "helper.py", "command_tree.py")
                 ]
                 return types.SimpleNamespace(stdout=json.dumps([{"HostConfig": {"NetworkMode": network},
                     "Config": {"User": "0:0", "WorkingDir": workspace}, "Mounts": mounts}]))

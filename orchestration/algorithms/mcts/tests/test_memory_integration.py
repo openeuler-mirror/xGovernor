@@ -97,8 +97,8 @@ class MemoryPoolIntegrationTests(unittest.TestCase):
         always_invalid = lambda messages: "completion content is not valid JSON"
         pool = MemoryPool(_merger=SemanticMerger(always_invalid, backoff_secs=0.0))
         try:
-            self.assertTrue(pool.add(_query("test_bug")).success)
-            self.assertTrue(pool.add(_query("test_bug")).success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="left").success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="right").success)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pool.is_merge_pending():
                 time.sleep(0.01)
@@ -114,8 +114,8 @@ class MemoryPoolIntegrationTests(unittest.TestCase):
     def test_identical_test_bug_findings_merge_to_one_item(self) -> None:
         pool = MemoryPool(_merger=SemanticMerger(_dedup_complete))
         try:
-            self.assertTrue(pool.add(_query("test_bug")).success)
-            self.assertTrue(pool.add(_query("test_bug")).success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="left").success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="right").success)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pool.is_merge_pending():
                 time.sleep(0.01)
@@ -191,12 +191,12 @@ class AuthorSyncDedupTests(unittest.TestCase):
         pool = MemoryPool(_merger=SemanticMerger(_dedup_complete))
         strategy._memory = pool
 
-        sync_calls: list[str] = []
-        strategy._sync_author = lambda executor, query: sync_calls.append(query)
+        sync_calls: list[tuple[str, list[str]]] = []
+        strategy._sync_author = lambda executor, query, triggers: sync_calls.append((query, triggers))
 
         try:
-            self.assertTrue(pool.add(_query("test_bug")).success)
-            self.assertTrue(pool.add(_query("test_bug")).success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="left").success)
+            self.assertTrue(pool.add(_query("test_bug"), node_id="right").success)
 
             # Wait until merge workers have settled both batches, then let the
             # Author worker fetch exactly one stable version.
@@ -222,7 +222,10 @@ class AuthorSyncDedupTests(unittest.TestCase):
             self.assertEqual(len(sync_calls), 1)
 
             # The single delta should carry exactly one merged canonical item.
-            delta = json.loads(sync_calls[0])
+            query, sources = sync_calls[0]
+            self.assertEqual(sources, ["left", "right"])
+            self.assertNotIn("_source_nodes", query)
+            delta = json.loads(query)
             self.assertEqual(len(delta.get("v1", [])), 1)
         finally:
             pool.close(cancel_pending=True)

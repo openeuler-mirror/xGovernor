@@ -193,7 +193,7 @@ class RunDeadlineTests(unittest.TestCase):
 
         def prepare(run):
             run.check()
-            self.assertGreater(run.remaining_ms(), 0)
+            self.assertIsNone(run.remaining_ms())
             run.cancel("test complete")
             run.check()
 

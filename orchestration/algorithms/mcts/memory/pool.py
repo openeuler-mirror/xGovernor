@@ -95,12 +95,12 @@ class MemoryPool:
 
         return self._db_path
 
-    def add(self, query_text: str) -> AddResult:
+    def add(self, query_text: str, *, node_id: str | None = None) -> AddResult:
         """Parse and enqueue supported items without waiting for LLM merging."""
 
-        return self._add(query_text)
+        return self._add(query_text, node_id)
 
-    def _add(self, query_text: str) -> AddResult:
+    def _add(self, query_text: str, node_id: str | None = None) -> AddResult:
         """Implement add while the public boundary records its input and result."""
 
         with self._lock:
@@ -132,7 +132,7 @@ class MemoryPool:
                     _QueuedItem(
                         source_id=str(uuid.uuid4()),
                         kind=kind,
-                        data=dict(item.data),
+                        data={**item.data, **({"_source_nodes": [node_id]} if node_id else {})},
                         sequence=self._next_sequence,
                     )
                 )
@@ -292,21 +292,20 @@ class MemoryPool:
             self._disable(exc)
             return
 
-        old = tuple(
-            SourceItem(item.source_id, False, dict(item.data)) for item in old_items
-        )
-        new = tuple(SourceItem(item.source_id, True, dict(item.data)) for item in batch)
+        def source(item, new):
+            content = dict(item.data)
+            content.pop("_source_nodes", None)
+            return SourceItem(item.source_id, new, content)
+
+        old = tuple(source(item, False) for item in old_items)
+        new = tuple(source(item, True) for item in batch)
         try:
             groups = self._merger.merge(kind, old, new)
         except MergeExhaustedError as exc:
             # When the model cannot produce a valid merge after every attempt, do
             # not drop the author's evidence.  Preserve each new finding as an
             # independent canonical group and keep the old items unchanged.
-            groups = tuple(
-                MergeGroup((item.source_id,), dict(item.data)) for item in batch
-            ) + tuple(
-                MergeGroup((item.source_id,), dict(item.data)) for item in old_items
-            )
+            groups = tuple(MergeGroup((item.source_id,), item.data) for item in (*new, *old))
             print(
                 f"semantic merge failed ({exc}); preserving unmerged items",
                 file=sys.stderr,
@@ -374,11 +373,13 @@ class MemoryPool:
                 source_id = str(uuid.uuid4())
                 sequence = min(item.sequence for item in group_new)
                 inherited_fetched_ids[source_id] = ()
+            nodes = sorted({node for item in (*group_old, *group_new)
+                            for node in item.data.get("_source_nodes", [])})
             replacement.append(
                 StoredItem(
                     source_id=source_id,
                     kind=kind,
-                    data=dict(group.item),
+                    data={**group.item, **({"_source_nodes": nodes} if nodes else {})},
                     sequence=sequence,
                 )
             )

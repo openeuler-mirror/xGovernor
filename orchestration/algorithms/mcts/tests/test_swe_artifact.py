@@ -30,7 +30,7 @@ class LocalHost:
         assert cwd == artifact.REPO
         result = subprocess.run(
             argv, cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, timeout=timeout_ms / 1000,
+            stderr=subprocess.PIPE, timeout=None if timeout_ms is None else timeout_ms / 1000,
         )
         job = dict(status="completed", exit_code=result.returncode,
                    output=result.stdout.decode(), truncated=False)
@@ -254,7 +254,7 @@ class SweArtifactTests(unittest.TestCase):
         self.assertIn("?? new.py", status)
         self.assertIn("new file mode 100644", patch)
         self.host.release.assert_called_once_with(
-            "candidate", timeout_ms=30_000,
+            "candidate", timeout_ms=None,
             idempotency_key="selector:solution:artifact-release",
         )
 
