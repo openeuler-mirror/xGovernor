@@ -404,7 +404,7 @@ fn is_binding_conflict(error: &SessionDomainError) -> bool {
 #[derive(Clone)]
 pub struct SessionApplication {
     deployment: Option<Arc<dyn SessionDeploymentPolicy>>,
-    turn_timeouts: (Duration, Duration),
+    turn_timeouts: (Option<Duration>, Option<Duration>),
     runtimes: Arc<BTreeMap<String, RuntimeRegistration>>,
     default_runtime_kind: Arc<str>,
     records: Arc<dyn SessionRepository>,
@@ -482,7 +482,7 @@ impl SessionApplication {
         }
         Ok(Self {
             deployment: None,
-            turn_timeouts: (Duration::from_secs(600), Duration::from_secs(1800)),
+            turn_timeouts: (None, None),
             runtimes: Arc::new(runtimes),
             default_runtime_kind: Arc::from(default_runtime_kind),
             records,
@@ -501,10 +501,10 @@ impl SessionApplication {
 
     pub fn with_turn_timeouts(
         mut self,
-        turn_timeout: Duration,
-        interaction_timeout: Duration,
+        turn_timeout: impl Into<Option<Duration>>,
+        interaction_timeout: impl Into<Option<Duration>>,
     ) -> Self {
-        self.turn_timeouts = (turn_timeout, interaction_timeout);
+        self.turn_timeouts = (turn_timeout.into(), interaction_timeout.into());
         self
     }
 

@@ -300,7 +300,7 @@ pub struct InstanceAdmission<'a, Expected = &'a ExecutableIdentity> {
     /// An explicit installation pin, or None for a driver that checks its own installed pin.
     pub expected_installation: Expected,
     pub startup_reserve: Duration,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
 }
 
 /// Build a probe identity from the adapter's resolved configuration.
@@ -352,7 +352,7 @@ pub struct AdmittedStart<'a> {
     pub purpose: AdmissionPurpose,
     pub provider: AdmissionProvider,
     pub restore_source: Option<ProviderSnapshotId>,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
     pub effective_capabilities: RuntimeCapabilities,
     pub probe_proof: Option<ModelProbeProof>,
     reservation: StartReservation,
@@ -375,14 +375,15 @@ pub async fn admit_instance<'a, 'r>(
     let request = &admission.request;
     let start = request.start;
     let now = Instant::now();
-    let deadline = admission
+    let business_deadline = admission
         .deadline
-        .checked_sub(admission.startup_reserve)
-        .ok_or_else(admission_timeout)?
-        .min(now + ADMISSION_TIMEOUT);
-    if now >= deadline {
-        return Err(admission_timeout());
-    }
+        .map(|deadline| {
+            deadline
+                .checked_sub(admission.startup_reserve)
+                .filter(|deadline| *deadline > now)
+                .ok_or_else(admission_timeout)
+        })
+        .transpose()?;
     if start.runtime_id.is_empty()
         || start.workspace.root.contains('\0')
         || !Path::new(&start.workspace.root).is_absolute()
@@ -425,8 +426,12 @@ pub async fn admit_instance<'a, 'r>(
             .map_err(probe_failure)?;
         }
     }
-    let reservation = reserve_start(&start.runtime_id, deadline).await?;
-    let prepared = tokio::time::timeout_at(deadline.into(), async {
+    let reservation = reserve_start_until(&start.runtime_id, business_deadline).await?;
+    // Drivers accept a concrete Instant. Use the furthest representable
+    // value for preparation when no business deadline was supplied.
+    let preparation_deadline =
+        business_deadline.unwrap_or_else(|| now + Duration::from_secs(i64::MAX as u64 / 2));
+    let preparation = async {
         let state = if let Some(snapshot) = &start.state {
             if snapshot.state.is_null() || snapshot.runtime_kind != driver.runtime_kind() {
                 return Err(RuntimeError::StateCorrupt {
@@ -435,17 +440,25 @@ pub async fn admit_instance<'a, 'r>(
             }
             Some(
                 driver
-                    .verify_restore_state(request, snapshot, deadline)
+                    .verify_restore_state(request, snapshot, preparation_deadline)
                     .await?,
             )
         } else {
             None
         };
-        driver.prepare_start(request, state, deadline).await
-    })
-    .await
-    .map_err(|_| admission_timeout())?
+        driver
+            .prepare_start(request, state, preparation_deadline)
+            .await
+    };
+    let prepared = match business_deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), preparation)
+            .await
+            .map_err(|_| admission_timeout())?,
+        None => preparation.await,
+    }
     .map_err(probe_failure)?;
+    let probe_deadline = Instant::now() + ADMISSION_TIMEOUT;
+    let deadline = business_deadline.map_or(probe_deadline, |end| end.min(probe_deadline));
 
     let mut effective = prepared.features;
     let installed = driver.capabilities();
@@ -552,14 +565,17 @@ impl AdmittedStart<'_> {
         {
             return Err(conflict());
         }
-        let result = tokio::time::timeout_at(self.deadline.into(), async {
+        let result = crate::with_deadline(self.deadline, async {
             let (path, metadata) = resolve_executable(self.driver.executable_path()).await?;
             if path != self.installation.path
                 || fingerprint(&metadata) != self.installation.fingerprint
             {
                 return Err(conflict());
             }
-            if Instant::now() >= self.deadline {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 return Err(admission_timeout());
             }
             self.driver
@@ -759,7 +775,14 @@ pub async fn reserve_start(
     runtime_id: &str,
     deadline: Instant,
 ) -> Result<StartReservation, ExecutionFailure> {
-    if Instant::now() >= deadline {
+    reserve_start_until(runtime_id, Some(deadline)).await
+}
+
+async fn reserve_start_until(
+    runtime_id: &str,
+    deadline: Option<Instant>,
+) -> Result<StartReservation, ExecutionFailure> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(admission_timeout());
     }
     let slot = {
@@ -773,10 +796,13 @@ pub async fn reserve_start(
             slot
         }
     };
-    let guard = tokio::time::timeout_at(deadline.into(), slot.lock_owned())
-        .await
-        .map_err(|_| admission_timeout())?;
-    if Instant::now() >= deadline {
+    let guard = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), slot.lock_owned())
+            .await
+            .map_err(|_| admission_timeout())?,
+        None => slot.lock_owned().await,
+    };
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(admission_timeout());
     }
     Ok(StartReservation(Arc::new(ReservationLease {

@@ -5,6 +5,7 @@ mod instance;
 pub mod lease;
 pub mod maintenance;
 mod turn;
+mod turn_backlog;
 pub mod turn_cancellation;
 mod turn_timing;
 
@@ -27,4 +28,41 @@ pub async fn with_operation_context<F: Future>(context: OperationContext, future
 /// Return the turn and operation identifiers bound to the current task.
 pub fn operation_context() -> Option<OperationContext> {
     OPERATION_CONTEXT.try_with(Clone::clone).ok()
+}
+
+pub async fn with_timeout<F: Future>(
+    limit: Option<std::time::Duration>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, future).await,
+        None => Ok(future.await),
+    }
+}
+
+pub async fn with_deadline<F: Future>(
+    deadline: Option<std::time::Instant>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), future).await,
+        None => Ok(future.await),
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::with_deadline;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn startup_deadline_only_stops_work_when_explicit() {
+        let start = || tokio::time::sleep(Duration::from_millis(5));
+        assert!(with_deadline(None, start()).await.is_ok());
+        assert!(
+            with_deadline(Some(Instant::now() - Duration::from_secs(1)), start())
+                .await
+                .is_err()
+        );
+    }
 }

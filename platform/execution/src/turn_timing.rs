@@ -4,14 +4,14 @@ use tokio::{sync::Notify, time::Instant};
 
 pub(crate) struct TurnTiming {
     state: Mutex<State>,
-    interaction_limit: Duration,
+    interaction_limit: Option<Duration>,
     changed: Notify,
     answering: tokio::sync::Mutex<()>,
 }
 
 struct State {
     since: Instant,
-    work_left: Duration,
+    work_left: Option<Duration>,
     pending: HashSet<String>,
     stop: Option<Stop>,
 }
@@ -23,7 +23,7 @@ enum Stop {
 }
 
 impl TurnTiming {
-    pub(crate) fn new(work: Duration, interaction_limit: Duration) -> Self {
+    pub(crate) fn new(work: Option<Duration>, interaction_limit: Option<Duration>) -> Self {
         Self {
             state: Mutex::new(State {
                 since: Instant::now(),
@@ -37,20 +37,19 @@ impl TurnTiming {
         }
     }
 
-    fn remaining(&self, state: &State, now: Instant) -> Duration {
+    fn remaining(&self, state: &State, now: Instant) -> Option<Duration> {
         let limit = if state.pending.is_empty() {
             state.work_left
         } else {
             self.interaction_limit
         };
-        limit.saturating_sub(now - state.since)
+        limit.map(|limit| limit.saturating_sub(now.saturating_duration_since(state.since)))
     }
 
-    pub(crate) fn requested(&self, id: &str) {
+    pub(crate) fn requested(&self, id: &str, now: Instant) {
         let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
         let remaining = self.remaining(&state, now);
-        if state.stop.is_some() || remaining.is_zero() {
+        if state.stop.is_some() || remaining == Some(Duration::ZERO) {
             return;
         }
         if state.pending.is_empty() {
@@ -61,15 +60,17 @@ impl TurnTiming {
         state.pending.insert(id.into());
     }
 
-    /// Return true if we stopped the clock before the deadline handler.
-    pub(crate) fn stop(&self) -> bool {
+    pub(crate) fn stop(&self, arrived: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.stop.is_some() {
-            return false;
+        if state.stop.is_none() {
+            state.stop = Some(if self.remaining(&state, arrived) == Some(Duration::ZERO) {
+                Stop::Deadline
+            } else {
+                Stop::Other
+            });
+            self.changed.notify_one();
         }
-        state.stop = Some(Stop::Other);
-        self.changed.notify_one();
-        true
+        state.stop == Some(Stop::Deadline)
     }
 
     pub(crate) fn timed_out(&self) -> bool {
@@ -85,7 +86,7 @@ impl TurnTiming {
                     return false;
                 }
                 let remaining = self.remaining(&state, Instant::now());
-                if remaining.is_zero() {
+                if remaining == Some(Duration::ZERO) {
                     state.stop = Some(Stop::Deadline);
                     return true;
                 }
@@ -93,7 +94,7 @@ impl TurnTiming {
             };
             tokio::select! {
                 _ = self.changed.notified() => {},
-                _ = tokio::time::sleep(remaining) => {},
+                _ = async { tokio::time::sleep(remaining.expect("armed deadline")).await }, if remaining.is_some() => {},
             }
         }
     }
@@ -109,7 +110,7 @@ impl TurnTiming {
             let state = self.state.lock().unwrap();
             if state.stop.is_some()
                 || !state.pending.contains(&id)
-                || self.remaining(&state, Instant::now()).is_zero()
+                || self.remaining(&state, Instant::now()) == Some(Duration::ZERO)
             {
                 return Err(interaction_conflict());
             }
@@ -118,7 +119,7 @@ impl TurnTiming {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         if state.stop == Some(Stop::Deadline)
-            || (state.stop.is_none() && self.remaining(&state, now).is_zero())
+            || (state.stop.is_none() && self.remaining(&state, now) == Some(Duration::ZERO))
         {
             return Err(interaction_conflict());
         }

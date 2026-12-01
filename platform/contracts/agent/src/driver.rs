@@ -115,7 +115,8 @@ pub enum TurnDispatchError {
 
 pub struct DriverExecutionContext {
     pub operation_backend: Arc<dyn OperationBackend>,
-    pub startup_deadline: Instant,
+    /// Optional overall startup deadline. Component probes have their own deadlines.
+    pub startup_deadline: Option<Instant>,
     pub generation: u64,
     pub credential: Box<dyn StartCredential>,
 }
