@@ -1,443 +1,858 @@
-use agent_contracts::llm::{LlmProvider, ProviderCapabilities};
-use agent_contracts::tool::{DiscoveredTool, ToolRegistryBuilder, ToolSource};
-use agent_types::common::ids::AgentId;
-use agent_types::context::TokenBudgetConfig;
-use agent_types::interaction::{InteractionRequest, InteractionResponse};
-use agent_types::tool::{ToolRegistryConfig, ToolVisibilityConfig};
-use agent_types::{LlmError, LlmRequest, LlmResponse, StreamChunk};
+mod environment;
+mod interaction;
+mod model;
+mod operations;
+mod policy;
+mod turn;
+mod wire;
+
+pub use environment::XiaooEnvironment;
+
 use async_trait::async_trait;
-use compact::{build_context_manager, CompactionPolicy};
-use platform_agent_support::{
-    ExecutionEnvironment, ExecutionEnvironmentNormalizer, ExecutionEnvironmentRequest,
-    IsolationBoundary, IsolationFacts, NetworkIsolation, RuntimeHostError, SandboxCapability,
-    WorkspaceSource,
-};
-use platform_contracts_agent::RuntimeEvent;
-use platform_contracts_agent::{
-    RuntimeError, RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
-};
-use platform_contracts_agent::{RuntimeToolActivityPhase, RuntimeToolActivityStatus, RuntimeUsage};
-use platform_contracts_operation::capability::exec::ExecRequest;
+use interaction::Form;
+use model::{Credentials, Model, ModelOptions, ModelProfile, ModelSetting, ACTIVE};
+use operations::TurnOperations;
+use platform_agent_support::{OperationExecutionExt, RuntimeHostError};
+use platform_contracts_agent::*;
+use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
+use policy::{Role, ToolPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use tokio::sync::mpsc;
-use xiaoo_api::events::{LoopEndSummary, LoopEventSink, ToolResultEvent};
-use xiaoo_api::runtime::Runtime;
-use xiaoo_core::{EmptySkillRegistry, LoopStateSnapshot};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as SyncMutex,
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, Mutex, OwnedMutexGuard, RwLock};
+use tokio_util::sync::CancellationToken;
+use wire::{session_id, Wire, EXPORT, FORMAT, IMPORT, PROFILE};
 
-mod model;
-mod policy;
-mod responses;
-use policy::{DiscoveryPolicy, ToolPolicy};
-pub mod worker;
-pub mod xiaoo_backend;
-pub mod xiaoo_runtime;
-pub use worker::run_worker_from_env;
-use xiaoo_backend::PersistedLlm;
-pub use xiaoo_runtime::XiaooRuntime;
-
+pub const SUPPORTED_BUILD_COMMIT: &str = "dfc6aa6b08f05fe30d7834a9fbf3cef662e79192";
+pub const SUPPORTED_VERSION: &str = "0.1.0-acp.preview";
 pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
 pub const E2B_BACKEND_ID: &str = "e2b";
-pub const STATE_SCHEMA_VERSION: u32 = 1;
-const E2B_WORKSPACE_ROOT: &str = "/home/user/workspace";
+const STATE_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct XiaooRuntimeExt {
-    backend_id: String,
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    api_key_env: String,
-    #[serde(default)]
-    api_base: Option<String>,
-    #[serde(default)]
-    system_prompt: Option<String>,
-    #[serde(default)]
-    max_turns: Option<u32>,
-    #[serde(default)]
-    tools_enabled: Option<bool>,
-    #[serde(default)]
-    allow_interaction: Option<bool>,
-    #[serde(default)]
-    tool_policy: ToolPolicy,
-    #[serde(default)]
-    discovery: DiscoveryPolicy,
-}
-
-/// Effective role policy; persisted alongside history so branch loads retain it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct RoleSettings {
-    system_prompt: String,
+struct Settings {
+    backend_id: String,
+    provider: Option<String>,
+    model: Option<String>,
+    api_key_env: Option<String>,
+    api_base: Option<String>,
+    tools_enabled: Option<bool>,
+    allow_interaction: Option<bool>,
+    system_prompt: Option<String>,
     max_turns: Option<u32>,
-    tools_enabled: bool,
-    allow_interaction: bool,
-    tool_policy: ToolPolicy,
-    discovery: DiscoveryPolicy,
+    tool_policy: Option<ToolPolicy>,
+    model_profiles: BTreeMap<String, ModelSetting>,
+    reasoning: ModelOptions,
+    discovery: Option<Value>,
 }
 
-impl Default for RoleSettings {
+impl Default for Settings {
     fn default() -> Self {
         Self {
-            system_prompt: "You are xiaoO, a coding assistant managed by xGovernor.".into(),
+            backend_id: String::new(),
+            provider: None,
+            model: None,
+            api_key_env: None,
+            api_base: None,
+            tools_enabled: None,
+            allow_interaction: None,
+            system_prompt: None,
             max_turns: None,
-            tools_enabled: true,
-            allow_interaction: true,
-            tool_policy: ToolPolicy::default(),
-            discovery: DiscoveryPolicy::default(),
+            tool_policy: None,
+            model_profiles: BTreeMap::new(),
+            reasoning: ModelOptions::default(),
+            discovery: None,
         }
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RoleOverrides {
-    system_prompt: Option<String>,
-    max_turns: Option<u32>,
-    tools_enabled: Option<bool>,
-    #[serde(default)]
-    allow_interaction: Option<bool>,
-    #[serde(default)]
-    tool_policy: ToolPolicy,
-}
-
-impl RoleSettings {
-    fn apply(&self, overrides: RoleOverrides) -> Result<Self, RuntimeHostError> {
-        overrides.tool_policy.validate()?;
-        let mut settings = self.clone();
-        settings.tool_policy.merge(overrides.tool_policy);
-        if let Some(prompt) = overrides.system_prompt {
-            settings.system_prompt = prompt;
-        }
-        if let Some(limit) = overrides.max_turns {
-            if limit == 0 {
-                return Err(RuntimeHostError::InvalidRequest {
-                    message: "ext.xiaoo.max_turns must be positive".into(),
-                });
-            }
-            settings.max_turns = Some(limit);
-        }
-        if let Some(enabled) = overrides.tools_enabled {
-            settings.tools_enabled = enabled;
-        }
-        if let Some(allowed) = overrides.allow_interaction {
-            settings.allow_interaction = allowed;
-        }
-        Ok(settings)
-    }
-
-    fn for_turn(
-        &self,
-        ext: &platform_contracts_agent::RuntimeExtensions,
-    ) -> Result<Self, RuntimeHostError> {
+impl Settings {
+    fn read(ext: &RuntimeExtensions) -> Result<Self, RuntimeHostError> {
         let Some(value) = ext.get(EXT_NAMESPACE) else {
-            return Ok(self.clone());
+            return Ok(Self::default());
         };
-        let overrides = serde_json::from_value(value.clone()).map_err(|error| {
-            RuntimeHostError::InvalidRequest {
-                message: format!("invalid ext.xiaoo turn policy: {error}"),
-            }
-        })?;
-        self.apply(overrides)
-    }
-}
-
-impl XiaooRuntimeExt {
-    fn role_settings(&self) -> Result<RoleSettings, RuntimeHostError> {
-        self.discovery.validate()?;
-        let mut settings = RoleSettings::default().apply(RoleOverrides {
-            system_prompt: self.system_prompt.clone(),
-            max_turns: self.max_turns,
-            tools_enabled: self.tools_enabled,
-            allow_interaction: self.allow_interaction,
-            tool_policy: self.tool_policy.clone(),
-        })?;
-        settings.discovery = self.discovery.clone();
+        let settings: Self = serde_json::from_value(value.clone())
+            .map_err(|_| invalid("invalid ext.xiaoo configuration"))?;
+        if settings.discovery.as_ref().is_some_and(|discovery| {
+            !matches!(discovery.as_object(), Some(discovery) if discovery.values().all(|value| value == false))
+        }) {
+            return Err(unsupported("xiaoo_discovery").into());
+        }
+        settings.reasoning.validate()?;
         Ok(settings)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct XiaooPersistedState {
-    backend_id: String,
-    owner_ref: String,
-    workspace_root: String,
-    provider_options: Value,
-    llm: PersistedLlm,
-    loop_state: LoopStateSnapshot,
-    #[serde(default)]
-    role_settings: RoleSettings,
-    #[serde(default)]
-    responses_state: responses::ResponsesState,
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionOptions {
+    role: Option<Role>,
+    interactive: bool,
+    reasoning: ModelOptions,
+    alternate_models: BTreeMap<String, ModelProfile>,
 }
 
-pub struct XiaooEnvironment {
-    default_local_root: String,
-    configured_backends: BTreeSet<String>,
-    docker_snapshots: bool,
-}
-
-impl XiaooEnvironment {
-    pub fn with_docker_snapshots(mut self, enabled: bool) -> Self {
-        self.docker_snapshots = enabled;
-        self
+impl SessionOptions {
+    fn new(settings: &Settings, coding: bool, model: &Model) -> Result<Self, RuntimeError> {
+        let role = Role::resolve(settings, coding)?;
+        let interactive = settings.allow_interaction == Some(true);
+        if interactive && !coding {
+            return Err(unsupported("xiaoo_interaction_requires_coding"));
+        }
+        Ok(Self {
+            role: (role != Role::default()).then_some(role),
+            interactive,
+            reasoning: settings.reasoning.clone(),
+            alternate_models: model::configured_models(settings, model)?,
+        })
     }
-    pub fn new(
-        default_local_root: impl Into<String>,
-        configured_backends: impl IntoIterator<Item = String>,
-    ) -> Self {
+
+    fn models(&self, model: &Model) -> BTreeMap<String, ModelProfile> {
+        let mut profiles = self.alternate_models.clone();
+        profiles.insert(
+            ACTIVE.into(),
+            ModelProfile {
+                model: model.clone(),
+                reasoning: self.reasoning.clone(),
+            },
+        );
+        profiles
+    }
+
+    fn import_params(&self, state: Value, cwd: &str, profile: &str) -> Value {
+        let mut params = json!({"state":state,"cwd":cwd,"mcpServers":[],"modelProfile":profile});
+        if self.role.is_some() {
+            params["roleProfile"] = json!("session");
+        }
+        params
+    }
+
+    async fn enable_interaction(&self, wire: &mut Wire, id: &str) -> Result<(), RuntimeError> {
+        if self.interactive {
+            wire.select(id, "interaction", "interactive").await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    model: Model,
+    logical_root: String,
+    coding: bool,
+    conversation: Value,
+    #[serde(default)]
+    options: SessionOptions,
+}
+
+impl Snapshot {
+    fn decode(state: &RuntimeStateSnapshot) -> Result<Self, RuntimeError> {
+        state.validate(EXT_NAMESPACE, STATE_SCHEMA_VERSION)?;
+        let snapshot = serde_json::from_value::<Self>(state.state.clone())
+            .map_err(|_| state_error("invalid xiaoO checkpoint envelope"))?;
+        let profile = validate_conversation(&snapshot.conversation)?;
+        if profile != ACTIVE && !snapshot.options.alternate_models.contains_key(profile) {
+            return Err(state_error("checkpoint model profile is unavailable"));
+        }
+        Ok(snapshot)
+    }
+}
+
+pub struct XiaooRuntime {
+    executable: PathBuf,
+    sessions: RwLock<HashMap<String, Arc<Session>>>,
+    starting: SyncMutex<HashSet<String>>,
+}
+
+impl Default for XiaooRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XiaooRuntime {
+    pub fn new() -> Self {
+        Self::with_executable(
+            std::env::var_os("XGOVERNOR_XIAOO_ACP")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("xiaoo")),
+        )
+    }
+
+    pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
-            default_local_root: default_local_root.into(),
-            configured_backends: configured_backends.into_iter().collect(),
-            docker_snapshots: false,
+            executable: executable.into(),
+            sessions: RwLock::default(),
+            starting: SyncMutex::default(),
         }
     }
-}
 
-fn read_ext(
-    ext: &platform_contracts_agent::RuntimeExtensions,
-) -> Result<XiaooRuntimeExt, RuntimeHostError> {
-    let value = ext
-        .get(EXT_NAMESPACE)
-        .ok_or_else(|| RuntimeHostError::InvalidRequest {
-            message: "missing required 'ext.xiaoo' configuration".into(),
-        })?;
-    let parsed: XiaooRuntimeExt = serde_json::from_value(value.clone()).map_err(|error| {
-        RuntimeHostError::InvalidRequest {
-            message: format!("invalid 'ext.xiaoo' configuration: {error}"),
-        }
-    })?;
-    if parsed.backend_id.trim().is_empty() {
-        return Err(policy::invalid("ext.xiaoo.backend_id must not be empty"));
+    async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
+        self.sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::NotFound {
+                runtime_id: id.into(),
+            })
     }
-    parsed.role_settings()?;
-    Ok(parsed)
-}
 
-impl ExecutionEnvironmentNormalizer for XiaooEnvironment {
-    fn normalize(
+    async fn launch_wire(
         &self,
-        request: &ExecutionEnvironmentRequest<'_>,
-    ) -> Result<ExecutionEnvironment, RuntimeError> {
-        self.resolve(request).map_err(Into::into)
+        config: String,
+        credentials: &Credentials,
+        coding: bool,
+        interactive: bool,
+    ) -> Result<(tempfile::TempDir, Wire), RuntimeError> {
+        let root = tempfile::Builder::new()
+            .prefix("xiaoo-acp-")
+            .tempdir()
+            .map_err(|_| unavailable("cannot create private ACP runtime directory"))?;
+        tokio::fs::write(root.path().join("acp.toml"), config)
+            .await
+            .map_err(|_| unavailable("cannot prepare ACP launcher configuration"))?;
+        let wire = Wire::launch(self, root.path(), credentials, coding, interactive).await?;
+        Ok((root, wire))
     }
-}
 
-impl XiaooEnvironment {
-    fn resolve(
+    async fn launch(
         &self,
-        request: &ExecutionEnvironmentRequest<'_>,
-    ) -> Result<ExecutionEnvironment, RuntimeHostError> {
-        if request
-            .llm
-            .and_then(|llm| llm.api_key.as_ref())
-            .is_some()
+        request: RuntimeStartRequest,
+        backend: Arc<dyn OperationBackend>,
+    ) -> Result<Session, RuntimeError> {
+        let snapshot = request.state.as_ref().map(Snapshot::decode).transpose()?;
+        let settings = Settings::read(&request.ext)?;
+        if settings.tools_enabled == Some(false)
+            && snapshot.as_ref().is_some_and(|state| state.coding)
         {
-            return Err(RuntimeHostError::InvalidRequest {
-                message: "xiaoO rejects inline api_key; use ext.xiaoo.api_key_env".into(),
+            return Err(unsupported("xiaoo_checkpoint_tool_policy_conflict"));
+        }
+        let coding = snapshot
+            .as_ref()
+            .map_or(settings.tools_enabled != Some(false), |state| state.coding);
+        if coding
+            && (request.workspace.access != RuntimeWorkspaceAccess::ReadWrite
+                || !matches!(backend.backend_id(), E2B_BACKEND_ID | DOCKER_BACKEND_ID)
+                || backend.execution_control().is_none())
+        {
+            return Err(unsupported("xiaoo_isolated_tool_delegation"));
+        }
+        let logical_root = if coding {
+            backend.paths().workspace_root().0.clone()
+        } else {
+            "/workspace".into()
+        };
+        if !Path::new(&logical_root).is_absolute() || logical_root.contains('\0') {
+            return Err(invalid("invalid xiaoO workspace root").into());
+        }
+        if snapshot
+            .as_ref()
+            .is_some_and(|state| state.logical_root != logical_root)
+        {
+            return Err(state_error(
+                "restored workspace must keep the original logical root",
+            ));
+        }
+        let (model, options) = if let Some(saved) = &snapshot {
+            (saved.model.clone(), saved.options.clone())
+        } else {
+            let model = Model::resolve(&settings, request.llm.as_ref(), None)?;
+            let options = SessionOptions::new(&settings, coding, &model)?;
+            (model, options)
+        };
+        let models = options.models(&model);
+        let profile = if let Some(saved) = &snapshot {
+            let profile = validate_conversation(&saved.conversation)?;
+            select_model(&models, profile, request.llm.as_ref())?.to_owned()
+        } else {
+            ACTIVE.to_owned()
+        };
+        let (config, credentials) =
+            model::launch_config(&models, options.role.as_ref(), coding, options.interactive)?;
+        let (root, mut wire) = self
+            .launch_wire(config, &credentials, coding, options.interactive)
+            .await?;
+        let response = if let Some(snapshot) = snapshot {
+            if model::protected(&snapshot.conversation, &credentials) {
+                return Err(state_error(
+                    "portable conversation contains a configured credential",
+                ));
+            }
+            wire.exchange(
+                IMPORT,
+                options.import_params(snapshot.conversation, &logical_root, &profile),
+            )
+            .await?
+        } else {
+            if request.workspace.metadata.get("url").is_some() {
+                if !coding {
+                    return Err(unsupported("xiaoo_git_workspace"));
+                }
+                materialize_git(backend.as_ref(), &request.workspace.metadata).await?;
+            }
+            let mut params = json!({"cwd":logical_root,"mcpServers":[]});
+            if options.role.is_some() {
+                params["_meta"][PROFILE]["roleProfile"] = json!("session");
+            }
+            wire.exchange("session/new", params).await?
+        };
+        let id = session_id(&response)?;
+        options.enable_interaction(&mut wire, &id).await?;
+        let reasoning = models[&profile].reasoning.default_effort().to_owned();
+        Ok(Session {
+            wire: Mutex::new(Connection {
+                wire,
+                id,
+                reasoning,
+            }),
+            model,
+            models,
+            profile: SyncMutex::new(profile),
+            policy: options.role.as_ref().map_or_else(
+                || Role::default().ceiling(coding),
+                |role| role.ceiling(coding),
+            ),
+            options,
+            credentials,
+            logical_root,
+            coding,
+            backend,
+            _root: root,
+            gate: Arc::default(),
+            active: Mutex::default(),
+            closing: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+}
+
+struct StartReservation<'a> {
+    starting: &'a SyncMutex<HashSet<String>>,
+    id: &'a str,
+}
+
+impl Drop for StartReservation<'_> {
+    fn drop(&mut self) {
+        self.starting
+            .lock()
+            .expect("xiaoO start registry poisoned")
+            .remove(self.id);
+    }
+}
+
+struct Connection {
+    wire: Wire,
+    id: String,
+    reasoning: String,
+}
+
+struct Active {
+    turn_id: String,
+    cancel: CancellationToken,
+    form: Form,
+}
+
+struct Session {
+    wire: Mutex<Connection>,
+    model: Model,
+    models: BTreeMap<String, ModelProfile>,
+    profile: SyncMutex<String>,
+    policy: BTreeSet<String>,
+    options: SessionOptions,
+    credentials: Credentials,
+    logical_root: String,
+    coding: bool,
+    backend: Arc<dyn OperationBackend>,
+    _root: tempfile::TempDir,
+    gate: Arc<Mutex<()>>,
+    active: Mutex<Option<Active>>,
+    closing: AtomicBool,
+    poisoned: AtomicBool,
+}
+
+impl Session {
+    fn claim(&self) -> Result<OwnedMutexGuard<()>, RuntimeError> {
+        let gate = self
+            .gate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| RuntimeError::Conflict {
+                code: "conflict".into(),
+                message: "xiaoO session is busy".into(),
+            })?;
+        if self.closing.load(Ordering::Acquire) || self.poisoned.load(Ordering::Acquire) {
+            return Err(unavailable("xiaoO session is not available"));
+        }
+        Ok(gate)
+    }
+
+    fn current_profile(&self) -> String {
+        self.profile
+            .lock()
+            .expect("model profile lock poisoned")
+            .clone()
+    }
+
+    async fn configure_turn(
+        &self,
+        connection: &mut Connection,
+        profile: &str,
+        effort: &str,
+    ) -> Result<(), RuntimeError> {
+        if self.current_profile() != profile {
+            connection
+                .wire
+                .select(&connection.id, "model", profile)
+                .await?;
+            *self.profile.lock().expect("model profile lock poisoned") = profile.into();
+            connection.reasoning = self.models[profile].reasoning.default_effort().into();
+        }
+        if connection.reasoning != effort {
+            connection
+                .wire
+                .select(&connection.id, "reasoning", effort)
+                .await?;
+            connection.reasoning = effort.into();
+        }
+        Ok(())
+    }
+
+    async fn export(&self) -> Result<Snapshot, RuntimeError> {
+        let _gate = self.claim()?;
+        let mut connection = self.wire.lock().await;
+        let id = connection.id.clone();
+        let result = connection
+            .wire
+            .exchange(EXPORT, json!({"sessionId":id}))
+            .await?;
+        let conversation = result
+            .get("state")
+            .cloned()
+            .ok_or_else(|| state_error("ACP export omitted its state"))?;
+        if validate_conversation(&conversation)? != self.current_profile() {
+            return Err(state_error("ACP export changed model profile"));
+        }
+        if model::protected(&conversation, &self.credentials) {
+            return Err(state_error(
+                "portable conversation contains a configured credential",
+            ));
+        }
+        Ok(Snapshot {
+            conversation,
+            model: self.model.clone(),
+            logical_root: self.logical_root.clone(),
+            coding: self.coding,
+            options: self.options.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for XiaooRuntime {
+    fn runtime_kind(&self) -> &str {
+        EXT_NAMESPACE
+    }
+
+    fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
+        BTreeSet::from([
+            RuntimeCapability::StateExport,
+            RuntimeCapability::ModelOverride,
+            RuntimeCapability::ReasoningControl,
+        ])
+    }
+
+    fn capabilities_for_context(
+        &self,
+        context: &RuntimeCapabilityContext,
+    ) -> BTreeSet<RuntimeCapability> {
+        let mut capabilities = self.capabilities();
+        if Settings::read(&context.ext).is_ok_and(|settings| {
+            settings.tools_enabled != Some(false) && settings.allow_interaction == Some(true)
+        }) {
+            capabilities.insert(RuntimeCapability::Interaction);
+        }
+        capabilities
+    }
+
+    fn validate_llm_config(&self, config: Option<&LlmOverrideRequest>) -> Result<(), RuntimeError> {
+        config
+            .map(Model::validate_override)
+            .transpose()
+            .map_err(Into::into)
+            .map(|_| ())
+    }
+
+    async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
+        let settings = Settings::read(&request.ext)?;
+        let model = Model::resolve(&settings, request.llm.as_ref(), None)?;
+        SessionOptions::new(&settings, settings.tools_enabled != Some(false), &model)?;
+        let model = ModelProfile {
+            model,
+            reasoning: ModelOptions::default(),
+        };
+        let (config, credentials) =
+            model::launch_config(&[(ACTIVE.into(), model)].into(), None, false, false)?;
+        let (_root, mut wire) = self.launch_wire(config, &credentials, false, false).await?;
+        wire.probe().await
+    }
+
+    async fn describe_llm(&self, id: &str) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
+        let session = self.session(id).await?;
+        Ok(Some(
+            session.models[&session.current_profile()]
+                .model
+                .descriptor(),
+        ))
+    }
+
+    async fn start(
+        &self,
+        request: RuntimeStartRequest,
+        context: RuntimeExecutionContext,
+    ) -> Result<(), RuntimeError> {
+        let id = request.runtime_id.clone();
+        let sessions = self.sessions.read().await;
+        {
+            let mut starting = self.starting.lock().expect("xiaoO start registry poisoned");
+            if sessions.contains_key(&id) || !starting.insert(id.clone()) {
+                return Err(invalid("xiaoO runtime ID already in use").into());
+            }
+        }
+        let _reservation = StartReservation {
+            starting: &self.starting,
+            id: &id,
+        };
+        drop(sessions);
+        let session = self.launch(request, context.operation_backend).await?;
+        self.sessions
+            .write()
+            .await
+            .insert(id.clone(), Arc::new(session));
+        Ok(())
+    }
+
+    async fn attach(&self, id: &str, context: RuntimeExecutionContext) -> Result<(), RuntimeError> {
+        let session = self.session(id).await?;
+        if !Arc::ptr_eq(&session.backend, &context.operation_backend) {
+            return Err(unavailable("xiaoO workspace binding changed"));
+        }
+        if session.closing.load(Ordering::Acquire) || session.poisoned.load(Ordering::Acquire) {
+            return Err(unavailable("xiaoO session is quarantined or closing"));
+        }
+        let Ok(_gate) = session.gate.try_lock() else {
+            return Ok(());
+        };
+        if session.closing.load(Ordering::Acquire) || session.poisoned.load(Ordering::Acquire) {
+            return Err(unavailable("xiaoO session is quarantined or closing"));
+        }
+        if !session.wire.lock().await.wire.alive() {
+            let mut sessions = self.sessions.write().await;
+            if sessions
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                sessions.remove(id);
+            }
+            return Err(RuntimeError::NotFound {
+                runtime_id: id.into(),
             });
         }
-        let ext = read_ext(request.ext)?;
-        let llm = model::initial_llm(&ext, request.llm)?;
-        if !self.configured_backends.contains(&ext.backend_id) {
-            return Err(RuntimeHostError::InvalidRequest {
-                message: format!("xiaoo backend_id '{}' is not configured", ext.backend_id),
+        Ok(())
+    }
+
+    async fn check_alive(&self, id: &str) -> Result<bool, RuntimeError> {
+        let session = self.session(id).await?;
+        if session.poisoned.load(Ordering::Acquire) || session.closing.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let alive = session
+            .wire
+            .try_lock()
+            .map_or(true, |mut connection| connection.wire.alive());
+        Ok(alive)
+    }
+
+    async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
+        let session = self.session(id).await?;
+        {
+            let active = session.active.lock().await;
+            session.closing.store(true, Ordering::Release);
+            if let Some(active) = &*active {
+                active.cancel.cancel();
+            }
+        }
+        let _gate = tokio::time::timeout(turn::CLEANUP_TIMEOUT * 2, session.gate.lock())
+            .await
+            .map_err(|_| unavailable("xiaoO turn cleanup is still in progress"))?;
+        let mut connection = session.wire.lock().await;
+        if connection.wire.alive() {
+            let id = connection.id.clone();
+            let _ = connection
+                .wire
+                .exchange("session/close", json!({"sessionId":id}))
+                .await;
+            connection.wire.terminate().await;
+        }
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            sessions.remove(id);
+        }
+        Ok(())
+    }
+
+    async fn submit_turn(
+        &self,
+        request: RuntimeTurnRequest,
+    ) -> Result<RuntimeEventReceiver, RuntimeError> {
+        if request.ext.contains_key("xgovernor.turn_token_budget") {
+            return Err(unsupported("turn_token_budget"));
+        }
+        let session = self.session(&request.runtime_id).await?;
+        let gate = session.claim()?;
+        let current = session.current_profile();
+        let profile = select_model(&session.models, &current, request.llm.as_ref())?.to_owned();
+        let model = &session.models[&profile];
+        let effort = request
+            .reasoning_effort
+            .as_deref()
+            .map(model::reasoning_id)
+            .transpose()?
+            .unwrap_or_else(|| model.reasoning.default_effort())
+            .to_owned();
+        if !model.reasoning.supports(&effort) {
+            return Err(unsupported("reasoning_effort"));
+        }
+        let tools = policy::turn_tools(&request.ext, &session.policy)?;
+        let cancel = CancellationToken::new();
+        let form = Form::new(session.options.interactive);
+        {
+            let mut active = session.active.lock().await;
+            if session.closing.load(Ordering::Acquire) {
+                return Err(unavailable("xiaoO session is closing"));
+            }
+            session
+                .backend
+                .begin_turn(&request.turn_id)
+                .await
+                .map_err(|_| unavailable("could not begin branch operation scope"))?;
+            *active = Some(Active {
+                turn_id: request.turn_id.clone(),
+                cancel: cancel.clone(),
+                form: form.clone(),
             });
         }
-        let mut docker_options = None;
-        if ext.backend_id == DOCKER_BACKEND_ID {
-            docker_options = Some(
-                platform_agent_support::docker_workspace(request.provider_options).map_err(
-                    |error| RuntimeHostError::InvalidRequest {
-                        message: error.to_string(),
-                    },
-                )?,
-            );
-            if let WorkspaceSource::Git { url, .. } = &request.workspace {
-                if !url.starts_with("https://") {
-                    return Err(RuntimeHostError::InvalidRequest {
-                        message: "Docker Git workspaces require HTTPS".into(),
+        let (sender, receiver) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut connection = session.wire.lock().await;
+            let id = connection.id.clone();
+            let operations = Arc::new(TurnOperations::new(
+                session.backend.clone(),
+                request.turn_id.clone(),
+                session.coding,
+                cancel.clone(),
+            ));
+            let configured = session
+                .configure_turn(&mut connection, &profile, &effort)
+                .await;
+            let (terminal, poisoned) = turn::run(
+                &mut connection.wire,
+                &id,
+                &request,
+                operations,
+                cancel,
+                &session.credentials,
+                &sender,
+                form,
+                tools,
+                configured,
+            )
+            .await;
+            if poisoned {
+                session.poisoned.store(true, Ordering::Release);
+                connection.wire.terminate().await;
+            }
+            drop(connection);
+            *session.active.lock().await = None;
+            drop(gate);
+            let _ = sender.send(terminal).await;
+        });
+        Ok(receiver)
+    }
+
+    async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
+        let session = self.session(&request.runtime_id).await?;
+        let active = session.active.lock().await;
+        if let Some(active) = active.as_ref().filter(|active| {
+            request
+                .turn_id
+                .as_ref()
+                .is_none_or(|id| id == &active.turn_id)
+        }) {
+            active.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    async fn answer_interaction(
+        &self,
+        request: RuntimeInteractionRequest,
+    ) -> Result<(), RuntimeError> {
+        let session = self.session(&request.runtime_id).await?;
+        if !session.options.interactive {
+            return Err(unsupported("interaction"));
+        }
+        let active = session.active.lock().await;
+        let active = active
+            .as_ref()
+            .filter(|active| active.turn_id == request.turn_id && !active.cancel.is_cancelled())
+            .ok_or_else(|| invalid("xiaoO interaction does not belong to an active turn"))?;
+        active.form.answer(request, &session.credentials)
+    }
+
+    async fn export_state(&self, id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
+        let snapshot = self.session(id).await?.export().await?;
+        RuntimeStateSnapshot::try_new(EXT_NAMESPACE, STATE_SCHEMA_VERSION, &snapshot)
+    }
+
+    async fn recent_turn_texts(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<RecentTurnText>, RuntimeError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.session(id).await?.export().await?;
+        let history = snapshot.conversation["messages"]
+            .as_array()
+            .ok_or_else(|| state_error("ACP state omitted messages"))?;
+        let mut result = Vec::new();
+        for msg in history.iter().rev() {
+            if let Some(role @ ("user" | "assistant")) = msg["role"].as_str() {
+                let text = msg["blocks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    result.push(RecentTurnText {
+                        role: role.into(),
+                        text: text.chars().take(8000).collect(),
                     });
+                    if result.len() == limit {
+                        break;
+                    }
                 }
             }
         }
-        let docker_root = docker_options
-            .as_ref()
-            .map(|options| options.root.as_str())
-            .unwrap_or("/workspace");
-        let docker_network = if docker_options
-            .as_ref()
-            .is_some_and(|options| options.network_isolated)
+        result.reverse();
+        Ok(result)
+    }
+
+    async fn load_state(&self, id: &str, state: RuntimeStateSnapshot) -> Result<(), RuntimeError> {
+        let snapshot = Snapshot::decode(&state)?;
+        let session = self.session(id).await?;
+        let _gate = session.claim()?;
+        if snapshot.logical_root != session.logical_root
+            || snapshot.coding != session.coding
+            || snapshot.model != session.model
+            || snapshot.options != session.options
         {
-            NetworkIsolation::Isolated
-        } else {
-            NetworkIsolation::None
-        };
-        let (root, boundary, network, metadata) =
-            match (&request.workspace, ext.backend_id.as_str()) {
-                (WorkspaceSource::DaemonDefault, LOCAL_BACKEND_ID) => (
-                    self.default_local_root.clone(),
-                    IsolationBoundary::Host,
-                    NetworkIsolation::None,
-                    Value::Null,
-                ),
-                (WorkspaceSource::LocalPath { path }, LOCAL_BACKEND_ID) => (
-                    path.clone(),
-                    IsolationBoundary::Host,
-                    NetworkIsolation::None,
-                    Value::Null,
-                ),
-                (WorkspaceSource::DaemonDefault, E2B_BACKEND_ID) => (
-                    E2B_WORKSPACE_ROOT.into(),
-                    IsolationBoundary::Remote,
-                    NetworkIsolation::Restricted,
-                    Value::Null,
-                ),
-                (
-                    WorkspaceSource::Git {
-                        url,
-                        reference,
-                        subdirectory,
-                    },
-                    E2B_BACKEND_ID,
-                ) => (
-                    E2B_WORKSPACE_ROOT.into(),
-                    IsolationBoundary::Remote,
-                    NetworkIsolation::Restricted,
-                    json!({"url": url, "reference": reference, "subdirectory": subdirectory}),
-                ),
-                (WorkspaceSource::DaemonDefault, DOCKER_BACKEND_ID) => (
-                    docker_root.into(),
-                    IsolationBoundary::Container,
-                    docker_network.clone(),
-                    Value::Null,
-                ),
-                (
-                    WorkspaceSource::Git {
-                        url,
-                        reference,
-                        subdirectory,
-                    },
-                    DOCKER_BACKEND_ID,
-                ) => (
-                    docker_root.into(),
-                    IsolationBoundary::Container,
-                    docker_network.clone(),
-                    json!({"url":url,"reference":reference,"subdirectory":subdirectory}),
-                ),
-                (workspace, backend_id) => {
-                    return Err(RuntimeHostError::InvalidRequest {
-                        message: format!(
-                        "workspace {workspace:?} is not supported by xiaoO backend '{backend_id}'"
-                    ),
-                    })
-                }
-            };
-        let mut sandbox = BTreeSet::from([
-            SandboxCapability::Exec,
-            SandboxCapability::FileRead,
-            SandboxCapability::FileWrite,
-        ]);
-        if ext.backend_id == E2B_BACKEND_ID {
-            sandbox.extend([SandboxCapability::Snapshot, SandboxCapability::Network]);
+            return Err(state_error(
+                "checkpoint configuration differs from the running xiaoO instance",
+            ));
         }
-        if ext.backend_id == DOCKER_BACKEND_ID && self.docker_snapshots {
-            sandbox.insert(SandboxCapability::Snapshot);
+        if model::protected(&snapshot.conversation, &session.credentials) {
+            return Err(state_error(
+                "portable conversation contains a configured credential",
+            ));
         }
-        Ok(ExecutionEnvironment {
-            workspace: RuntimeWorkspace {
-                workspace_id: format!("xiaoo:{}", ext.backend_id),
-                root,
-                access: RuntimeWorkspaceAccess::ReadWrite,
-                revision: None,
-                metadata,
-            },
-            isolation: IsolationFacts {
-                boundary,
-                workspace_access: RuntimeWorkspaceAccess::ReadWrite,
-                network,
-                metadata: json!({"backend_id": ext.backend_id, "controller_boundary":"host"}),
-            },
-            sandbox_capabilities: sandbox,
-            llm: Some(llm.descriptor()),
-        })
-    }
-}
-
-struct CoreToolSource {
-    discovered: Vec<DiscoveredTool>,
-}
-
-impl CoreToolSource {
-    #[cfg(test)]
-    fn new(tools_enabled: bool, allow_interaction: bool) -> Self {
-        Self::with_policy(tools_enabled, allow_interaction, &ToolPolicy::default())
-    }
-
-    fn with_policy(tools_enabled: bool, allow_interaction: bool, policy: &ToolPolicy) -> Self {
-        if !tools_enabled {
-            return Self {
-                discovered: Vec::new(),
-            };
+        let profile = validate_conversation(&snapshot.conversation)?.to_owned();
+        let mut connection = session.wire.lock().await;
+        let response = connection
+            .wire
+            .exchange(
+                IMPORT,
+                session.options.import_params(
+                    snapshot.conversation,
+                    &session.logical_root,
+                    &profile,
+                ),
+            )
+            .await?;
+        let new_id = session_id(&response)?;
+        if let Err(error) = session
+            .options
+            .enable_interaction(&mut connection.wire, &new_id)
+            .await
+        {
+            session.poisoned.store(true, Ordering::Release);
+            connection.wire.terminate().await;
+            return Err(error);
         }
-        let discovered = tool::load_tool_sources_with_services(tool::ToolRuntimeServices {
-            disable_plugin_tools: true,
-            ..Default::default()
-        })
-        .into_iter()
-        .flat_map(|source| source.discover())
-        .filter(|tool| policy.allows(tool.spec.name().0.as_str()))
-        .filter(|tool| allow_interaction || tool.spec.name().0 != "ask_user_question")
-        .collect();
-        Self { discovered }
+        let previous = connection.id.clone();
+        if new_id == previous
+            || connection
+                .wire
+                .exchange("session/close", json!({"sessionId":previous}))
+                .await
+                .is_err()
+        {
+            session.poisoned.store(true, Ordering::Release);
+            connection.wire.terminate().await;
+            return Err(unavailable("could not switch to imported ACP identity"));
+        }
+        connection.id = new_id;
+        connection.reasoning = session.models[&profile].reasoning.default_effort().into();
+        *session.profile.lock().expect("model profile lock poisoned") = profile;
+        Ok(())
     }
 }
 
-impl ToolSource for CoreToolSource {
-    fn discover(&self) -> Vec<DiscoveredTool> {
-        self.discovered
-            .iter()
-            .map(|tool| DiscoveredTool {
-                spec: Arc::clone(&tool.spec),
-                executor: Arc::clone(&tool.executor),
-            })
-            .collect()
-    }
-}
-
-pub(crate) fn cancelled_interaction_response(request: &InteractionRequest) -> InteractionResponse {
-    match request {
-        InteractionRequest::Confirm { .. } => InteractionResponse::Confirmed { allowed: false },
-        InteractionRequest::TextInput { .. } => InteractionResponse::Text {
-            value: None,
-            display_value: None,
-        },
-        InteractionRequest::Choice { .. } => InteractionResponse::Choice { value: None },
-    }
-}
-
-async fn clone_git_workspace(
-    backend: &dyn platform_contracts_operation::OperationBackend,
+async fn materialize_git(
+    backend: &dyn OperationBackend,
     metadata: &Value,
-    workspace_root: &str,
-) -> Result<(), RuntimeHostError> {
-    let url = metadata.get("url").and_then(Value::as_str).ok_or_else(|| {
-        RuntimeHostError::InvalidRequest {
-            message: "xiaoO git workspace metadata has no url".into(),
-        }
-    })?;
-    let mut args = vec!["clone".to_string()];
-    if let Some(reference) = metadata.get("reference").and_then(Value::as_str) {
-        args.extend(["--branch".to_string(), reference.to_string()]);
+) -> Result<(), RuntimeError> {
+    let url = metadata["url"]
+        .as_str()
+        .filter(|s| s.starts_with("https://"))
+        .ok_or_else(|| invalid("xiaoO Git workspace requires HTTPS"))?;
+    let url = reqwest::Url::parse(url).map_err(|_| invalid("invalid Git workspace URL"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid("Git workspace URL must not carry credentials").into());
     }
-    args.extend([url.to_string(), workspace_root.to_string()]);
+    let mut args = vec!["clone".to_owned()];
+    if let Some(reference) = metadata["reference"].as_str() {
+        args.extend(["--branch".into(), reference.into()]);
+    }
+    args.extend([
+        "--".into(),
+        url.into(),
+        backend.paths().workspace_root().0.clone(),
+    ]);
     let result = backend
         .exec()
         .exec(ExecRequest {
@@ -447,549 +862,96 @@ async fn clone_git_workspace(
             ..Default::default()
         })
         .await
-        .map_err(|error| RuntimeHostError::Unavailable {
-            message: format!("xiaoO git clone failed: {error}"),
-        })?;
-    if result.exit_code != Some(0) {
-        return Err(RuntimeHostError::Unavailable {
-            message: format!(
-                "xiaoO git clone exited {:?}: {}",
-                result.exit_code,
-                String::from_utf8_lossy(&result.stderr)
-            ),
-        });
+        .map_err(|_| unavailable("xiaoO Git workspace clone failed"))?;
+    if result.exit_code != Some(0) || result.timed_out {
+        return Err(unavailable("xiaoO Git workspace clone failed"));
     }
     Ok(())
 }
 
-fn state_to_opaque(state: &XiaooPersistedState) -> Result<RuntimeStateSnapshot, RuntimeHostError> {
-    Ok(RuntimeStateSnapshot {
-        runtime_kind: "xiaoo".into(),
-        schema_version: STATE_SCHEMA_VERSION,
-        state: serde_json::to_value(state).map_err(|error| RuntimeHostError::Internal {
-            message: format!("failed to serialize xiaoO runtime state: {error}"),
-        })?,
-    })
-}
-
-fn state_from_opaque(
-    state: &RuntimeStateSnapshot,
-) -> Result<XiaooPersistedState, RuntimeHostError> {
-    if state.runtime_kind != "xiaoo" || state.schema_version != STATE_SCHEMA_VERSION {
-        return Err(RuntimeHostError::InvalidRequest {
-            message: format!(
-                "unsupported xiaoO state kind/version: {}/{}",
-                state.runtime_kind, state.schema_version
-            ),
-        });
+fn validate_conversation(state: &Value) -> Result<&str, RuntimeError> {
+    if state["format"] == FORMAT && state["version"] == 1 {
+        if let Some(profile) = state["modelProfile"]
+            .as_str()
+            .filter(|id| model::valid_profile_id(id))
+        {
+            return Ok(profile);
+        }
     }
-    serde_json::from_value(state.state.clone()).map_err(|error| RuntimeHostError::InvalidRequest {
-        message: format!("invalid xiaoO runtime state: {error}"),
-    })
+    Err(state_error("unsupported xiaoO portable conversation state"))
 }
 
-fn validate_persisted_llm(llm: &PersistedLlm) -> Result<(), RuntimeHostError> {
-    llm.resolve().map(|_| ())
-}
-
-fn build_tool_registry(
-    role_settings: &RoleSettings,
-) -> Result<Box<dyn agent_contracts::tool::ToolRegistry>, RuntimeHostError> {
-    let source = CoreToolSource::with_policy(
-        role_settings.tools_enabled,
-        role_settings.allow_interaction,
-        &role_settings.tool_policy,
-    );
-    let allowed = source
-        .discovered
-        .iter()
-        .map(|tool| tool.spec.name().clone())
-        .collect();
-    tool::ToolRegistryBuilderImpl::new()
-        .with_sources(vec![Box::new(source)])
-        .with_config(ToolRegistryConfig {
-            visibility: ToolVisibilityConfig {
-                per_agent_allowed_tools: [(AgentId("anonymous".into()), allowed)]
-                    .into_iter()
-                    .collect(),
-            },
-        })
-        .build()
-        .map_err(|error| RuntimeHostError::Internal {
-            message: format!("failed to build xiaoO core tool registry: {error}"),
-        })
-}
-
-pub(crate) async fn build_runtime(
-    llm: &PersistedLlm,
-    responses_state: Arc<std::sync::Mutex<responses::ResponsesState>>,
-    backend: Arc<dyn xiaoo_api::backend::OperationBackend>,
-    role_settings: &RoleSettings,
-) -> Result<(Runtime, Arc<UsageMeter>), RuntimeHostError> {
-    let provider = model::provider(llm, responses_state)?;
-    let capabilities = llm.effective_capabilities();
-    let context = capabilities.context_window.unwrap() as usize;
-    let budget = TokenBudgetConfig {
-        total_budget: context,
-        reserved_for_output: capabilities.max_tokens.unwrap() as usize,
-        reserved_for_system: context / 20,
-        hard_limit_ratio: 0.9,
+fn select_model<'a>(
+    models: &'a BTreeMap<String, ModelProfile>,
+    current: &'a str,
+    settings: Option<&LlmOverrideRequest>,
+) -> Result<&'a str, RuntimeError> {
+    let Some(settings) = settings else {
+        return Ok(current);
     };
-    let meter = Arc::new(UsageMeter::default());
-    let provider = Arc::new(llm_client::LlmProviderWrapper::new(
-        Arc::new(MeteredProvider {
-            inner: provider,
-            meter: Arc::clone(&meter),
-        }),
-        Some("xgovernor".into()),
-        None,
-    ));
-    let compression = build_context_manager(None, Arc::clone(&provider)).map_err(|error| {
-        RuntimeHostError::Internal {
-            message: error.to_string(),
-        }
-    })?;
-    let registry = build_tool_registry(role_settings)?;
-    let mut builder = Runtime::builder()
-        .llm_provider(provider)
-        .compression_pipeline(compression)
-        .prompt_builder(Arc::new(prompt::PromptBuilderImpl::new()))
-        .system_prompt(role_settings.system_prompt.clone())
-        .tool_registry(Arc::from(registry))
-        .skill_registry(Arc::new(EmptySkillRegistry::new()))
-        .operation_backend(backend)
-        .token_budget_config(budget.clone())
-        .token_budget_policy(Arc::new(CompactionPolicy::from_budget(&budget)));
-    if let Some(max_turns) = role_settings.max_turns {
-        builder = builder.max_turns(max_turns);
+    let existing = &models[current].model;
+    let requested = Model::resolve(&Settings::default(), Some(settings), Some(existing.clone()))?;
+    if requested == *existing {
+        return Ok(current);
     }
-    builder
-        .build()
-        .map(|runtime| (runtime, meter))
-        .map_err(|error| RuntimeHostError::Internal {
-            message: error.to_string(),
-        })
+    let mut matches = models
+        .iter()
+        .filter(|(_, profile)| profile.model == requested);
+    let (id, _) = matches
+        .next()
+        .ok_or_else(|| unsupported("model_override"))?;
+    if matches.next().is_some() {
+        return Err(invalid("xiaoO model override matches multiple approved profiles").into());
+    }
+    Ok(id)
 }
 
-struct GovernorEventSink {
-    tx: mpsc::UnboundedSender<RuntimeEvent>,
-    output: std::sync::Mutex<(String, u64)>,
-    reasoning: std::sync::Mutex<String>,
-}
-
-impl GovernorEventSink {
-    fn new(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Self {
-        Self {
-            tx,
-            output: std::sync::Mutex::new((String::new(), 0)),
-            reasoning: std::sync::Mutex::new(String::new()),
-        }
-    }
-
-    fn try_send(&self, event: RuntimeEvent) {
-        let _ = self.tx.send(event);
-    }
-}
-
-impl LoopEventSink for GovernorEventSink {
-    fn on_turn_start(&self, _agent_id: &agent_types::common::ids::AgentId, _turn: u32) {}
-
-    fn on_assistant_message(&self, _agent_id: &agent_types::common::ids::AgentId, text: &str) {
-        let mut output = self.output.lock().expect("output snapshot lock poisoned");
-        let delta = text.strip_prefix(&output.0).unwrap_or(text).to_string();
-        output.0 = text.to_string();
-        if !delta.is_empty() {
-            output.1 += 1;
-            self.try_send(RuntimeEvent::OutputDelta {
-                stream_id: "assistant".into(),
-                sequence: output.1,
-                delta,
-            });
-        }
-    }
-
-    fn on_assistant_reasoning(&self, _agent_id: &agent_types::common::ids::AgentId, text: &str) {
-        let mut previous = self
-            .reasoning
-            .lock()
-            .expect("reasoning snapshot lock poisoned");
-        let delta = text
-            .strip_prefix(previous.as_str())
-            .unwrap_or(text)
-            .to_string();
-        *previous = text.to_string();
-        if !delta.is_empty() {
-            self.try_send(RuntimeEvent::Extension {
-                namespace: "xiaoo".into(),
-                payload: json!({"kind": "reasoning_delta", "delta": delta}),
-            });
-        }
-    }
-
-    fn on_tool_result(
-        &self,
-        _agent_id: &agent_types::common::ids::AgentId,
-        event: &ToolResultEvent,
-    ) {
-        self.try_send(RuntimeEvent::ToolActivity {
-            activity_id: event.call_id.clone(),
-            phase: RuntimeToolActivityPhase::End,
-            name: event.tool_name.clone(),
-            status: if event.is_error {
-                RuntimeToolActivityStatus::Failed
-            } else {
-                RuntimeToolActivityStatus::Succeeded
-            },
-            summary: Some(event.output_preview.clone()),
-            ext: [("xiaoo".into(), json!({"args_preview": event.args_preview}))]
-                .into_iter()
-                .collect(),
-        });
-    }
-
-    fn on_loop_end(
-        &self,
-        _agent_id: &agent_types::common::ids::AgentId,
-        _summary: &LoopEndSummary,
-    ) {
-    }
-}
-
-/// Per-request accounting is independent of LoopState's last-response usage.
-/// The same provider also serves compaction, so those calls are included.
-#[derive(Default)]
-pub(crate) struct UsageMeter(std::sync::Mutex<RuntimeUsage>);
-
-impl UsageMeter {
-    fn record(&self, usage: &agent_types::llm::response::Usage) {
-        let mut total = self.0.lock().expect("usage lock poisoned");
-        total.input_tokens = total
-            .input_tokens
-            .saturating_add(usage.prompt_tokens as u64);
-        total.output_tokens = total
-            .output_tokens
-            .saturating_add(usage.completion_tokens as u64);
-        let tokens = if usage.total_tokens == 0 {
-            usage.prompt_tokens.saturating_add(usage.completion_tokens)
-        } else {
-            usage.total_tokens
-        };
-        total.total_tokens = total.total_tokens.saturating_add(tokens as u64);
-    }
-
-    pub(crate) fn read(&self) -> RuntimeUsage {
-        self.0.lock().expect("usage lock poisoned").clone()
-    }
-}
-
-struct MeteredProvider {
-    inner: Arc<dyn LlmProvider>,
-    meter: Arc<UsageMeter>,
-}
-
-#[async_trait]
-impl LlmProvider for MeteredProvider {
-    async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        let response = self.inner.complete(request).await?;
-        self.meter.record(&response.message.usage);
-        Ok(response)
-    }
-
-    async fn complete_stream(
-        &self,
-        request: &LlmRequest,
-        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
-    ) -> Result<LlmResponse, LlmError> {
-        let response = self.inner.complete_stream(request, on_chunk).await?;
-        self.meter.record(&response.message.usage);
-        Ok(response)
-    }
-
-    fn capabilities(&self) -> &ProviderCapabilities {
-        self.inner.capabilities()
-    }
-}
-
-#[cfg(test)]
-mod role_tests {
-    use super::*;
-
-    #[test]
-    fn role_policy_survives_snapshot_and_step_override() {
-        let settings = RoleSettings::default()
-            .apply(RoleOverrides {
-                system_prompt: Some("solver-init".into()),
-                max_turns: Some(160),
-                tools_enabled: Some(true),
-                allow_interaction: Some(false),
-                tool_policy: ToolPolicy::default(),
-            })
-            .unwrap();
-        let state = XiaooPersistedState {
-            backend_id: "e2b".into(),
-            owner_ref: "owner".into(),
-            workspace_root: "/work".into(),
-            provider_options: Value::Null,
-            llm: PersistedLlm {
-                provider: "openai".into(),
-                model: "test".into(),
-                api_key_env: "TEST_KEY".into(),
-                api_base: None,
-                api: None,
-                capabilities: None,
-            },
-            loop_state: xiaoo_api::runtime::RuntimeState::new("parent".into()).to_snapshot(),
-            role_settings: settings.clone(),
-            responses_state: Default::default(),
-        };
-        let frozen = state_to_opaque(&state).unwrap();
-        let restored = state_from_opaque(&frozen).unwrap();
-        assert_eq!(restored.role_settings, settings);
-        let ext = [(
-            EXT_NAMESPACE.into(),
-            json!({"system_prompt":"solver-step", "max_turns":80}),
-        )]
-        .into_iter()
-        .collect();
-        let child = restored.role_settings.for_turn(&ext).unwrap();
-        assert_eq!(child.system_prompt, "solver-step");
-        assert_eq!(child.max_turns, Some(80));
-        assert!(child.tools_enabled);
-        assert_eq!(state_from_opaque(&frozen).unwrap().role_settings, settings);
-    }
-
-    #[test]
-    fn usage_accumulates_repeated_and_smaller_calls_without_inheriting_history() {
-        let parent = UsageMeter::default();
-        let call = agent_types::llm::response::Usage {
-            prompt_tokens: 11,
-            completion_tokens: 5,
-            total_tokens: 16,
-            ..Default::default()
-        };
-        parent.record(&call);
-        parent.record(&call);
-        assert_eq!(parent.read().total_tokens, 32);
-        let child = UsageMeter::default();
-        assert_eq!(child.read(), RuntimeUsage::default());
-        child.record(&call);
-        child.record(&agent_types::llm::response::Usage {
-            prompt_tokens: 2,
-            completion_tokens: 1,
-            total_tokens: 0,
-            ..Default::default()
-        });
-        assert_eq!(
-            child.read(),
-            RuntimeUsage {
-                input_tokens: 13,
-                output_tokens: 6,
-                total_tokens: 19
-            }
-        );
-        assert_eq!(parent.read().total_tokens, 32);
-    }
-
-    #[test]
-    fn selector_has_no_discovered_tools() {
-        let ext = [(EXT_NAMESPACE.into(), json!({"tools_enabled":false}))]
-            .into_iter()
-            .collect();
-        let settings = RoleSettings::default().for_turn(&ext).unwrap();
-        assert!(
-            CoreToolSource::new(settings.tools_enabled, settings.allow_interaction)
-                .discover()
-                .is_empty()
-        );
-        let persisted: RoleSettings =
-            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
-        assert!(!persisted.tools_enabled);
-    }
-
-    #[test]
-    fn unattended_role_keeps_sandbox_tools_without_questions() {
-        let ext = [(EXT_NAMESPACE.into(), json!({"allow_interaction":false}))]
-            .into_iter()
-            .collect();
-        let settings = RoleSettings::default().for_turn(&ext).unwrap();
-        let tools =
-            CoreToolSource::new(settings.tools_enabled, settings.allow_interaction).discover();
-        assert!(tools.iter().any(|tool| tool.spec.name().0 == "bash"));
-        assert!(!tools
+fn contains_secret(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(secret),
+        Value::Array(values) => values.iter().any(|value| contains_secret(value, secret)),
+        Value::Object(values) => values
             .iter()
-            .any(|tool| tool.spec.name().0 == "ask_user_question"));
+            .any(|(key, value)| key.contains(secret) || contains_secret(value, secret)),
+        Value::Number(_) | Value::Bool(_) | Value::Null => value.to_string().contains(secret),
     }
+}
 
-    #[test]
-    fn filtered_registry_builds_for_solver_and_selector() {
-        for enabled in [true, false] {
-            let settings = RoleSettings {
-                tools_enabled: enabled,
-                allow_interaction: false,
-                ..Default::default()
-            };
-            let registry = build_tool_registry(&settings).unwrap();
-            let names: Vec<_> = registry
-                .list_specs()
-                .into_iter()
-                .map(|spec| spec.name().0.clone())
-                .collect();
-            assert!(!names.iter().any(|name| name == "ask_user_question"));
-            assert_eq!(names.iter().any(|name| name == "bash"), enabled);
-            if !enabled {
-                assert!(names.is_empty());
-            }
-        }
+fn invalid(message: impl Into<String>) -> RuntimeHostError {
+    RuntimeHostError::InvalidRequest {
+        message: message.into(),
     }
+}
 
-    #[test]
-    fn reject_invalid_role_override_without_mutating_parent() {
-        let settings = RoleSettings::default();
-        for value in [
-            json!({"max_turns":0}),
-            json!({"max_turns":-1}),
-            json!({"tools_enabled":"false"}),
-            json!({"tools":["bash"]}),
-        ] {
-            let ext = [(EXT_NAMESPACE.into(), value)].into_iter().collect();
-            assert!(settings.for_turn(&ext).is_err());
-        }
-        assert_eq!(settings, RoleSettings::default());
+fn unsupported(capability: &str) -> RuntimeError {
+    RuntimeError::UnsupportedCapability {
+        capability: capability.into(),
+    }
+}
+
+fn unavailable(message: &str) -> RuntimeError {
+    RuntimeError::WorkerUnavailable {
+        message: message.into(),
+        retryable: false,
+    }
+}
+
+fn state_error(message: &str) -> RuntimeError {
+    RuntimeError::StateCorrupt {
+        message: message.into(),
     }
 }
 
 #[cfg(test)]
-mod docker_admission_tests {
+mod tests {
     use super::*;
-    use session_core::{SecurityContext, SessionEnvironment, SessionEnvironmentNormalizer};
 
-    #[tokio::test]
-    async fn docker_uses_server_controlled_workspace() {
-        let normalizer =
-            SessionEnvironment::new(XiaooEnvironment::new("/unused", ["docker".into()]));
-        // This test never contacts a model; PATH supplies a nonempty existing env value.
-        let mut request: session_contract::SessionOpenRequest = serde_json::from_value(json!({
-            "runtime_kind":"xiaoo", "conversation_id":"test", "sender_id":"test",
-            "workspace":{"kind":"daemon_default"},
-            "ext":{"xiaoo":{"backend_id":"docker","provider":"openai","model":"test","api_key_env":"PATH"}}
-        })).unwrap();
-        let admin = SecurityContext::new("test");
-        let facts = normalizer.normalize(&admin, &request).await.unwrap();
-        assert_eq!(facts.workspace.root, "/workspace");
-        assert_eq!(facts.isolation.boundary, IsolationBoundary::Container);
-        assert_eq!(facts.isolation.network, NetworkIsolation::None);
-        assert_eq!(facts.isolation.metadata["controller_boundary"], "host");
-        assert!(!facts
-            .sandbox_capabilities
-            .contains(&SandboxCapability::Snapshot));
-        request.workspace = session_contract::WorkspaceSpec::LocalPath {
-            path: "/tmp".into(),
-        };
-        assert!(normalizer.normalize(&admin, &request).await.is_err());
-        request.workspace = session_contract::WorkspaceSpec::Git {
-            url: "http://example.com/repo".into(),
-            reference: None,
-            subdirectory: None,
-        };
-        assert!(normalizer.normalize(&admin, &request).await.is_err());
-        request.workspace = session_contract::WorkspaceSpec::Git {
-            url: "https://example.com/repo".into(),
-            reference: None,
-            subdirectory: None,
-        };
-        assert!(normalizer.normalize(&admin, &request).await.is_ok());
-        for root in ["/testbed", "/opt/my project"] {
-            request.deployment.options =
-                json!({"provider_options":{"workspace_root":root,"network_mode":"none"}});
-            let facts = normalizer.normalize(&admin, &request).await.unwrap();
-            assert_eq!(facts.workspace.root, root);
-            assert_eq!(facts.isolation.network, NetworkIsolation::Isolated);
-        }
-        for options in [
-            json!({"privileged":true}),
-            json!({"image":"arbitrary"}),
-            json!({"workspace_root":"relative/path"}),
-        ] {
-            request.deployment.options = json!({"provider_options":options});
-            assert!(normalizer.normalize(&admin, &request).await.is_err());
-        }
-    }
-}
-
-#[cfg(test)]
-mod test_support;
-
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-    fn turn(settings: &RoleSettings, value: Value) -> Result<RoleSettings, RuntimeHostError> {
-        settings.for_turn(&[(EXT_NAMESPACE.into(), value)].into_iter().collect())
-    }
-    fn names(settings: &RoleSettings) -> Vec<String> {
-        build_tool_registry(settings)
-            .unwrap()
-            .list_specs()
-            .iter()
-            .map(|s| s.name().0.clone())
-            .collect()
-    }
     #[test]
-    fn allow_deny_master_switch_and_executor_enforcement() {
-        assert_eq!(names(&RoleSettings::default()).len(), 7);
-        let settings = turn(
-            &RoleSettings::default(),
-            json!({"tool_policy":{"allow":["file_read","grep","file_read"],"deny":["grep"]}}),
-        )
-        .unwrap();
-        assert_eq!(names(&settings), vec!["file_read"]);
-        let registry = build_tool_registry(&settings).unwrap();
-        let registry = registry.filter_for(&AgentId("anonymous".into()));
-        for denied in ["bash", "grep", "file_write", "unknown"] {
-            assert!(registry.get_executor_for_name(denied).is_none());
+    fn credential_scan_checks_nested_json_scalar_encodings() {
+        let data = json!({"items": [123456, true, null]});
+        for credential in ["123456", "true", "null"] {
+            assert!(contains_secret(&data, credential));
         }
-        assert!(registry.get_executor_for_name("file_read").is_some());
-        assert!(names(&turn(&settings, json!({"tools_enabled":false})).unwrap()).is_empty());
-        assert!(names(&turn(&settings, json!({"tool_policy":{"allow":[]}})).unwrap()).is_empty());
-        assert!(turn(&settings, json!({"tool_policy":{"deny":["no-such-tool"]}})).is_err());
-        let changed = turn(&settings, json!({"tool_policy":{"allow":["grep"]}})).unwrap();
-        assert!(
-            names(&changed).is_empty(),
-            "deny survives a partial override"
-        );
-        assert_eq!(
-            names(&turn(&changed, json!({"tool_policy":{"deny":[]}})).unwrap()),
-            vec!["grep"]
-        );
-        let restored: RoleSettings =
-            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
-        assert_eq!(restored, settings);
-    }
-    #[test]
-    fn discovery_is_explicit_open_only_and_old_state_is_compatible() {
-        for field in [
-            "extensions",
-            "skills",
-            "prompt_templates",
-            "themes",
-            "context_files",
-        ] {
-            let mut value = json!({"backend_id":"local","discovery":{}});
-            value["discovery"][field] = json!(false);
-            let ext: XiaooRuntimeExt = serde_json::from_value(value.clone()).unwrap();
-            let roles = ext.role_settings().unwrap();
-            assert_eq!(
-                serde_json::to_value(&roles).unwrap()["discovery"][field],
-                false
-            );
-            value["discovery"][field] = json!(true);
-            assert!(serde_json::from_value::<XiaooRuntimeExt>(value)
-                .unwrap()
-                .role_settings()
-                .is_err());
-            assert!(turn(&roles, json!({"discovery":{field:false}})).is_err());
-        }
-        let old: RoleSettings =
-            serde_json::from_value(json!({"system_prompt":"old","tools_enabled":true})).unwrap();
-        assert_eq!(names(&old).len(), 7);
+        assert!(!contains_secret(&data, "unrelated-key"));
     }
 }

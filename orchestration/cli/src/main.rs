@@ -3,10 +3,15 @@ mod start;
 use clap::{Parser, Subcommand};
 use orchestration_contract::run::*;
 use orchestration_run_manager::{config::Configuration, service::Service, Result, RunManager};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "mcts", about = "Run algorithms in durable background workers")]
+#[command(
+    name = "xg-go",
+    bin_name = "xg-go",
+    about = "Run algorithms in durable background workers"
+)]
 struct Arguments {
     /// Explicit unified configuration; no legacy environment fallback.
     #[arg(long)]
@@ -21,6 +26,9 @@ enum Action {
     Run {
         #[arg(long)]
         request: PathBuf,
+        /// Installed algorithm name. Defaults to mcts when the request omits it.
+        #[arg(short, long)]
+        algorithm: Option<String>,
         /// Non-interactive approval of the displayed local workspace manifest SHA-256.
         #[arg(long)]
         confirm_workspace: Option<String>,
@@ -39,6 +47,17 @@ enum Action {
     },
     Result {
         run_id: String,
+    },
+    /// Write a portable JSON run record to a new file.
+    Export {
+        run_id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Serve the local run viewer in the foreground.
+    View {
+        #[arg(long)]
+        port: Option<u16>,
     },
     List {
         #[arg(long)]
@@ -88,8 +107,8 @@ async fn run() -> Result<()> {
         Some(path) => path,
         None => {
             let home = std::env::var_os("HOME")
-                .ok_or("HOME is required to find ~/.config/mcts/config.json; or pass --config")?;
-            PathBuf::from(home).join(".config/mcts/config.json")
+                .ok_or("HOME is required to find ~/.config/xg-go/config.json; or pass --config")?;
+            PathBuf::from(home).join(".config/xg-go/config.json")
         }
     };
     let config_path = std::fs::canonicalize(path)?;
@@ -120,6 +139,26 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if let Action::View { port } = args.action {
+        let mut command = std::process::Command::new(&config.python_executable);
+        command
+            .args(["-m", "xgovernor_viewer", "serve", "--runs-dir"])
+            .arg(&config.runs_dir)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        if let Some(port) = port {
+            command.arg("--port").arg(port.to_string());
+        }
+        return Err(command.exec().into());
+    }
+    if let Action::Export { run_id, output } = args.action {
+        RunManager::open_read_only(&config.runs_dir)?.export_run(
+            &run_id,
+            &output,
+            config.export_max_bytes,
+        )?;
+        return Ok(());
+    }
     if matches!(args.action, Action::Reap) {
         println!(
             "{}",
@@ -143,6 +182,7 @@ async fn run() -> Result<()> {
     let value = match args.action {
         Action::Run {
             request,
+            algorithm,
             confirm_workspace,
         } => {
             let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
@@ -151,7 +191,7 @@ async fn run() -> Result<()> {
                     .entry("backend")
                     .or_insert_with(|| serde_json::json!({"selection":"auto"}));
             }
-            let request: StartRequest = serde_json::from_value(value)?;
+            let request = orchestration_mcp::decode_start_request(value, algorithm.as_deref())?;
             start::run(&service, &config, request, confirm_workspace).await?
         }
         Action::Status {
@@ -198,7 +238,9 @@ async fn run() -> Result<()> {
             orchestration_run_manager::entry::reconcile_usage(&service.manager, &config, &run_id)
                 .await?,
         )?,
-        Action::Install { .. } | Action::Reap => unreachable!(),
+        Action::Install { .. } | Action::Reap | Action::Export { .. } | Action::View { .. } => {
+            unreachable!()
+        }
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(())

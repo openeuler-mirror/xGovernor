@@ -7,16 +7,12 @@
 //! [`session`]. This keeps route composition separate from wire handlers.
 
 pub mod auth;
-pub mod mcts;
 pub mod mcts_context;
-pub mod mcts_host;
-pub mod mcts_materialize;
-pub mod mcts_root_state;
 pub mod response;
 pub mod router;
+mod run_mcp;
 pub mod session;
 
 pub use auth::ServiceToken;
-pub use mcts::{mcts_router, MctsHttpState, MctsLaunchConfig};
 pub use router::create_router;
 pub use session::{session_router, SessionHttpState};

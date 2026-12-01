@@ -1,0 +1,178 @@
+use std::{fs::OpenOptions, path::Path, time::Duration};
+
+use orchestration_contract::run::{StartRequest, StartResponse};
+use orchestration_run_manager::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Preparation {
+    pub id: String,
+    pub runtime_id: String,
+    pub generation: u64,
+    pub request: StartRequest,
+    pub goal: Option<String>,
+    pub receipt: Option<StartResponse>,
+    pub rejection: Option<String>,
+    pub checkpoint_retired: bool,
+    pub feedback: Feedback,
+    pub waiting: Option<String>,
+}
+
+impl Preparation {
+    pub fn checkpoint_id(&self) -> String {
+        format!("checkpoint-{}", self.id)
+    }
+
+    pub fn active(&self) -> bool {
+        if self.receipt.is_none() && self.rejection.is_none() {
+            return true;
+        }
+        !self.checkpoint_retired
+            || (self.receipt.is_some() && matches!(self.feedback, Feedback::Pending))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum Feedback {
+    Pending,
+    Submitting,
+    Delivered { turn_id: String },
+    Undelivered { reason: String },
+}
+
+pub(super) struct PreparationStore {
+    path: std::path::PathBuf,
+    // The lease table and turn receipt window belong to one session daemon.
+    _daemon_lock: std::fs::File,
+}
+
+impl PreparationStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        let lock_path = path.with_extension("mcts.lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock()?;
+        let store = Self {
+            path: path.to_owned(),
+            _daemon_lock: lock,
+        };
+        store.connection()?.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hosted_run_preparations (
+                id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                run_id TEXT UNIQUE,
+                active INTEGER NOT NULL,
+                checked_at INTEGER NOT NULL,
+                record TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS hosted_run_pending
+            ON hosted_run_preparations(active, checked_at, id);",
+        )?;
+        Ok(store)
+    }
+
+    fn connection(&self) -> Result<Connection> {
+        let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.execute_batch("PRAGMA synchronous=FULL;")?;
+        Ok(connection)
+    }
+
+    pub fn admit(&self, job: Preparation, client_id: &str) -> Result<Option<Preparation>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT record FROM hosted_run_preparations WHERE id=?1",
+                [&job.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let job = if let Some(prior) = prior {
+            let prior: Preparation = serde_json::from_str(&prior)?;
+            if prior.request != job.request {
+                return Ok(None);
+            }
+            // An identical retry under the current authorized lease can rebind
+            // delivery when the initiating client has gone away.
+            tx.execute(
+                "UPDATE hosted_run_preparations SET client_id=?2 WHERE id=?1",
+                params![job.id, client_id],
+            )?;
+            prior
+        } else {
+            tx.execute(
+                "INSERT INTO hosted_run_preparations VALUES (?1,?2,NULL,1,0,?3)",
+                params![job.id, client_id, serde_json::to_string(&job)?],
+            )?;
+            job
+        };
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    pub fn reconcile_uncertain_feedback(&self) -> Result<()> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT record FROM hosted_run_preparations
+             WHERE json_extract(record, '$.feedback.status') = 'submitting'",
+        )?;
+        let rows = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for value in rows {
+            let mut job: Preparation = serde_json::from_str(&value)?;
+            job.feedback = Feedback::Undelivered {
+                reason: "summary submission outcome unknown after restart".into(),
+            };
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Result<Vec<(Preparation, String)>> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT record,client_id FROM hosted_run_preparations WHERE active=1
+             ORDER BY checked_at,id LIMIT 32",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+        rows.map(|row| {
+            let (body, client) = row?;
+            Ok((serde_json::from_str(&body)?, client))
+        })
+        .collect()
+    }
+
+    pub fn by_run(&self, run_id: &str) -> Result<Option<Preparation>> {
+        let record: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT record FROM hosted_run_preparations WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(record.map(|body| serde_json::from_str(&body)).transpose()?)
+    }
+
+    pub fn save(&self, job: &Preparation) -> Result<()> {
+        self.connection()?.execute(
+            "UPDATE hosted_run_preparations SET record=?2,active=?3,run_id=?4,
+             checked_at=unixepoch('subsec')*1000 WHERE id=?1",
+            params![
+                job.id,
+                serde_json::to_string(job)?,
+                job.active(),
+                job.receipt.as_ref().map(|receipt| &receipt.run_id)
+            ],
+        )?;
+        Ok(())
+    }
+}

@@ -154,28 +154,45 @@ pub async fn forward_turn<Event, Prepare, PrepareFuture>(
     Prepare: FnMut(RuntimeEvent) -> PrepareFuture,
     PrepareFuture: Future<Output = Event>,
 {
-    let mut terminal_seen = false;
     let mut subscriber_abandoned = false;
-    while let Some(event) = runtime_events.recv().await {
+    loop {
+        let event = if subscriber_abandoned {
+            runtime_events.recv().await
+        } else {
+            tokio::select! {
+                biased;
+                _ = output.closed() => {
+                    subscriber_abandoned = true;
+                    let _ = cancel_turn(runtime.as_ref(), &runtime_id, Some(&turn_id)).await;
+                    continue;
+                }
+                event = runtime_events.recv() => event,
+            }
+        };
+        let Some(event) = event else {
+            break;
+        };
         let terminal = event.is_terminal();
+        if subscriber_abandoned && !terminal {
+            continue;
+        }
+        // Terminal preparation is required even when delivery is impossible.
         let event = prepare(event).await;
         if terminal {
             gate.release(&runtime_id, &turn_id);
         }
-        let sent = tokio::time::timeout(FORWARD_SEND_TIMEOUT, output.send(event)).await;
-        let delivered = matches!(sent, Ok(Ok(())));
-        if !delivered {
-            subscriber_abandoned = true;
+        if !subscriber_abandoned {
+            let sent = tokio::time::timeout(FORWARD_SEND_TIMEOUT, output.send(event)).await;
+            if !terminal && !matches!(sent, Ok(Ok(()))) {
+                subscriber_abandoned = true;
+                let _ = cancel_turn(runtime.as_ref(), &runtime_id, Some(&turn_id)).await;
+            }
         }
-        if !delivered || terminal {
-            terminal_seen = terminal;
-            break;
+        if terminal {
+            return;
         }
     }
-    if subscriber_abandoned && !terminal_seen {
-        let _ = cancel_turn(runtime.as_ref(), &runtime_id, Some(&turn_id)).await;
-        while runtime_events.recv().await.is_some() {}
-    } else if !terminal_seen {
+    if !subscriber_abandoned {
         let _ = tokio::time::timeout(FORWARD_SEND_TIMEOUT, output.send(stream_closed())).await;
     }
     gate.release(&runtime_id, &turn_id);

@@ -19,7 +19,6 @@ fi
 # Use installed packages and keep runtime output under the caller cwd.
 
 # 宿主 JSON-RPC owns Agent runtimes, credentials, and E2B providers.
-export XGOVERNOR_BASE_URL="${XGOVERNOR_BASE_URL:-http://127.0.0.1:8787}"
 export XGOVERNOR_RUNTIME="${XGOVERNOR_RUNTIME:-xiaoo}"
 
 # SWE-bench 数据集走官方 Hub

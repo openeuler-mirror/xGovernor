@@ -309,6 +309,10 @@ impl OperationPathResolver for DockerBackend {
 }
 #[async_trait]
 impl OperationFileSystem for DockerBackend {
+    fn max_file_bytes(&self) -> Option<usize> {
+        Some(self.config.limits.file_bytes)
+    }
+
     async fn stat(&self, path: &BackendPath) -> Result<PathStat, OperationError> {
         let value = self.call(json!({"op":"stat","path":path.0})).await?;
         Ok(PathStat {

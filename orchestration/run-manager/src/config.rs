@@ -39,7 +39,7 @@ pub struct Configuration {
     pub job_timeout_ms: u64,
     #[serde(default = "default_export_limit")]
     pub export_max_bytes: u64,
-    /// Distribution root containing plugins/opencode and skills/mcts.
+    /// Distribution root containing plugins/opencode and skills/xg-go.
     pub package_directory: Option<PathBuf>,
 }
 

@@ -1,0 +1,201 @@
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+    process::Command,
+};
+
+use orchestration_contract::run::{BackendKind, CleanupStatus, RunStatus};
+use orchestration_run_manager::{config::BackendRegistration, RunManager, Usage};
+use serde_json::{json, Value};
+
+#[test]
+fn exports_repaired_run_projections_without_clobbering_files(
+) -> orchestration_run_manager::Result<()> {
+    let root = tempfile::tempdir()?;
+    let runs = root.path().join("runs");
+    let manager = RunManager::open(
+        &runs,
+        vec![BackendRegistration {
+            kind: BackendKind::Worktree,
+            capabilities: serde_json::from_value(json!({
+                "capabilities": [], "network_policies": ["offline"], "isolation": "none",
+                "joint_snapshots": false, "independent_branches": false, "can_reset_history": false,
+            }))?,
+        }],
+    )?;
+    let budget = json!({"max_tokens": 40, "max_time_ms": 60000});
+    let request = json!({
+        "start_key": "export-test", "goal": "repair", "content": "",
+        "code_source": {"kind": "snapshot", "state_id": "root"},
+        "config": {
+            "budget": budget, "backend": {"selection": "auto"}, "network_policy": "offline",
+            "requirements": {
+                "capabilities": [], "isolation": "none", "joint_snapshots": false,
+                "independent_branches": false,
+            },
+            "algorithm": {"namespace": "test", "version": "1", "schema": "v1", "parameters": {}},
+        },
+        "approval": {"budget": budget},
+    });
+    let run_id = manager.start_run(serde_json::from_value(request)?)?.run_id;
+    manager.claim(&run_id)?;
+    manager.account_usage(
+        &run_id,
+        Usage {
+            tokens: 7,
+            cost_microunits: 3,
+            ..Usage::default()
+        },
+    )?;
+    let directory = manager.run_directory(&run_id)?;
+    let projection = |name| -> orchestration_run_manager::Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(directory.join(name))?)?)
+    };
+    assert_eq!(projection("failure.json")?, Value::Null);
+
+    let config = root.path().join("config.json");
+    let mut settings = json!({
+        "runs_dir": "runs", "algorithms_dir": "unused", "models": {}, "export_max_bytes": 8,
+    });
+    fs::write(&config, serde_json::to_vec(&settings)?)?;
+    let export = |name: &str| -> std::io::Result<_> {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&config)
+            .args(["export", &run_id, "--output"])
+            .arg(root.path().join(name))
+            .output()
+    };
+    let read_export = |name: &str| -> orchestration_run_manager::Result<Value> {
+        let output = export(name)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&fs::read(root.path().join(name))?)?)
+    };
+    let active = read_export("active.json")?;
+    assert_eq!(active["run"]["status"], "running");
+    for field in ["result", "selection", "patch", "cleanup"] {
+        assert_eq!(active[field], Value::Null);
+    }
+    assert_eq!(active["omitted"], json!([]));
+    assert_eq!(active.get("failure"), Some(&Value::Null));
+
+    manager.fail(&run_id, "selected-result delivery failed".into())?;
+    manager.finish(
+        &run_id,
+        RunStatus::Failed,
+        CleanupStatus::Complete,
+        Some(serde_json::from_value(json!({
+            "summary": "selected result", "answer": "repair", "stop_reason": "completed",
+            "selected_candidate_id": "root/c0", "artifacts": [], "limitations": [],
+        }))?),
+    )?;
+    for (name, bytes) in [
+        (
+            "selection.json",
+            &b"{\"selected_candidate_id\":\"root/c0\"}"[..],
+        ),
+        (
+            "cleanup.json",
+            b"{\"status\":\"complete\",\"remaining\":[]}",
+        ),
+        ("selected.patch", b"+change\n"),
+        ("workspace.tar", b"archive"),
+        ("execution.json", b"private journal"),
+        ("execution-recording.raw.jsonl", b"private recording"),
+    ] {
+        fs::write(directory.join(name), bytes)?;
+    }
+    let state = projection("state.json")?;
+    let result = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .arg("--config")
+        .arg(&config)
+        .args(["result", &run_id])
+        .output()?;
+    assert!(result.status.success());
+    let result: Value = serde_json::from_slice(&result.stdout)?;
+    let failure = projection("failure.json")?;
+    assert!(failure.is_object());
+    assert_eq!(failure, result["failure"]);
+    let events: Vec<Value> = fs::read_to_string(directory.join("events.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?;
+    fs::write(directory.join("state.json"), b"stale")?;
+    fs::remove_file(directory.join("events.jsonl"))?;
+
+    let mut exported = read_export("export.json")?;
+    let timestamp = exported
+        .as_object_mut()
+        .unwrap()
+        .remove("exported_at")
+        .unwrap();
+    let timestamp = timestamp.as_str().unwrap();
+    let db = rusqlite::Connection::open(runs.join("runs.sqlite"))?;
+    let parsed: String = db.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1)",
+        [timestamp],
+        |row| row.get(0),
+    )?;
+    assert_eq!(timestamp, parsed);
+    assert_eq!(projection("state.json")?, state);
+    assert_eq!(
+        fs::read_to_string(directory.join("events.jsonl"))?
+            .lines()
+            .count(),
+        events.len()
+    );
+    assert_eq!(
+        exported,
+        json!({
+            "format": "urn:xgovernor:run-record:1",
+            "run": state, "request": projection("config.json")?, "usage": projection("usage.json")?,
+            "result": projection("result.json")?, "failure": failure, "events": events,
+            "selection": projection("selection.json")?, "patch": "+change\n",
+            "cleanup": projection("cleanup.json")?,
+            "omitted": [{"artifact_id":"workspace.tar","bytes":7,"reason":"binary"}],
+        })
+    );
+    let output_path = root.path().join("export.json");
+    assert_eq!(
+        fs::metadata(&output_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = fs::read(&output_path)?;
+    assert!(!export("export.json")?.status.success());
+    assert_eq!(fs::read(output_path)?, saved);
+
+    settings["export_max_bytes"] = json!(7);
+    fs::write(&config, serde_json::to_vec(&settings)?)?;
+    let limited = read_export("limited.json")?;
+    assert_eq!(limited["patch"], Value::Null);
+    assert_eq!(
+        limited["omitted"],
+        json!([
+            {"artifact_id":"selected.patch","bytes":8,"reason":"size_limit"},
+            {"artifact_id":"workspace.tar","bytes":7,"reason":"binary"},
+        ])
+    );
+    for artifact in [
+        "selection.json",
+        "cleanup.json",
+        "selected.patch",
+        "workspace.tar",
+    ] {
+        let link = directory.join(artifact);
+        let target = root.path().join(artifact);
+        fs::rename(&link, &target)?;
+        symlink(target, link)?;
+    }
+    settings["export_max_bytes"] = json!(8);
+    fs::write(&config, serde_json::to_vec(&settings)?)?;
+    let linked = read_export("linked.json")?;
+    for field in ["selection", "cleanup", "patch"] {
+        assert_eq!(linked[field], Value::Null);
+    }
+    assert_eq!(linked["omitted"], json!([]));
+    Ok(())
+}

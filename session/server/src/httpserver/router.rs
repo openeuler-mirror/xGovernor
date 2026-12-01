@@ -1,5 +1,4 @@
 use super::auth::{security_layer, ServiceToken};
-use super::mcts::{mcts_router, MctsHttpState, MctsLaunchConfig};
 use super::session::{session_router, SessionHttpState};
 use axum::{http::StatusCode, routing::get, Json, Router};
 use serde::Serialize;
@@ -99,7 +98,6 @@ async fn operation_timeout(
         | "/api/v1/sessions/load"
         | "/api/v1/sessions/checkpoint"
         | "/api/v1/sessions/fork" => Duration::from_secs(900),
-        "/api/v1/mcts/runs" => Duration::from_secs(900),
         _ => REQUEST_TIMEOUT,
     };
     match tokio::time::timeout(budget, next.run(request)).await {
@@ -122,15 +120,14 @@ fn apply_transport_defenses(router: Router) -> Router {
 /// Compose the daemon HTTP surface. Feature routers are merged here; handlers
 /// do not know about one another or about authentication middleware.
 pub fn create_router(session_state: SessionHttpState, token: ServiceToken) -> Router {
-    let mcts_state = MctsHttpState::with_session(
-        MctsLaunchConfig::default(),
-        session_state.application().clone(),
+    let mcp = super::run_mcp::router(
+        session_state.hosted_runs.clone(),
+        session_state.mcp_origin.clone(),
     );
-    let state = Arc::new(session_state.with_mcts(mcts_state.clone()));
     let router = Router::new()
         .route("/api/v1/health", get(health))
-        .merge(session_router(state.clone()))
-        .merge(mcts_router(mcts_state));
+        .merge(session_router(Arc::new(session_state)))
+        .merge(mcp);
     security_layer(apply_transport_defenses(router), token)
 }
 

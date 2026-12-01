@@ -9,7 +9,7 @@ use base64::Engine;
 use platform_contracts_agent::{
     AgentRuntime, RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext,
     RuntimeFailure, RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
-    RuntimeTurnRequest as RuntimeTurnInput,
+    RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput,
 };
 use platform_contracts_operation::capability::{
     exec::ExecRequest,
@@ -765,8 +765,25 @@ impl SessionApplication {
         request: SessionTurnRequest,
     ) -> Result<SessionSubmission, SessionDomainError> {
         let runtime_id = request.runtime_id.clone();
-        let result = self.submit_turn_impl(ctx, request).await;
+        let result = self.submit_turn_impl(ctx, request, None).await;
         audit_log(ctx, "submit_turn", Some(&runtime_id), &result);
+        result
+    }
+
+    pub async fn submit_hosted_run_feedback(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionTurnRequest,
+        generation: u64,
+    ) -> Result<SessionSubmission, SessionDomainError> {
+        let runtime_id = request.runtime_id.clone();
+        let result = self.submit_turn_impl(ctx, request, Some(generation)).await;
+        audit_log(
+            ctx,
+            "submit_hosted_run_feedback",
+            Some(&runtime_id),
+            &result,
+        );
         result
     }
 
@@ -774,6 +791,7 @@ impl SessionApplication {
         &self,
         ctx: &SecurityContext,
         request: SessionTurnRequest,
+        generation: Option<u64>,
     ) -> Result<SessionSubmission, SessionDomainError> {
         let record = self.require_session(ctx, &request.runtime_id).await?;
         let registration = self.registration_for_record(&record)?;
@@ -782,7 +800,10 @@ impl SessionApplication {
         runtime
             .validate_llm_config(runtime_llm.as_ref())
             .map_err(map_runtime_error)?;
-        self.ensure_runtime_attached(ctx, &record).await?;
+        let controlled = runtime.runtime_kind() == "xiaoo";
+        if !controlled {
+            self.ensure_runtime_attached(ctx, &record).await?;
+        }
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         if request.llm.is_some()
@@ -802,6 +823,10 @@ impl SessionApplication {
             return Err(unsupported_runtime_capability("reasoning_control"));
         }
         let runtime_id = request.runtime_id.clone();
+        if let Some(generation) = generation {
+            self.authorize_hosted_run(ctx, &runtime_id, generation, &request.lease)
+                .await?;
+        }
 
         // Idempotent replay: a retried submission (same `client_request_id`)
         // returns the original receipt instead of starting a second turn.
@@ -823,31 +848,57 @@ impl SessionApplication {
 
         let turn_id = self.turn_ids.next_turn_id();
 
-        let runtime_events = execution::submit_turn(
-            &self.turn_gate,
-            runtime.as_ref(),
-            RuntimeTurnInput {
-                runtime_id: runtime_id.clone(),
-                turn_id: turn_id.clone(),
-                text: request.text,
-                entry: RuntimeEntryContext {
-                    kind: request.entry.entry_kind,
-                    instance_id: request.entry.instance_id,
-                    message_id: request.entry.message_id,
-                    reply_to_message_id: request.entry.reply_to_message_id,
-                },
-                llm: runtime_llm,
-                reasoning_effort: request.reasoning_effort,
-                ext: request.ext,
+        let input = RuntimeTurnInput {
+            runtime_id: runtime_id.clone(),
+            turn_id: turn_id.clone(),
+            text: request.text,
+            entry: RuntimeEntryContext {
+                kind: request.entry.entry_kind,
+                instance_id: request.entry.instance_id,
+                message_id: request.entry.message_id,
+                reply_to_message_id: request.entry.reply_to_message_id,
             },
-        )
-        .await
-        .map_err(|error| match error {
-            SubmitTurnError::Busy(active_turn_id) => SessionDomainError::Conflict {
-                message: format!("another turn is active on this session: {active_turn_id}"),
-            },
-            SubmitTurnError::Runtime(error) => map_runtime_error(error),
-        })?;
+            llm: runtime_llm,
+            reasoning_effort: request.reasoning_effort,
+            ext: request.ext,
+        };
+        let (runtime_events, turn_guard) = if controlled {
+            let guard = self
+                .turn_gate
+                .claim_operation(&runtime_id, turn_id.clone())
+                .map_err(|id| SessionDomainError::Conflict {
+                    message: format!("another turn is active on this session: {id}"),
+                })?;
+            let previous = self.require_session(ctx, &runtime_id).await?;
+            self.ensure_runtime_attached(ctx, &previous).await?;
+            // Fence lazy recovery before ACP can change the workspace. A crash
+            // or failed terminal save must leave the old snapshot unusable.
+            let mut in_flight = previous.clone();
+            in_flight.runtime.state = serde_json::Value::Null;
+            in_flight.status = SessionStatus::Running;
+            in_flight.updated_at_ms = self.clock.now_ms();
+            self.records.save(in_flight).await?;
+            let events = match runtime.submit_turn(input).await {
+                Ok(events) => events,
+                Err(error) => {
+                    self.records.save(previous).await?;
+                    return Err(map_runtime_error(error));
+                }
+            };
+            (events, Some(guard))
+        } else {
+            let events = execution::submit_turn(&self.turn_gate, runtime.as_ref(), input)
+                .await
+                .map_err(|error| match error {
+                    SubmitTurnError::Busy(active_turn_id) => SessionDomainError::Conflict {
+                        message: format!(
+                            "another turn is active on this session: {active_turn_id}"
+                        ),
+                    },
+                    SubmitTurnError::Runtime(error) => map_runtime_error(error),
+                })?;
+            (events, None)
+        };
 
         // Only a submission the runtime actually accepted is remembered for
         // replay — a rejected one should be retried for real.
@@ -865,7 +916,7 @@ impl SessionApplication {
         let clock = Arc::clone(&self.clock);
         let missing_runtime_id = runtime_id.clone();
         let missing_turn_id = turn_id.clone();
-        tokio::spawn(execution::forward_turn(
+        let forwarding = execution::forward_turn(
             gate,
             runtime,
             runtime_id.clone(),
@@ -886,24 +937,36 @@ impl SessionApplication {
                     // a reliable restart-recovery point for every adapter that
                     // implements state export.
                     if terminal {
+                        let incomplete_turn = match &event {
+                            RuntimeEvent::Completed { outcome, .. } => {
+                                *outcome == RuntimeTurnOutcome::Cancelled
+                            }
+                            RuntimeEvent::Failed { .. } => true,
+                            _ => unreachable!("guarded by terminal match"),
+                        };
                         let persisted = async {
-                            let state = match state_runtime
-                                .export_state(&event_runtime_id)
-                                .await
-                                .map_err(map_runtime_error)
-                            {
-                                Ok(state) => Some(state),
-                                Err(SessionDomainError::UnsupportedCapability { .. }) => None,
-                                Err(error) => return Err(error),
-                            };
+                            let exported = state_runtime.export_state(&event_runtime_id).await;
                             let mut record =
                                 records.get(&event_runtime_id).await?.ok_or_else(|| {
                                     SessionDomainError::NotFound {
                                         runtime_id: event_runtime_id.clone(),
                                     }
                                 })?;
-                            if let Some(state) = state {
-                                record.runtime = state;
+                            let mut export_error = None;
+                            match exported {
+                                Ok(state) => record.runtime = state,
+                                Err(RuntimeError::UnsupportedCapability { .. }) => {}
+                                Err(error) if controlled => {
+                                    // An older transcript may describe a different workspace
+                                    // boundary. It must not be eligible for lazy restoration.
+                                    record.runtime.state = serde_json::Value::Null;
+                                    record.last_error = Some(
+                                        "ACP state could not be saved at this workspace boundary"
+                                            .into(),
+                                    );
+                                    export_error = Some(map_runtime_error(error));
+                                }
+                                Err(error) => return Err(map_runtime_error(error)),
                             }
                             if let Some(llm) = state_runtime
                                 .describe_llm(&event_runtime_id)
@@ -913,15 +976,46 @@ impl SessionApplication {
                                 record.llm = Some(llm.into());
                             }
                             record.status = match &event {
+                                _ if export_error.is_some() => SessionStatus::Failed,
                                 RuntimeEvent::Completed { .. } => SessionStatus::Idle,
+                                RuntimeEvent::Failed { error, .. }
+                                    if controlled && error.code == "cancelled" =>
+                                {
+                                    SessionStatus::Idle
+                                }
                                 RuntimeEvent::Failed { .. } => SessionStatus::Failed,
                                 _ => unreachable!("guarded by terminal match"),
                             };
                             record.updated_at_ms = clock.now_ms();
-                            records.save(record).await
+                            records.save(record).await?;
+                            Ok::<_, SessionDomainError>(export_error)
                         }
                         .await;
-                        if let Err(error) = persisted {
+                        let error = match persisted {
+                            Ok(None) => None,
+                            Ok(Some(_)) if controlled && incomplete_turn => None,
+                            Ok(Some(error)) | Err(error) => Some(error),
+                        };
+                        if let Some(error) = error {
+                            let details = if controlled {
+                                let (original, usage_observation) = match &event {
+                                    RuntimeEvent::Failed { error, .. } => {
+                                        (error.code.clone(), error.details.clone())
+                                    }
+                                    RuntimeEvent::Completed { outcome, .. } => (
+                                        format!("{outcome:?}").to_ascii_lowercase(),
+                                        serde_json::Value::Null,
+                                    ),
+                                    _ => unreachable!("guarded by terminal match"),
+                                };
+                                let mut details =
+                                    usage_observation.as_object().cloned().unwrap_or_default();
+                                details.insert("original_terminal".into(), original.into());
+                                details.insert("previous_state_invalidated".into(), true.into());
+                                serde_json::Value::Object(details)
+                            } else {
+                                serde_json::Value::Null
+                            };
                             let usage = match &event {
                                 RuntimeEvent::Completed { usage, .. }
                                 | RuntimeEvent::Failed { usage, .. } => *usage,
@@ -931,8 +1025,8 @@ impl SessionApplication {
                                 error: RuntimeFailure {
                                     code: "runtime_state_persist_failed".into(),
                                     message: error.to_string(),
-                                    retryable: true,
-                                    details: serde_json::Value::Null,
+                                    retryable: !controlled,
+                                    details,
                                 },
                                 usage,
                             };
@@ -947,12 +1041,24 @@ impl SessionApplication {
                 error: session_contract::SessionTurnFailure {
                     code: "event_stream_closed".into(),
                     message: "runtime event stream closed before a terminal event".into(),
-                    retryable: true,
-                    details: serde_json::Value::Null,
+                    retryable: !controlled,
+                    details: if controlled {
+                        serde_json::json!({"previous_state_invalidated": true})
+                    } else {
+                        serde_json::Value::Null
+                    },
                 },
-                usage: session_contract::SessionUsage::default().into(),
+                usage: if controlled {
+                    session_contract::SessionUsageReport::Unknown
+                } else {
+                    session_contract::SessionUsage::default().into()
+                },
             },
-        ));
+        );
+        tokio::spawn(async move {
+            let _turn_guard = turn_guard;
+            forwarding.await;
+        });
         Ok(SessionSubmission {
             receipt: SessionSubmitReceipt {
                 runtime_id,
@@ -982,6 +1088,8 @@ impl SessionApplication {
         request: SessionInteractionRequest,
     ) -> Result<SessionSubmitReceipt, SessionDomainError> {
         let record = self.require_session(ctx, &request.runtime_id).await?;
+        self.check_lease_holder(&request.runtime_id, &request.lease)
+            .await?;
         self.ensure_runtime_attached(ctx, &record).await?;
         if !record
             .capabilities
@@ -1348,9 +1456,15 @@ impl SessionApplication {
                 message: "workspace is read-only".into(),
             });
         }
-        let guard = self.claim_operation(runtime_id)?;
         let registration = self.registration_for_record(&record)?;
-        let (_, manager) = provider_for_isolation(registration, &record.isolation)?;
+        let (provider, manager) = provider_for_isolation(registration, &record.isolation)?;
+        if record.runtime.runtime_kind == "xiaoo" && provider == "local" {
+            return Err(SessionDomainError::UnsupportedCapability {
+                family: crate::CapabilityFamily::Sandbox,
+                capability: format!("{capability:?}"),
+            });
+        }
+        let guard = self.claim_operation(runtime_id)?;
         Ok((
             manager
                 .backend_for(runtime_id)
@@ -1365,14 +1479,27 @@ impl SessionApplication {
         request: SessionExecRequest,
     ) -> Result<SessionExecResult, SessionDomainError> {
         let runtime_id = request.runtime_id.clone();
-        let result = self.exec_impl(ctx, request).await;
+        let result = self.exec_impl(ctx, request, None).await;
         audit_log(ctx, "exec", Some(&runtime_id), &result);
         result
     }
+    pub async fn exec_hosted_run_feedback(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionExecRequest,
+        generation: u64,
+    ) -> Result<SessionExecResult, SessionDomainError> {
+        let runtime_id = request.runtime_id.clone();
+        let result = self.exec_impl(ctx, request, Some(generation)).await;
+        audit_log(ctx, "exec_hosted_run_feedback", Some(&runtime_id), &result);
+        result
+    }
+
     async fn exec_impl(
         &self,
         ctx: &SecurityContext,
         request: SessionExecRequest,
+        generation: Option<u64>,
     ) -> Result<SessionExecResult, SessionDomainError> {
         let (backend, _guard) = self
             .operation_backend(
@@ -1382,6 +1509,10 @@ impl SessionApplication {
                 crate::SandboxCapability::Exec,
             )
             .await?;
+        if let Some(generation) = generation {
+            self.authorize_hosted_run(ctx, &request.runtime_id, generation, &request.lease)
+                .await?;
+        }
         if request
             .timeout_ms
             .is_some_and(|ms| ms == 0 || ms > 3_600_000)
@@ -1536,24 +1667,6 @@ impl SessionApplication {
         })
     }
 
-    /// Resolve the provider backend a checkpoint was created on by reading its
-    /// persisted ``isolation.metadata``. MCTS fork uses this to decide whether
-    /// to send e2b-specific provider options or leave docker options to core.
-    pub async fn checkpoint_backend(
-        &self,
-        _ctx: &SecurityContext,
-        checkpoint_id: &str,
-    ) -> Result<Option<String>, SessionDomainError> {
-        let record = self
-            .records
-            .get_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| SessionDomainError::NotFound {
-                runtime_id: checkpoint_id.to_string(),
-            })?;
-        Ok(provider_id_from_metadata(&record.isolation.metadata).map(str::to_owned))
-    }
-
     /// Read-only, most-recent conversational turns owned by `runtime_id`
     /// (user/assistant text, oldest first). This bypasses core's own record
     /// store on purpose: core keeps no transcript, so the host must ask the
@@ -1575,12 +1688,77 @@ impl SessionApplication {
             .map_err(map_runtime_error)
     }
 
+    /// Return the lifetime of the session currently bound to this runtime ID.
+    pub async fn hosted_run_generation(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<u64, SessionDomainError> {
+        Ok(self.require_session(ctx, runtime_id).await?.created_at_ms)
+    }
+
+    /// Hosted runs require a live, explicitly identified writer. The ordinary
+    /// session operation check also runs immediately before each mutation.
+    pub async fn authorize_hosted_run(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+        generation: u64,
+        lease: &SessionLeaseClaim,
+    ) -> Result<(), SessionDomainError> {
+        let record = self.require_session(ctx, runtime_id).await?;
+        if record.created_at_ms != generation
+            || matches!(record.status, SessionStatus::Closed | SessionStatus::Failed)
+        {
+            return Err(SessionDomainError::NotFound {
+                runtime_id: runtime_id.into(),
+            });
+        }
+        let required = || SessionDomainError::LeaseRequired {
+            runtime_id: runtime_id.into(),
+        };
+        let client = lease
+            .client_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(required)?;
+        let table = self.lease_table.as_ref().ok_or_else(required)?;
+        self.check_lease_holder(runtime_id, lease).await?;
+        if !table
+            .snapshot()
+            .await
+            .iter()
+            .any(|(id, holder, heartbeat)| {
+                id == runtime_id
+                    && holder == client
+                    && *heartbeat != 0
+                    && self.clock.now_ms().saturating_sub(*heartbeat) <= table.stale_threshold_ms()
+            })
+        {
+            return Err(required());
+        }
+        Ok(())
+    }
+
+    /// Recover the same private filesystem checkpoint after a daemon restart.
+    /// A pending provider operation is left for the existing snapshot reconciler.
+    pub async fn checkpoint_hosted_run(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionCheckpointRequest,
+        generation: u64,
+        checkpoint_id: &str,
+    ) -> Result<SessionCheckpointResult, SessionDomainError> {
+        self.checkpoint_with_memory(ctx, request, false, Some((generation, checkpoint_id)))
+            .await
+    }
+
     pub async fn checkpoint(
         &self,
         ctx: &SecurityContext,
         request: SessionCheckpointRequest,
     ) -> Result<SessionCheckpointResult, SessionDomainError> {
-        self.checkpoint_with_memory(ctx, request, true).await
+        self.checkpoint_with_memory(ctx, request, true, None).await
     }
 
     /// Full joint checkpoint with a cold-boot filesystem image. Agent state is
@@ -1590,7 +1768,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionCheckpointRequest,
     ) -> Result<SessionCheckpointResult, SessionDomainError> {
-        self.checkpoint_with_memory(ctx, request, false).await
+        self.checkpoint_with_memory(ctx, request, false, None).await
     }
 
     /// Pin a recorded filesystem checkpoint for a trusted run entry. The
@@ -1702,12 +1880,17 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionCheckpointRequest,
         include_memory: bool,
+        hosted: Option<(u64, &str)>,
     ) -> Result<SessionCheckpointResult, SessionDomainError> {
         let _transaction = self.snapshot_transactions.write().await;
         let mut record = self.require_session(ctx, &request.runtime_id).await?;
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         let _guard = self.claim_operation(&request.runtime_id)?;
+        if let Some((generation, _)) = hosted {
+            self.authorize_hosted_run(ctx, &request.runtime_id, generation, &request.lease)
+                .await?;
+        }
         if !record
             .capabilities
             .runtime
@@ -1746,12 +1929,43 @@ impl SessionApplication {
             });
         }
         let (provider_id, manager) = provider_for_isolation(registration, &record.isolation)?;
-        let checkpoint_id = format!("checkpoint-{}", self.runtime_ids.next_runtime_id());
+        let checkpoint_id = hosted
+            .map(|(_, id)| id.to_owned())
+            .unwrap_or_else(|| format!("checkpoint-{}", self.runtime_ids.next_runtime_id()));
         let _intent_guard =
             self.claim_intent(&checkpoint_id)
                 .ok_or_else(|| SessionDomainError::Conflict {
                     message: "checkpoint is being reconciled".into(),
                 })?;
+        if let Some((generation, _)) = hosted {
+            if let Some(prior) = self.records.get_checkpoint(&checkpoint_id).await? {
+                if prior.source_runtime_id != request.runtime_id
+                    || prior.owner_ref != ctx.owner_ref()
+                    || prior.created_at_ms < generation
+                {
+                    return Err(SessionDomainError::Conflict {
+                        message: "checkpoint belongs to a different session generation".into(),
+                    });
+                }
+                return Ok(SessionCheckpointResult {
+                    checkpoint_id,
+                    runtime_id: request.runtime_id,
+                    checkpoint_scope: session_contract::SessionCheckpointScope::Full,
+                    created_at_ms: prior.created_at_ms,
+                });
+            }
+            if self
+                .records
+                .operation_intents()
+                .await?
+                .iter()
+                .any(|(id, _)| id == &checkpoint_id)
+            {
+                return Err(SessionDomainError::Conflict {
+                    message: "checkpoint capture is being reconciled".into(),
+                });
+            }
+        }
         let mut intent = serde_json::json!({"created_at_ms":self.clock.now_ms(),"kind":"checkpoint","runtime_kind":record.runtime.runtime_kind,"provider":provider_id,"source":request.runtime_id,"checkpoint":checkpoint_id,"snapshot_request_id":checkpoint_id});
         self.records
             .save_operation_intent(&checkpoint_id, intent.clone())
@@ -2563,7 +2777,7 @@ impl SessionApplication {
 
     async fn ensure_runtime_attached(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
         let registration = self.registration_for_record(record)?;
@@ -2601,6 +2815,14 @@ impl SessionApplication {
             Err(SessionDomainError::NotFound { .. }) => {}
             Err(error) => return Err(error),
         }
+
+        let refreshed;
+        let record = if runtime.runtime_kind() == "xiaoo" {
+            refreshed = self.require_session(ctx, &record.runtime_id).await?;
+            &refreshed
+        } else {
+            record
+        };
 
         if record.runtime.state == serde_json::Value::Null {
             return Err(SessionDomainError::NotFound {

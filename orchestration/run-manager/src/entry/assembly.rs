@@ -113,7 +113,7 @@ pub async fn assemble(
         let mut config = DockerConfig::from_env().map_err(docker_unavailable)?;
         config.image = settings.image.clone();
         config.socket = settings.socket.clone();
-        config.deployment = format!("mcts-{}", context.run_id);
+        config.deployment = format!("xg-go-{}", context.run_id);
         config.state_dir = directory.join("docker-state");
         config.limits.snapshot_enabled = true;
         let maximum = config.limits.max_containers;

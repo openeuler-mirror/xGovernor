@@ -244,7 +244,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 }
             }
             b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
-            let snapshot = b.save_snapshot(&branch).await?;
+            let snapshot = b.capture_prepared_root(&branch, b.save_snapshot(&branch)).await?;
             b.stop_branch(&branch).await?;
             if let Some(seed) = borrowed {
                 b.0.store.put("root_handoff", &seed.digest, &snapshot.state_id)?;
@@ -339,14 +339,26 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         };
         let mut message = String::new();
         loop {
-            match self.cleanup().await {
-                Ok(()) => break,
-                Err(e) => message = format!("{e:?}"),
+            let cleanup = if expired_only && budget.is_zero() {
+                Ok(self.cleanup().await)
+            } else {
+                tokio::time::timeout_at(deadline, self.cleanup()).await
+            };
+            match cleanup {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => message = format!("{e:?}"),
+                Err(_) => {
+                    message = "reclamation deadline expired".into();
+                    break;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
         }
         let remaining = self.remaining_resources().await?;
         if remaining.iter().all(|r| r.kind == "operation") {

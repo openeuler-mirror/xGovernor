@@ -1,78 +1,121 @@
-use platform_agent_support::RuntimeHostError;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use crate::*;
 
-pub(crate) const TOOLS: &[&str] = &[
+const TOOLS: &[&str] = &[
+    "ask_user_question",
     "bash",
+    "file_edit",
     "file_read",
     "file_write",
-    "file_edit",
     "glob",
     "grep",
-    "ask_user_question",
+    "todo_write",
 ];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ToolPolicy {
-    pub allow: Option<BTreeSet<String>>,
-    pub deny: Option<BTreeSet<String>>,
+    allow: Option<BTreeSet<String>>,
+    deny: Option<BTreeSet<String>>,
 }
+
 impl ToolPolicy {
-    pub fn validate(&self) -> Result<(), RuntimeHostError> {
-        for name in self.allow.iter().chain(self.deny.iter()).flatten() {
-            if !TOOLS.contains(&name.as_str()) {
-                return Err(invalid(format!("unknown xiaoO tool: {name}")));
-            }
+    fn validate(&self) -> Result<(), RuntimeError> {
+        if self
+            .allow
+            .iter()
+            .chain(self.deny.iter())
+            .flatten()
+            .any(|name| !TOOLS.contains(&name.as_str()))
+        {
+            return Err(invalid("unknown xiaoO tool in policy").into());
         }
         Ok(())
     }
-    pub fn allows(&self, name: &str) -> bool {
-        TOOLS.contains(&name)
-            && self.allow.as_ref().is_none_or(|names| names.contains(name))
-            && self.deny.as_ref().is_none_or(|names| !names.contains(name))
-    }
-    pub fn merge(&mut self, next: Self) {
-        if next.allow.is_some() {
-            self.allow = next.allow;
-        }
-        if next.deny.is_some() {
-            self.deny = next.deny;
-        }
+
+    fn select(&self, ceiling: &BTreeSet<String>) -> BTreeSet<String> {
+        ceiling
+            .iter()
+            .filter(|name| {
+                self.allow
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(*name))
+                    && self.deny.as_ref().is_none_or(|deny| !deny.contains(*name))
+            })
+            .cloned()
+            .collect()
     }
 }
 
-/// Embedded xiaoO has no external resource loaders. Disabled declarations are
-/// supported; enabling an unavailable loader must not be silently ignored.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct DiscoveryPolicy {
-    pub extensions: Option<bool>,
-    pub skills: Option<bool>,
-    pub prompt_templates: Option<bool>,
-    pub themes: Option<bool>,
-    pub context_files: Option<bool>,
+pub(crate) struct Role {
+    pub system_prompt: Option<String>,
+    pub max_turns: Option<u32>,
+    pub tools: Option<BTreeSet<String>>,
 }
-impl DiscoveryPolicy {
-    pub fn validate(&self) -> Result<(), RuntimeHostError> {
-        for (name, enabled) in [
-            ("extensions", self.extensions),
-            ("skills", self.skills),
-            ("prompt_templates", self.prompt_templates),
-            ("themes", self.themes),
-            ("context_files", self.context_files),
-        ] {
-            if enabled == Some(true) {
-                return Err(invalid(format!(
-                    "xiaoO does not support enabling discovery.{name}"
-                )));
-            }
+
+impl Role {
+    pub fn resolve(settings: &Settings, coding: bool) -> Result<Self, RuntimeError> {
+        let policy = settings.tool_policy.as_ref();
+        if let Some(policy) = policy {
+            policy.validate()?;
         }
-        Ok(())
+        if settings.max_turns == Some(0)
+            || settings
+                .system_prompt
+                .as_ref()
+                .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(invalid("invalid xiaoO role configuration").into());
+        }
+        Ok(Self {
+            system_prompt: settings.system_prompt.clone(),
+            max_turns: settings.max_turns,
+            tools: policy.map(|policy| policy.select(&Self::builtins(coding))),
+        })
+    }
+
+    fn builtins(coding: bool) -> BTreeSet<String> {
+        if coding {
+            TOOLS.iter().map(|name| (*name).into()).collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    pub fn ceiling(&self, coding: bool) -> BTreeSet<String> {
+        self.tools.clone().unwrap_or_else(|| Self::builtins(coding))
     }
 }
-pub(crate) fn invalid(message: impl Into<String>) -> RuntimeHostError {
-    RuntimeHostError::InvalidRequest {
-        message: message.into(),
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MessagePolicy {
+    tools_enabled: Option<bool>,
+    tool_policy: Option<ToolPolicy>,
+}
+
+pub(crate) fn turn_tools(
+    ext: &RuntimeExtensions,
+    ceiling: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<String>>, RuntimeError> {
+    let Some(value) = ext.get(EXT_NAMESPACE) else {
+        return Ok(None);
+    };
+    let options: MessagePolicy = serde_json::from_value(value.clone())
+        .map_err(|_| invalid("invalid ext.xiaoo message policy"))?;
+    if let Some(policy) = &options.tool_policy {
+        policy.validate()?;
+        if policy
+            .allow
+            .as_ref()
+            .is_some_and(|allow| !allow.is_subset(ceiling))
+        {
+            return Err(unsupported("xiaoo_message_tool_outside_role"));
+        }
     }
+    if options.tools_enabled == Some(false) {
+        return Ok(Some(BTreeSet::new()));
+    }
+    Ok(options.tool_policy.map(|policy| policy.select(ceiling)))
 }

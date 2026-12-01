@@ -49,6 +49,11 @@ pub enum TempPathKind {
 /// File system operations capability.
 #[async_trait]
 pub trait OperationFileSystem: Send + Sync {
+    /// The provider's per-file transfer limit, if it declares one.
+    fn max_file_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Get metadata for a path.
     async fn stat(&self, path: &BackendPath) -> Result<PathStat, OperationError>;
 

@@ -127,7 +127,7 @@ astropy__astropy-14995
 
 ```bash
 cargo build --locked -p session-server -p platform-agent-pi \
-  --bin xgovernor-server --bin pi-worker
+  --bin xg-server --bin pi-worker
 (cd platform/agents/pi/extension && npm ci)
 ```
 

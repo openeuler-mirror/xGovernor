@@ -1,14 +1,14 @@
 # Installed entry scenarios
 
 These two opt-in tests require a production bundle installed into a private
-`MCTS_E2E_HOME`, an E2B template for each task, host Docker instance images,
+`XG_GO_E2E_HOME`, an E2B template for each task, host Docker instance images,
 OpenCode 2.3.0, a model credential in the environment and a configured host
 `swebench_python`. They never substitute a backend, algorithm or OpenCode.
 Missing explicit inputs skip both scenarios with a reason.
 
-Set `MCTS_E2E_REQUEST` and `MCTS_E2E_OPENCODE_REQUEST` to two distinct approved
-SWE-bench Verified requests, and `MCTS_E2E_OPENCODE` to the absolute OpenCode
-executable. Set `MCTS_E2E_TIMEOUT` to the allowed monitor duration in seconds
+Set `XG_GO_E2E_REQUEST` and `XG_GO_E2E_OPENCODE_REQUEST` to two distinct approved
+SWE-bench Verified requests, and `XG_GO_E2E_OPENCODE` to the absolute OpenCode
+executable. Set `XG_GO_E2E_TIMEOUT` to the allowed monitor duration in seconds
 (default 3000), then run:
 
 ```sh

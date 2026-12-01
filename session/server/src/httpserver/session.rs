@@ -64,7 +64,8 @@ pub struct SessionHttpState {
     application: SessionApplication,
     stream_entry_ttl: Duration,
     streams: Arc<Mutex<HashMap<String, HashMap<String, StreamEntry>>>>,
-    mcts: Option<super::mcts::MctsHttpState>,
+    pub(super) hosted_runs: Option<Arc<crate::run_entry::SessionRunApplication>>,
+    pub(super) mcp_origin: Option<String>,
 }
 
 impl SessionHttpState {
@@ -73,7 +74,8 @@ impl SessionHttpState {
             application,
             stream_entry_ttl: DEFAULT_STREAM_ENTRY_TTL,
             streams: Arc::new(Mutex::new(HashMap::new())),
-            mcts: None,
+            hosted_runs: None,
+            mcp_origin: None,
         }
     }
 
@@ -89,8 +91,13 @@ impl SessionHttpState {
         self
     }
 
-    pub fn with_mcts(mut self, mcts: super::mcts::MctsHttpState) -> Self {
-        self.mcts = Some(mcts);
+    pub fn with_hosted_runs(
+        mut self,
+        app: Arc<crate::run_entry::SessionRunApplication>,
+        mcp_origin: Option<String>,
+    ) -> Self {
+        self.hosted_runs = Some(app);
+        self.mcp_origin = mcp_origin;
         self
     }
 
@@ -255,12 +262,13 @@ fn unattachable_receipt_body(
 }
 
 fn leading_mcts_goal(text: &str) -> Option<String> {
+    const COMMAND: &str = "/xg-go";
     let trimmed = text.trim_start();
-    let head = trimmed.get(..5)?;
-    if !head.eq_ignore_ascii_case("/mcts") {
+    let head = trimmed.get(..COMMAND.len())?;
+    if !head.eq_ignore_ascii_case(COMMAND) {
         return None;
     }
-    let rest = &trimmed[5..];
+    let rest = &trimmed[COMMAND.len()..];
     let boundary_ok = rest.is_empty()
         || rest
             .chars()
@@ -279,37 +287,37 @@ async fn handle_mcts_turn(
     request: SessionTurnRequest,
     goal: &str,
 ) -> Response {
-    let Some(mcts) = state.mcts.as_ref() else {
+    use crate::run_entry::EntryError;
+
+    let Some(hosted) = &state.hosted_runs else {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "MCTS is not configured for this frontend"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "xg-go worker configuration is unavailable"})),
         )
             .into_response();
     };
-    let directive =
-        super::mcts_context::extract_directive(state.application(), ctx, &request, goal).await;
-    if let Err(error) = super::mcts_materialize::materialize(
-        state.application(),
-        ctx,
-        &request.runtime_id,
-        &request.lease,
-        &directive,
-    )
-    .await
-    {
-        return error.into_response();
-    }
-    match super::mcts::start_turn_run(
-        mcts,
-        ctx,
-        &request.runtime_id,
-        &directive.goal,
-        &request.lease,
-    )
-    .await
-    {
-        Ok(view) => (StatusCode::ACCEPTED, Json(view)).into_response(),
-        Err(error) => error.into_response(),
+    match hosted.slash(ctx, request, goal).await {
+        Ok(receipt) => {
+            let status = match receipt["status"].as_str() {
+                Some("budget_confirmation_required") => StatusCode::OK,
+                Some("rejected") => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::ACCEPTED,
+            };
+            (status, Json(receipt)).into_response()
+        }
+        Err(EntryError::Session(error)) => session_error(project_session_error(error)),
+        Err(error) => {
+            let status = match error {
+                EntryError::Conflict => StatusCode::CONFLICT,
+                EntryError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            (
+                status,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -322,7 +330,7 @@ async fn submit_turn(
         if goal.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "usage: /mcts <task goal>"})),
+                Json(serde_json::json!({"error": "usage: /xg-go <task goal>"})),
             )
                 .into_response();
         }
@@ -597,6 +605,16 @@ fn session_event_name(event: &SessionEvent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_command_requires_a_leading_whole_word_and_ignores_case() {
+        assert_eq!(
+            leading_mcts_goal("/Xg-Go fix it").as_deref(),
+            Some("fix it")
+        );
+        assert_eq!(leading_mcts_goal("/xg-gox fix it"), None);
+        assert_eq!(leading_mcts_goal("please /xg-go fix it"), None);
+    }
 
     #[test]
     fn unattachable_receipt_body_marks_the_receipt_without_dropping_fields() {

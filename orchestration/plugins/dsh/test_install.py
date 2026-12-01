@@ -21,7 +21,7 @@ class InstallationTest(unittest.TestCase):
                 installed = path.read_bytes()
                 install(config)
                 self.assertEqual(path.read_bytes(), installed)
-                skill = config / "skills/mcts/SKILL.md"
+                skill = config / "skills/xg-go/SKILL.md"
                 content = skill.read_bytes()
                 skill.write_text("user customization")
                 with self.assertRaisesRegex(ValueError, "Preserving"):

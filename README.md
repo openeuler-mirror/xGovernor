@@ -23,7 +23,7 @@ xGovernor is a server-side control plane that opens, governs, and observes **age
               │  HTTP + SSE                 ← session-contract (wire contract)
               ▼
    ┌───────────────────────────────────────────┐
-   │  xgovernor-server                          │  transport adapter (axum)
+   │  xg-server                          │  transport adapter (axum)
    │  127.0.0.1:8787 (default)                    │
    │  SessionApplication                       │  ← session/core: domain records,
    │  · environment normalization              │     capability gates, projections,
@@ -58,7 +58,7 @@ The system is organized around explicit boundaries, each owned by a contract cra
 | `apps/runtime-mock` | A mock `AgentRuntime` over **real** local and E2B providers (dispatched by `ext.runtime_mock.backend_id`) — proves the full plumbing, including in-sandbox `git clone` for git workspaces, without pretending to be an LLM. |
 | `platform/agents/pi` | The **real** Pi runtime and worker: the runtime supervises a per-session worker over shared NDJSON; the worker owns Pi's native RPC process; tools route through the bridge into `local` / `e2b`. |
 | `platform/agents/xiaoo` | The xiaoO `AgentRuntime` and worker: xiaoO tools execute through the same host-injected operation backend and Local/E2B provider boundary. |
-| `session/server` | The runnable daemon (`xgovernor-server`): one listener with bearer authentication, HTTP/SSE transport, SQLite session repository, assembly. |
+| `session/server` | The runnable daemon (`xg-server`): one listener with bearer authentication, HTTP/SSE transport, SQLite session repository, assembly. |
 
 Design rules that hold everywhere: the wire core stays runtime-neutral (any single runtime's concept lives in `ext`); runtime internal state is quarantined as an opaque, versioned blob; capabilities come in two families (sandbox vs runtime) and gate requests before they reach a runtime; every error leaves through one projected wire vocabulary.
 
