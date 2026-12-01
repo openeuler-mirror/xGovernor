@@ -92,7 +92,7 @@ async fn admit_installation(
     identity: &SolverIdentity,
     expected: &ExecutableRequirement,
 ) -> Result<AdmittedExecutable> {
-    let adapter = runtime(identity, None);
+    let adapter = runtime(identity, None, &Default::default());
     let probe = adapter
         .executable_probe()
         .map_err(|error| RunError::new(RunErrorCode::BackendUnavailable, format!("{error:?}")))?;
@@ -116,33 +116,31 @@ async fn admit_installation(
 pub(super) fn runtime(
     identity: &SolverIdentity,
     run_directory: Option<&Path>,
+    limits: &crate::limits::Limits,
 ) -> Arc<dyn AgentRuntime> {
     match identity.kind {
         SolverAgentKind::Opencode => {
-            let agent = OpenCodeRuntime::new(&identity.executable);
+            let agent = OpenCodeRuntime::new(&identity.executable).with_limits(limits.agent());
             Arc::new(match run_directory {
                 Some(directory) => agent.with_run_directory(directory),
                 None => agent,
             })
         }
-        SolverAgentKind::Xiaoo => {
-            Arc::new(XiaooRuntime::with_caller_deadline(&identity.executable))
-        }
+        SolverAgentKind::Xiaoo => Arc::new(
+            XiaooRuntime::with_caller_deadline(&identity.executable).with_limits(limits.agent()),
+        ),
     }
 }
 
 pub(super) fn bootstrap(kind: SolverAgentKind) -> RuntimeExtensions {
     let mut extensions = RuntimeExtensions::default();
     if kind == SolverAgentKind::Xiaoo {
-        extensions.insert(
-            "xiaoo".into(),
-            json!({
+        let options = json!({
                 "system_prompt": "Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available.",
-                "max_turns": 30,
                 "tools_enabled": true,
                 "allow_interaction": false,
-            }),
-        );
+        });
+        extensions.insert("xiaoo".into(), options);
     }
     extensions
 }
@@ -169,7 +167,7 @@ mod tests {
                     write_fixture(&executable, kind, "1.0.0", &expected)?;
                 }
                 identity.executable = path.into();
-                let adapter = runtime(&identity, None);
+                let adapter = runtime(&identity, None, &Default::default());
                 let error = admit_executable(
                     adapter.executable_probe().unwrap(),
                     &expected,
@@ -190,7 +188,7 @@ mod tests {
                 SolverAgentKind::Xiaoo => "command -v xiaoo",
             };
             assert!(error.contains(command), "{error}");
-            let adapter = runtime(&identity, None);
+            let adapter = runtime(&identity, None, &Default::default());
             let probe = adapter.executable_probe().unwrap();
             fs::write(&executable, "#!/bin/sh\nexec sleep 30\n")?;
             let error = admit_executable(probe, &expected, Instant::now() + Duration::from_secs(1))

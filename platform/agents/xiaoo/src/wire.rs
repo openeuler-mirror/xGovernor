@@ -2,6 +2,7 @@ use crate::{invalid, unavailable, Credentials, ExecutableIdentity, RuntimeError,
 use platform_agent_support::process::{isolated_command, ControlledChild, ProcessGroup};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     path::Path,
     process::Stdio,
     time::{Duration, Instant},
@@ -18,7 +19,6 @@ pub const USAGE: &str = "org.openeuler.xiaoo/usage";
 pub const FORMAT: &str = "xiaoo-acp-conversation";
 pub const EXPORT: &str = "_org.openeuler.xiaoo/session/export";
 pub const IMPORT: &str = "_org.openeuler.xiaoo/session/import";
-const MAX_FRAME: usize = 4 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(15);
 
 pub struct Wire {
@@ -26,6 +26,7 @@ pub struct Wire {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    incoming: VecDeque<Value>,
     next_id: u64,
 }
 
@@ -84,6 +85,7 @@ impl Wire {
             stdin,
             stdout: BufReader::new(stdout),
             partial: Vec::new(),
+            incoming: VecDeque::new(),
             next_id: 0,
         })
     }
@@ -160,20 +162,35 @@ impl Wire {
     pub async fn write(&mut self, message: &Value) -> Result<(), RuntimeError> {
         let mut line =
             serde_json::to_vec(message).map_err(|_| unavailable("could not encode ACP message"))?;
-        if line.len() > MAX_FRAME {
-            return Err(invalid("ACP message exceeds transport limit").into());
-        }
         line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .await
-            .map_err(|_| unavailable("ACP write failed"))
+        let write = self.stdin.write_all(&line);
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut write => return result.map_err(|_| unavailable("ACP write failed")),
+                // A large callback can fill stdin while xiaoO is still writing
+                // notifications. Advance both halves of the pipe.
+                message = Self::read_message(&mut self.stdout, &mut self.partial) => {
+                    self.incoming.push_back(message?);
+                }
+            }
+        }
     }
 
     pub async fn read(&mut self) -> Result<Value, RuntimeError> {
+        match self.incoming.pop_front() {
+            Some(message) => Ok(message),
+            None => Self::read_message(&mut self.stdout, &mut self.partial).await,
+        }
+    }
+
+    async fn read_message(
+        stdout: &mut BufReader<ChildStdout>,
+        partial: &mut Vec<u8>,
+    ) -> Result<Value, RuntimeError> {
         loop {
-            let available = self
-                .stdout
+            let available = stdout
                 .fill_buf()
                 .await
                 .map_err(|_| unavailable("ACP read failed"))?;
@@ -182,15 +199,12 @@ impl Wire {
             }
             let newline = available.iter().position(|byte| *byte == b'\n');
             let length = newline.map_or(available.len(), |index| index + 1);
-            if self.partial.len() + length > MAX_FRAME {
-                return Err(unavailable("ACP frame exceeds transport limit"));
-            }
-            self.partial.extend_from_slice(&available[..length]);
-            self.stdout.consume(length);
+            partial.extend_from_slice(&available[..length]);
+            stdout.consume(length);
             if newline.is_some() {
-                let parsed: Value = serde_json::from_slice(&self.partial)
+                let parsed: Value = serde_json::from_slice(partial)
                     .map_err(|_| unavailable("invalid ACP JSON-RPC frame"))?;
-                self.partial.clear();
+                partial.clear();
                 if parsed["jsonrpc"] != "2.0" {
                     return Err(unavailable("unsupported ACP JSON-RPC envelope"));
                 }

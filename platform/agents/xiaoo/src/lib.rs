@@ -16,6 +16,7 @@ use operations::TurnOperations;
 use platform_agent_support::{OperationExecutionExt, RuntimeHostError};
 use platform_contracts_agent::*;
 use platform_contracts_operation::OperationBackend;
+use platform_deployment::limits::AgentLimits;
 use platform_deployment::model::{verify_binding, BindingMismatch};
 use policy::{Role, ToolPolicy};
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,7 @@ use tokio::sync::{mpsc, Mutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 use wire::{session_id, Wire, EXPORT, FORMAT, IMPORT, PROFILE};
 
-pub const SUPPORTED_BUILD_COMMIT: &str = "a7b3053379a13444e71f75084463ca489beaa6c4";
+pub const SUPPORTED_BUILD_COMMIT: &str = "9218f67e6bf83ddb30c49a2b5a88cb5f564c6969";
 pub const SUPPORTED_VERSION: &str = "0.1.0-acp.preview";
 pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
@@ -161,6 +162,7 @@ impl Snapshot {
 
 pub struct XiaooRuntime {
     executable: PathBuf,
+    limits: AgentLimits,
     sessions: RwLock<HashMap<String, Arc<Session>>>,
 }
 
@@ -183,11 +185,17 @@ impl XiaooRuntime {
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            limits: AgentLimits::default(),
             sessions: RwLock::default(),
         }
     }
 
-    /// Use the caller's turn deadline and cancellation, as in an own backend job.
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The caller owns the enclosing job deadline and cancellation.
     pub fn with_caller_deadline(executable: impl Into<PathBuf>) -> Self {
         Self::with_executable(executable)
     }
@@ -327,6 +335,7 @@ impl XiaooRuntime {
             session.options.role.as_ref(),
             session.coding,
             session.options.interactive,
+            self.limits,
         )?;
         let exported = current
             .wire
@@ -575,7 +584,7 @@ impl AgentRuntime for XiaooRuntime {
     ) -> Result<(), RuntimeError> {
         let driver = admission::XiaooDriver(self);
         let snapshot = request.state.as_ref().map(Snapshot::decode).transpose()?;
-        let prepared = admission::XiaooStart::prepare(&request, snapshot)?;
+        let prepared = admission::XiaooStart::prepare(&request, snapshot, self.limits)?;
         driver
             .probe_executable(Instant::now() + Duration::from_secs(10))
             .await?;
@@ -712,6 +721,14 @@ impl AgentRuntime for XiaooRuntime {
             });
         }
         let (sender, receiver) = mpsc::channel(64);
+        let limits = self
+            .limits
+            .with_tool_environment(|name| std::env::var_os(name))
+            .map_err(|error| invalid(&error))?;
+        let time_limit = self
+            .limits
+            .turn_timeout_s
+            .map(|seconds| Duration::from_secs(seconds.into()));
         tokio::spawn(async move {
             let mut connection = session.wire.lock().await;
             let id = connection.id.clone();
@@ -719,6 +736,7 @@ impl AgentRuntime for XiaooRuntime {
                 session.backend.clone(),
                 request.turn_id.clone(),
                 session.coding,
+                limits,
                 cancel.clone(),
             ));
             let configured = session.configure_turn(&mut connection, &effort).await;
@@ -736,6 +754,7 @@ impl AgentRuntime for XiaooRuntime {
                 form,
                 tools,
                 configured,
+                time_limit,
             )
             .await;
             if poisoned {
@@ -811,7 +830,7 @@ impl AgentRuntime for XiaooRuntime {
                 if !text.trim().is_empty() {
                     result.push(RecentTurnText {
                         role: role.into(),
-                        text: text.chars().take(8000).collect(),
+                        text,
                     });
                     if result.len() == limit {
                         break;

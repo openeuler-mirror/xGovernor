@@ -20,7 +20,13 @@ impl XiaooStart {
     pub(super) fn prepare(
         request: &RuntimeStartRequest,
         snapshot: Option<Snapshot>,
+        limits: AgentLimits,
     ) -> Result<Self, RuntimeError> {
+        let limits = limits
+            .validate()
+            .map_err(invalid)?
+            .with_tool_environment(|name| std::env::var_os(name))
+            .map_err(|error| invalid(&error))?;
         verify_binding(Some(&request.binding), &request.binding)
             .map_err(|_| configuration_conflict())?;
         if let Some(saved) = &snapshot {
@@ -51,9 +57,19 @@ impl XiaooStart {
             options.role.as_ref(),
             coding,
             options.interactive,
+            limits,
         )?;
-        let (probe_config, _) =
-            model::launch_config(&model, &options.reasoning, None, false, false)?;
+        let (probe_config, _) = model::launch_config(
+            &model,
+            &options.reasoning,
+            None,
+            false,
+            false,
+            AgentLimits {
+                steps: None,
+                ..limits
+            },
+        )?;
         if snapshot
             .as_ref()
             .is_some_and(|state| model::protected(&state.conversation, &credentials))
@@ -139,7 +155,7 @@ impl AgentDriver for XiaooDriver<'_> {
         if snapshot.is_some() != request.start.state.is_some() {
             return Err(invalid_material());
         }
-        let material = XiaooStart::prepare(request.start, snapshot)?;
+        let material = XiaooStart::prepare(request.start, snapshot, self.0.limits)?;
         if material.coding
             && (request.start.workspace.access != RuntimeWorkspaceAccess::ReadWrite
                 || request.start.binding.version == 1
@@ -314,5 +330,93 @@ impl AgentDriver for XiaooDriver<'_> {
         runtime_id: &str,
     ) -> Result<RuntimeStateSnapshot, RuntimeError> {
         AgentRuntime::export_state(self.0, runtime_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_limits_are_omitted_or_mapped_from_the_deployment() {
+        let mut model = ResolvedModel {
+            profile: "solver".into(),
+            revision: 1,
+            provider: "deepseek".into(),
+            model: "example".into(),
+            api: LlmApi::OpenaiCompletions,
+            api_base: "https://models.invalid/v1".into(),
+            capabilities: None,
+            credential: ModelCredential::new(b"test-model-credential".to_vec()),
+        };
+        let start = |model: &ResolvedModel, ext| RuntimeStartRequest {
+            runtime_id: "solver".into(),
+            conversation_id: "solver".into(),
+            sender_id: "test".into(),
+            workspace: RuntimeWorkspace {
+                workspace_id: "branch".into(),
+                root: "/workspace".into(),
+                access: RuntimeWorkspaceAccess::ReadWrite,
+                revision: None,
+                metadata: Value::Null,
+            },
+            state: None,
+            model: Some(model.clone()),
+            binding: platform_deployment::model::deployment_binding(
+                Some(model),
+                "e2b",
+                None,
+                &Value::Null,
+            ),
+            ext,
+        };
+        let prepared = XiaooStart::prepare(
+            &start(&model, Default::default()),
+            None,
+            AgentLimits::default(),
+        )
+        .unwrap();
+        let config: Value = toml::from_str(&prepared.config).unwrap();
+        assert!(config["models"]["active"].get("max_tokens").is_none());
+        assert!(config["roles"].get("session").is_none());
+        assert!(config.get("limits").is_none());
+        assert!(config["delegation"].get("bash_timeout_ms").is_none());
+
+        model.capabilities = Some(LlmCapabilities {
+            max_tokens: Some(4096),
+            ..Default::default()
+        });
+        let request = start(&model, [("xiaoo".into(), json!({"max_turns":8}))].into());
+        let prepared = XiaooStart::prepare(
+            &request,
+            None,
+            AgentLimits {
+                steps: Some(5),
+                model_timeout_s: Some(10),
+                command_timeout_s: Some(20),
+                transient_retries: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config: Value = toml::from_str(&prepared.config).unwrap();
+        assert_eq!(config["models"]["active"]["max_tokens"], 4096);
+        assert_eq!(config["roles"]["session"]["max_turns"], 5);
+        assert_eq!(prepared.options.role.unwrap().max_turns, Some(8));
+        assert_eq!(
+            config["limits"],
+            json!({"llm_attempt_timeout_ms":10000,"retry_count":0})
+        );
+        assert!(config["delegation"].get("bash_timeout_ms").is_none());
+        assert!(config["delegation"].get("grep_timeout_ms").is_none());
+        assert_eq!(
+            Model::from_deployment(&model)
+                .unwrap()
+                .descriptor()
+                .capabilities
+                .unwrap()
+                .max_tokens,
+            Some(4096)
+        );
     }
 }

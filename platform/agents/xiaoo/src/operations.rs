@@ -1,8 +1,10 @@
+use platform_agent_support::tool_output;
 use platform_agent_support::{with_operation_context, OperationExecutionExt};
 use platform_contracts_operation::{
     capability::exec::ExecRequest, ExecutionState, OperationBackend, OperationContext,
     OperationError,
 };
+use platform_deployment::limits::AgentLimits;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -17,21 +19,43 @@ use tokio::{
     task::JoinSet,
 };
 
-const FILE_LIMIT: usize = 1024 * 1024;
-const MAX_TERMINALS: usize = 32;
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub enum CallbackError {
     Denied,
     Unknown,
+    Diagnostic {
+        unknown: bool,
+        details: String,
+        limit: Option<usize>,
+    },
 }
 
 impl CallbackError {
-    pub fn response(self) -> Value {
-        match self {
-            Self::Denied => json!({"code":-32000,"message":"workspace operation rejected"}),
-            Self::Unknown => json!({"code":-32603,"message":"workspace operation result unknown"}),
+    pub fn response(self, credentials: &crate::Credentials) -> Value {
+        let (unknown, details) = match self {
+            Self::Denied => (false, None),
+            Self::Unknown => (true, None),
+            Self::Diagnostic {
+                unknown,
+                details,
+                limit,
+            } => {
+                let details = (!credentials
+                    .values()
+                    .any(|secret| !secret.is_empty() && details.contains(secret)))
+                .then(|| tool_output::bytes(details, limit, "tool_output_bytes", false).0);
+                (unknown, details)
+            }
+        };
+        let mut response = if unknown {
+            json!({"code":-32603,"message":"workspace operation result unknown"})
+        } else {
+            json!({"code":-32000,"message":"workspace operation rejected"})
+        };
+        if let Some(details) = details {
+            response["data"] = json!({"diagnostic": details});
         }
+        response
     }
 }
 
@@ -42,6 +66,7 @@ struct TerminalOutput {
     output: String,
     truncated: bool,
     exit_code: Option<i32>,
+    timed_out: bool,
 }
 
 type Terminal = watch::Receiver<Option<Result<TerminalOutput, CallbackError>>>;
@@ -54,6 +79,7 @@ pub struct TurnOperations {
     pub terminal_interrupted: AtomicBool,
     pub cancel_prompt: tokio_util::sync::CancellationToken,
     pub uncertain: AtomicBool,
+    limits: AgentLimits,
     cancelled: OnceCell<Result<(), CallbackError>>,
 }
 
@@ -62,12 +88,14 @@ impl TurnOperations {
         backend: Arc<dyn OperationBackend>,
         turn_id: String,
         coding: bool,
+        limits: AgentLimits,
         cancel_prompt: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
             backend,
             turn_id,
             coding,
+            limits,
             stopping: AtomicBool::new(false),
             terminal_interrupted: AtomicBool::new(false),
             cancel_prompt,
@@ -78,8 +106,7 @@ impl TurnOperations {
 
     pub async fn cancel(&self) -> Result<(), CallbackError> {
         self.stopping.store(true, Ordering::Release);
-        *self
-            .cancelled
+        self.cancelled
             .get_or_init(|| async {
                 self.backend
                     .block_turn(&self.turn_id)
@@ -90,6 +117,7 @@ impl TurnOperations {
                     .map_err(|_| CallbackError::Unknown)
             })
             .await
+            .clone()
     }
 
     fn context(&self) -> OperationContext {
@@ -113,12 +141,7 @@ impl TurnOperations {
         let relative = Path::new(raw)
             .strip_prefix(root)
             .map_err(|_| CallbackError::Denied)?;
-        let file_limit = self
-            .backend
-            .files()
-            .max_file_bytes()
-            .unwrap_or(FILE_LIMIT)
-            .min(FILE_LIMIT);
+        let file_limit = self.backend.files().max_file_bytes();
         let args = [
             "-I".into(),
             "-c".into(),
@@ -126,13 +149,18 @@ impl TurnOperations {
             self.backend.paths().workspace_root().0.clone(),
             action.into(),
             relative.to_str().ok_or(CallbackError::Denied)?.into(),
-            file_limit.to_string(),
+            file_limit.map_or_else(String::new, |limit| limit.to_string()),
         ]
         .into_iter()
         .chain(arguments)
         .collect();
         Ok(ExecRequest {
             command: "python3".into(),
+            timeout_ms: if action == "exec" {
+                self.limits.command_timeout_ms(None)
+            } else {
+                None
+            },
             args,
             cwd: Some(self.backend.paths().workspace_root().clone()),
             ..Default::default()
@@ -143,44 +171,27 @@ impl TurnOperations {
         if self.stopping.load(Ordering::Acquire) {
             return Err(CallbackError::Denied);
         }
-        let file_limit = self
-            .backend
-            .files()
-            .max_file_bytes()
-            .unwrap_or(FILE_LIMIT)
-            .min(FILE_LIMIT);
         let reading = method == "fs/read_text_file";
         let (action, arguments) = if reading {
-            if !params["line"].is_null() || !params["limit"].is_null() {
-                return Err(CallbackError::Denied);
-            }
             ("read", Vec::new())
         } else {
             let content = params["content"]
                 .as_str()
-                .filter(|text| text.len() <= file_limit && !text.contains('\0'))
+                .filter(|text| !text.contains('\0'))
                 .ok_or(CallbackError::Denied)?;
             ("write", argument_chunks(content))
         };
         let request = self.workspace_request(action, &params["path"], arguments)?;
         let result = with_operation_context(self.context(), self.backend.exec().exec(request))
             .await
-            .map_err(|error| {
-                if reading {
-                    CallbackError::Denied
-                } else {
-                    self.operation_error(error, false)
-                }
-            })?;
-        if result.exit_code == Some(125) {
-            return Err(CallbackError::Denied);
-        }
+            .map_err(|error| self.operation_error(error, !reading, false))?;
         if result.timed_out || result.exit_code != Some(0) {
-            if reading {
-                return Err(CallbackError::Denied);
-            }
-            self.uncertain.store(true, Ordering::Release);
-            return Err(CallbackError::Unknown);
+            let unknown = !reading && result.exit_code != Some(125);
+            let description = format!(
+                "workspace command exit_code={:?}; timed_out={}",
+                result.exit_code, result.timed_out,
+            );
+            return Err(self.diagnostic(unknown, description, &result.stdout, &result.stderr));
         }
         if !reading {
             return Ok(json!({}));
@@ -195,36 +206,90 @@ impl TurnOperations {
             .and_then(|size| size.parse::<usize>().ok())
             .ok_or(CallbackError::Denied)?;
         let data = &result.stdout[delimiter + 1..];
-        if data.len() != size || size > file_limit {
+        if data.len() != size {
             return Err(CallbackError::Denied);
         }
         let text = std::str::from_utf8(data).map_err(|_| CallbackError::Denied)?;
-        Ok(json!({"content":text}))
+        let offset = params["line"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let requested = params["limit"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0);
+        let content = if offset != 0 || requested.is_some() || self.limits.read_lines.is_some() {
+            tool_output::text_lines(
+                text,
+                offset,
+                requested,
+                self.limits.read_lines,
+                self.limits.tool_output_bytes,
+            )
+        } else {
+            tool_output::bytes(
+                text.into(),
+                self.limits.tool_output_bytes,
+                "tool_output_bytes",
+                false,
+            )
+            .0
+        };
+        Ok(json!({"content":content}))
     }
 
-    fn operation_error(&self, error: OperationError, terminal: bool) -> CallbackError {
+    fn operation_error(
+        &self,
+        error: OperationError,
+        mutating: bool,
+        terminal: bool,
+    ) -> CallbackError {
+        let unknown = mutating
+            && !(terminal && self.stopping.load(Ordering::Acquire))
+            && !matches!(
+                error,
+                OperationError::InvalidPath { .. }
+                    | OperationError::NotFound { .. }
+                    | OperationError::AlreadyExists { .. }
+                    | OperationError::NotDirectory { .. }
+                    | OperationError::NotFile { .. }
+                    | OperationError::PermissionDenied { .. }
+                    | OperationError::SandboxPolicyDenied { .. }
+                    | OperationError::Unsupported { .. }
+                    | OperationError::ExecutionInterrupted {
+                        state: ExecutionState::NotStarted,
+                        ..
+                    }
+            );
+        let description = error.to_string();
         match error {
-            OperationError::InvalidPath { .. }
-            | OperationError::NotFound { .. }
-            | OperationError::AlreadyExists { .. }
-            | OperationError::NotDirectory { .. }
-            | OperationError::NotFile { .. }
-            | OperationError::PermissionDenied { .. }
-            | OperationError::SandboxPolicyDenied { .. }
-            | OperationError::Unsupported { .. }
-            | OperationError::ExecutionInterrupted {
-                state: ExecutionState::NotStarted,
-                ..
-            } => CallbackError::Denied,
-            OperationError::ExecutionInterrupted { .. }
-                if terminal && self.stopping.load(Ordering::Acquire) =>
-            {
-                CallbackError::Denied
+            OperationError::ExecutionInterrupted { stdout, stderr, .. } => {
+                self.diagnostic(unknown, description, &stdout, &stderr)
             }
-            _ => {
-                self.uncertain.store(true, Ordering::Release);
-                CallbackError::Unknown
+            _ => self.diagnostic(unknown, description, &[], &[]),
+        }
+    }
+
+    fn diagnostic(
+        &self,
+        unknown: bool,
+        mut text: String,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> CallbackError {
+        if unknown {
+            self.uncertain.store(true, Ordering::Release);
+        }
+        for (label, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+            if !bytes.is_empty() {
+                text.push_str(&format!("\n{label}:\n{}", String::from_utf8_lossy(bytes)));
             }
+        }
+        CallbackError::Diagnostic {
+            unknown,
+            details: text,
+            limit: self.limits.tool_output_bytes,
         }
     }
 }
@@ -307,7 +372,6 @@ impl Callbacks {
 
     async fn create(&mut self, params: &Value) -> Callback {
         if self.operations.stopping.load(Ordering::Acquire)
-            || self.terminals.len() >= MAX_TERMINALS
             || !params["env"].as_array().is_none_or(Vec::is_empty)
             || (!params["env"].is_null() && !params["env"].is_array())
         {
@@ -319,16 +383,13 @@ impl Callbacks {
             .ok_or(CallbackError::Denied)?;
         let args = serde_json::from_value::<Vec<String>>(params["args"].clone())
             .map_err(|_| CallbackError::Denied)?;
-        let limit = params["outputByteLimit"]
-            .as_u64()
-            .unwrap_or(64 * 1024)
-            .min(FILE_LIMIT as u64) as usize;
         // xiaoO v1 delegates stat and parent creation through terminal.
         // Execute those operations against the same descriptor-scoped paths.
         let root_cwd = params["cwd"].as_str().map(Path::new)
             == Some(Path::new(
                 &self.operations.backend.paths().workspace_root().0,
             ));
+        let mut output_limit = ("terminal_output_bytes", None);
         let request = match (command, args.as_slice()) {
             ("bash", [flag, _, kind, path]) if flag == "-c" && kind == "stat" => {
                 if !root_cwd {
@@ -344,11 +405,14 @@ impl Callbacks {
                 self.operations
                     .workspace_request("mkdir", &json!(path), [])?
             }
-            _ => self.operations.workspace_request(
-                "exec",
-                &params["cwd"],
-                std::iter::once(command.into()).chain(args),
-            )?,
+            _ => {
+                output_limit = self.operations.limits.terminal_output_limit();
+                self.operations.workspace_request(
+                    "exec",
+                    &params["cwd"],
+                    std::iter::once(command.into()).chain(args),
+                )?
+            }
         };
         let backend = Arc::clone(&self.operations);
         let (sender, receiver) = watch::channel(None);
@@ -366,27 +430,20 @@ impl Callbacks {
                     .map(|result| {
                         let mut output = result.stdout;
                         output.extend(result.stderr);
-                        let truncated = output.len() > limit;
-                        let mut start = output.len().saturating_sub(limit);
-                        while output.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
-                            start += 1;
-                        }
-                        let output = String::from_utf8_lossy(&output[start..]);
-                        let mut length = output.len().min(limit);
-                        while !output.is_char_boundary(length) {
-                            length -= 1;
-                        }
+                        let (output, truncated) = tool_output::bytes(
+                            String::from_utf8_lossy(&output).into_owned(),
+                            output_limit.1,
+                            output_limit.0,
+                            true,
+                        );
                         TerminalOutput {
-                            truncated: truncated || length < output.len(),
-                            output: output[..length].into(),
-                            exit_code: if result.timed_out {
-                                Some(124)
-                            } else {
-                                result.exit_code
-                            },
+                            output,
+                            truncated,
+                            exit_code: result.exit_code,
+                            timed_out: result.timed_out,
                         }
                     })
-                    .map_err(|error| backend.operation_error(error, true));
+                    .map_err(|error| backend.operation_error(error, true, true));
             sender.send_replace(Some(result));
         });
         Ok(json!({"terminalId":terminal_id}))
@@ -437,8 +494,8 @@ async fn terminal_reply(
         .as_ref()
         .ok_or(CallbackError::Unknown)?
         .as_ref()
-        .map_err(|error| *error)?;
-    let exit = json!({"exitCode": result.exit_code});
+        .map_err(Clone::clone)?;
+    let exit = json!({"exitCode": result.exit_code, "timedOut": result.timed_out});
     match method {
         "terminal/wait_for_exit" => Ok(exit),
         "terminal/output" => {
@@ -452,6 +509,76 @@ async fn terminal_reply(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[tokio::test]
+    async fn acp_file_and_terminal_outputs_honor_only_configured_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let target = root.join("long.txt");
+        let text = "a".repeat(1_100_000) + "\nfile-tail\n";
+        fs::write(&target, &text).unwrap();
+        let backend =
+            platform_sandbox::local::local_backend(root.clone(), None, None, None).unwrap();
+        for limits in [
+            AgentLimits::default(),
+            AgentLimits {
+                terminal_output_bytes: Some(128),
+                read_lines: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let operations = Arc::new(TurnOperations::new(
+                backend.clone(),
+                "turn".into(),
+                true,
+                limits,
+                Default::default(),
+            ));
+            backend.begin_turn("turn").await.unwrap();
+            let value = operations
+                .file("fs/read_text_file", &json!({"path":target}))
+                .await
+                .unwrap();
+            if limits.read_lines.is_none() {
+                assert_eq!(value["content"], text);
+            } else {
+                assert!(value["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_lines=1; actual=2"));
+                let page = tool_output::text_lines(&text, 0, None, Some(1), Some(128));
+                assert!(page.contains("tool_output_bytes=128; actual=1100000"));
+                assert!(page.contains("next offset=2"));
+                assert_eq!(
+                    tool_output::text_lines(&text, 1, None, Some(1), Some(128)),
+                    "file-tail"
+                );
+            }
+            let mut callbacks = Callbacks::new(operations);
+            let terminal = callbacks
+                .create(&json!({
+                    "command":"cat", "args":["long.txt"], "cwd":root, "outputByteLimit":65536,
+                }))
+                .await
+                .unwrap();
+            let receiver = callbacks.terminals[terminal["terminalId"].as_str().unwrap()].clone();
+            let output = terminal_reply(callbacks.operations.clone(), receiver, "terminal/output")
+                .await
+                .unwrap();
+            if limits.terminal_output_bytes.is_none() {
+                assert_eq!(output["output"], text);
+                assert_eq!(output["truncated"], false);
+            } else {
+                assert!(output["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("terminal_output_bytes=128; actual=1100011"));
+                assert_eq!(output["truncated"], true);
+            }
+            callbacks.settle(false).await.unwrap();
+            backend.finish_turn("turn").await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn delegated_file_and_terminal_paths_reject_symlink_components() {
@@ -470,9 +597,27 @@ mod tests {
             backend,
             "scope".into(),
             true,
+            AgentLimits {
+                command_timeout_s: Some(1),
+                ..Default::default()
+            },
             tokio_util::sync::CancellationToken::new(),
         ));
         operations.backend.begin_turn("scope").await.unwrap();
+        assert_eq!(
+            operations
+                .workspace_request("exec", &json!(root), ["true".into()])
+                .unwrap()
+                .timeout_ms,
+            Some(1000)
+        );
+        assert_eq!(
+            operations
+                .workspace_request("stat", &json!(root), [])
+                .unwrap()
+                .timeout_ms,
+            None
+        );
         let read = |name: &str| json!({"path":root.join(name)});
         assert!(
             matches!(operations.file("fs/read_text_file", &read("visible")).await,
@@ -480,7 +625,7 @@ mod tests {
         );
         assert!(matches!(
             operations.file("fs/read_text_file", &read("leaf")).await,
-            Err(CallbackError::Denied)
+            Err(CallbackError::Diagnostic { unknown: false, .. })
         ));
         assert!(matches!(
             operations
@@ -491,7 +636,7 @@ mod tests {
                     })
                 )
                 .await,
-            Err(CallbackError::Denied)
+            Err(CallbackError::Diagnostic { unknown: false, .. })
         ));
         let legitimate = json!({"path":root.join("visible"), "content":"updated"});
         assert!(operations
@@ -500,6 +645,39 @@ mod tests {
             .is_ok());
         assert_eq!(fs::read_to_string(root.join("visible")).unwrap(), "updated");
         let mut callbacks = Callbacks::new(operations);
+        let slow = callbacks
+            .create(&json!({
+                "command":"sleep", "args":["30"], "cwd":root
+            }))
+            .await
+            .unwrap();
+        let terminal = callbacks.terminals[slow["terminalId"].as_str().unwrap()].clone();
+        let exit = terminal_reply(
+            callbacks.operations.clone(),
+            terminal,
+            "terminal/wait_for_exit",
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit["timedOut"], true);
+        assert_ne!(exit["exitCode"], 124);
+        let natural = callbacks
+            .create(&json!({
+                "command": "sh", "args": ["-c", "exit 124"], "cwd": root,
+            }))
+            .await
+            .unwrap();
+        let receiver = callbacks.terminals[natural["terminalId"].as_str().unwrap()].clone();
+        let natural_exit = terminal_reply(
+            callbacks.operations.clone(),
+            receiver,
+            "terminal/wait_for_exit",
+        )
+        .await
+        .unwrap();
+        assert_eq!(natural_exit["exitCode"], 124);
+        assert_eq!(natural_exit["timedOut"], false);
+        assert!(!callbacks.operations.cancel_prompt.is_cancelled());
         let stat = callbacks
             .create(&json!({
                 "command":"bash", "args":["-c", "", "stat", root.join("visible")],
