@@ -17,9 +17,10 @@ Use a local Linux Docker daemon with cgroup v2 and CPU, memory, swap and PID
 limits. Docker shares the host kernel. The provider uses an unprivileged tool
 user and publishes no ports. Use only trusted local images.
 
-Templates with `bootstrap: true` use the bundled `bootstrap.py` and `helper.py`
+Templates with `bootstrap: true` use the bundled `bootstrap.py`, `helper.py`,
+and `command_tree.py`
 from `share/xgovernor/docker-bootstrap` under the installation prefix. The
-provider binds only those two files into the container as read-only mounts.
+provider binds these files into the container as read-only mounts.
 The image supplies Python 3.11 or later. The bootstrap exec has only CHOWN
 under seccomp and no-new-privileges and prepares ownership before exposing
 tools. Tool execs select UID/GID 10001 explicitly. Restored containers use
@@ -33,9 +34,15 @@ docker build -t xgovernor-tool-prototype:v2 platform/sandbox/src/docker/image
 
 For xg-server, set `XGOVERNOR_DOCKER_TEMPLATES` to the deployment template
 file. Set `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` for an installation that keeps the
-two helpers at another deployment-owned absolute path. Set
-`XGOVERNOR_DOCKER_TOOL_FILE_BYTES` to change the provider file limit
-(default 4 MiB). The HTTP body limit is configured separately. Set
+bootstrap files at another deployment-owned absolute path. Tool file transfers
+and command output have no default size limit. Set
+`XGOVERNOR_DOCKER_TOOL_FILE_BYTES` or `XGOVERNOR_DOCKER_OUTPUT_BYTES` for
+explicit tool limits. Search has no default entry limit. With
+`XGOVERNOR_DOCKER_SEARCH_ENTRIES` set, a search that exceeds the configured
+number of entries reports the limit and actual match count as a truncated search. Narrow the query or raise the configured limit to retrieve more matches. Artifact export
+reads in chunks under the caller's export
+limit. Rebuild older tool images or update the deployment bootstrap files with the bundled protocol 4 helper before deploying.
+The HTTP body limit is configured separately. Set
 `XGOVERNOR_DOCKER_SNAPSHOT_ENABLED=1` to enable filesystem snapshots.
 Set the network policy in the backend configuration. The policy is fixed
 for runs using that backend. Use `network_mode: "none"` for offline

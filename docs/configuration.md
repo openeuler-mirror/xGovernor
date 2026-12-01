@@ -171,6 +171,7 @@ read_instance && read_instance HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 | `XGOVERNOR_XIAOO_ACP` | 可指定 xiaoO ACP 可执行文件，默认从 PATH 查找 `xiaoo`。 |
 | `XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL` | 默认 1024。E2B 并发上限。 |
 | `XGOVERNOR_E2B_TIMEOUT_SECS`、`XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS` | 默认 3600、60 秒。沙箱租期和活跃刷新节流。 |
+| `XGOVERNOR_E2B_CREATE_TIMEOUT_MS`、`XGOVERNOR_E2B_SNAPSHOT_TIMEOUT_MS` | 分别设置 E2B 创建或加载请求、快照请求的整体截止时间。接受非负整数毫秒，`0` 和缺省均表示不限。适用于 xg-go 和 xg-server。回复丢失后仍按原资源关联信息对账。 |
 | `XGOVERNOR_LEASE_STALE_SECS`、`XGOVERNOR_ORPHAN_THRESHOLD_SECS` | 默认 45、1800 秒。会话租约和孤儿判定窗口，租约窗口最多取孤儿判定窗口。 |
 | `XGOVERNOR_ORPHAN_REAPER_INTERVAL_SECS`、`XGOVERNOR_RECLAIM_SWEEP_INTERVAL_SECS` | 默认 600、300 秒。清扫周期。 |
 | `XGOVERNOR_STREAM_ENTRY_TTL_SECS` | 默认 30 秒。未领取事件流登记期限。 |
@@ -178,9 +179,12 @@ read_instance && read_instance HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 | `XGOVERNOR_DOCKER_SOCKET` | 会话使用的 Docker socket，默认 `/var/run/docker.sock`。镜像由会话模板选择。 |
 | `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` | 初始化程序的可信安装目录。默认是服务可执行文件所在安装前缀下的 `share/xgovernor/docker-bootstrap`。 |
 | `XGOVERNOR_DOCKER_SNAPSHOT_ENABLED` | 默认 `0`。设置为 `1` 启用会话的 Docker 文件系统快照。 |
+| `XGOVERNOR_DOCKER_TIMEOUT_MS`、`XGOVERNOR_DOCKER_MAX_TIMEOUT_MS` | Docker exec 的缺省期限与最大期限，省略时不限。 |
+| `XGOVERNOR_DOCKER_SNAPSHOT_TIMEOUT_MS` | Docker 快照操作期限，省略时不限。 |
 | `XGOVERNOR_DOCKER_STATE_DIR` | Docker 状态目录默认在服务数据目录下的 `docker-state`。 |
-| `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` | Docker 工具文件传输上限，默认 4 MiB。 |
-| `XGOVERNOR_DOCKER_FILE_BYTES` | 默认未设置，HTTP 请求体限额为 2 MiB。设置后，请求体限额为该字节数（最多计 64 MiB）的两倍再加 1 MiB。 |
+| `XGOVERNOR_DOCKER_OUTPUT_BYTES` | Docker 工具命令输出额度，正整数字节数，缺省不限。命中后仍收齐并结清命令，返回真实退出码及额度诊断。 |
+| `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` | Docker 工具文件传输额度，正整数字节数，缺省不限。登记交付的文件可分块读取，沿用运行的 `export_max_bytes`。 |
+| `XGOVERNOR_DOCKER_SEARCH_ENTRIES` | Docker 工具搜索条目额度，正整数，缺省不限。命中时返回包含参数、配置值与实际条数的诊断。 |
 
 ### E2B 运行与会话
 
