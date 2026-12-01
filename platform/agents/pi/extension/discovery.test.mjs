@@ -76,6 +76,7 @@ test("real Pi disables discovery and accepts models over worker control", { time
         control.write(JSON.stringify({
             provider: "fixture-provider",
             model: "fixture-model",
+            capabilities: { context_window: 8000 },
             api: "openai-completions",
             apiBase: "http://127.0.0.1:1/v1",
             apiKey: "synthetic-control-secret",

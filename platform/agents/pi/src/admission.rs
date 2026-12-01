@@ -84,6 +84,7 @@ impl ExecutableProbe for PiDriver<'_> {
             return Err(invalid("Unsupported Pi version"));
         }
         let config = worker::PiWorkerConfig {
+            limits: Default::default(),
             runtime_id: "install-probe".into(),
             executable: runtime.pi_executable.clone(),
             extension_dir: runtime.extension_dir.clone(),

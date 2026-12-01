@@ -25,23 +25,17 @@ import { readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
 import {
-	type BashOperations,
-	createBashTool,
 	createEditTool,
-	createFindTool,
-	createLsTool,
 	createReadTool,
 	createWriteTool,
 	type EditOperations,
 	type ExtensionAPI,
-	type FindOperations,
-	type LsOperations,
 	type ReadOperations,
 	type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { launchConfig, registerModel } from "./model-config.ts";
+import { turnLimits, applyOutputLimit, launchConfig, registerModel, type ModelConfig } from "./model-config.ts";
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -267,49 +261,10 @@ function detectImageMimeTypeByExtension(absolutePath: string): string | null {
 	}
 }
 
-/** Minimal glob-pattern -> RegExp for FindOperations' `ignore` list (e.g.
- * ["**\/node_modules/**", ".git", "*.log"]). Deliberately small: supports
- * `**`, `*`, `?` only, no brace/character-class expansion. See CONTRACT.md
- * "Implementation notes" for why this is done client-side instead of on the
- * bridge (platform-contracts-operation's GlobRequest has no ignore field). */
-function globToRegExp(pattern: string): RegExp {
-	let source = "";
-	for (let i = 0; i < pattern.length; i++) {
-		const char = pattern[i];
-		if (char === "*" && pattern[i + 1] === "*") {
-			source += ".*";
-			i++;
-		} else if (char === "*") {
-			source += "[^/]*";
-		} else if (char === "?") {
-			source += "[^/]";
-		} else if (".+^${}()|[]\\".includes(char as string)) {
-			source += `\\${char}`;
-		} else {
-			source += char;
-		}
-	}
-	return new RegExp(`(^|/)${source}(/|$)`);
-}
-
-function matchesAnyIgnorePattern(candidatePath: string, ignorePatterns: string[]): boolean {
-	const normalized = candidatePath.split(path.sep).join("/");
-	return ignorePatterns.some((pattern) => globToRegExp(pattern).test(normalized));
-}
-
 function posixBasename(candidatePath: string): string {
 	const normalized = candidatePath.split(path.sep).join("/");
 	const segments = normalized.split("/").filter((segment) => segment.length > 0);
 	return segments.length > 0 ? (segments[segments.length - 1] as string) : normalized;
-}
-
-function sanitizeEnv(env: NodeJS.ProcessEnv | undefined): Record<string, string> | null {
-	if (!env) return null;
-	const result: Record<string, string> = {};
-	for (const [key, value] of Object.entries(env)) {
-		if (typeof value === "string") result[key] = value;
-	}
-	return Object.keys(result).length > 0 ? result : null;
 }
 
 /**
@@ -346,14 +301,6 @@ function rewriteHostCwdPath(workspaceRoot: string, inputPath: string): string {
 	}
 	return normalized;
 }
-
-/** Cap on results fetched to synthesize a directory listing via /v1/glob("*",
- * dir). See CONTRACT.md "Implementation notes" on LsOperations.readdir. */
-const LS_READDIR_LIMIT = 1000;
-
-// ---------------------------------------------------------------------------
-// Pluggable *Operations implementations, backed by BridgeClient.
-// ---------------------------------------------------------------------------
 
 function createBridgeReadOperations(client: BridgeClient, workspaceRoot: string): ReadOperations {
 	return {
@@ -398,159 +345,133 @@ function createBridgeEditOperations(client: BridgeClient, workspaceRoot: string)
 	};
 }
 
-function createBridgeLsOperations(client: BridgeClient, workspaceRoot: string): LsOperations {
-	return {
-		exists: async (absolutePath) =>
-			(await client.stat(rewriteHostCwdPath(workspaceRoot, absolutePath))).exists,
-		stat: async (absolutePath) => {
-			const sandboxPath = rewriteHostCwdPath(workspaceRoot, absolutePath);
-			const stat = await client.stat(sandboxPath);
-			if (!stat.exists) throw notFoundError("stat", absolutePath);
-			return { isDirectory: () => stat.kind === "directory" };
-		},
-		readdir: async (absolutePath) => {
-			const sandboxPath = rewriteHostCwdPath(workspaceRoot, absolutePath);
-			// No dedicated list-directory endpoint exists on the bridge (nor, at
-			// the platform-contracts-operation level, an OperationFileSystem::list_dir
-			// capability at all — see CONTRACT.md). Synthesize a listing via
-			// /v1/glob("*", sandboxPath), relying on "*" not crossing "/" the
-			// way shell globs conventionally don't, and de-duplicating basenames.
-			const { paths } = await client.glob("*", sandboxPath, LS_READDIR_LIMIT);
-			const names = new Set<string>();
-			for (const entryPath of paths) names.add(posixBasename(entryPath));
-			return Array.from(names);
-		},
-	};
+type ToolLimits = {
+    tool_output_bytes?: number | null;
+    read_lines?: number | null;
+    search_entries?: number | null;
+    terminal_output_bytes?: number | null;
+};
+
+const pageSchema = {
+    offset: Type.Optional(Type.Integer({ minimum: 1 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1 })),
+};
+
+function page(entries: string[], offset: number = 1, requested?: number, name?: string, configured?: number | null): string {
+    const start = Math.min(offset - 1, entries.length);
+    const limit = Math.min(requested ?? Infinity, configured ?? Infinity);
+    const end = Math.min(start + limit, entries.length);
+    const text = entries.slice(start, end).join("\n");
+    if (end === entries.length) return text;
+    const parameter = limit === configured ? name : "limit";
+    return `${text}\n[truncated: ${parameter}=${limit}; actual=${entries.length}; retained=[${start},${end}); next offset=${end+1}]`;
 }
 
-function createBridgeFindOperations(client: BridgeClient, workspaceRoot: string): FindOperations {
-	return {
-		exists: async (absolutePath) =>
-			(await client.stat(rewriteHostCwdPath(workspaceRoot, absolutePath))).exists,
-		glob: async (pattern, cwd, options) => {
-			const { paths } = await client.glob(pattern, rewriteHostCwdPath(workspaceRoot, cwd), options.limit ?? null);
-			const filtered = options.ignore && options.ignore.length > 0
-				? paths.filter((candidatePath) => !matchesAnyIgnorePattern(candidatePath, options.ignore))
-				: paths;
-			return filtered.slice(0, options.limit);
-		},
-	};
+function textResult(text: string, max?: number | null, name = "tool_output_bytes") {
+    if (max != null) {
+        const bytes = Buffer.from(text);
+        if (bytes.length > max) {
+            let end = max;
+            while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end--;
+            text = `${bytes.subarray(0, end).toString()}\n[truncated: ${name}=${max}; actual=${bytes.length}; retained=[0,${end})]`;
+        }
+    }
+    return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
-function createBridgeBashOperations(client: BridgeClient, workspaceRoot: string): BashOperations {
-	return {
-		exec: async (command, cwd, { onData, signal, timeout, env }) => {
-			if (signal?.aborted) throw new Error("aborted");
+function registerOutputTools(pi: ExtensionAPI, client: BridgeClient, root: string, commandTimeoutMs?: number) {
+    const limits: ToolLimits = JSON.parse(process.env.XGOVERNOR_PI_TOOL_LIMITS ?? "{}");
+    const result = (text: string) => textResult(text, limits.tool_output_bytes);
+    const resolve = (name?: string) => rewriteHostCwdPath(root, name || root);
+    const searchPage = (entries: string[], params: {offset?: number; limit?: number}) =>
+        result(page(entries.sort(), params.offset, params.limit, "search_entries", limits.search_entries));
 
-			// See CONTRACT.md "Implementation notes": `command` carries the full
-			// shell command line pi's bash tool produces, `args` is always
-			// empty, and `shell: "bash"` tells the backend to run it through a
-			// shell -- matching the exact usage already established in
-			// platform/sandbox/src/local/exec.rs's own tests.
-			const response = await client.exec(
-				{
-					command,
-					args: [],
-					cwd: cwd ? rewriteHostCwdPath(workspaceRoot, cwd) : null,
-					env: sanitizeEnv(env),
-					timeout_ms: timeout && timeout > 0 ? Math.round(timeout * 1000) : null,
-					shell: "bash",
-				},
-				signal,
-			);
-
-			const stdout = Buffer.from(response.stdout_base64, "base64");
-			const stderr = Buffer.from(response.stderr_base64, "base64");
-			// The bridge's /v1/exec is a single blocking round trip, not a
-			// stream (see CONTRACT.md "Implementation notes"): onData is
-			// invoked at most twice, with the full stdout and then the full
-			// stderr, once the command has already finished -- not
-			// incrementally as output is produced.
-			if (stdout.length > 0) onData(stdout);
-			if (stderr.length > 0) onData(stderr);
-
-			if (response.timed_out) throw new Error(`timeout:${timeout}`);
-
-			return { exitCode: response.exit_code };
-		},
-	};
-}
-
-// ---------------------------------------------------------------------------
-// Hand-rolled grep tool.
-//
-// Pi's SDK does expose a `GrepOperations` interface (isDirectory + readFile),
-// but that seam is for delegating *file I/O* to a remote filesystem while
-// pi's own createGrepTool() still does the pattern matching and directory
-// walking locally. Our bridge's /v1/grep instead does full server-side
-// matching (query/base_dir/include/mode/head_limit -> entries), so there is
-// nothing for GrepOperations' narrow seam to usefully delegate -- exactly
-// the situation the official Gondolin example is in, and exactly why it
-// (and this extension) implement grep as a fully custom tool via
-// pi.registerTool() instead of createGrepTool({ operations }).
-// ---------------------------------------------------------------------------
-
-const grepSchema = Type.Object({
-	pattern: Type.String(),
-	path: Type.Optional(Type.String()),
-	glob: Type.Optional(Type.String()),
-	mode: Type.Optional(
-		Type.Union([Type.Literal("files_with_matches"), Type.Literal("content"), Type.Literal("count")]),
-	),
-	limit: Type.Optional(Type.Number()),
-});
-
-const DEFAULT_GREP_LIMIT = 100;
-
-function resolveAgainstWorkspace(workspaceRoot: string, inputPath: string | undefined): string {
-	const trimmed = (inputPath ?? ".").trim();
-	if (trimmed.length === 0 || trimmed === ".") return workspaceRoot;
-	return path.isAbsolute(trimmed)
-		? rewriteHostCwdPath(workspaceRoot, trimmed)
-		: path.resolve(workspaceRoot, trimmed);
-}
-
-function registerGrepTool(pi: ExtensionAPI, client: BridgeClient, workspaceRoot: string): void {
-	pi.registerTool({
-		name: "grep",
-		label: "Grep",
-		description:
-			"Search file contents for a pattern via the xGovernor sandbox backend. Matching happens entirely server-side.",
-		promptSnippet: "Search file contents for patterns",
-		parameters: grepSchema,
-		async execute(_id, params, signal) {
-            return client.withTool(_id, async () => {
-			const baseDir = resolveAgainstWorkspace(workspaceRoot, params.path);
-			const mode: GrepMode = params.mode ?? "content";
-			const limit = params.limit && params.limit > 0 ? params.limit : DEFAULT_GREP_LIMIT;
-
-			const result = await client.grep({
-				query: params.pattern,
-				base_dir: baseDir,
-				include: params.glob ?? null,
-				mode,
-				head_limit: limit,
-			});
-
-			if (result.entries.length === 0) {
-				return { content: [{ type: "text" as const, text: "No matches found" }], details: undefined };
-			}
-
-			let text = result.entries.join("\n");
-			if (result.entries.length >= limit) {
-				text += `\n\n[${limit} matches limit reached]`;
-			}
-			return { content: [{ type: "text" as const, text }], details: undefined };
+    const read = createReadTool(root, { operations: createBridgeReadOperations(client, root) });
+    pi.registerTool({
+        ...read,
+        description: "Read a workspace file. Use offset and limit to request a range of lines.",
+        async execute(id, params, signal, onUpdate) {
+            return client.withTool(id, async () => {
+                const file = resolve(params.path);
+                if (detectImageMimeTypeByExtension(file)) {
+                    return read.execute(id, params, signal, onUpdate);
+                }
+                const response = await client.read(file);
+                const text = Buffer.from(response.content_base64, "base64").toString();
+                if (params.offset == null && params.limit == null && limits.read_lines == null) return result(text);
+                const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+                return result(page(lines.map(line => line.replace(/\r?\n$/, "")), params.offset, params.limit, "read_lines", limits.read_lines));
             }, signal);
-		},
-	});
+        },
+    });
+    pi.registerTool({
+        name: "ls", label: "List directory",
+        description: "List workspace directory entries. Offset starts at one.",
+        parameters: Type.Object({ path: Type.Optional(Type.String()), ...pageSchema }),
+        execute: (id, params, signal) => client.withTool(id, async () => {
+            const { paths } = await client.glob("*", resolve(params.path), null);
+            return searchPage([...new Set(paths.map(posixBasename))], params);
+        }, signal),
+    });
+    pi.registerTool({
+        name: "find", label: "Find files",
+        description: "Find workspace paths matching a glob. Offset starts at one.",
+        parameters: Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), ...pageSchema }),
+        execute: (id, params, signal) => client.withTool(id, async () => {
+            const base = resolve(params.path);
+            const { paths } = await client.glob(params.pattern, base, null);
+            return searchPage(paths.map(name => path.relative(base, name)), params);
+        }, signal),
+    });
+    pi.registerTool({
+        name: "grep", label: "Grep",
+        description: "Search workspace contents. Offset starts at one.",
+        parameters: Type.Object({
+            pattern: Type.String(), path: Type.Optional(Type.String()), glob: Type.Optional(Type.String()),
+            mode: Type.Optional(Type.Union([Type.Literal("files_with_matches"), Type.Literal("content"), Type.Literal("count")])),
+            ...pageSchema,
+        }),
+        execute: (id, params, signal) => client.withTool(id, async () => {
+            const { entries } = await client.grep({
+                query: params.pattern, base_dir: resolve(params.path),
+                include: params.glob ?? null, mode: params.mode ?? "content", head_limit: null,
+            });
+            return entries.length ? searchPage(entries, params) : result("No matches found");
+        }, signal),
+    });
+    pi.registerTool({
+        name: "bash", label: "Bash",
+        description: "Run a Bash command in the workspace.",
+        parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number({ minimum: 0 })) }),
+        execute: (id, params, signal) => client.withTool(id, async () => {
+            const requested = params.timeout && params.timeout > 0 ? Math.round(params.timeout * 1000) : undefined;
+            const timeout = Math.min(commandTimeoutMs ?? Infinity, requested ?? Infinity);
+            const response = await client.exec({
+                command: params.command, args: [], cwd: root, env: null,
+                timeout_ms: Number.isFinite(timeout) ? timeout : null, shell: "bash",
+            }, signal);
+            const text = Buffer.concat([
+                Buffer.from(response.stdout_base64, "base64"),
+                Buffer.from(response.stderr_base64, "base64"),
+            ]).toString();
+            const terminalLimit = limits.terminal_output_bytes;
+            const output = terminalLimit != null && terminalLimit <= (limits.tool_output_bytes ?? Infinity)
+                ? textResult(text, terminalLimit, "terminal_output_bytes")
+                : result(text);
+            if (response.timed_out || response.exit_code !== 0) {
+                const reason = response.timed_out ? "Command timed out" : `Command exited with code ${response.exit_code}`;
+                throw new Error(`${reason}\n${output.content[0]?.text ?? ""}`);
+            }
+            return output;
+        }, signal),
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
 
-function startModelControl(pi: ExtensionAPI) {
+function startModelControl(register: (config: ModelConfig) => Promise<void>) {
     const port = process.env.XGOVERNOR_PI_MODEL_CONTROL_PORT;
     const token = process.env.XGOVERNOR_PI_MODEL_CONTROL_TOKEN;
     if (!port || !token) return;
@@ -564,7 +485,7 @@ function startModelControl(pi: ExtensionAPI) {
         for await (const frame of frames) {
             let status = 1;
             try {
-                await registerModel(pi, JSON.parse(frame));
+                await register(JSON.parse(frame));
             } catch {
                 status = 0;
             }
@@ -574,16 +495,26 @@ function startModelControl(pi: ExtensionAPI) {
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
+    const outputLimits = new Map<string, number | null | undefined>();
+    const register = async (config: ModelConfig, persist = false) => {
+        const model = await registerModel(pi, config, persist);
+        outputLimits.set(JSON.stringify([config.provider, model.id]), config.capabilities?.max_tokens);
+    };
+    pi.on("before_provider_request", (event, ctx) => {
+        if (!ctx.model) return;
+        const key = JSON.stringify([ctx.model.provider, ctx.model.id]);
+        return applyOutputLimit(event.payload, ctx.model.api, outputLimits.get(key));
+    });
     const initialModel = launchConfig();
     if (initialModel) {
         // Register before the native CLI selects its startup model.
         try {
-            await registerModel(pi, initialModel, true);
+            await register(initialModel, true);
         } catch {
             throw new Error("Unable to register the configured Pi model");
         }
     }
-    startModelControl(pi);
+    startModelControl(register);
 	const env = readBridgeEnv();
 	const client = new BridgeClient(env.bridgeUrl, env.bridgeToken);
 	const workspaceRoot = env.workspaceRoot;
@@ -593,6 +524,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         system_prompt?: string; max_turns?: number; tools_enabled?: boolean;
         tool_policy?: { allow?: string[] | null; deny?: string[] | null };
     };
+    const { stepLimit, commandTimeoutMs } = turnLimits();
     let role: RoleConfig = {};
     let turns = 0;
     const sandboxTools = ["read", "write", "edit", "bash", "ls", "find", "grep"];
@@ -615,34 +547,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     });
     pi.on("turn_start", async (_event, ctx) => {
         turns += 1;
-        if (role.max_turns != null && turns > role.max_turns) await ctx.abort();
+        const limit = Math.min(role.max_turns ?? Infinity, stepLimit ?? Infinity);
+        if (turns > limit) {
+            ctx.ui.notify(JSON.stringify({ type: "xgovernor_max_turns", turn_id: client.turn }));
+            await ctx.abort();
+        }
     });
     pi.on("tool_call", async (event) => {
         if (!activeTools.has(event.toolName)) return { block: true, reason: "Tool disallowed by role policy" };
     });
 
-	// Each *Operations object is built once at extension-load time -- unlike
-	// the Gondolin example, there is no lazy async backend-startup step here
-	// (platform/agents/pi::Bridge is already listening, and this session's token
-	// already registered, before PiRuntime spawns this `pi` process and sets
-	// these env vars -- see platform/agents/pi/src/bridge.rs's module doc).
-	const readTool = createReadTool(workspaceRoot, { operations: createBridgeReadOperations(client, workspaceRoot) });
-	const writeTool = createWriteTool(workspaceRoot, { operations: createBridgeWriteOperations(client, workspaceRoot) });
-	const editTool = createEditTool(workspaceRoot, { operations: createBridgeEditOperations(client, workspaceRoot) });
-	const bashTool = createBashTool(workspaceRoot, { operations: createBridgeBashOperations(client, workspaceRoot) });
-	const lsTool = createLsTool(workspaceRoot, { operations: createBridgeLsOperations(client, workspaceRoot) });
-	const findTool = createFindTool(workspaceRoot, { operations: createBridgeFindOperations(client, workspaceRoot) });
-
-	// AgentTool.execute() has no `ctx` parameter, but ToolDefinition.execute()
-	// (what pi.registerTool() expects) requires one -- this thin wrap adapts
-	// between the two, same as the official Gondolin example does for every
-	// tool it overrides.
-	pi.registerTool({
-		...readTool,
-		async execute(id, params, signal, onUpdate) {
-			return client.withTool(id, () => readTool.execute(id, params, signal, onUpdate), signal);
-		},
-	});
+    registerOutputTools(pi, client, workspaceRoot, commandTimeoutMs);
+    const writeTool = createWriteTool(workspaceRoot, { operations: createBridgeWriteOperations(client, workspaceRoot) });
+    const editTool = createEditTool(workspaceRoot, { operations: createBridgeEditOperations(client, workspaceRoot) });
 	pi.registerTool({
 		...writeTool,
 		async execute(id, params, signal, onUpdate) {
@@ -655,24 +572,4 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			return client.withTool(id, () => editTool.execute(id, params, signal, onUpdate), signal);
 		},
 	});
-	pi.registerTool({
-		...bashTool,
-		async execute(id, params, signal, onUpdate) {
-			return client.withTool(id, () => bashTool.execute(id, params, signal, onUpdate), signal);
-		},
-	});
-	pi.registerTool({
-		...lsTool,
-		async execute(id, params, signal, onUpdate) {
-			return client.withTool(id, () => lsTool.execute(id, params, signal, onUpdate), signal);
-		},
-	});
-	pi.registerTool({
-		...findTool,
-		async execute(id, params, signal, onUpdate) {
-			return client.withTool(id, () => findTool.execute(id, params, signal, onUpdate), signal);
-		},
-	});
-
-	registerGrepTool(pi, client, workspaceRoot);
 }

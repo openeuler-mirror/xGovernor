@@ -285,7 +285,6 @@ fn validate_last_line_is_complete_turn(path: &Path) -> Result<(), SessionFileErr
 /// Maximum characters retained per exported user/assistant message. The host
 /// only needs enough text to consolidate a task description, so capping each
 /// message keeps the `/xg-go` extraction payload bounded.
-const MESSAGE_TEXT_LIMIT: usize = 8_000;
 
 /// Reads the newest session `*.jsonl` and returns the most recent user and
 /// assistant text messages (oldest first, at most `limit`). Unparseable or
@@ -328,7 +327,6 @@ pub(crate) fn recent_turn_texts(
         let Some(text) = message_text(message.get("content")) else {
             continue;
         };
-        let text = truncate_chars(&text, MESSAGE_TEXT_LIMIT);
         if text.trim().is_empty() {
             continue;
         }
@@ -376,14 +374,6 @@ fn message_text(content: Option<&serde_json::Value>) -> Option<String> {
             }
         }
         _ => None,
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        text.chars().take(max_chars).collect()
     }
 }
 

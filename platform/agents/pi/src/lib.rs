@@ -32,6 +32,7 @@ use platform_contracts_agent::{
 };
 use platform_contracts_agent::{RuntimeExtensions, RuntimeInteractionAnswer, RuntimeUsage};
 use platform_contracts_operation::OperationBackend;
+use platform_deployment::limits::AgentLimits;
 use platform_deployment::model::{validate_capabilities, verify_binding, BindingMismatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -389,9 +390,54 @@ async fn configure_pi_launch(
     session_dir: &std::path::Path,
     config: Option<&PiLlmConfig>,
     select_model: bool,
+    limits: Option<AgentLimits>,
 ) -> Result<(), RuntimeHostError> {
+    if config.is_none() && limits.is_none() {
+        return Ok(());
+    }
+    let agent_dir = session_dir.join(".pi-agent");
+    match platform_agent_support::process::create_private_dir(&agent_dir).await {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && tokio::fs::symlink_metadata(&agent_dir)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_dir()) => {}
+        Err(error) => {
+            return Err(RuntimeHostError::Unavailable {
+                message: format!("could not prepare Pi agent configuration directory: {error}"),
+            });
+        }
+    }
+    command.env("PI_CODING_AGENT_DIR", &agent_dir);
+    if let Some(limits) = limits {
+        // Give the provider transport a single retry allowance. The outer
+        // Pi agent retry loop would otherwise retry an exhausted allowance.
+        let limits = limits
+            .with_retry_environment()
+            .map_err(|message| RuntimeHostError::InvalidRequest { message })?;
+        let mut provider = json!({"maxRetries": limits.retries()});
+        if let Some(seconds) = limits.model_timeout_s {
+            provider["timeoutMs"] = json!(u64::from(seconds) * 1000);
+        }
+        private_write(
+            &agent_dir.join("settings.json"),
+            &serde_json::to_vec(&json!({"retry": {"enabled": false, "provider": provider}}))
+                .unwrap(),
+        )
+        .await?;
+        if let Some(steps) = limits.steps {
+            command.env("XGOVERNOR_PI_MAX_TURNS", steps.to_string());
+        }
+        if let Some(ms) = limits.command_timeout_ms(None) {
+            command.env("XGOVERNOR_PI_COMMAND_TIMEOUT_MS", ms.to_string());
+        }
+        command.env(
+            "XGOVERNOR_PI_TOOL_LIMITS",
+            serde_json::to_string(&limits).expect("serialize agent limits"),
+        );
+    }
     let Some(config) = config else { return Ok(()) };
-
     if select_model {
         command
             .arg("--provider")
@@ -408,20 +454,6 @@ async fn configure_pi_launch(
         );
     } else {
         command.env_remove("XGOVERNOR_PI_MODEL_API_KEY");
-    }
-    let agent_dir = session_dir.join(".pi-agent");
-    match platform_agent_support::process::create_private_dir(&agent_dir).await {
-        Ok(()) => {}
-        Err(error)
-            if error.kind() == std::io::ErrorKind::AlreadyExists
-                && tokio::fs::symlink_metadata(&agent_dir)
-                    .await
-                    .is_ok_and(|metadata| metadata.is_dir()) => {}
-        Err(error) => {
-            return Err(RuntimeHostError::Unavailable {
-                message: format!("could not prepare Pi agent configuration directory: {error}"),
-            });
-        }
     }
     let mut provider = json!({});
     if config.api_key.is_some() || config.api_base.is_some() {
@@ -444,7 +476,6 @@ async fn configure_pi_launch(
         &serde_json::to_vec_pretty(&models).unwrap(),
     )
     .await?;
-    command.env("PI_CODING_AGENT_DIR", agent_dir);
     persist_llm_config(session_dir, config).await?;
     // Private bootstrap input for the shared extension model resolver. Environment
     // credentials stay out of this file and are supplied through the child env.
@@ -794,6 +825,7 @@ struct CurrentTurn {
     turn_id: String,
     pending_interactions: HashMap<String, String>,
     finishing: bool,
+    cancel_requested: bool,
 }
 
 /// One running `pi-worker` subprocess. The worker owns the nested
@@ -827,6 +859,7 @@ struct PiInstance {
 /// Each worker owns one nested `pi --mode rpc` process. A shared [`Bridge`]
 /// proxies Pi's tool calls to the operation backend injected by the host.
 pub struct PiRuntime {
+    limits: AgentLimits,
     bridge: Arc<Bridge>,
     instances: RwLock<HashMap<String, Arc<PiInstance>>>,
     pi_session_root: PathBuf,
@@ -890,6 +923,7 @@ impl PiRuntime {
         };
         let bridge = Bridge::spawn()?;
         Ok(Self {
+            limits: AgentLimits::default(),
             bridge,
             instances: RwLock::new(HashMap::new()),
             pi_session_root,
@@ -900,6 +934,11 @@ impl PiRuntime {
             cancel_grace: DEFAULT_CANCEL_GRACE,
             lifecycle: Mutex::new(()),
         })
+    }
+
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Supply trusted native Pi installation paths from the host.
@@ -1013,6 +1052,7 @@ impl PiRuntime {
         );
 
         let worker_config = worker::PiWorkerConfig {
+            limits: Some(self.limits),
             runtime_id: runtime_id.to_string(),
             executable: self.pi_executable.clone(),
             extension_dir: self.extension_dir.clone(),
@@ -1373,11 +1413,7 @@ async fn finish_backend_turn(instance: &PiInstance, turn_id: &str) -> bool {
         instance.backend.finish_turn(turn_id).await
     })
     .await;
-    let finished = matches!(cleanup, Ok(Ok(())));
-    if !finished {
-        instance.poisoned.store(true, Ordering::Release);
-    }
-    finished
+    matches!(cleanup, Ok(Ok(())))
 }
 
 async fn read_worker_turn(
@@ -1467,10 +1503,30 @@ async fn read_worker_turn(
                         turn.finishing = true;
                     }
                 }
-                if !finish_backend_turn(&instance, &turn_id).await {
+                let confirmed = finish_backend_turn(&instance, &turn_id).await;
+                let _completion = instance.completion.lock().await;
+                let mut current = instance.current_turn.lock().await;
+                if !confirmed {
+                    if current.as_ref().is_some_and(|turn| turn.cancel_requested) {
+                        instance.poisoned.store(true, Ordering::Release);
+                    }
                     let (usage, details) = match event {
-                        RuntimeEvent::Completed { usage, .. } => (usage, Value::Null),
-                        RuntimeEvent::Failed { usage, error } => (usage, error.details),
+                        RuntimeEvent::Completed { usage, outcome } => {
+                            (usage, json!({"observed_outcome": outcome}))
+                        }
+                        RuntimeEvent::Failed { usage, error } => {
+                            instance.poisoned.store(true, Ordering::Release);
+                            let mut details =
+                                error.details.as_object().cloned().unwrap_or_default();
+                            details.insert(
+                                "observed_error".into(),
+                                json!({
+                                    "code": error.code,
+                                    "message": error.message,
+                                }),
+                            );
+                            (usage, Value::Object(details))
+                        }
                         _ => unreachable!("terminal event checked above"),
                     };
                     event = RuntimeEvent::Failed {
@@ -1483,8 +1539,6 @@ async fn read_worker_turn(
                         usage,
                     };
                 }
-                let _completion = instance.completion.lock().await;
-                let mut current = instance.current_turn.lock().await;
                 if current
                     .as_ref()
                     .is_some_and(|value| value.turn_id == turn_id)
@@ -1866,6 +1920,7 @@ impl PiRuntime {
         );
 
         let worker_config = worker::PiWorkerConfig {
+            limits: Some(self.limits),
             runtime_id: request.runtime_id.clone(),
             executable: self.pi_executable.clone(),
             extension_dir: self.extension_dir.clone(),
@@ -1978,6 +2033,7 @@ impl PiRuntime {
                 turn_id: input.turn_id.clone(),
                 pending_interactions: HashMap::new(),
                 finishing: false,
+                cancel_requested: false,
             });
         }
 
@@ -1990,7 +2046,9 @@ impl PiRuntime {
         if let Err(error) =
             send_worker_request(&instance, WorkerRequest::SubmitTurn(input.clone())).await
         {
-            finish_backend_turn(&instance, &input.turn_id).await;
+            if !finish_backend_turn(&instance, &input.turn_id).await {
+                instance.poisoned.store(true, Ordering::Release);
+            }
             instance.current_turn.lock().await.take();
             return Err(error);
         }
@@ -2038,11 +2096,14 @@ impl PiRuntime {
     ) -> Result<(), RuntimeHostError> {
         let instance = self.instance_for(runtime_id).await?;
         let completion = instance.completion.lock().await;
-        let active = instance.current_turn.lock().await;
+        let mut active = instance.current_turn.lock().await;
         let selected = active
-            .as_ref()
+            .as_mut()
             .filter(|active| turn_id.is_none() || turn_id == Some(active.turn_id.as_str()))
-            .map(|active| (active.turn_id.clone(), active.finishing));
+            .map(|active| {
+                active.cancel_requested = true;
+                (active.turn_id.clone(), active.finishing)
+            });
         drop(active);
         let Some((selected, finishing)) = selected else {
             return Ok(());

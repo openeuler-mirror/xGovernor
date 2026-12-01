@@ -87,10 +87,20 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         assert!(!body.to_string().contains("UNWANTED_CONTEXT_MARKER"));
         assert!(!body.to_string().contains("UNWANTED_SKILL_MARKER"));
         count.fetch_add(1,Ordering::SeqCst);
+        if body["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"].to_string().contains("list the test directory")
+        }) {
+            let delta = json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "first",
+                "type": "function", "function": {"name": "ls", "arguments": "{}"}}]});
+            let chunk = json!({"id": "t", "object": "chat.completion.chunk", "created": 1,
+                "model": "test-model", "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
+            return ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+        }
         ([ ("content-type","text/event-stream") ], concat!(
             "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
             "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
-            "data: [DONE]\n\n"))
+            "data: [DONE]\n\n").to_owned())
     }}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -109,7 +119,10 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         "---\nname: unwanted\ndescription: UNWANTED_SKILL_MARKER\n---\nUNWANTED_SKILL_MARKER",
     )
     .unwrap();
-    let runtime = real_pi_runtime();
+    let runtime = real_pi_runtime().with_limits(platform_deployment::limits::AgentLimits {
+        steps: Some(1),
+        ..Default::default()
+    });
     let binding = platform_deployment::model::deployment_binding(
         Some(&model(&base)),
         "local",
@@ -174,6 +187,27 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
     assert!(completed);
     let active = runtime.describe_llm("real-model").await.unwrap().unwrap();
     assert_eq!(active.capabilities.unwrap().max_tokens, Some(512));
+    let before = calls.load(Ordering::SeqCst);
+    let mut limited = turn(Some(model(&base)));
+    limited.text = "Please list the test directory".into();
+    let mut events = runtime.submit_turn(limited).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(event) = events.recv().await {
+            match event {
+                RuntimeEvent::Completed { outcome, .. } => return outcome,
+                RuntimeEvent::Failed { error, .. } => panic!("limited turn failed: {error:?}"),
+                _ => {}
+            }
+        }
+        panic!("limited turn ended without completion");
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        platform_contracts_agent::RuntimeTurnOutcome::MaxTurns
+    );
+    assert_eq!(calls.load(Ordering::SeqCst) - before, 1);
     let checkpoint = runtime.export_checkpoint_state("real-model").await.unwrap();
     let before = calls.load(Ordering::SeqCst);
     let mut bad = turn(Some(model(&base)));
