@@ -113,7 +113,7 @@ cargo build --locked -p session-server -p platform-agent-pi \
 
 自动查找二进制顺序：`target/release`、`target/debug`、仓库同级 `.cache/xgovernor-pi-target/debug`。可用 `--server-bin`、`--worker-bin`、`--pi`、`--extension-dir` 显式覆盖。pi 优先使用扩展目录 `node_modules/.bin/pi`，避免全局版本漂移。
 
-Docker 解题需要两个可信初始化文件 `bootstrap.py` 和 `helper.py`。使用已部署的 xg-server 时，provider 默认从服务安装前缀下的 `share/xgovernor/docker-bootstrap` 读取。使用源码构建的服务时，可从仓库根目录执行以下命令，再在同一终端启动批跑。
+Docker 解题需要三份可信初始化文件 `bootstrap.py`、`helper.py` 和 `command_tree.py`。使用已部署的 xg-server 时，provider 默认从服务安装前缀下的 `share/xgovernor/docker-bootstrap` 读取。使用源码构建的服务时，可从仓库根目录执行以下命令，再在同一终端启动批跑。
 
 ```bash
 export XGOVERNOR_DOCKER_BOOTSTRAP_DIR="$(pwd -P)/platform/sandbox/src/docker/image"
@@ -142,7 +142,7 @@ python3 -m unittest discover -s tools/swebench -p 'test_run_swebench.py' -v
 
 运行器将官方实例镜像固定到本地内容 ID，并在会话模板中配置该 ID。批跑的 Docker 后端为实验功能，会话服务使用部署配置中的初始化辅助程序。
 
-模板设置 `bootstrap: true` 后，provider 只读挂载部署目录中的 `bootstrap.py` 和 `helper.py`，并在容器中执行初始化脚本。初始化使用 Python 3.11+，在 seccomp 和 `no-new-privileges` 下只持有 CHOWN 能力，用于准备工作目录和 `/home/agent` 的所有权。后续工具命令以 UID/GID `10001:10001` 执行。初始化目录不能为 `/` 或符号链接，子目录的所有权处理不跟随符号链接。
+模板设置 `bootstrap: true` 后，provider 只读挂载部署目录中的 `bootstrap.py`、`helper.py` 和 `command_tree.py`，并在容器中执行初始化脚本。初始化使用 Python 3.11+，在 seccomp 和 `no-new-privileges` 下只持有 CHOWN 能力，用于准备工作目录和 `/home/agent` 的所有权。后续工具命令以 UID/GID `10001:10001` 执行。初始化目录不能为 `/` 或符号链接，子目录的所有权处理不跟随符号链接。
 
 ## E2B root templates
 

@@ -161,7 +161,7 @@ xg-go install --target xiaoo
 xg-go install --target dsh
 ```
 
-安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。Agent 先展示目标、预算和上传文件，经用户确认后才开始运行；运行期间可让 Agent 查询进度和结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
+安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。Agent 先展示目标、预算和上传文件，经用户确认后才开始运行；受理后会在当前对话中跟随进度。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
 
 **示例：在 OpenCode 中运行问候示例**
 

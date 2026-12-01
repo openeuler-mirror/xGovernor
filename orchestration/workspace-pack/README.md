@@ -28,9 +28,12 @@ and its Git administration directories.
 | Submodule/gitlink | Block; no recursive clone or materialization |
 | LFS pointer | Block; no automatic download |
 | Binary containing NUL | Include unchanged and warn; this is a heuristic, not a complete binary classifier |
-| File larger than 5 MiB | Include and warn, subject to hard caps |
-| File larger than 20 MiB | Block and report |
-| Included content above 200 MiB, more than 20,000 files, or archive above 100 MiB | Reject package; reduce scope and retry, never truncate |
+| File larger than 5 MiB | Include and warn |
+| Configured file, content, archive, or file-count limit exceeded | Reject the package and report the parameter, limit, and actual size or count |
+
+Workspace quotas are optional and default to unlimited. Configure
+`workspace.file_max_bytes`, `workspace.content_max_bytes`,
+`workspace.archive_max_bytes` or `workspace.max_files` to set a packaging quota.
 
 Sensitive rules match `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `credentials`, `credentials.json`, `application_default_credentials.json` at any depth; any `.ssh`, `.aws`, `.azure`, `.gcloud` directory and root `.config/gcloud`; extensions `.pem`, `.key`, `.p12`, `.pfx` without case sensitivity. These rules also block benign examples such as `.env.example`. Prepare a safe replacement rather than bypassing the rule. Missing required files make the resulting snapshot unsuitable for the task, even when the user accepts the displayed exclusions.
 

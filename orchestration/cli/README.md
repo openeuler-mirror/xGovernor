@@ -24,3 +24,9 @@ See [cancellation and reclamation](../../docs/usage.md#取消与清理). The rea
 the run's resource journal under its execution lock and checks ownership and
 lease expiry. Run it with the same configuration and data directory as the
 worker.
+
+The [distribution builder](distribution/build.py) defaults to the host
+architecture. To cross-build, set up Cargo's linker and standard library for
+the destination, then pass `--target aarch64-unknown-linux-gnu` or
+`--target x86_64-unknown-linux-gnu`. The target determines the archive name,
+manifest architecture and runtime dependency platform.

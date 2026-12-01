@@ -53,11 +53,13 @@ edges. The selected candidates and every ancestor are highlighted. The primary
 score is the `score` metric, otherwise the first metric by name.
 
 Extensions in the `mcts` namespace mark node expansion, test oracle revisions,
-failed turns and the reason the search stopped. Other namespaces and unknown
+failed turns and the reason the search stopped. New runs also record author round
+triggers, solver replies, checkpoints, parent visits and UCT, repair turns and
+versioned feedback. The caption follows the latest business event at the cursor. Other namespaces and unknown
 event types are listed with their namespace and name and shown as raw JSON.
 Missing fields read “无数据” and unknown scores “—”; nothing is inferred from
-Agent text. The official evaluation comes only from `official_report` evidence
-in `selection`.
+Agent text. The result panel lists per-test harness outcomes when recorded. Older runs
+retain the overall verdict from `official_report` evidence in `selection`.
 
 ## Import archived supervisor progress
 

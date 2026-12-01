@@ -81,10 +81,11 @@ Algorithms run as `python3 -u <algorithms_dir>/<namespace>/__main__.py` with a
 cleared environment and bounded newline JSON frames. The worker negotiates
 `mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
 publishes job terminal notifications after receipts, and deduplicates job usage.
-RPC deadlines are clamped to remaining run time and an operation ceiling:
-120 seconds for root preparation, fork and snapshot; configured `job_timeout_ms`
-(default 1800000, 30 minutes) for agent turns and exec jobs; 30 seconds for other calls. Run reclamation has a separate bounded
-120-second deadline so an exhausted search budget does not prevent cleanup.
+Host workload deadlines are optional. `job_timeout_ms` sets a ceiling for
+Agent turns, exec jobs and delivery. `limits.host_operation_timeout_ms` can
+bound other Host operations. The remaining run time can tighten either.
+Run reclamation has a separate bounded deadline so an exhausted search budget
+does not prevent cleanup.
 Internal lease, reconciliation and cleanup control calls retain bounded deadlines. Mutation intents are journaled before
 dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
 operations stay journaled through cleanup. The algorithm process group is
@@ -106,8 +107,7 @@ reclamation. Files are never applied to a caller workspace. Artifact IDs are
 relative names scoped to the returned run ID, not arbitrary host paths.
 
 Selected-result diff, snapshot restoration and workspace export each use
-`job_timeout_ms` (default 30 minutes), clamped to the remaining run time.
-Delivery shares the configurable long-operation ceiling.
+the optional `job_timeout_ms`, clamped to the remaining run time.
 Lease renewal continues while these delivery calls wait. They do not extend the
 approved run budget. If delivery fails or times out, the
 run is failed with a delivery limitation, while its result retains the selected
