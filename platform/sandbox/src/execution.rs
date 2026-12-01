@@ -4,6 +4,26 @@ use platform_contracts_operation::{OperationBackend, OperationContext, Operation
 
 tokio::task_local! { pub static OPERATION_CONTEXT: OperationContext; }
 
+/// Scratch storage removed when the last handle closes.
+pub fn temporary_file() -> std::io::Result<std::fs::File> {
+    tempfile::tempfile()
+}
+
+/// Keep one command owner alive until it has settled the process, even if
+/// the awaiting HTTP, tool or startup future disappears. Closing the sender
+/// requests cancellation of this operation alone.
+pub async fn supervise<T, F, Fut>(run: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(tokio::sync::oneshot::Receiver<()>) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let (owner, stopped) = tokio::sync::oneshot::channel();
+    let result = tokio::spawn(run(stopped)).await;
+    drop(owner);
+    result
+}
+
 /// Runtime adapter convenience. Backends without execution control retain
 /// their existing behavior; no lifecycle methods are required of them.
 #[async_trait]

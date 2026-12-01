@@ -23,6 +23,7 @@ pub fn valid_resource_identifier(value: &str) -> bool {
 
 pub mod docker;
 pub mod e2b;
+mod exec_control;
 pub mod execution;
 pub mod ledger;
 pub mod local;
