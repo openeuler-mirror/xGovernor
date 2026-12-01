@@ -42,13 +42,17 @@ impl Preparation {
 pub(super) enum Feedback {
     Pending,
     Submitting,
-    Delivered { turn_id: String },
+    Delivered {
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<session_contract::SessionTurnOutcome>,
+    },
     Undelivered { reason: String },
 }
 
 pub(super) struct PreparationStore {
     path: std::path::PathBuf,
-    // The lease table and turn receipt window belong to one session daemon.
+    // The lease table and turn receipts belong to one session daemon.
     _daemon_lock: std::fs::File,
 }
 
@@ -162,9 +166,6 @@ impl PreparationStore {
                     tracing::warn!(preparation = ?row.get::<_, String>(0), "skipped unreadable hosted run preparation")
                 }
             }
-            if active_only && jobs.len() == 32 {
-                break;
-            }
         }
         Ok(jobs)
     }
@@ -214,4 +215,52 @@ fn decode_preparation(id: &str, body: &str) -> Result<Preparation> {
         return Err("hosted run preparation identity differs".into());
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_sessions_backlog_does_not_hide_other_sessions_from_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PreparationStore::open(&directory.path().join("sessions.sqlite")).unwrap();
+        let budget = serde_json::json!({"max_tokens":1000,"max_time_ms":30000});
+        let request: StartRequest = serde_json::from_value(serde_json::json!({
+            "start_key":"request", "goal":"hosted task", "content":"",
+            "code_source":{"kind":"snapshot","state_id":"session_workspace"},
+            "config":{"budget":budget,"network_policy":"offline",
+                "backend":{"selection":"auto"},
+                "requirements":{"capabilities":[],"isolation":"sandbox","joint_snapshots":true,"independent_branches":true},
+                "algorithm":{"namespace":"mcts","version":"1","schema":"1","parameters":{}}},
+            "approval":{"budget":budget}
+        })).unwrap();
+        for (runtime, count) in [("a", 33), ("b", 1), ("c", 1)] {
+            for index in 0..count {
+                store
+                    .admit(
+                        Preparation {
+                            id: format!("{runtime}-{index:02}"),
+                            runtime_id: runtime.into(),
+                            generation: 1,
+                            request: request.clone(),
+                            goal: None,
+                            receipt: None,
+                            rejection: None,
+                            checkpoint_retired: false,
+                            feedback: Feedback::Pending,
+                            waiting: None,
+                        },
+                        "writer",
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+        }
+        let pending = store.pending().unwrap();
+        assert_eq!(pending.len(), 35);
+        for runtime in ["b", "c"] {
+            assert!(pending.iter().any(|(job, _)| job.runtime_id == runtime));
+        }
+    }
 }

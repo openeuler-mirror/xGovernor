@@ -7,6 +7,7 @@ use session_contract::{
     SessionEvent, SessionExecRequest, SessionLeaseClaim, SessionTurnOutcome, SessionTurnRequest,
 };
 use session_core::{SecurityContext, SessionDomainError, SessionSubmission};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -15,16 +16,15 @@ use super::{
     preparation_store::{Feedback, Preparation},
 };
 
-pub(super) const PATCH_LIMIT: u64 = 256 * 1024;
-const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+// Each payload is a separate request, below the existing per-argument transport size.
+const FEEDBACK_CHUNK_BYTES: usize = (24 * 1024) / 4 * 3;
 
-// The sandbox's own workspace may contain symlinks. Perform writes relative
-// to held directory descriptors and atomically replace regular files.
 const WRITE_FEEDBACK: &str = r#"
-import base64, os, stat, sys, uuid
+import base64, hashlib, os, stat, sys
 
+run, name, action, size, payload = sys.argv[1:]
 root = os.open('.', os.O_DIRECTORY | os.O_RDONLY)
-for part in ('.xg-go', 'runs', sys.argv[1]):
+for part in ('.xg-go', 'runs', run):
     try:
         os.mkdir(part, 0o700, dir_fd=root)
     except FileExistsError:
@@ -33,66 +33,84 @@ for part in ('.xg-go', 'runs', sys.argv[1]):
     os.close(root)
     root = child
 
-def store(name, data):
+size = int(size)
+temporary = '.write-' + name
+if action == 'append':
+    fd = os.open(temporary, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CREAT, 0o600, dir_fd=root)
+    with os.fdopen(fd, 'wb') as target:
+        info = os.fstat(target.fileno())
+        if not stat.S_ISREG(info.st_mode) or (size and info.st_size < size):
+            raise ValueError('invalid feedback staging file')
+        target.seek(size)
+        target.write(base64.b64decode(payload, validate=True))
+        target.truncate()
+else:
+    fd = os.open(temporary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=root)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError('feedback staging size mismatch')
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(64 * 1024), b''):
+            digest.update(chunk)
+        if digest.hexdigest() != payload:
+            raise ValueError('feedback staging content mismatch')
     try:
         current = os.stat(name, dir_fd=root, follow_symlinks=False)
-    except FileNotFoundError:
-        pass
-    else:
         if not stat.S_ISREG(current.st_mode):
             raise ValueError('feedback destination is not a regular file')
-    temporary = '.write-' + uuid.uuid4().hex
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
-    try:
-        with os.fdopen(fd, 'wb') as output:
-            output.write(data)
-        os.replace(temporary, name, src_dir_fd=root, dst_dir_fd=root)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=root)
-        except FileNotFoundError:
-            pass
-
-if len(sys.argv) > 3:
-    store('selected.patch', base64.b64decode(''.join(sys.argv[3:]), validate=True))
-store('summary.txt', base64.b64decode(sys.argv[2], validate=True))
+    except FileNotFoundError:
+        pass
+    os.replace(temporary, name, src_dir_fd=root, dst_dir_fd=root)
 "#;
 
-fn workspace_feedback_command(
-    run_id: &str,
-    mut summary: String,
-    patch_view: PatchView,
-    patch: Option<String>,
+fn feedback_command(
+    run: &str,
+    name: &str,
+    action: &str,
+    bytes: usize,
+    payload: String,
 ) -> Vec<String> {
-    match patch_view {
-        PatchView::Omitted { bytes } => summary.push_str(&format!(
-            "Selected patch omitted from feedback ({bytes} bytes exceeds the size limit).\n"
-        )),
-        PatchView::Damaged => summary.push_str("The registered selected patch is unavailable.\n"),
-        _ => {}
-    }
-    let mut command = vec![
+    [
         "/usr/bin/python3".into(),
         "-I".into(),
         "-c".into(),
         WRITE_FEEDBACK.into(),
-        run_id.into(),
-        STANDARD.encode(summary),
-    ];
-    if let Some(patch) = patch {
-        // Stay below the per-argument Unix limit and provider transport limits.
-        let encoded = STANDARD.encode(patch);
-        if encoded.is_empty() {
-            command.push(String::new());
-        } else {
-            command.extend(encoded.as_bytes().chunks(24 * 1024).map(|chunk| {
-                std::str::from_utf8(chunk)
-                    .expect("base64 is ASCII")
-                    .to_owned()
-            }));
-        }
-    }
-    command
+        run.into(),
+        name.into(),
+        action.into(),
+        bytes.to_string(),
+        payload,
+    ]
+    .into()
+}
+
+fn feedback_commands<'a>(
+    run: &'a str,
+    name: &'a str,
+    data: &'a [u8],
+) -> impl Iterator<Item = Vec<String>> + 'a {
+    data.chunks(FEEDBACK_CHUNK_BYTES)
+        .chain(data.is_empty().then_some(&[][..]))
+        .enumerate()
+        .map(move |(index, bytes)| {
+            feedback_command(
+                run,
+                name,
+                "append",
+                index * FEEDBACK_CHUNK_BYTES,
+                STANDARD.encode(bytes),
+            )
+        })
+        .chain(std::iter::once_with(move || {
+            feedback_command(
+                run,
+                name,
+                "publish",
+                data.len(),
+                format!("{:x}", Sha256::digest(data)),
+            )
+        }))
 }
 
 impl SessionRunApplication {
@@ -110,7 +128,7 @@ impl SessionRunApplication {
             ResultRequest {
                 run_id: run_id.clone(),
             },
-            PATCH_LIMIT,
+            None,
         )?;
         let status = match result.run.status {
             RunStatus::Completed => "completed",
@@ -129,10 +147,15 @@ impl SessionRunApplication {
             .result
             .as_ref()
             .map_or(&result.run.summary, |value| &value.summary);
-        let mut summary = format!(
-            "xg-go run {run_id} {status}.\n\n{}\n",
-            crate::httpserver::mcts_context::utf8_prefix(details, MAX_SUMMARY_BYTES)
-        );
+        let mut summary = format!("xg-go run {run_id} {status}.\n\n{details}\n");
+        if patch.is_some() {
+            summary.push_str(&format!(
+                "Selected patch: .xg-go/runs/{run_id}/selected.patch.\n"
+            ));
+        }
+        if matches!(result.patch_view, PatchView::Damaged) {
+            summary.push_str("The registered selected patch is unavailable.\n");
+        }
         if let Some(result) = &result.result {
             for artifact in result.artifacts.iter().filter(|artifact| {
                 artifact.kind == "workspace" && artifact.artifact_id == "workspace.tar"
@@ -143,25 +166,37 @@ impl SessionRunApplication {
                 ));
             }
         }
-        let command = workspace_feedback_command(&run_id, summary, result.patch_view, patch);
-        let write = self
-            .sessions
-            .exec_hosted_run_feedback(
-                ctx,
-                SessionExecRequest {
-                    runtime_id: job.runtime_id.clone(),
-                    command,
-                    cwd: None,
-                    env: Default::default(),
-                    timeout_ms: Some(30_000),
-                    lease: lease.clone(),
-                },
-                job.generation,
-            )
-            .await?;
-        if write.exit_code != Some(0) || write.timed_out {
-            job.waiting = Some("could not write feedback in the source workspace".into());
-            return Ok(());
+        let timeout_ms = crate::limits::SessionLimits::from_env()?
+            .feedback
+            .map(|value| value.as_millis().try_into().unwrap_or(u64::MAX));
+        let patch_commands = patch
+            .as_deref()
+            .into_iter()
+            .flat_map(|patch| feedback_commands(&run_id, "selected.patch", patch.as_bytes()));
+        for command in patch_commands.chain(feedback_commands(
+            &run_id,
+            "summary.txt",
+            summary.as_bytes(),
+        )) {
+            let write = self
+                .sessions
+                .exec_hosted_run_feedback(
+                    ctx,
+                    SessionExecRequest {
+                        runtime_id: job.runtime_id.clone(),
+                        command,
+                        cwd: None,
+                        env: Default::default(),
+                        timeout_ms,
+                        lease: lease.clone(),
+                    },
+                    job.generation,
+                )
+                .await?;
+            if write.exit_code != Some(0) || write.timed_out {
+                job.waiting = Some("could not write feedback in the source workspace".into());
+                return Ok(());
+            }
         }
         if !self.check_delivery_source(job, ctx, lease).await? {
             return Ok(());
@@ -268,10 +303,17 @@ async fn summary_turn_feedback(events: Option<mpsc::Receiver<SessionEvent>>) -> 
         while let Some(event) = events.recv().await {
             reason = match event {
                 SessionEvent::TurnCompleted {
-                    outcome: SessionTurnOutcome::Complete,
+                    outcome:
+                        outcome @ (SessionTurnOutcome::Complete | SessionTurnOutcome::ModelOutputLimit),
                     turn_id,
                     ..
-                } => return Feedback::Delivered { turn_id },
+                } => {
+                    return Feedback::Delivered {
+                        turn_id,
+                        outcome: (outcome == SessionTurnOutcome::ModelOutputLimit)
+                            .then_some(outcome),
+                    }
+                }
                 SessionEvent::TurnCompleted { outcome, .. } => {
                     format!("summary turn ended with {outcome:?}")
                 }
@@ -289,64 +331,48 @@ async fn summary_turn_feedback(events: Option<mpsc::Receiver<SessionEvent>>) -> 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn oversized_patch_keeps_the_summary_in_the_workspace_write() {
+    fn feedback_publishes_a_large_patch_without_truncation() {
         let workspace = tempfile::tempdir().unwrap();
-        let command = workspace_feedback_command(
-            "run",
-            "interrupted".into(),
-            PatchView::Omitted {
-                bytes: PATCH_LIMIT + 1,
-            },
-            None,
-        );
-        let status = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(workspace.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let feedback = workspace.path().join(".xg-go/runs/run");
-        let summary = std::fs::read_to_string(feedback.join("summary.txt")).unwrap();
-        assert!(summary.starts_with("interrupted"));
-        assert!(summary.contains("Selected patch omitted"));
-        assert!(!feedback.join("selected.patch").exists());
+        let patch = "éabcdef\n".repeat(300_000);
+        let feedback = workspace.path().join(".xg-go/runs/run/selected.patch");
+        let mut commands = feedback_commands("run", "selected.patch", patch.as_bytes()).peekable();
+        while let Some(command) = commands.next() {
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .current_dir(workspace.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(feedback.exists(), commands.peek().is_none());
+        }
+        assert_eq!(std::fs::read(feedback).unwrap(), patch.as_bytes());
     }
 
     #[tokio::test]
     async fn summary_delivery_requires_a_successful_terminal() {
-        let workspace = tempfile::tempdir().unwrap();
-        let command = workspace_feedback_command(
-            "run",
-            "interrupted".into(),
-            PatchView::Omitted {
-                bytes: PATCH_LIMIT + 1,
-            },
-            None,
-        );
-        let status = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(workspace.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let feedback = workspace.path().join(".xg-go/runs/run");
-        let summary = std::fs::read_to_string(feedback.join("summary.txt")).unwrap();
-        assert!(summary.starts_with("interrupted"));
-        assert!(summary.contains("Selected patch omitted"));
-        assert!(!feedback.join("selected.patch").exists());
         let completed = json!({"kind":"turn_completed","outcome":"complete",
             "runtime_id":"session","turn_id":"summary-turn"});
         let failed = json!({"kind":"turn_failed","error":{"code":"test","message":"failed"},
             "runtime_id":"session","turn_id":"summary-turn"});
-        for (event, success) in [(completed, true), (failed, false)] {
+        let mut clipped = completed.clone();
+        clipped["outcome"] = json!("model_output_limit");
+        for (event, expected) in [
+            (completed, Some(None)),
+            (clipped, Some(Some(SessionTurnOutcome::ModelOutputLimit))),
+            (failed, None),
+        ] {
             let (tx, rx) = mpsc::channel(1);
             let delivery = summary_turn_feedback(Some(rx));
             tokio::pin!(delivery);
             assert!(futures_util::poll!(&mut delivery).is_pending());
             tx.try_send(serde_json::from_value(event).unwrap()).unwrap();
             match delivery.await {
-                Feedback::Delivered { turn_id } if success => assert_eq!(turn_id, "summary-turn"),
-                Feedback::Undelivered { reason } if !success => assert_eq!(reason, "test: failed"),
+                Feedback::Delivered { turn_id, outcome } if expected == Some(outcome) => {
+                    assert_eq!(turn_id, "summary-turn")
+                }
+                Feedback::Undelivered { reason } if expected.is_none() => {
+                    assert_eq!(reason, "test: failed")
+                }
                 _ => panic!("unexpected summary delivery outcome"),
             }
         }

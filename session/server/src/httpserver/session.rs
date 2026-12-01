@@ -2,7 +2,7 @@ use super::deployment::{unavailable, SessionDeployment};
 use super::json::{decode, invalid_fields, SessionJson};
 use super::{admission, response::session_error};
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,7 +18,9 @@ use session_contract::{
     SessionFileReadRequest, SessionFileWriteRequest, SessionForkRequest, SessionHeartbeatRequest,
     SessionInteractionRequest, SessionLoadRequest, SessionTurnRequest, SessionWireError,
 };
-use session_core::{project_session_error, SecurityContext, SessionApplication};
+use session_core::{
+    project_session_error, SecurityContext, SessionApplication, SessionDomainError,
+};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -28,7 +30,6 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const DEFAULT_STREAM_ENTRY_TTL: Duration = Duration::from_secs(30);
 const STREAM_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
-const MAX_PENDING_STREAMS: usize = 1000;
 /// Cap on `GET /api/v1/sessions` — v1 has no real pagination
 /// (`session/docs/tenancy_design.md` §4 addendum): callers get the most-recent N
 /// active sessions, full stop.
@@ -79,7 +80,9 @@ impl SessionHttpState {
         let deployment = Arc::new(SessionDeployment::from_env()?);
         let (turn_timeout, interaction_timeout) = deployment.turn_timeouts();
         Ok(Self::with_deployment(
-            application.with_turn_timeouts(turn_timeout, interaction_timeout),
+            application
+                .with_turn_timeouts(turn_timeout, interaction_timeout)
+                .with_startup_timeout(deployment.limits().startup),
             deployment,
         ))
     }
@@ -108,6 +111,10 @@ impl SessionHttpState {
     /// The default is 30 seconds; the sweeper checks every 10 seconds.
     pub fn application(&self) -> &SessionApplication {
         &self.application
+    }
+
+    pub(super) fn limits(&self) -> crate::limits::SessionLimits {
+        self.deployment.limits()
     }
 
     pub(super) fn deployment_error(&self) -> Option<&str> {
@@ -153,27 +160,19 @@ async fn register_stream(
     runtime_id: &str,
     turn_id: &str,
     events: mpsc::Receiver<SessionEvent>,
-) -> bool {
-    let mut streams = streams.lock().await;
-    let total: usize = streams.values().map(|turns| turns.len()).sum();
-    if total >= MAX_PENDING_STREAMS {
-        tracing::warn!(
-            runtime_id,
-            turn_id,
-            limit = MAX_PENDING_STREAMS,
-            "pending stream table at capacity; this turn's stream will not be \
-             attachable (the turn itself keeps running)"
+) {
+    streams
+        .lock()
+        .await
+        .entry(runtime_id.into())
+        .or_default()
+        .insert(
+            turn_id.into(),
+            StreamEntry {
+                receiver: events,
+                registered_at: Instant::now(),
+            },
         );
-        return false;
-    }
-    streams.entry(runtime_id.to_string()).or_default().insert(
-        turn_id.to_string(),
-        StreamEntry {
-            receiver: events,
-            registered_at: Instant::now(),
-        },
-    );
-    true
 }
 
 /// One sweep pass: drops every stream entry whose SSE consumer has not
@@ -289,6 +288,22 @@ async fn exec_session(
 ) -> Response {
     match state.application.exec(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
+        Err(SessionDomainError::ExecInterrupted {
+            message,
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+        }) => {
+            let error = project_session_error(SessionDomainError::Unavailable { message });
+            let status = StatusCode::from_u16(error.http_status()).expect("session error status");
+            let mut body = serde_json::to_value(error).expect("serialize session error");
+            body["stdout"] = stdout.into();
+            body["stderr"] = stderr.into();
+            body["exit_code"] = serde_json::json!(exit_code);
+            body["timed_out"] = serde_json::json!(timed_out);
+            (status, Json(body)).into_response()
+        }
         Err(error) => session_error(project_session_error(error)),
     }
 }
@@ -334,22 +349,6 @@ async fn open_session(
 /// because the pending-stream table is at capacity. The turn itself keeps
 /// running, so the status code stays `202`; the extra fields explain why a
 /// later `GET .../events` will answer `404`.
-fn unattachable_receipt_body(
-    receipt: &session_contract::SessionSubmitReceipt,
-) -> serde_json::Value {
-    let mut body = serde_json::to_value(receipt).unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "stream_attachable".to_string(),
-            serde_json::Value::Bool(false),
-        );
-        object.insert(
-            "reason".to_string(),
-            serde_json::Value::String("pending_stream_limit".to_string()),
-        );
-    }
-    body
-}
 
 fn leading_xg_go_goal(text: &str) -> Option<String> {
     const COMMAND: &str = "/xg-go";
@@ -378,6 +377,7 @@ async fn handle_xg_go_turn(
     goal: &str,
     algorithm: Option<&str>,
     options: Option<crate::run_entry::SlashOptions>,
+    stream: bool,
 ) -> Response {
     use crate::run_entry::EntryError;
 
@@ -386,8 +386,86 @@ async fn handle_xg_go_turn(
             "Configure the xg-go worker for hosted session runs.",
         ));
     };
+    let binding = (request.runtime_id.clone(), request.lease.clone());
     match hosted.slash(ctx, request, goal, algorithm, options).await {
         Ok(receipt) => {
+            let explicit = receipt.get("after_sequence").is_some();
+            if let Some(run) = receipt["run_id"]
+                .as_str()
+                .filter(|_| stream && (explicit || receipt["algorithm"] == "mcts"))
+            {
+                let client = hosted.client(ctx.clone(), Some(binding));
+                let first = if explicit {
+                    serde_json::json!({"run_id":run})
+                } else {
+                    receipt.clone()
+                };
+                let mut opening = vec![Event::default()
+                    .event("receipt")
+                    .json_data(first)
+                    .expect("serializable receipt")];
+                let after = if explicit {
+                    opening.push(
+                        Event::default()
+                            .event("progress")
+                            .id(receipt["next_sequence"].to_string())
+                            .json_data(&receipt)
+                            .expect("serializable follow page"),
+                    );
+                    receipt["next_sequence"].as_u64()
+                } else {
+                    Some(0)
+                };
+                let delay = if explicit && receipt["has_more"] == false {
+                    orchestration_mcp::follow::REFRESH
+                } else {
+                    Duration::ZERO
+                };
+                let state = (receipt["terminal"] != true).then(|| {
+                    (
+                        client,
+                        run.to_owned(),
+                        orchestration_mcp::follow::Follow::default(),
+                        after,
+                        delay,
+                    )
+                });
+                let updates = futures_util::stream::unfold(state, |state| async move {
+                    let (client, run, mut follow, after, delay) = state?;
+                    tokio::time::sleep(delay).await;
+                    let (event, next) = match follow.read(&client, &run, after).await {
+                        Ok(page) => {
+                            let delay = if page.has_more {
+                                Duration::ZERO
+                            } else {
+                                orchestration_mcp::follow::REFRESH
+                            };
+                            let next = (!page.terminal).then_some((
+                                client,
+                                run,
+                                follow,
+                                Some(page.next_sequence),
+                                delay,
+                            ));
+                            (
+                                Event::default()
+                                    .event("progress")
+                                    .id(page.next_sequence.to_string())
+                                    .json_data(page)
+                                    .expect("serializable follow update"),
+                                next,
+                            )
+                        }
+                        Err(error) => (Event::default().event("error").data(error), None),
+                    };
+                    Some((Ok::<_, Infallible>(event), next))
+                });
+                return Sse::new(
+                    futures_util::stream::iter(opening.into_iter().map(Ok)).chain(updates),
+                )
+                .keep_alive(KeepAlive::default())
+                .into_response();
+            }
             let status = if receipt.get("run_id").is_some() || receipt["status"] == "preparing" {
                 StatusCode::ACCEPTED
             } else {
@@ -416,6 +494,7 @@ async fn handle_xg_go_turn(
 async fn submit_turn(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
+    headers: HeaderMap,
     SessionJson(body): SessionJson<Value>,
 ) -> Response {
     let mut body = body;
@@ -447,41 +526,33 @@ async fn submit_turn(
                 message: "Provide a task goal after /xg-go.".into(),
             });
         }
-        return handle_xg_go_turn(&state, &ctx, request, &goal, algorithm.as_deref(), options)
-            .await;
+        let stream = headers
+            .get(header::ACCEPT)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|accept| accept.trim().eq_ignore_ascii_case("text/event-stream"));
+        return handle_xg_go_turn(
+            &state,
+            &ctx,
+            request,
+            &goal,
+            algorithm.as_deref(),
+            options,
+            stream,
+        )
+        .await;
     }
     match state.application.submit_turn(&ctx, request).await {
         Ok(submission) => {
-            // `events` is `None` when the receipt was replayed for a
-            // duplicate `client_request_id`: no new stream exists, and the
-            // original turn's stream (if still unclaimed) must not be
-            // clobbered.
-            // `None` also means "nothing to attach", so a replayed receipt
-            // stays a plain 202 with no extra fields.
-            let stream_attachable = if let Some(events) = submission.events {
+            if let Some(events) = submission.events {
                 register_stream(
                     &state.streams,
                     &submission.receipt.runtime_id,
                     &submission.receipt.turn_id,
                     events,
                 )
-                .await
-            } else {
-                true
-            };
-            if stream_attachable {
-                (StatusCode::ACCEPTED, Json(submission.receipt)).into_response()
-            } else {
-                // The turn is accepted and keeps running; only its event
-                // stream is missing. Say so in the body — otherwise the
-                // follow-up GET .../events 404 is indistinguishable from a
-                // turn that never existed.
-                (
-                    StatusCode::ACCEPTED,
-                    Json(unattachable_receipt_body(&submission.receipt)),
-                )
-                    .into_response()
+                .await;
             }
+            (StatusCode::ACCEPTED, Json(submission.receipt)).into_response()
         }
         Err(error) => session_error(project_session_error(error)),
     }
@@ -696,17 +767,9 @@ async fn stream_turn_events(
         return session_error(project_session_error(error));
     }
     let mut streams = state.streams.lock().await;
-    let Some(entry) = streams
+    let entry = streams
         .get_mut(&runtime_id)
-        .and_then(|turns| turns.remove(&turn_id))
-    else {
-        return session_error(SessionWireError::NotFound {
-            runtime_id: format!("{runtime_id}/turns/{turn_id}"),
-        });
-    };
-    // Prune the now-possibly-empty inner map. Safe to re-borrow `streams`
-    // here: the `get_mut` borrow above (and the `turns` reference it
-    // produced) has already gone out of scope.
+        .and_then(|turns| turns.remove(&turn_id));
     if streams
         .get(&runtime_id)
         .is_some_and(|turns| turns.is_empty())
@@ -714,7 +777,26 @@ async fn stream_turn_events(
         streams.remove(&runtime_id);
     }
     drop(streams);
-    let stream = ReceiverStream::new(entry.receiver).map(move |event| {
+    let events: std::pin::Pin<Box<dyn futures_util::Stream<Item = SessionEvent> + Send>> =
+        if let Some(entry) = entry {
+            Box::pin(ReceiverStream::new(entry.receiver))
+        } else {
+            let pending = match state
+                .application
+                .pending_interactions(&ctx, &runtime_id, &turn_id)
+                .await
+            {
+                Ok(pending) => pending,
+                Err(error) => return session_error(project_session_error(error)),
+            };
+            if pending.is_empty() {
+                return session_error(SessionWireError::NotFound {
+                    runtime_id: format!("{runtime_id}/turns/{turn_id}"),
+                });
+            }
+            Box::pin(futures_util::stream::iter(pending))
+        };
+    let stream = events.map(move |event| {
         let event_name = session_event_name(&event);
         let data = serde_json::to_string(&event).unwrap_or_else(|error| {
             serde_json::json!({
@@ -763,42 +845,11 @@ mod tests {
         assert_eq!(leading_xg_go_goal("please /xg-go fix it"), None);
     }
 
-    #[test]
-    fn unattachable_receipt_body_marks_the_receipt_without_dropping_fields() {
-        let receipt = session_contract::SessionSubmitReceipt {
-            runtime_id: "runtime-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            accepted_kind: session_contract::SessionAcceptedInputKind::Turn,
-        };
-
-        // The plain receipt is untouched when the stream is attachable: the
-        // successful path serialises the struct directly.
-        let plain = serde_json::to_value(&receipt).unwrap();
-        assert!(plain.get("stream_attachable").is_none());
-
-        let body = unattachable_receipt_body(&receipt);
-        assert_eq!(
-            body.get("stream_attachable"),
-            Some(&serde_json::Value::Bool(false))
-        );
-        assert_eq!(
-            body.get("reason"),
-            Some(&serde_json::Value::String(
-                "pending_stream_limit".to_string()
-            ))
-        );
-        // Every original field is still present, so existing clients that
-        // only read runtime_id/turn_id/accepted_kind keep working.
-        for key in ["runtime_id", "turn_id", "accepted_kind"] {
-            assert_eq!(body.get(key), plain.get(key), "field {key} must survive");
-        }
-    }
-
     #[tokio::test]
     async fn stream_sweeper_honors_configured_ttl() {
         let streams = Mutex::new(HashMap::new());
         let (sender, receiver) = mpsc::channel(1);
-        assert!(register_stream(&streams, "runtime", "turn", receiver).await);
+        register_stream(&streams, "runtime", "turn", receiver).await;
         streams
             .lock()
             .await
@@ -822,7 +873,7 @@ mod tests {
     async fn stream_sweeper_supports_ttl_shorter_than_default() {
         let streams = Mutex::new(HashMap::new());
         let (_sender, receiver) = mpsc::channel(1);
-        assert!(register_stream(&streams, "runtime", "turn", receiver).await);
+        register_stream(&streams, "runtime", "turn", receiver).await;
         streams
             .lock()
             .await

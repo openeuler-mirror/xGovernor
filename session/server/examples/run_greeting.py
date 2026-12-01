@@ -3,13 +3,17 @@
 
 import argparse
 from contextlib import contextmanager
+from http.client import IncompleteRead
 import json
 import os
+import select
+import termios
+import tty
 from pathlib import Path
 import sys
 from threading import Event, Thread
 from time import monotonic, sleep
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
@@ -39,20 +43,40 @@ class Server:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def post(self, path, body, headers=None, timeout=60):
+    def post(self, path, body, headers=None, timeout=60, on_progress=None, on_receipt=None):
         request = Request(
             self.url + "/api/v1" + path,
             data=json.dumps(body).encode(),
             headers={
                 "Authorization": "Bearer " + self.token,
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
+                "Accept": "text/event-stream" if on_progress else "application/json, text/event-stream",
                 **(headers or {}),
             },
             method="POST",
         )
         try:
             with self.opener.open(request, timeout=timeout) as response:
+                if on_progress and response.headers.get_content_type() == "text/event-stream":
+                    receipt = None
+                    event = ""
+                    for raw in response:
+                        line = raw.decode().rstrip("\r\n")
+                        if line.startswith("event:"):
+                            event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data = line[5:].lstrip()
+                            if event == "receipt":
+                                receipt = json.loads(data)
+                                if on_receipt:
+                                    on_receipt(receipt)
+                            elif event == "progress":
+                                on_progress(json.loads(data))
+                            elif event == "error":
+                                raise RuntimeError(data)
+                    if receipt is None:
+                        raise ConnectionError("Session stream closed before its receipt.")
+                    return receipt
                 body = response.read()
                 return json.loads(body) if body else None
         except HTTPError as error:
@@ -104,36 +128,88 @@ def confirm(prompt, details):
         raise RuntimeError("Example declined.")
 
 
-def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=False):
+@contextmanager
+def live_display():
+    last = None
+    terminal = sys.stdout.isatty()
+    keyboard = sys.stdin.fileno() if terminal and sys.stdin.isatty() else None
+    original = termios.tcgetattr(keyboard) if keyboard is not None else None
+    rows = []
+    offset = 0
+
+    def show(page):
+        nonlocal last, offset
+        if terminal:
+            if last is None:
+                print("\033[?1049h", end="")
+            if last is None or page["next_sequence"] != last["next_sequence"]:
+                new = page["rows"]
+                rows.extend(new)
+                if offset:
+                    offset += len(new)
+            height = page["height"]
+            if keyboard is not None and select.select([keyboard], [], [], 0)[0]:
+                key = os.read(keyboard, len(b"\x1b[5~"))
+                step = {b"\x1b[A": 1, b"\x1b[B": -1, b"\x1b[5~": height, b"\x1b[6~": -height}
+                offset = 0 if key == b"\x1b[F" else offset + step.get(key, 0)
+            offset = max(0, min(offset, len(rows) - height))
+            end = len(rows) - offset
+            view = [page["state"], *rows[max(0, end - height):end]]
+            print("\033[H\033[2J" + "\n".join(view), end="", flush=True)
+        elif page["text"]:
+            print(page["text"], flush=True)
+        last = page
+
+    try:
+        if keyboard is not None:
+            tty.setcbreak(keyboard)
+        yield show
+    finally:
+        if original is not None:
+            termios.tcsetattr(keyboard, termios.TCSADRAIN, original)
+        if terminal and last is not None:
+            print("\033[?1049l" + last["frame"], flush=True)
+            if last.get("finished"):
+                print(last["finished"], flush=True)
+
+
+def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=False, cursor=0):
     run_id = receipt.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         details = error_details(receipt) or f"status={receipt['status']}"
         raise RuntimeError(f"Run start did not return a run ID: {details}.")
-    print(f"run_id={run_id}", flush=True)
-    previous_status = None
+    if not session:
+        print(f"run_id={run_id}", flush=True)
     status = receipt["status"]
     while True:
         heartbeat()
         if status in TERMINAL:
             result = call("run_result", run_id=run_id)
-            delivery_pending = (
-                session and status == "completed"
-                and result["writeback"]["delivery"]["status"] not in {"delivered", "undelivered"}
-            )
-            if not delivery_pending:
+            pending = (session and
+                       result["writeback"]["delivery"]["status"] not in {"delivered", "undelivered"})
+            if not pending:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 print(f"status={status}", flush=True)
-                if status != "completed":
-                    raise RuntimeError(f"Run {run_id} ended with status={status}.")
-                return
-        elif status != previous_status:
-            print(f"status={status}", flush=True)
-            previous_status = status
-        if monotonic() >= deadline:
-            break
-        sleep(2)
-        if status not in TERMINAL:
-            status = call("run_status", run_id=run_id, after_sequence=0, limit=1)["run"]["status"]
+                return status
+            sleep(2)
+            continue
+        with live_display() as show:
+            while session or monotonic() < deadline:
+                heartbeat()
+                try:
+                    page = call("run_follow", run_id=run_id, after_sequence=cursor)
+                except (OSError, URLError, IncompleteRead, ValueError):
+                    if not session:
+                        raise
+                    sleep(2)
+                    continue
+                show(page)
+                cursor = page["next_sequence"]
+                if page["terminal"]:
+                    break
+            else:
+                break
+        status = call("run_result", run_id=run_id)["run"]["status"]
     raise RuntimeError(f"Timed out waiting for run {run_id}.")
 
 
@@ -150,7 +226,9 @@ def run_mcp(server, request, wait_seconds):
     })
     request["approval"]["workspace"] = preview["workspace_approval"]
     receipt = call("run_start", **request)
-    wait_for_result(call, receipt, monotonic() + wait_seconds)
+    status = wait_for_result(call, receipt, monotonic() + wait_seconds)
+    if status != "completed":
+        raise RuntimeError(f"Run {receipt['run_id']} ended with status={status}.")
 
 
 @contextmanager
@@ -185,21 +263,22 @@ def keep_lease(server, claim):
         thread.join()
 
 
-def run_session(server, request, model_profile, template, wait_seconds):
+def run_session(server, request, model_profile, template, wait_seconds, runtime="pi"):
     client_id = request["start_key"]
     lease = {"client_id": client_id}
     opened = server.post("/sessions/open", {
         "conversation_id": client_id,
         "sender_id": "greeting-example",
-        "runtime_kind": "pi",
+        "runtime_kind": runtime,
         "lease": lease,
         "template": template,
-        "ext": {"runtime_pi": {"backend_id": "e2b", "tools_enabled": False}},
+        "ext": {"runtime_pi": {"backend_id": "e2b", "tools_enabled": False}} if runtime == "pi" else {"xiaoo": {"backend_id": "e2b"}},
         "llm": {"profile": model_profile},
     }, timeout=910)
     runtime_id = opened["runtime_id"]
     claim = {"runtime_id": runtime_id, "lease": lease}
     print(f"runtime_id={runtime_id}", flush=True)
+    should_close = True
     try:
         with keep_lease(server, claim) as heartbeat:
             turn = {
@@ -209,31 +288,63 @@ def run_session(server, request, model_profile, template, wait_seconds):
             preview = server.post("/sessions/turns", turn)
             if preview["status"] != "confirmation_required" or not preview.get("confirm_token"):
                 raise RuntimeError(f"Expected a budget preview, received {preview['status']}.")
-            confirm("Approve this run budget?", preview)
+            confirm("Approve this run budget?", preview["budget"])
             heartbeat()
             turn["ext"]["xg_go"]["approval"] = {"budget": preview["budget"]}
             deadline = monotonic() + wait_seconds
-            receipt = server.post("/sessions/turns", turn)
-            if receipt["status"] == "preparing" and not receipt.get("run_id"):
-                print("status=preparing", flush=True)
-            while (
-                receipt["status"] == "preparing"
-                and not receipt.get("run_id")
-                and monotonic() < deadline
-            ):
-                sleep(2)
-                heartbeat()
-                receipt = server.post("/sessions/turns", turn)
+            receipt = None
+            cursor = 0
+            terminal = False
+            should_close = False
+
+            def received(value):
+                nonlocal receipt
+                receipt = value
+                if value.get("run_id"):
+                    print(f"run_id={value['run_id']}", flush=True)
+
+            with live_display() as show:
+                def progress(page):
+                    nonlocal terminal, cursor
+                    heartbeat()
+                    if monotonic() >= deadline:
+                        raise TimeoutError("Session follow timed out.")
+                    show(page)
+                    cursor = page["next_sequence"]
+                    terminal = page["terminal"]
+
+                while not (receipt and receipt.get("run_id")) and monotonic() < deadline:
+                    heartbeat()
+                    try:
+                        value = server.post("/sessions/turns", turn, on_progress=progress, on_receipt=received)
+                        if value is not receipt:
+                            received(value)
+                    except (OSError, URLError, IncompleteRead, RuntimeError, ValueError):
+                        if receipt and receipt.get("run_id"):
+                            break
+                        if monotonic() >= deadline:
+                            raise
+                    if not (receipt and receipt.get("run_id")):
+                        sleep(2)
+            if not (receipt and receipt.get("run_id")):
+                raise RuntimeError("Timed out waiting for the original run receipt.")
             call = server.mcp(f"/sessions/{runtime_id}/mcp", client_id)
-            wait_for_result(call, receipt, deadline, heartbeat, session=True)
+            if terminal:
+                receipt["status"] = call("run_result", run_id=receipt["run_id"])["run"]["status"]
+            status = wait_for_result(call, receipt, deadline, heartbeat, session=True, cursor=cursor)
+            should_close = True
+            if status != "completed":
+                raise RuntimeError(f"Run {receipt['run_id']} ended with status={status}.")
     finally:
-        closed = server.post("/sessions/close", claim)
-        print(f"session_status={closed['status']}", flush=True)
+        if should_close:
+            closed = server.post("/sessions/close", claim)
+            print(f"session_status={closed['status']}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("entry", choices=("mcp", "session"))
+    parser.add_argument("--runtime", choices=("pi", "xiaoo"), default="pi", help="Hosted session runtime")
     parser.add_argument("--request", type=Path, required=True, help="Prepared greeting-request.json")
     parser.add_argument("--model-profile", default="solver", help="Session deployment model profile")
     parser.add_argument("--template", default="greeting", help="Session deployment E2B template")
@@ -256,7 +367,7 @@ def main():
     if args.entry == "mcp":
         run_mcp(server, request, wait_seconds)
     else:
-        run_session(server, request, args.model_profile, args.template, wait_seconds)
+        run_session(server, request, args.model_profile, args.template, wait_seconds, args.runtime)
 
 
 if __name__ == "__main__":

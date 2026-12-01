@@ -12,6 +12,7 @@ use session_core::{
     SessionEnvironment, SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
 };
 use session_server::httpserver::deployment::{is_https_endpoint, SessionDeployment};
+use session_server::limits::SessionMaintenanceLimits;
 use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -23,39 +24,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 const FORCED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-
-const DEFAULT_MAX_SANDBOXES_GLOBAL: usize = 1024;
-
-fn configured_sandbox_limit(name: &str, default: usize) -> usize {
-    let invalid = || {
-        eprintln!(
-            "refusing to start: {name} must be an integer between 1 and {}",
-            u32::MAX
-        );
-        std::process::exit(1);
-    };
-    match std::env::var(name) {
-        Ok(value) => match value.parse::<u32>() {
-            Ok(limit) if limit > 0 => limit as usize,
-            _ => invalid(),
-        },
-        Err(std::env::VarError::NotPresent) => default,
-        Err(std::env::VarError::NotUnicode(_)) => invalid(),
-    }
-}
-
-fn configured_duration_secs(name: &str, default_secs: u64) -> Duration {
-    match std::env::var(name) {
-        Ok(value) => match value.parse::<u64>() {
-            Ok(secs) if secs > 0 => Duration::from_secs(secs),
-            _ => {
-                tracing::warn!(variable = name, value = %value, default_secs, "invalid positive duration; using default");
-                Duration::from_secs(default_secs)
-            }
-        },
-        Err(_) => Duration::from_secs(default_secs),
-    }
-}
 
 fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderInstanceLedger> {
     Arc::new(SqliteProviderInstanceLedger::open(db_path).unwrap_or_else(|error| {
@@ -87,14 +55,20 @@ fn new_docker_recovery_error(
     last_error.as_ref()
 }
 
+fn invalid_retry_config(error: String) -> InstanceManagerConfig {
+    eprintln!("refusing to start: {error}");
+    std::process::exit(1)
+}
+
 fn build_e2b_instance_manager(
     db_path: &Path,
     deployment: &SessionDeployment,
 ) -> Arc<InstanceManager> {
-    let config = InstanceManagerConfig::new(configured_sandbox_limit(
-        "XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL",
-        DEFAULT_MAX_SANDBOXES_GLOBAL,
-    ));
+    let maximum = platform_deployment::limits::e2b_max_sandboxes().unwrap_or_else(|error| {
+        eprintln!("refusing to start: {error}");
+        std::process::exit(1);
+    });
+    let config = InstanceManagerConfig::from_env(maximum).unwrap_or_else(invalid_retry_config);
     tracing::info!(
         max_sandboxes_global = config.max_sandboxes_global,
         "configured E2B sandbox limits"
@@ -463,7 +437,7 @@ async fn main() {
                 provider.clone(),
                 open_provider_ledger(&db_path, "docker"),
                 ProviderKind("docker".into()),
-                InstanceManagerConfig::new(max),
+                InstanceManagerConfig::from_env(max).unwrap_or_else(invalid_retry_config),
             )
             .with_deployments(deployment.provider_deployments("docker")),
         );
@@ -510,32 +484,30 @@ async fn main() {
     // runtime can actually provision (and no others), so the two stay in
     // lockstep by construction.
     let configured_backend_ids: Vec<String> = runtime_managers.keys().cloned().collect();
-    let pi_runtime = Arc::new(PiRuntime::new(xgovernor_pi_session_root()).unwrap_or_else(
-        |error| {
-            eprintln!("refusing to start: failed to initialize PiRuntime bridge: {error}");
-            std::process::exit(1);
-        },
-    ));
-    let xiaoo_runtime = Arc::new(XiaooRuntime::new());
+    let agent_limits = deployment.limits().agent;
+    let pi_runtime = Arc::new(
+        PiRuntime::new(xgovernor_pi_session_root())
+            .unwrap_or_else(|error| {
+                eprintln!("refusing to start: failed to initialize PiRuntime bridge: {error}");
+                std::process::exit(1);
+            })
+            .with_limits(agent_limits),
+    );
+    let xiaoo_runtime = Arc::new(XiaooRuntime::new().with_limits(agent_limits));
 
-    let mut lease_stale = configured_duration_secs("XGOVERNOR_LEASE_STALE_SECS", 45);
-    let orphan_threshold = configured_duration_secs("XGOVERNOR_ORPHAN_THRESHOLD_SECS", 1_800);
-    if lease_stale > orphan_threshold {
-        tracing::warn!(
-            lease_stale_secs = lease_stale.as_secs(),
-            orphan_threshold_secs = orphan_threshold.as_secs(),
-            "lease stale window exceeds orphan threshold; clamping lease stale window to the orphan threshold"
-        );
-        lease_stale = orphan_threshold;
-    }
-    let orphan_interval = configured_duration_secs("XGOVERNOR_ORPHAN_REAPER_INTERVAL_SECS", 600);
-    let reclaim_interval = configured_duration_secs("XGOVERNOR_RECLAIM_SWEEP_INTERVAL_SECS", 300);
+    let SessionMaintenanceLimits {
+        lease_stale,
+        orphan_threshold,
+        orphan_interval,
+        reclaim_interval,
+        stream_entry_ttl,
+    } = SessionMaintenanceLimits::from_env();
     // Validate the e2b duration knobs at startup too, so an invalid value is
     // reported when the server boots rather than only when the first e2b
     // instance is created. Defaults mirror platform_sandbox::e2b (DEFAULT_TIMEOUT_SECS,
     // ACTIVITY_REFRESH_THROTTLE); the e2b code keeps reading them itself.
-    let _ = configured_duration_secs("XGOVERNOR_E2B_TIMEOUT_SECS", 3600);
-    let _ = configured_duration_secs("XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS", 60);
+    let _ = platform_deployment::limits::e2b_lease_seconds();
+    let _ = platform_deployment::limits::e2b_refresh_interval();
     let lease_table = Arc::new(SessionLeaseTable::with_stale_threshold_ms(
         lease_stale.as_millis().min(u64::MAX as u128) as u64,
     ));
@@ -572,6 +544,7 @@ async fn main() {
     })
     .with_deployment_policy(deployment.clone())
     .with_turn_timeouts(turn_timeout, interaction_timeout)
+    .with_startup_timeout(deployment.limits().startup)
     .with_lease_table(lease_table.clone());
     let snapshot_recovery = application.clone();
     let _snapshot_recovery = tokio::spawn(async move {
@@ -617,7 +590,6 @@ async fn main() {
         },
     );
 
-    let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
     let state = SessionHttpState::with_deployment(application, deployment)
         .with_provider_ledger(open_provider_ledger(&db_path, "quarantine"))
         .with_stream_entry_ttl(stream_entry_ttl);

@@ -22,6 +22,7 @@ struct IntentFaults {
     delete_started: tokio::sync::Notify,
     reject_checkpoint: std::sync::atomic::AtomicBool,
     checkpoint_fenced: std::sync::atomic::AtomicBool,
+    held_exec: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     fail_query: std::sync::atomic::AtomicBool,
     query_started: tokio::sync::Notify,
     query_release: tokio::sync::Notify,
@@ -1872,6 +1873,165 @@ async fn session_turn_and_interaction_deadlines_are_shared_by_pi_and_xiaoo() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_and_disconnected_subscribers_do_not_cancel_the_turn() {
+    let runtime = Arc::new(HoldingRuntime::default());
+    let repository = Arc::new(MemoryRepository(Mutex::new(Some(test_record()))));
+    let application = SessionApplication::new(
+        runtime.clone(),
+        test_provider_managers(),
+        repository.clone(),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    )
+    .with_turn_timeouts(std::time::Duration::from_secs(8), None);
+    for disconnect in [false, true] {
+        let mut record = repository.get("runtime-1").await.unwrap().unwrap();
+        record.status = session_core::SessionStatus::Running;
+        repository.save(record).await.unwrap();
+        let mut events = application
+            .submit_turn(&service_ctx(), plain_turn_request(None))
+            .await
+            .unwrap()
+            .events
+            .unwrap();
+        let sender = runtime.turn_sender.lock().await.take().unwrap();
+        let finished = sender.clone();
+        let emit = tokio::spawn(async move {
+            for sequence in 0..80 {
+                sender
+                    .send(RuntimeEvent::OutputDelta {
+                        stream_id: "stream".into(),
+                        sequence,
+                        delta: "output".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            sender
+                .send(RuntimeEvent::Completed {
+                    outcome: RuntimeTurnOutcome::ModelOutputLimit,
+                    usage: RuntimeUsage::default(),
+                })
+                .await
+                .unwrap();
+        });
+        emit.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while repository.get("runtime-1").await.unwrap().unwrap().status
+                != session_core::SessionStatus::Idle
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("terminal must persist before the subscriber reads");
+        // Admission must resume even though the first subscription still has a backlog.
+        let next = submit_when_gate_frees(&application, plain_turn_request(None)).await;
+        drop(runtime.turn_sender.lock().await.take());
+        assert!(matches!(
+            next.events.unwrap().recv().await,
+            Some(SessionEvent::TurnFailed { .. })
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(9)).await;
+        if disconnect {
+            drop(events);
+        } else {
+            for expected in 0..80 {
+                assert!(
+                    matches!(events.recv().await, Some(SessionEvent::OutputDelta { sequence, .. }) if sequence == expected)
+                );
+            }
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::TurnCompleted {
+                    outcome: SessionTurnOutcome::ModelOutputLimit,
+                    ..
+                })
+            ));
+        }
+        finished.closed().await;
+        assert!(runtime.cancellations.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn disconnected_session_can_recover_and_answer_the_pending_interaction() {
+    let runtime = Arc::new(HoldingRuntime::default());
+    let application = SessionApplication::new(
+        runtime.clone(),
+        test_provider_managers(),
+        Arc::new(EmptyRepository),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    );
+    let ctx = service_ctx();
+    let submission = application
+        .submit_turn(&ctx, plain_turn_request(None))
+        .await
+        .unwrap();
+    let receipt = submission.receipt;
+    drop(submission.events);
+    let sender = runtime.turn_sender.lock().await.take().unwrap();
+    sender
+        .send(RuntimeEvent::InteractionRequested {
+            interaction_id: "approval".into(),
+            interaction_kind: "form".into(),
+            prompt: "Apply changes?".into(),
+            options: vec![platform_contracts_agent::RuntimeInteractionOption {
+                id: "apply".into(),
+                label: "Apply".into(),
+                description: None,
+                value: serde_json::json!(true),
+            }],
+            ext: Default::default(),
+        })
+        .await
+        .unwrap();
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let events = application
+                .pending_interactions(&ctx, &receipt.runtime_id, &receipt.turn_id)
+                .await
+                .unwrap();
+            if !events.is_empty() {
+                break events;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(&pending[..], [SessionEvent::InteractionRequested {
+        interaction_id, prompt, options, ..
+    }] if interaction_id == "approval" && prompt == "Apply changes?"
+        && options[0].id == "apply" && options[0].value == true));
+    application
+        .answer_interaction(
+            &ctx,
+            SessionInteractionRequest {
+                runtime_id: receipt.runtime_id.clone(),
+                turn_id: receipt.turn_id.clone(),
+                interaction_id: "approval".into(),
+                answer: SessionInteractionAnswer::Data(serde_json::json!({"apply": true})),
+                ext: Default::default(),
+                lease: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*runtime.answers.lock().await, ["approval"]);
+    assert!(application
+        .pending_interactions(&ctx, &receipt.runtime_id, &receipt.turn_id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn second_submit_while_a_turn_is_active_is_rejected_with_conflict() {
     let runtime = Arc::new(HoldingRuntime::default());
@@ -2058,12 +2218,12 @@ async fn duplicate_client_request_id_replays_the_receipt_without_a_new_turn() {
 
 /// Runtime whose event stream closes without ever producing a terminal
 /// event (a crashed runtime process, from the governor's point of view).
-struct VanishingRuntime;
+struct VanishingRuntime(&'static str);
 
 #[async_trait]
 impl AgentRuntime for VanishingRuntime {
     fn runtime_kind(&self) -> &str {
-        "test"
+        self.0
     }
 
     fn capabilities(&self) -> BTreeSet<platform_contracts_agent::RuntimeCapability> {
@@ -2116,31 +2276,56 @@ impl AgentRuntime for VanishingRuntime {
 
 #[tokio::test]
 async fn gate_is_released_after_a_stream_closes_without_a_terminal_event() {
-    let application = SessionApplication::new(
-        Arc::new(VanishingRuntime),
-        test_provider_managers(),
-        Arc::new(EmptyRepository),
-        Arc::new(FixedTurnId),
-        Arc::new(FixedTurnId),
-        Arc::new(UnusedEnvironment),
-        Arc::new(FixedTurnId),
-    );
+    for runtime_kind in ["test", "xiaoo"] {
+        let controlled = runtime_kind == "xiaoo";
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.sqlite");
+        let repository = Arc::new(session_core::SqliteSessionRepository::open(&path).unwrap());
+        let mut record = test_record();
+        record.runtime.runtime_kind = runtime_kind.into();
+        record.runtime.state = serde_json::json!({"prior": "workspace boundary"});
+        repository.save(record).await.unwrap();
+        let application = SessionApplication::new(
+            Arc::new(VanishingRuntime(runtime_kind)),
+            test_provider_managers(),
+            repository,
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(UnusedEnvironment),
+            Arc::new(FixedTurnId),
+        );
 
-    let mut submission = application
-        .submit_turn(&service_ctx(), plain_turn_request(None))
-        .await
-        .expect("submission must be accepted");
-    let mut events = submission
-        .events
-        .take()
-        .expect("new turn has an event stream");
-    let event = events.recv().await.expect("synthesized terminal event");
-    let event = serde_json::to_value(event).unwrap();
-    assert_eq!(event["kind"], "turn_failed");
-    assert_eq!(event["error"]["code"], "event_stream_closed");
+        let mut submission = application
+            .submit_turn(&service_ctx(), plain_turn_request(None))
+            .await
+            .expect("submission must be accepted");
+        let mut events = submission
+            .events
+            .take()
+            .expect("new turn has an event stream");
+        let event = events.recv().await.expect("synthesized terminal event");
+        let event = serde_json::to_value(event).unwrap();
+        assert_eq!(event["kind"], "turn_failed");
+        assert_eq!(event["error"]["code"], "event_stream_closed");
+        assert_eq!(event["error"]["retryable"], !controlled);
+        assert_eq!(
+            event["error"]["details"]["previous_state_invalidated"],
+            controlled
+        );
 
-    // The synthesized failure must also release the single-turn slot.
-    submit_when_gate_frees(&application, plain_turn_request(None)).await;
+        let reopened = session_core::SqliteSessionRepository::open(&path).unwrap();
+        let saved = reopened.get("runtime-1").await.unwrap().unwrap();
+        assert_eq!(saved.status, session_core::SessionStatus::Failed);
+        assert_eq!(
+            saved.last_error.as_deref(),
+            Some("runtime event stream closed before a terminal event")
+        );
+
+        assert_eq!(saved.runtime.state.is_null(), controlled);
+
+        // The synthesized failure must also release the single-turn slot.
+        submit_when_gate_frees(&application, plain_turn_request(None)).await;
+    }
 }
 
 struct FullDiskRepository;
@@ -2653,6 +2838,51 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
     assert_eq!(output.stdout, "hello");
     assert_eq!(output.stderr, "error");
     assert_eq!(output.exit_code, Some(7));
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = service_ctx();
+        let marker = dir.path().join("session-command.pid");
+        let mut running = Box::pin(app.exec(
+            &ctx,
+            SessionExecRequest {
+                runtime_id: "runtime-1".into(),
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo $$ > session-command.pid; exec sleep 30".into(),
+                ],
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                env: Default::default(),
+                timeout_ms: None,
+                lease: lease.clone(),
+            },
+        ));
+        let wait_for_start = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let pid = tokio::select! {
+            result = &mut running => panic!("command returned before disconnect: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_start) => result.unwrap(),
+        };
+        drop(running);
+        assert!(app.write_file(&ctx, write.clone()).await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.write_file(&ctx, write.clone()).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
     let mut invalid = write.clone();
     invalid.content_base64 = "!!!".into();
     assert!(matches!(

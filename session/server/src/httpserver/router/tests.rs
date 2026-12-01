@@ -144,39 +144,6 @@ fn test_state() -> SessionHttpState {
     SessionHttpState::for_test(test_application())
 }
 
-#[tokio::test(start_paused = true)]
-async fn long_operations_outlive_control_timeout() {
-    async fn long_work() -> &'static str {
-        tokio::time::sleep(Duration::from_secs(31)).await;
-        "done"
-    }
-    let router = apply_transport_defenses(
-        Router::new()
-            .route("/api/v1/sessions/exec", axum::routing::post(long_work))
-            .route(
-                "/api/v1/sessions/checkpoint",
-                axum::routing::post(long_work),
-            )
-            .route("/api/v1/sessions/heartbeat", axum::routing::post(long_work)),
-    );
-    for (path, body, status) in [
-        ("exec", r#"{"timeout_ms":900000}"#, StatusCode::OK),
-        ("checkpoint", "{}", StatusCode::OK),
-        ("heartbeat", "{}", StatusCode::REQUEST_TIMEOUT),
-    ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::post(format!("/api/v1/sessions/{path}"))
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status, "{path}");
-    }
-}
-
 fn service_token() -> ServiceToken {
     ServiceToken::new("service-token".into()).unwrap()
 }
@@ -265,86 +232,110 @@ async fn retired_mcts_run_routes_return_route_not_found() {
 
 #[tokio::test]
 async fn oversized_request_bodies_are_rejected_before_reaching_the_handler() {
-    // A body over MAX_REQUEST_BODY_BYTES must be rejected by the
-    // RequestBodyLimitLayer (413) before session::open_session's Json
-    // extractor -- and therefore before SessionApplication::open -- ever
-    // sees it. Deliberately targets a real session route (not a
-    // throwaway one) so this exercises the actual production
-    // composition in create_router, not an isolated body-limit layer.
-    let big_body = "x".repeat(MAX_REQUEST_BODY_BYTES + 1);
-    let router = create_router(test_state(), service_token());
-    let response = router
+    let payload = "x".repeat(2 * 1024 * 1024 + 1);
+    let uncapped = apply_transport_limits(
+        Router::new().route(
+            "/body",
+            axum::routing::post(|bytes: axum::body::Bytes| async move { bytes.len().to_string() }),
+        ),
+        SessionLimits::default(),
+    );
+    let received = uncapped
         .oneshot(
-            Request::post("/api/v1/sessions/open")
-                .header("authorization", "Bearer service-token")
-                .header("content-type", "application/json")
-                .body(Body::from(big_body))
+            Request::post("/body")
+                .body(Body::from(payload.clone()))
                 .unwrap(),
         )
         .await
         .unwrap();
+    assert_eq!(received.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(received.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+        payload.len().to_string()
+    );
+    let router = apply_transport_limits(
+        Router::new().route(
+            "/body",
+            axum::routing::post(|_: axum::body::Bytes| async { StatusCode::OK }),
+        ),
+        SessionLimits {
+            http_body_bytes: Some(4),
+            ..Default::default()
+        },
+    );
+    let response = router
+        .oneshot(Request::post("/body").body(Body::from("12345")).unwrap())
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body, format!("{HTTP_BODY_VAR}=4; actual=5"));
 }
 
 #[tokio::test(start_paused = true)]
 async fn slow_requests_are_cut_off_by_the_timeout_layer() {
-    // tokio's paused clock lets this assert the real REQUEST_TIMEOUT
-    // constant (30s) without the test actually taking 30s of wall-clock
-    // time: with nothing else runnable, tokio auto-advances virtual time
-    // to the next pending timer, so both the handler's sleep and
-    // operation_timeout's budget resolve near-instantly here.
     async fn slow_handler() {
-        tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
     }
 
-    let router = apply_transport_defenses(Router::new().route("/slow", get(slow_handler)));
-    let response = router
-        .oneshot(Request::get("/slow").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    for (limit, status) in [
+        (None, StatusCode::OK),
+        (Some(Duration::from_secs(30)), StatusCode::REQUEST_TIMEOUT),
+    ] {
+        let router = apply_transport_limits(
+            Router::new().route("/slow", get(slow_handler)),
+            SessionLimits {
+                http: limit,
+                ..Default::default()
+            },
+        );
+        let response = router
+            .oneshot(Request::get("/slow").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
 }
 
 #[tokio::test]
-async fn concurrency_limit_serializes_requests_beyond_the_ceiling() {
-    // Exercise the production shared-semaphore layer with a small,
-    // fast-to-exhaust ceiling instead of spinning up 512+ requests.
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static ENTERED: AtomicUsize = AtomicUsize::new(0);
-    static MAX_CONCURRENT_SEEN: AtomicUsize = AtomicUsize::new(0);
-
-    async fn handler() -> &'static str {
-        let now = ENTERED.fetch_add(1, Ordering::SeqCst) + 1;
-        MAX_CONCURRENT_SEEN.fetch_max(now, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ENTERED.fetch_sub(1, Ordering::SeqCst);
-        "ok"
-    }
-
-    let router = Router::new()
-        .route("/probe", get(handler))
-        .layer(SharedConcurrencyLimitLayer::new(2));
-
-    let mut handles = Vec::new();
-    for _ in 0..6 {
-        let router = router.clone();
-        handles.push(tokio::spawn(async move {
-            router
-                .oneshot(Request::get("/probe").body(Body::empty()).unwrap())
-                .await
-                .unwrap()
-                .status()
-        }));
-    }
-    for handle in handles {
-        assert_eq!(handle.await.unwrap(), StatusCode::OK);
-    }
-    assert!(
-        MAX_CONCURRENT_SEEN.load(Ordering::SeqCst) <= 2,
-        "concurrency ceiling of 2 must never be exceeded, saw {}",
-        MAX_CONCURRENT_SEEN.load(Ordering::SeqCst)
+async fn concurrency_limit_reports_excess_requests() {
+    let active = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler = {
+        let (active, release) = (active.clone(), release.clone());
+        move || async move {
+            active.notify_one();
+            release.notified().await;
+        }
+    };
+    let router = apply_transport_limits(
+        Router::new().route("/probe", get(handler)),
+        SessionLimits {
+            http_concurrency: Some(1),
+            ..Default::default()
+        },
     );
+    let first = tokio::spawn(
+        router
+            .clone()
+            .oneshot(Request::get("/probe").body(Body::empty()).unwrap()),
+    );
+    active.notified().await;
+    let response = router
+        .oneshot(Request::get("/probe").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body, format!("{HTTP_CONCURRENCY_VAR}=1; actual=2"));
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
 }
 
 #[tokio::test]

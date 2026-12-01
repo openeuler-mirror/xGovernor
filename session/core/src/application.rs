@@ -40,12 +40,10 @@ use session_contract::{
     SessionExecRequest, SessionExecResult, SessionFileReadRequest, SessionFileReadResult,
     SessionFileWriteRequest, SessionFileWriteResult,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-
-const DEFAULT_STARTUP_BUDGET: Duration = Duration::from_secs(120);
 
 tokio::task_local! {
     static REQUEST_DEADLINE: Instant;
@@ -57,12 +55,6 @@ pub async fn with_request_deadline<T>(
     request: impl std::future::Future<Output = T>,
 ) -> T {
     REQUEST_DEADLINE.scope(deadline, request).await
-}
-
-fn startup_deadline() -> Instant {
-    REQUEST_DEADLINE
-        .try_with(|deadline| *deadline)
-        .unwrap_or_else(|_| Instant::now() + DEFAULT_STARTUP_BUDGET)
 }
 
 async fn export_runtime_snapshot(
@@ -299,10 +291,8 @@ impl RuntimeRegistration {
     }
 }
 
-/// Maximum remembered request IDs for one live session.
-const RECEIPT_WINDOW_CAP: usize = 64;
-
 fn map_operation_error(error: OperationError) -> SessionDomainError {
+    let description = error.to_string();
     match error {
         OperationError::NotFound { path } => SessionDomainError::InvalidRequest {
             message: format!("file or path not found: {path}"),
@@ -312,6 +302,19 @@ fn map_operation_error(error: OperationError) -> SessionDomainError {
             capability: message,
         },
         OperationError::Transport { message } => SessionDomainError::Unavailable { message },
+        OperationError::ExecutionInterrupted {
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+            ..
+        } => SessionDomainError::ExecInterrupted {
+            message: description,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code,
+            timed_out,
+        },
         error => SessionDomainError::InvalidRequest {
             message: error.to_string(),
         },
@@ -319,43 +322,58 @@ fn map_operation_error(error: OperationError) -> SessionDomainError {
 }
 
 #[derive(Default)]
-struct ReceiptWindow {
-    by_request: HashMap<String, String>,
-    order: VecDeque<String>,
+struct SessionTurns {
+    receipts: HashMap<String, String>,
+    pending_interactions: Vec<SessionEvent>,
 }
 
 #[derive(Default)]
 struct TurnReceipts {
-    receipts: Mutex<HashMap<String, ReceiptWindow>>,
+    sessions: Mutex<HashMap<String, SessionTurns>>,
 }
 
 impl TurnReceipts {
     fn replayed_receipt(&self, runtime_id: &str, client_request_id: &str) -> Option<String> {
-        let receipts = self.receipts.lock().expect("turn gate lock poisoned");
-        receipts
-            .get(runtime_id)
-            .and_then(|window| window.by_request.get(client_request_id).cloned())
+        self.sessions
+            .lock()
+            .expect("turn receipt lock poisoned")
+            .get(runtime_id)?
+            .receipts
+            .get(client_request_id)
+            .cloned()
     }
 
     fn remember_receipt(&self, runtime_id: &str, client_request_id: &str, turn_id: &str) {
-        let mut receipts = self.receipts.lock().expect("turn gate lock poisoned");
-        let window = receipts.entry(runtime_id.to_string()).or_default();
-        if window.by_request.len() >= RECEIPT_WINDOW_CAP {
-            if let Some(evicted) = window.order.pop_front() {
-                window.by_request.remove(&evicted);
-            }
-        }
-        window
-            .by_request
+        self.sessions
+            .lock()
+            .expect("turn receipt lock poisoned")
+            .entry(runtime_id.to_string())
+            .or_default()
+            .receipts
             .insert(client_request_id.to_string(), turn_id.to_string());
-        window.order.push_back(client_request_id.to_string());
     }
 
     fn forget_session(&self, runtime_id: &str) {
-        self.receipts
+        self.sessions.lock().unwrap().remove(runtime_id);
+    }
+
+    fn remember_interaction(&self, runtime_id: &str, event: SessionEvent) {
+        self.sessions
             .lock()
-            .expect("turn gate lock poisoned")
-            .remove(runtime_id);
+            .unwrap()
+            .entry(runtime_id.into())
+            .or_default()
+            .pending_interactions
+            .push(event);
+    }
+
+    fn clear_interactions(&self, runtime_id: &str, turn: &str, interaction: Option<&str>) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(runtime_id) {
+            session.pending_interactions.retain(|event| {
+                !matches!(event, SessionEvent::InteractionRequested { turn_id, interaction_id, .. }
+                    if turn_id == turn && interaction.is_none_or(|id| id == interaction_id))
+            });
+        }
     }
 }
 
@@ -405,6 +423,7 @@ fn is_binding_conflict(error: &SessionDomainError) -> bool {
 pub struct SessionApplication {
     deployment: Option<Arc<dyn SessionDeploymentPolicy>>,
     turn_timeouts: (Option<Duration>, Option<Duration>),
+    startup_timeout: Option<Duration>,
     runtimes: Arc<BTreeMap<String, RuntimeRegistration>>,
     default_runtime_kind: Arc<str>,
     records: Arc<dyn SessionRepository>,
@@ -483,6 +502,7 @@ impl SessionApplication {
         Ok(Self {
             deployment: None,
             turn_timeouts: (None, None),
+            startup_timeout: None,
             runtimes: Arc::new(runtimes),
             default_runtime_kind: Arc::from(default_runtime_kind),
             records,
@@ -497,6 +517,19 @@ impl SessionApplication {
             active_intents: Default::default(),
             snapshot_publication: Default::default(),
         })
+    }
+
+    pub fn with_startup_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    fn startup_deadline(&self) -> Option<Instant> {
+        let request = REQUEST_DEADLINE.try_with(|deadline| *deadline).ok();
+        let startup = self
+            .startup_timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        request.into_iter().chain(startup).min()
     }
 
     pub fn with_turn_timeouts(
@@ -869,7 +902,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionOpenRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
-        let deadline = startup_deadline();
+        let deadline = self.startup_deadline();
         let runtime_id = request
             .runtime_id
             .clone()
@@ -1042,7 +1075,8 @@ impl SessionApplication {
             options,
             AdmissionPurpose::SessionOpen,
             deadline,
-        );
+        )
+        .with_overall_deadline();
         target.snapshot = normalized
             .sandbox_capabilities
             .contains(&crate::SandboxCapability::Snapshot);
@@ -1209,7 +1243,7 @@ impl SessionApplication {
         request: SessionTurnRequest,
         generation: Option<u64>,
     ) -> Result<SessionSubmission, SessionDomainError> {
-        let deadline = startup_deadline();
+        let deadline = self.startup_deadline();
         let record = self.require_session(ctx, &request.runtime_id).await?;
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
@@ -1338,9 +1372,9 @@ impl SessionApplication {
         let state_runtime = Arc::clone(&runtime);
         let records = Arc::clone(&self.records);
         let clock = Arc::clone(&self.clock);
-        let missing_runtime_id = runtime_id.clone();
-        let missing_turn_id = turn_id.clone();
-        let forwarding = execution::forward_turn(
+        let receipts = Arc::clone(&self.turn_receipts);
+        let mut usage_incomplete = false;
+        let forwarding = execution::forward_turn_with_terminal(
             gate,
             runtime,
             runtime_id.clone(),
@@ -1348,19 +1382,34 @@ impl SessionApplication {
             runtime_events,
             tx,
             move |mut event| {
+                if let RuntimeEvent::Extension { namespace, payload } = &event {
+                    usage_incomplete |= namespace == "opencode"
+                        && payload["kind"] == "usage_observation"
+                        && payload["status"] == "incomplete";
+                }
+                let usage_incomplete = usage_incomplete;
+                let receipts = Arc::clone(&receipts);
                 let state_runtime = Arc::clone(&state_runtime);
                 let records = Arc::clone(&records);
                 let clock = Arc::clone(&clock);
                 let event_runtime_id = event_runtime_id.clone();
                 let event_turn_id = event_turn_id.clone();
                 async move {
-                    let terminal = event.is_terminal();
                     // A terminal event is the durability boundary: persist the
                     // runtime's latest opaque state before allowing a client to
                     // observe completion. This makes a successful terminal event
                     // a reliable restart-recovery point for every adapter that
                     // implements state export.
-                    if terminal {
+                    if event.is_terminal() {
+                        let stream_failure = match &event {
+                            RuntimeEvent::Failed { error, .. }
+                                if error.code == "event_stream_closed" =>
+                            {
+                                Some(&error.message)
+                            }
+                            _ => None,
+                        };
+                        receipts.clear_interactions(&event_runtime_id, &event_turn_id, None);
                         let incomplete_turn = match &event {
                             RuntimeEvent::Completed { outcome, .. } => {
                                 *outcome == RuntimeTurnOutcome::Cancelled
@@ -1369,7 +1418,6 @@ impl SessionApplication {
                             _ => unreachable!("guarded by terminal match"),
                         };
                         let persisted = async {
-                            let exported = state_runtime.export_state(&event_runtime_id).await;
                             let mut record =
                                 records.get(&event_runtime_id).await?.ok_or_else(|| {
                                     SessionDomainError::NotFound {
@@ -1377,27 +1425,31 @@ impl SessionApplication {
                                     }
                                 })?;
                             let mut export_error = None;
-                            match exported {
-                                Ok(state) => record.runtime = state,
-                                Err(RuntimeError::UnsupportedCapability { .. }) => {}
-                                Err(error) if controlled => {
-                                    // An older transcript may describe a different workspace
-                                    // boundary. It must not be eligible for lazy restoration.
-                                    record.runtime.state = serde_json::Value::Null;
-                                    record.last_error = Some(
-                                        "ACP state could not be saved at this workspace boundary"
-                                            .into(),
-                                    );
-                                    export_error = Some(map_runtime_error(error));
+                            if let Some(message) = stream_failure {
+                                record.last_error = Some(message.clone());
+                            } else {
+                                match state_runtime.export_state(&event_runtime_id).await {
+                                    Ok(state) => record.runtime = state,
+                                    Err(RuntimeError::UnsupportedCapability { .. }) => {}
+                                    Err(error) if controlled => {
+                                        // An older transcript may describe a different workspace
+                                        // boundary. It must not be eligible for lazy restoration.
+                                        record.runtime.state = serde_json::Value::Null;
+                                        record.last_error = Some(
+                                            "ACP state could not be saved at this workspace boundary"
+                                                .into(),
+                                        );
+                                        export_error = Some(map_runtime_error(error));
+                                    }
+                                    Err(error) => return Err(map_runtime_error(error)),
                                 }
-                                Err(error) => return Err(map_runtime_error(error)),
-                            }
-                            if let Some(llm) = state_runtime
-                                .describe_llm(&event_runtime_id)
-                                .await
-                                .map_err(map_runtime_error)?
-                            {
-                                record.llm = Some(llm.into());
+                                if let Some(llm) = state_runtime
+                                    .describe_llm(&event_runtime_id)
+                                    .await
+                                    .map_err(map_runtime_error)?
+                                {
+                                    record.llm = Some(llm.into());
+                                }
                             }
                             record.status = match &event {
                                 _ if export_error.is_some() => SessionStatus::Failed,
@@ -1462,29 +1514,32 @@ impl SessionApplication {
                             };
                         }
                     }
-                    project_runtime_event(&event_runtime_id, &event_turn_id, event)
+                    let mut event = project_runtime_event(&event_runtime_id, &event_turn_id, event);
+                    if let SessionEvent::TurnCompleted { usage, .. } = &mut event {
+                        if usage_incomplete {
+                            *usage = session_contract::SessionUsageReport::Unknown;
+                        }
+                    }
+                    if matches!(event, SessionEvent::InteractionRequested { .. }) {
+                        receipts.remember_interaction(&event_runtime_id, event.clone());
+                    }
+                    event
                 }
             },
-            move || SessionEvent::TurnFailed {
-                runtime_id: missing_runtime_id,
-                turn_id: missing_turn_id,
-                error: session_contract::SessionTurnFailure {
-                    code: "event_stream_closed".into(),
-                    message: "runtime event stream closed before a terminal event".into(),
-                    retryable: !controlled,
-                    details: if controlled {
-                        serde_json::json!({"previous_state_invalidated": true})
-                    } else {
-                        serde_json::Value::Null
-                    },
-                },
-                usage: session_contract::SessionUsageReport::Unknown,
+            move || {
+                execution::event_stream_closed(
+                    !controlled,
+                    serde_json::json!({
+                        "usage_complete": false,
+                        "previous_state_invalidated": controlled,
+                    }),
+                )
             },
         );
-        tokio::spawn(async move {
-            let _turn_guard = turn_guard;
-            forwarding.await;
-        });
+        if let Some(guard) = turn_guard {
+            guard.handoff_to_forwarder();
+        }
+        tokio::spawn(forwarding);
         Ok(SessionSubmission {
             receipt: SessionSubmitReceipt {
                 runtime_id,
@@ -1524,6 +1579,7 @@ impl SessionApplication {
             return Err(unsupported_runtime_capability("interaction"));
         }
         let registration = self.registration_for_record(&record)?;
+        let interaction_id = request.interaction_id.clone();
         let input = RuntimeInteractionInput {
             runtime_id: request.runtime_id.clone(),
             turn_id: request.turn_id.clone(),
@@ -1535,11 +1591,36 @@ impl SessionApplication {
             .answer_interaction(registration.runtime.as_ref(), input)
             .await
             .map_err(map_runtime_error)?;
+        self.turn_receipts.clear_interactions(
+            &request.runtime_id,
+            &request.turn_id,
+            Some(&interaction_id),
+        );
         Ok(SessionSubmitReceipt {
             runtime_id: request.runtime_id,
             turn_id: request.turn_id,
             accepted_kind: session_contract::SessionAcceptedInputKind::Interaction,
         })
+    }
+
+    /// Re-read the unanswered interactions of a visible, active turn.
+    pub async fn pending_interactions(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<SessionEvent>, SessionDomainError> {
+        self.require_session(ctx, runtime_id).await?;
+        if !self.turn_gate.is_active(runtime_id, turn_id) {
+            return Ok(Vec::new());
+        }
+        Ok(self.turn_receipts.sessions.lock().unwrap()
+            .get(runtime_id)
+            .into_iter()
+            .flat_map(|session| &session.pending_interactions)
+            .filter(|event| matches!(event, SessionEvent::InteractionRequested { turn_id: id, .. } if id == turn_id))
+            .cloned()
+            .collect())
     }
 
     /// Stop the runtime, tombstone the record (`status: Closed`, kept in the
@@ -1860,7 +1941,7 @@ impl SessionApplication {
                 runtime_id: runtime_id.to_string(),
             });
         }
-        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+        self.ensure_runtime_attached(ctx, &record, self.startup_deadline())
             .await?;
         let registration = self.registration_for_record(&record)?;
         execution::cancel_turn(registration.runtime.as_ref(), runtime_id, turn_id)
@@ -1972,7 +2053,7 @@ impl SessionApplication {
         request: SessionExecRequest,
         generation: Option<u64>,
     ) -> Result<SessionExecResult, SessionDomainError> {
-        let (backend, _guard) = self
+        let (backend, guard) = self
             .operation_backend(
                 ctx,
                 &request.runtime_id,
@@ -1984,14 +2065,6 @@ impl SessionApplication {
             self.authorize_hosted_run(ctx, &request.runtime_id, generation, &request.lease)
                 .await?;
         }
-        if request
-            .timeout_ms
-            .is_some_and(|ms| ms == 0 || ms > 3_600_000)
-        {
-            return Err(SessionDomainError::InvalidRequest {
-                message: "timeout_ms must be between 1 and 3600000".into(),
-            });
-        }
         let (command, args) = request
             .command
             .split_first()
@@ -1999,31 +2072,35 @@ impl SessionApplication {
             .ok_or_else(|| SessionDomainError::InvalidRequest {
                 message: "command must contain a nonempty executable".into(),
             })?;
-        let cwd = match request.cwd {
-            Some(raw_path) => Some(
-                backend
-                    .paths()
-                    .resolve_path(ResolvePathRequest {
-                        raw_path,
-                        base: ResolveBase::WorkspaceRoot,
-                    })
-                    .await
-                    .map_err(map_operation_error)?,
-            ),
-            None => Some(backend.paths().workspace_root().clone()),
-        };
-        let result = backend
-            .exec()
-            .exec(ExecRequest {
-                command: command.clone(),
-                args: args.to_vec(),
-                cwd,
-                env: Some(request.env.into_iter().collect()),
-                timeout_ms: Some(request.timeout_ms.unwrap_or(30_000)),
-                ..Default::default()
-            })
-            .await
-            .map_err(map_operation_error)?;
+        let command = command.clone();
+        let args = args.to_vec();
+        let result = execution::exec_with_guard(backend, guard, move |backend| async move {
+            let cwd = match request.cwd {
+                Some(raw_path) => {
+                    backend
+                        .paths()
+                        .resolve_path(ResolvePathRequest {
+                            raw_path,
+                            base: ResolveBase::WorkspaceRoot,
+                        })
+                        .await?
+                }
+                None => backend.paths().workspace_root().clone(),
+            };
+            backend
+                .exec()
+                .exec(ExecRequest {
+                    command,
+                    args,
+                    cwd: Some(cwd),
+                    env: Some(request.env.into_iter().collect()),
+                    timeout_ms: request.timeout_ms.filter(|value| *value != 0),
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .map_err(map_operation_error)?;
         Ok(SessionExecResult {
             stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
@@ -2150,7 +2227,7 @@ impl SessionApplication {
         limit: usize,
     ) -> Result<Vec<platform_contracts_agent::RecentTurnText>, SessionDomainError> {
         let record = self.require_session(ctx, runtime_id).await?;
-        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+        self.ensure_runtime_attached(ctx, &record, self.startup_deadline())
             .await?;
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
@@ -2374,7 +2451,7 @@ impl SessionApplication {
                 capability: "state_export".into(),
             });
         }
-        self.ensure_runtime_attached(ctx, &record, startup_deadline())
+        self.ensure_runtime_attached(ctx, &record, self.startup_deadline())
             .await?;
         self.refresh_docker_snapshot_capabilities(&mut record)
             .await?;
@@ -2637,7 +2714,7 @@ impl SessionApplication {
         request: SessionLoadRequest,
         fresh_runtime: Option<session_contract::SessionExtensions>,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
-        let deadline = startup_deadline();
+        let deadline = self.startup_deadline();
         let _transaction = self.snapshot_transactions.read().await;
         let runtime_id = request
             .runtime_id
@@ -2731,7 +2808,8 @@ impl SessionApplication {
             isolation_options,
             AdmissionPurpose::Restore,
             deadline,
-        );
+        )
+        .with_overall_deadline();
         target.source = Some(platform_contracts_sandbox::ProviderSnapshotId(
             checkpoint.provider_snapshot_id.clone(),
         ));
@@ -2986,7 +3064,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionForkRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
-        let deadline = startup_deadline().min(Instant::now() + DEFAULT_STARTUP_BUDGET);
+        let deadline = self.startup_deadline();
         let runtime_id = request
             .runtime_id
             .clone()
@@ -3174,7 +3252,8 @@ impl SessionApplication {
             options,
             AdmissionPurpose::Restore,
             deadline,
-        );
+        )
+        .with_overall_deadline();
         target.source = Some(platform_contracts_sandbox::ProviderSnapshotId(
             snapshot.snapshot_id.0.clone(),
         ));
@@ -3433,7 +3512,7 @@ impl SessionApplication {
         &self,
         ctx: &SecurityContext,
         record: &SessionRecord,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(), SessionDomainError> {
         Self::validate_runtime_id(&record.runtime_id)?;
         let (binding, model) = self.restore_model(&record.isolation.metadata, &record.runtime)?;

@@ -10,6 +10,8 @@
 - Pi 1.2.0：`npm install --global --prefix "$HOME/.local" @earendil-works/pi-coding-agent@1.2.0`，需要 Node.js 22.19 或更高。
 - 一个 E2B 模板，其工作区中预置示例的 `repo/greeting.py` 和 `repo/check_greeting.py`（与安装包内的示例相同）。
 
+使用 `server.env` 配置 Pi 与 xiaoO 的回合、模型请求、命令时限和重试次数。见 [Agent 限制配置](configuration.md#限制与上限)。
+
 ### 1. 准备服务与配置环境
 
 先生成示例仓库和请求文件，供后面的示例使用。若已按安装指南建过 `~/xg-go-greeting`，先删除它：

@@ -1,4 +1,4 @@
-//! Current receipt lifetime/window and real Local checkpoint rejection.
+//! Session receipt lifetime and real Local checkpoint rejection.
 //! Runtime events are fixtures; these tests do not attest LLM/E2B readiness.
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -57,7 +57,7 @@ async fn session_contract_receipt_survives_application_clone_but_not_repository_
 }
 
 #[tokio::test]
-async fn session_contract_receipt_fifo_window_evicts_the_oldest_of_65_keys() {
+async fn session_contract_replays_the_oldest_of_65_keys() {
     let runtime = Arc::new(CountingRuntime::default());
     let app = SessionApplication::new(
         runtime.clone(),
@@ -68,7 +68,6 @@ async fn session_contract_receipt_fifo_window_evicts_the_oldest_of_65_keys() {
         Arc::new(UnusedEnvironment),
         Arc::new(FixedTurnId),
     );
-    // Current bounded window is 64; no time-based or durable retry promise.
     for n in 1..=65 {
         let key = format!("request-{n}");
         assert_eq!(
@@ -80,11 +79,10 @@ async fn session_contract_receipt_fifo_window_evicts_the_oldest_of_65_keys() {
     assert_eq!(replay.receipt.turn_id, "turn-65");
     assert!(replay.events.is_none());
     assert_eq!(runtime.submissions.load(Ordering::SeqCst), 65);
-    assert_eq!(
-        drain(submit_when_gate_frees(&app, plain_turn_request(Some("request-1"))).await).await,
-        "turn-66"
-    );
-    assert_eq!(runtime.submissions.load(Ordering::SeqCst), 66);
+    let oldest = submit_when_gate_frees(&app, plain_turn_request(Some("request-1"))).await;
+    assert_eq!(oldest.receipt.turn_id, "turn-1");
+    assert!(oldest.events.is_none());
+    assert_eq!(runtime.submissions.load(Ordering::SeqCst), 65);
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
 use orchestration_run_manager::{
@@ -22,6 +23,7 @@ use session_contract::{
 };
 use session_core::{SecurityContext, SessionApplication, SessionDomainError};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 use super::{
     preparation_store::{Feedback, Preparation, PreparationStore},
@@ -137,31 +139,43 @@ impl SessionRunApplication {
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let app = Arc::clone(self);
         tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut active = HashSet::new();
+            let mut pending_tasks = FuturesUnordered::new();
             loop {
-                match app.store.pending() {
-                    Ok(pending) => {
-                        for (mut job, client_id) in pending {
-                            let lease = SessionLeaseClaim {
-                                client_id: Some(client_id),
-                                ..Default::default()
-                            };
-                            job.waiting = None;
-                            if let Err(error) = app.progress(&mut job, &lease).await {
-                                tracing::warn!(preparation = %job.id, %error, "hosted run progress deferred");
-                                job.waiting =
-                                    Some("waiting for run or session reconciliation".into());
-                            } else if matches!(job.feedback, Feedback::Submitting) {
-                                // The summary task owns the final write.
-                                continue;
-                            }
-                            if let Err(error) = app.store.save(&job) {
-                                tracing::error!(preparation = %job.id, %error, "could not store hosted run progress");
+                tokio::select! {
+                    _ = ticker.tick() => match app.store.pending() {
+                        Ok(pending) => {
+                            for (mut job, client_id) in pending {
+                                if !active.insert(job.runtime_id.clone()) {
+                                    continue;
+                                }
+                                let app = Arc::clone(&app);
+                                pending_tasks.push(async move {
+                                    let lease = SessionLeaseClaim {
+                                        client_id: Some(client_id),
+                                        ..Default::default()
+                                    };
+                                    job.waiting = None;
+                                    if let Err(error) = app.progress(&mut job, &lease).await {
+                                        tracing::warn!(preparation = %job.id, %error, "hosted run progress deferred");
+                                        job.waiting = Some("waiting for run or session reconciliation".into());
+                                    }
+                                    if !matches!(job.feedback, Feedback::Submitting) {
+                                        if let Err(error) = app.store.save(&job) {
+                                            tracing::error!(preparation = %job.id, %error, "could not store hosted run progress");
+                                        }
+                                    }
+                                    job.runtime_id
+                                });
                             }
                         }
+                        Err(error) => tracing::warn!(%error, "could not read hosted run preparations"),
+                    },
+                    Some(runtime_id) = pending_tasks.next() => {
+                        active.remove(&runtime_id);
                     }
-                    Err(error) => tracing::warn!(%error, "could not read hosted run preparations"),
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })
     }
@@ -251,7 +265,7 @@ impl SessionRunApplication {
             algorithm_parameters,
         );
         let request = normalize_start_request(raw, algorithm_hint, None, Some(&self.entry.config))?;
-        self.prepare(ctx, &turn.runtime_id, &turn.lease, request, preview)
+        self.prepare(ctx, &turn.runtime_id, &turn.lease, request, preview, false)
             .await
     }
 
@@ -286,6 +300,7 @@ impl SessionRunApplication {
         lease: &SessionLeaseClaim,
         mut request: StartRequest,
         command: Option<Confirmation<'_>>,
+        summarize_goal: bool,
     ) -> std::result::Result<Value, EntryError> {
         let generation = self.sessions.hosted_run_generation(ctx, runtime_id).await?;
         self.sessions
@@ -328,8 +343,8 @@ impl SessionRunApplication {
             id,
             runtime_id: runtime_id.into(),
             generation,
+            goal: (!summarize_goal).then(|| request.goal.clone()),
             request,
-            goal: None,
             receipt: None,
             rejection: None,
             checkpoint_retired: false,
@@ -366,10 +381,11 @@ impl SessionRunApplication {
                     0,
                 )
                 .map_err(|_| EntryError::Unavailable)?;
-            return Ok(json!(StartResponse {
-                run_id: current.run.run_id,
-                status: current.run.status,
-                budget: job.request.config.budget,
+            return Ok(json!({
+                "run_id": current.run.run_id,
+                "status": current.run.status,
+                "budget": job.request.config.budget,
+                "algorithm": job.request.config.algorithm.namespace,
             }));
         }
         if let Some(rejection) = job.rejection {
@@ -640,6 +656,13 @@ pub(crate) struct SessionRunClient {
 }
 
 impl SessionRunClient {
+    async fn authorize_read(&self, run: &str) -> std::result::Result<(), String> {
+        if let Some((runtime, _)) = &self.binding {
+            self.owned(run, runtime, self.generation(runtime).await?)?;
+        }
+        Ok(())
+    }
+
     async fn generation(&self, runtime: &str) -> std::result::Result<u64, String> {
         self.app
             .sessions
@@ -708,6 +731,7 @@ impl SessionRunClient {
                         lease,
                         request,
                         Some(Confirmation { token, start_key }),
+                        true,
                     )
                     .await
             }
@@ -730,14 +754,7 @@ impl SessionRunClient {
             None => None,
         };
         let manager = &self.app.entry.service.manager;
-        let result = if job.is_some() {
-            manager
-                .result_with_patch(request, super::feedback::PATCH_LIMIT)
-                .map(|(result, _)| result)
-        } else {
-            manager.result_run(request)
-        }
-        .map_err(public_error)?;
+        let result = manager.result_run(request).map_err(public_error)?;
         Ok((result, job))
     }
 }
@@ -762,7 +779,7 @@ impl RunClient for SessionRunClient {
         match &self.binding {
             Some((runtime, lease)) => self
                 .app
-                .prepare(&self.ctx, runtime, lease, request, None)
+                .prepare(&self.ctx, runtime, lease, request, None, false)
                 .await
                 .map_err(EntryError::public),
             None => self
@@ -784,16 +801,28 @@ impl RunClient for SessionRunClient {
     }
 
     async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
-        if let Some((runtime, _)) = &self.binding {
-            self.owned(&request.run_id, runtime, self.generation(runtime).await?)?;
-        }
-        let manager = &self.app.entry.service.manager;
-        if self.binding.is_some() {
-            manager.status_with_patch_limit(request, super::feedback::PATCH_LIMIT)
-        } else {
-            manager.status_run(request)
-        }
-        .map_err(public_error)
+        self.authorize_read(&request.run_id).await?;
+        self.app
+            .entry
+            .service
+            .manager
+            .status_run(request)
+            .map_err(public_error)
+    }
+
+    async fn follow_checkpoint(
+        &self,
+        run: &str,
+        after: u64,
+        layout: &orchestration_mcp::display::Settings,
+    ) -> std::result::Result<Option<orchestration_mcp::follow::Follow>, String> {
+        self.authorize_read(run).await?;
+        self.app
+            .entry
+            .service
+            .manager
+            .follow_checkpoint(run, after, layout)
+            .map_err(public_error)
     }
 
     async fn cancel(&self, request: CancelRequest) -> std::result::Result<CancelResponse, String> {
@@ -810,7 +839,7 @@ impl RunClient for SessionRunClient {
             .entry
             .service
             .manager
-            .cancel_run(request)
+            .cancel_with_config(request, &self.app.entry.config)
             .map_err(public_error)
     }
 

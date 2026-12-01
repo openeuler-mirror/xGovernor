@@ -857,34 +857,6 @@ async fn close_session_sweeps_any_unclaimed_stream_for_that_runtime_id() {
 }
 
 #[tokio::test]
-async fn stream_registration_is_rejected_once_the_global_cap_is_reached() {
-    let streams: Mutex<HashMap<String, HashMap<String, StreamEntry>>> = Mutex::new(HashMap::new());
-    for i in 0..MAX_PENDING_STREAMS {
-        let (_tx, rx) = mpsc::channel::<SessionEvent>(1);
-        assert!(
-            register_stream(&streams, "runtime-x", &format!("turn-{i}"), rx).await,
-            "registration {i} must succeed while under the cap"
-        );
-    }
-
-    let (_tx, rx) = mpsc::channel::<SessionEvent>(1);
-    assert!(
-        !register_stream(&streams, "runtime-x", "turn-overflow", rx).await,
-        "the cap must reject registration once MAX_PENDING_STREAMS is reached"
-    );
-    assert_eq!(
-        streams
-            .lock()
-            .await
-            .values()
-            .map(|t| t.len())
-            .sum::<usize>(),
-        MAX_PENDING_STREAMS,
-        "the rejected registration must not have been inserted"
-    );
-}
-
-#[tokio::test]
 async fn sweep_expired_streams_removes_entries_past_the_ttl_and_keeps_fresh_ones() {
     let streams: Mutex<HashMap<String, HashMap<String, StreamEntry>>> = Mutex::new(HashMap::new());
     {
@@ -954,8 +926,8 @@ async fn successful_close_preserves_other_sessions_pending_streams() {
     let (app, state) = test_router_with_state();
     let (closed_sender, closed_receiver) = mpsc::channel(1);
     let (other_sender, other_receiver) = mpsc::channel(1);
-    assert!(register_stream(&state.streams, "runtime-1", "turn-closed", closed_receiver).await);
-    assert!(register_stream(&state.streams, "runtime-2", "turn-other", other_receiver).await);
+    register_stream(&state.streams, "runtime-1", "turn-closed", closed_receiver).await;
+    register_stream(&state.streams, "runtime-2", "turn-other", other_receiver).await;
 
     let response = app
         .oneshot(
@@ -1168,17 +1140,15 @@ async fn failed_close_preserves_streams(
     let (sender, receiver) = mpsc::channel(1);
     let (expiring_sender, expiring_receiver) = mpsc::channel(1);
     let (other_sender, other_receiver) = mpsc::channel(1);
-    assert!(register_stream(&state.streams, "runtime-1", "turn-owner", receiver).await);
-    assert!(
-        register_stream(
-            &state.streams,
-            "runtime-1",
-            "turn-expiring",
-            expiring_receiver
-        )
-        .await
-    );
-    assert!(register_stream(&state.streams, "runtime-2", "turn-other", other_receiver).await);
+    register_stream(&state.streams, "runtime-1", "turn-owner", receiver).await;
+    register_stream(
+        &state.streams,
+        "runtime-1",
+        "turn-expiring",
+        expiring_receiver,
+    )
+    .await;
+    register_stream(&state.streams, "runtime-2", "turn-other", other_receiver).await;
     let response = app
         .clone()
         .oneshot(
@@ -1569,19 +1539,116 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
             (&id, &receipt.run_id, serde_json::to_string(&receipt).unwrap())).unwrap();
         accepted.push(receipt.run_id);
     }
+    let response = restarted
+        .clone()
+        .oneshot(
+            Request::post(turns)
+                .header("authorization", "Bearer service-token")
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(Body::from(slash.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut body = response.into_body();
+    let receipt = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(std::str::from_utf8(&receipt)
+        .unwrap()
+        .contains("event: receipt"));
+    let progress = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let progress = std::str::from_utf8(&progress).unwrap();
+    assert!(progress.contains("event: progress") && progress.contains("当前 · 阶段 Accepted"));
+    let streamed_id = serde_json::from_str::<serde_json::Value>(
+        std::str::from_utf8(&receipt)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    manager.claim(&streamed_id).unwrap();
+    manager
+        .finish(
+            &streamed_id,
+            orchestration_contract::run::RunStatus::Completed,
+            orchestration_contract::run::CleanupStatus::Complete,
+            None,
+        )
+        .unwrap();
+    let rest = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let rest = std::str::from_utf8(&rest).unwrap();
+    assert!(rest.contains("结束 · Completed") && rest.contains("\"terminal\":true"));
     let turn = |verb: String| {
         json!({
             "runtime_id":"runtime-1","text":format!("/xg-go {verb}"),"lease":{"client_id":"owner"}
         })
     };
+    let explicit = restarted
+        .clone()
+        .oneshot(
+            Request::post(turns)
+                .header("authorization", "Bearer service-token")
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(Body::from(
+                    turn(format!("follow {streamed_id} --after 1")).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit.headers()["content-type"], "text/event-stream");
+    let bytes = axum::body::to_bytes(explicit.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let stream = std::str::from_utf8(&bytes).unwrap();
+    let events: Vec<serde_json::Value> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["run_id"], streamed_id);
+    let page = &events[1];
+    assert_eq!(page["after_sequence"], 1);
+    assert_eq!(page["next_sequence"], 3);
+    assert_eq!(page["terminal"], true);
+    let rows = page["rows"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|line| line.as_str().unwrap().starts_with("#2 ")));
+    assert!(rows
+        .iter()
+        .all(|line| !line.as_str().unwrap().starts_with("#1 ")));
+    let text = page["text"].as_str().unwrap();
+    assert!(!text.contains("#1 ") && text.contains("结束 · Completed"));
     let query = |verb| send(restarted.clone(), turns, turn(verb));
     assert_eq!(query("status".into()).await.1["run"]["run_id"], accepted[1]);
     assert_eq!(query("result".into()).await.1["run"]["run_id"], accepted[1]);
     let (_, cancelled) = query("cancel".into()).await;
     assert_eq!(cancelled["run_id"], accepted[1]);
-    assert_eq!(cancelled["status"], "cancelling");
+    assert_eq!(
+        cancelled["status"],
+        if streamed_id == accepted[1] {
+            "completed"
+        } else {
+            "cancelling"
+        }
+    );
     let (_, other) = query(format!("status {}", accepted[0])).await;
-    assert_eq!(other["run"]["status"], "accepted");
+    assert_eq!(
+        other["run"]["status"],
+        if streamed_id == accepted[0] {
+            "completed"
+        } else {
+            "accepted"
+        }
+    );
 
     let response = restarted
         .oneshot(Request::post(bound).body(Body::empty()).unwrap())

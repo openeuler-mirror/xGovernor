@@ -155,6 +155,14 @@ pub enum SessionDomainError {
     Timeout { operation: String, timeout_ms: u64 },
     #[error("session unavailable: {message}")]
     Unavailable { message: String },
+    #[error("execution interrupted: {message}")]
+    ExecInterrupted {
+        message: String,
+        stdout: String,
+        stderr: String,
+        exit_code: Option<i32>,
+        timed_out: Option<bool>,
+    },
     #[error("resource quota exceeded: {scope} (limit {limit})")]
     QuotaExceeded { scope: String, limit: u32 },
     #[error("internal session failure: {message}")]
