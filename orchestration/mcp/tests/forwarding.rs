@@ -3,11 +3,11 @@ use orchestration_contract::{
     execution::{Isolation, NetworkPolicy},
     run::*,
 };
+use orchestration_mcp::{McpServer, RunAction, RunClient};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use tokio::io::BufReader;
-use xgovernor_mcp::{McpServer, RunAction, RunClient};
 
 struct LocalClient {
     calls: Mutex<Vec<(RunAction, Value)>>,

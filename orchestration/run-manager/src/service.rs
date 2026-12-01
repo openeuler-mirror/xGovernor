@@ -2,10 +2,10 @@
 use crate::{Result, RunManager};
 use async_trait::async_trait;
 use orchestration_contract::run::*;
+use orchestration_mcp::RunClient;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use xgovernor_mcp::RunClient;
 
 pub struct Service {
     pub manager: RunManager,

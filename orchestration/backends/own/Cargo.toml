@@ -16,15 +16,14 @@ chrono = "0.4"
 similar = "2"
 sha2 = "0.10.9"
 libc = "0.2"
-xgovernor-runtime-opencode = { path = "../../../apps/runtime-opencode" }
+platform-agent-opencode = { path = "../../../platform/agents/opencode" }
 orchestration-contract = { path = "../../contract" }
-xgovernor-core = { path = "../../../crates/core" }
-xgovernor-manager = { path = "../../../crates/manager" }
-backend = { path = "../../../crates/backend" }
-operation-protocol = { path = "../../../crates/protocol/operation" }
-session-protocol = { path = "../../../crates/protocol/session" }
+session-core = { path = "../../../session/core" }
+platform-sandbox = { path = "../../../platform/sandbox" }
+platform-contracts-operation = { path = "../../../platform/contracts/operation" }
+session-contract = { path = "../../../session/contract" }
 
 [dev-dependencies]
 orchestration-compat = { path = "../../tests" }
-xgovernor-runtime-pi = { path = "../../../apps/runtime-pi" }
-provider-protocol = { path = "../../../crates/protocol/provider" }
+platform-agent-pi = { path = "../../../platform/agents/pi" }
+platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }

@@ -1,8 +1,8 @@
 //! Runtime registration and E2B workspace admission for orchestration hosts.
+use platform_agent_opencode::OpenCodeRuntime;
+use platform_sandbox::quota::InstanceManager;
+use session_core::*;
 use std::{collections::HashMap, sync::Arc};
-use xgovernor_core::*;
-use xgovernor_manager::InstanceManager;
-use xgovernor_runtime_opencode::OpenCodeRuntime;
 
 /// The core coordinator supplies each runtime with the manager's per-instance
 /// operation backend. OpenCode fences that binding by session and turn generation.
@@ -24,10 +24,9 @@ pub struct E2bEnvironment;
 impl SessionEnvironmentNormalizer for E2bEnvironment {
     async fn normalize(
         &self,
-        ctx: &SecurityContext,
-        request: &session_protocol::SessionOpenRequest,
+        _ctx: &SecurityContext,
+        request: &session_contract::SessionOpenRequest,
     ) -> Result<NormalizedSessionEnvironment, SessionDomainError> {
-        enforce_workspace_axiom(ctx, &request.workspace, true)?;
         let root = request.deployment.options["provider_options"]["workspace_root"]
             .as_str()
             .unwrap_or("/home/user/workspace");

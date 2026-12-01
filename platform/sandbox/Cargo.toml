@@ -1,0 +1,31 @@
+[package]
+name = "platform-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+platform-contracts-sandbox = { path = "../contracts/sandbox" }
+platform-contracts-operation = { path = "../contracts/operation" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "time", "sync"] }
+glob = "0.3"
+reqwest = { workspace = true, features = ["stream"] }
+base64.workspace = true
+futures.workspace = true
+uuid.workspace = true
+rand.workspace = true
+tar = "0.4"
+sha2 = "0.10"
+rusqlite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true

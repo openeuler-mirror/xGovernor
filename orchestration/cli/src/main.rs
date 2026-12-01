@@ -198,7 +198,7 @@ async fn run() -> Result<()> {
             limit,
         })?)?,
         Action::Mcp => {
-            xgovernor_mcp::McpServer::new(service)
+            orchestration_mcp::McpServer::new(service)
                 .serve(
                     tokio::io::BufReader::new(tokio::io::stdin()),
                     tokio::io::stdout(),
