@@ -34,6 +34,7 @@ impl Memory {
                         message: "run reclaimed".into(),
                     },
                     usage: BTreeMap::new(),
+                    partial_output: None,
                 });
             }
         }
@@ -203,6 +204,9 @@ impl ExecutionBackend for MemoryBackend {
             .lock()
             .unwrap()
             .mutation("host.export_workspace", &r.context, &r, |m| {
+                if r.max_bytes == Some(0) {
+                    return Err(rejected(ErrorCode::InvalidParams));
+                }
                 let files = match &r.source {
                     WorkspaceRef::Snapshot(id) => m
                         .states
@@ -241,7 +245,7 @@ impl ExecutionBackend for MemoryBackend {
                 let data = archive
                     .into_inner()
                     .map_err(|_| rejected(ErrorCode::Internal))?;
-                if data.len() as u64 > r.max_bytes {
+                if r.max_bytes.is_some_and(|limit| data.len() as u64 > limit) {
                     return Err(rejected(ErrorCode::ExportTooLarge));
                 }
                 use std::io::Write;
@@ -362,6 +366,7 @@ impl ExecutionBackend for MemoryBackend {
                             message: r.reason.clone(),
                         },
                         usage: BTreeMap::new(),
+                        partial_output: None,
                     });
                 }
                 Ok(CancelJobResponse {

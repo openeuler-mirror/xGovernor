@@ -1,5 +1,6 @@
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -16,47 +17,25 @@ pub(crate) struct Omitted {
     reason: &'static str,
 }
 
-pub(crate) const DEFAULT_PATCH_LIMIT: u64 = 8 * 1024 * 1024;
-
 pub(crate) fn selected_patch(
     directory: &Path,
     result: Option<&RunResult>,
-    limit: u64,
+    limit: Option<u64>,
 ) -> (PatchView, Option<String>) {
-    let registered = result.is_some_and(|record| {
-        record.artifacts.iter().any(|artifact| {
-            artifact.artifact_id == "selected.patch"
-                && artifact.kind == "patch"
-                && artifact.media_type == "text/x-diff"
-        })
-    });
-    if !registered {
-        return (PatchView::Unregistered, None);
-    }
-    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
-        return (PatchView::Damaged, None);
-    }
-    let Ok(Some((file, metadata))) = open_regular(&directory.join("selected.patch")) else {
-        return (PatchView::Damaged, None);
+    let (view, file) = patch_file(directory, result, limit);
+    let Some(file) = file else {
+        return (view, None);
     };
-    if metadata.len() > limit {
-        return (
-            PatchView::Omitted {
-                bytes: metadata.len(),
-            },
-            None,
-        );
-    }
     let mut buffer = Vec::new();
-    if file
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut buffer)
-        .is_err()
-    {
+    let read = match limit {
+        Some(limit) => file.take(limit.saturating_add(1)).read_to_end(&mut buffer),
+        None => (&file).read_to_end(&mut buffer),
+    };
+    if read.is_err() {
         return (PatchView::Damaged, None);
     }
     let bytes = buffer.len() as u64;
-    if bytes > limit {
+    if limit.is_some_and(|limit| bytes > limit) {
         return (PatchView::Omitted { bytes }, None);
     }
     match String::from_utf8(buffer) {
@@ -67,6 +46,42 @@ pub(crate) fn selected_patch(
             (PatchView::Delivered { bytes }, Some(text))
         }
         Err(_) => (PatchView::Damaged, None),
+    }
+}
+
+pub(crate) fn selected_patch_metadata(
+    directory: &Path,
+    result: Option<&RunResult>,
+    limit: Option<u64>,
+) -> PatchView {
+    patch_file(directory, result, limit).0
+}
+
+fn patch_file(
+    directory: &Path,
+    result: Option<&RunResult>,
+    limit: Option<u64>,
+) -> (PatchView, Option<File>) {
+    if !result.is_some_and(|record| {
+        record.artifacts.iter().any(|artifact| {
+            artifact.artifact_id == "selected.patch"
+                && artifact.kind == "patch"
+                && artifact.media_type == "text/x-diff"
+        })
+    }) {
+        return (PatchView::Unregistered, None);
+    }
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return (PatchView::Damaged, None);
+    }
+    let Ok(Some((file, metadata))) = open_regular(&directory.join("selected.patch")) else {
+        return (PatchView::Damaged, None);
+    };
+    let bytes = metadata.len();
+    if limit.is_some_and(|limit| bytes > limit) {
+        (PatchView::Omitted { bytes }, None)
+    } else {
+        (PatchView::Delivered { bytes }, Some(file))
     }
 }
 
@@ -95,7 +110,19 @@ pub(crate) fn omissions(directory: &Path, patch: &PatchView) -> Result<Vec<Omitt
 }
 
 pub(crate) fn read_optional_json(path: &Path) -> Result<Option<Value>> {
-    open_regular(path)?
+    // Pin the run directory as well as checking the individual artifact.
+    let Some(parent) = optional(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path.parent().ok_or("missing run directory")?),
+    )?
+    else {
+        return Ok(None);
+    };
+    let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        .join(path.file_name().ok_or("missing artifact name")?);
+    open_regular(&pinned)?
         .map(|(file, _)| serde_json::from_reader(BufReader::new(file)).map_err(Into::into))
         .transpose()
 }

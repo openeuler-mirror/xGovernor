@@ -201,14 +201,14 @@ impl OwnBackend {
             CallContext {
                 plugin_id: admission.plugin,
                 run_id: admission.run,
-                timeout_ms: 1_000,
+                timeout_ms: Some(1_000),
             },
             admission.grants,
             admission.network_policy,
             None,
             Default::default(),
             Environment::E2b,
-            chrono::Duration::hours(24),
+            None,
             None,
         )?;
         for row in reservations {
@@ -362,7 +362,7 @@ mod tests {
                 CallContext {
                     run_id: run.clone(),
                     plugin_id: "test".into(),
-                    timeout_ms: 30_000,
+                    timeout_ms: Some(30_000),
                 },
                 [
                     Capability::PrepareRoot,
@@ -374,7 +374,7 @@ mod tests {
                 None,
                 Default::default(),
                 Environment::E2b,
-                chrono::Duration::hours(24),
+                None,
                 None,
             )
             .unwrap();
@@ -557,7 +557,7 @@ mod tests {
                         call: CallContext {
                             run_id: run.clone(),
                             plugin_id: "test".into(),
-                            timeout_ms: 1000,
+                            timeout_ms: Some(1000),
                         },
                         idempotency_key: operation.idempotency_key.clone(),
                     },

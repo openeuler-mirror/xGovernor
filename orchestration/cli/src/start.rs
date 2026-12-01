@@ -7,7 +7,7 @@ use orchestration_run_manager::{
     config::Configuration,
     entry::{
         command::{start_command, Command, CommandSource},
-        public_error, start, WorkspaceConsent,
+        confirmation_view, public_error, start, WorkspaceConsent,
     },
     service::Service,
     Result,
@@ -32,7 +32,7 @@ pub async fn command(
     )
     .await?;
     if prompt && io::stdin().is_terminal() && response["status"] == "confirmation_required" {
-        confirm_workspace(&response)?;
+        confirm_workspace(&confirmation_view(&response, &entry.config))?;
         return start_command(
             &entry.service,
             &entry.config,
@@ -84,8 +84,11 @@ mod tests {
             .unwrap()
             .request(&config, CommandSource::Local, None)
             .unwrap();
-        let preview = confirmation(&request, None);
-        let text = confirmation_text(&preview).unwrap();
+        let mut preview = confirmation(&request, None);
+        preview["goal"] = json!("repair db_password=fictional-preview");
+        let text = confirmation_text(&confirmation_view(&preview, &config)).unwrap();
+        assert!(!text.contains(preview["confirm_token"].as_str().unwrap()));
+        assert!(!text.contains("fictional-preview"));
         assert!(text.contains("Token 上限 不限"));
         assert!(text.contains("时间上限 不限"));
 
@@ -170,10 +173,21 @@ impl RunClient for McpEntry {
             .map_err(public_error)
     }
 
+    async fn follow_checkpoint(
+        &self,
+        run: &str,
+        after: u64,
+        layout: &orchestration_mcp::display::Settings,
+    ) -> std::result::Result<Option<orchestration_mcp::follow::Follow>, String> {
+        self.service
+            .manager
+            .follow_checkpoint(run, after, layout)
+            .map_err(public_error)
+    }
     async fn cancel(&self, request: CancelRequest) -> std::result::Result<CancelResponse, String> {
         self.service
             .manager
-            .cancel_run(request)
+            .cancel_with_config(request, &self.config)
             .map_err(public_error)
     }
 

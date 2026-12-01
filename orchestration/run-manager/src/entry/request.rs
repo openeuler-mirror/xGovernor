@@ -11,11 +11,9 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
     if request.start_key.trim().is_empty()
         || request.start_key.len() > 256
         || request.goal.trim().is_empty()
-        || request.goal.len() > 16 * 1024
-        || request.content.len() > 64 * 1024
     {
         return Err(invalid_start(
-            "a bounded start key, goal and context are required",
+            "a bounded start key and nonempty goal are required",
         ));
     }
     if matches!(&request.code_source, orchestration_contract::run::CodeSource::Task { task, .. }
@@ -61,6 +59,25 @@ pub fn normalize_start_request(
         })
         .transpose()?
         .or(parameters);
+    if let Some(defaults) = deployment
+        .and_then(|d| d.defaults.as_ref())
+        .and_then(|d| d.budget.as_ref())
+    {
+        let defaults = json!(defaults);
+        for section in ["config", "approval"] {
+            if let Some(fields) = value.get_mut(section).and_then(Value::as_object_mut) {
+                if let Some(budget) = fields
+                    .entry("budget")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                {
+                    for (key, default) in defaults.as_object().expect("budget object") {
+                        budget.entry(key).or_insert_with(|| default.clone());
+                    }
+                }
+            }
+        }
+    }
     let task = value["code_source"]["task"].as_str().unwrap_or("generic");
     let registration = task_registration(task).ok_or_else(|| invalid_start("unknown task name"))?;
     let network = deployment
@@ -136,6 +153,9 @@ pub fn normalize_start_request(
         }
     }
     validate_start_request(&request)?;
+    if let Some(deployment) = deployment {
+        deployment.limits.validate_run_input(&request)?;
+    }
     Ok(request)
 }
 
@@ -194,6 +214,17 @@ mod tests {
             NetworkPolicy::AllowInternet
         );
 
+        assert!(normalize(
+            {
+                let mut large = raw.clone();
+                large["goal"] = json!("x".repeat(16 * 1024 + 1));
+                large
+            },
+            &deployment
+        )
+        .is_ok());
+        deployment.limits.goal_max_bytes = Some(16 * 1024);
+        deployment.limits.context_max_bytes = Some(64 * 1024);
         for (field, limit) in [
             ("start_key", 256),
             ("goal", 16 * 1024),
@@ -217,6 +248,26 @@ mod tests {
                 RunErrorCode::InvalidRequest
             );
         }
+        deployment.defaults =
+            serde_json::from_value(json!({"budget":{"max_tokens":200,"max_time_ms":3000}}))
+                .unwrap();
+        let mut partial = raw.clone();
+        partial["config"] = json!({"budget":{"max_tokens":0}});
+        partial["approval"] = partial["config"].clone();
+        let effective = normalize(partial, &deployment).unwrap().config.budget;
+        assert_eq!(effective.max_tokens, Some(0));
+        assert_eq!(effective.max_time_ms, Some(3000));
+        let mut omitted = raw.clone();
+        omitted["config"] = json!({});
+        omitted["approval"] = json!({});
+        assert_eq!(
+            normalize(omitted, &deployment)
+                .unwrap()
+                .config
+                .budget
+                .max_tokens,
+            Some(200)
+        );
         let mut unknown = raw.clone();
         unknown["code_source"]["task"] = json!("unregistered");
         assert_eq!(

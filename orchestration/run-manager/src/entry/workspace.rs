@@ -210,6 +210,11 @@ fn package_error(
     if let Some(outside) = error.downcast_ref::<GitMetadataOutsideAllowedRoot>() {
         return RunError::new(RunErrorCode::InvalidRequest, outside.to_string());
     }
+    if let Some(limit) =
+        error.downcast_ref::<orchestration_workspace_pack::limits::WorkspaceLimitExceeded>()
+    {
+        return RunError::new(RunErrorCode::InvalidRequest, limit.to_string());
+    }
     fallback()
 }
 
@@ -274,13 +279,15 @@ fn pack_existing(
     path: &Path,
     preview: &Preview,
     git_roots: &[PathBuf],
+    limits: orchestration_workspace_pack::limits::WorkspaceLimits,
 ) -> Result<PreparedPack> {
-    let pack = orchestration_workspace_pack::prepare_scoped_with_git_roots(
+    let pack = orchestration_workspace_pack::prepare_with_limits(
         allowed,
         path,
         Some(&preview.root),
         preview.target.clone(),
         git_roots,
+        limits,
     )
     .map_err(|error| package_error(error.as_ref(), mismatch))?;
     if pack.manifest().archive_sha256 != preview.archive
@@ -321,16 +328,23 @@ pub(super) fn admit(
         if prior.is_some_and(|prior| prior != &approval) {
             return Err(mismatch().into());
         }
-        pack_existing(&allowed, path, &preview, &git_roots)?;
+        pack_existing(
+            &allowed,
+            path,
+            &preview,
+            &git_roots,
+            config.limits.workspace,
+        )?;
         return Ok(Admission::Confirmed(approval));
     }
 
-    let package = orchestration_workspace_pack::prepare_scoped_with_git_roots(
+    let package = orchestration_workspace_pack::prepare_with_limits(
         &allowed,
         path,
         None,
         target.clone(),
         &git_roots,
+        config.limits.workspace,
     )
     .map_err(|error| package_error(error.as_ref(), invalid_root))?;
     let preview = Preview {
@@ -358,7 +372,7 @@ pub(super) fn admit(
     });
     if let WorkspaceConsent::Prompt(prompt) = consent {
         drop(package);
-        prompt(&response)?;
+        prompt(&super::confirmation_view(&response, config))?;
         return admit(
             config,
             request,
@@ -399,7 +413,13 @@ pub(super) fn worker_upload(
     if approval.digest != preview.archive {
         return Err(mismatch().into());
     }
-    let pack = pack_existing(&allowed, path, &preview, &git_roots)?;
+    let pack = pack_existing(
+        &allowed,
+        path,
+        &preview,
+        &git_roots,
+        config.limits.workspace,
+    )?;
     let manifest: &Manifest = pack.manifest();
     let expected = WorkspaceUpload {
         api_base: target.api_base.clone(),
@@ -643,7 +663,7 @@ mod tests {
         let context = CallContext {
             plugin_id: "fixture".into(),
             run_id: "run".into(),
-            timeout_ms: 1000,
+            timeout_ms: Some(1000),
         };
         let executable = f._dir.path().join("fixture-xiaoo");
         fs::write(

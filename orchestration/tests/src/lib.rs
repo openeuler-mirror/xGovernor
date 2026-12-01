@@ -98,8 +98,8 @@ impl Fixture<'_> {
     async fn terminal(&self, job_id: &str) -> JobState {
         // Every wait is bounded by CallContext, and the complete case is bounded
         // as well. A backend must not keep a test alive through empty polls.
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(self.context.timeout_ms);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(self.context.timeout_ms.expect("test deadline"));
         loop {
             let state = self
                 .backend
@@ -320,8 +320,8 @@ pub async fn outcome_unknown_resuming(
     assert_eq!(operation.method, "host.fork");
     assert_eq!(operation.idempotency_key, "uncertain-fork");
     resume.await;
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(f.context.timeout_ms);
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(f.context.timeout_ms.expect("test deadline"));
     let branch = loop {
         match f
             .backend
@@ -443,9 +443,22 @@ pub async fn export_workspace(f: &Fixture<'_>, run_directory: &str) -> Workspace
         source: WorkspaceRef::Branch(branch.clone()),
         run_directory: run_directory.into(),
         path: "selected.tar".into(),
-        max_bytes: 1,
+        max_bytes: Some(1),
         include_vcs_metadata: false,
     };
+    assert!(matches!(
+        f.backend
+            .export_workspace(ExportWorkspaceRequest {
+                context: f.mutation("zero-export-limit"),
+                max_bytes: Some(0),
+                ..request.clone()
+            })
+            .await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::InvalidParams,
+            ..
+        })
+    ));
     assert!(matches!(
         f.backend.export_workspace(request.clone()).await,
         Err(BackendError::Rejected {
@@ -458,7 +471,7 @@ pub async fn export_workspace(f: &Fixture<'_>, run_directory: &str) -> Workspace
         .exists());
     let request = ExportWorkspaceRequest {
         context: f.mutation("export"),
-        max_bytes: 1024 * 1024,
+        max_bytes: None,
         ..request
     };
     let result = f.backend.export_workspace(request.clone()).await.unwrap();

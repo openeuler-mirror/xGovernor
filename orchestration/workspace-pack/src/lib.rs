@@ -14,12 +14,10 @@ use std::process::Command;
 mod git_index;
 mod root;
 use root::{open_at, Root};
+pub mod limits;
+use limits::WorkspaceLimits;
 pub use root::{GitMetadataOutsideAllowedRoot, RootIdentity};
 
-pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
-pub const MAX_CONTENT_BYTES: u64 = 200 * 1024 * 1024;
-pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-pub const MAX_FILES: usize = 10_000;
 pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const EXTRACT_SCRIPT: &str = include_str!("../scripts/extract.py");
 
@@ -83,6 +81,7 @@ pub struct PreparedPack {
     manifest: Manifest,
     archive: Vec<u8>,
     inventory: BTreeMap<String, Entry>,
+    limits: WorkspaceLimits,
 }
 
 impl PreparedPack {
@@ -125,7 +124,7 @@ impl PreparedPack {
             "archive changed; confirm again"
         );
         ensure!(
-            inventory(&self.root)? == self.inventory,
+            inventory(&self.root, self.limits)? == self.inventory,
             "workspace changed; package and confirm again"
         );
         Ok(&self.archive)
@@ -145,7 +144,12 @@ pub fn prepare_scoped(
     expected: Option<&RootIdentity>,
     target: BackendTarget,
 ) -> Result<PreparedPack> {
-    pack(Root::open(allowed, repository, expected)?, target, || {})
+    pack(
+        Root::open(allowed, repository, expected)?,
+        target,
+        WorkspaceLimits::default(),
+        || {},
+    )
 }
 
 /// Allow linked worktree metadata under any explicitly approved deployment root.
@@ -156,9 +160,28 @@ pub fn prepare_scoped_with_git_roots(
     target: BackendTarget,
     git_roots: &[PathBuf],
 ) -> Result<PreparedPack> {
+    prepare_with_limits(
+        allowed,
+        repository,
+        expected,
+        target,
+        git_roots,
+        WorkspaceLimits::default(),
+    )
+}
+
+pub fn prepare_with_limits(
+    allowed: &Path,
+    repository: &Path,
+    expected: Option<&RootIdentity>,
+    target: BackendTarget,
+    git_roots: &[PathBuf],
+    limits: WorkspaceLimits,
+) -> Result<PreparedPack> {
     pack(
         Root::open(allowed, repository, expected)?.with_git_roots(git_roots),
         target,
+        limits,
         || {},
     )
 }
@@ -169,25 +192,35 @@ fn prepare_inner(
     after_write: impl FnOnce(),
 ) -> Result<PreparedPack> {
     let root = std::path::absolute(root)?;
-    pack(Root::open(&root, &root, None)?, target, after_write)
+    pack(
+        Root::open(&root, &root, None)?,
+        target,
+        WorkspaceLimits::default(),
+        after_write,
+    )
 }
 
-fn pack(root: Root, target: BackendTarget, after_write: impl FnOnce()) -> Result<PreparedPack> {
+fn pack(
+    root: Root,
+    target: BackendTarget,
+    limits: WorkspaceLimits,
+    after_write: impl FnOnce(),
+) -> Result<PreparedPack> {
     ensure!(
         !target.provider.trim().is_empty() && !target.configuration_fingerprint.trim().is_empty(),
         "provider identity and configuration fingerprint are required"
     );
-    let initial = inventory(&root)?;
+    let initial = inventory(&root, limits)?;
     let mut files = Vec::new();
     let mut excluded = Vec::new();
     let mut warnings = Vec::new();
     let mut content_bytes = 0;
-    let mut builder = tar::Builder::new(BoundedArchive(Vec::new()));
+    let mut builder = tar::Builder::new(BoundedArchive(Vec::new(), limits.archive_max_bytes));
     root.recheck()?;
     for (path, entry) in &initial {
         match entry {
             Entry::File { record, .. } => {
-                let (bytes, stamp) = read_file(&root.directory, path)?
+                let (bytes, stamp) = read_file(&root.directory, path, limits.file_max_bytes)?
                     .context("file disappeared during packaging")?;
                 ensure!(
                     &classify(path, &bytes, stamp) == entry,
@@ -222,7 +255,7 @@ fn pack(root: Root, target: BackendTarget, after_write: impl FnOnce()) -> Result
     let archive = builder.into_inner()?.0;
     after_write();
     ensure!(
-        inventory(&root)? == initial,
+        inventory(&root, limits)? == initial,
         "workspace changed; package and confirm again"
     );
     let manifest = Manifest {
@@ -241,6 +274,7 @@ fn pack(root: Root, target: BackendTarget, after_write: impl FnOnce()) -> Result
         manifest,
         archive,
         inventory: initial,
+        limits,
     })
 }
 
@@ -290,9 +324,9 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn inventory(root: &Root) -> Result<BTreeMap<String, Entry>> {
+fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<BTreeMap<String, Entry>> {
     root.recheck()?;
-    let index = git_index::snapshot(root)?;
+    let index = git_index::snapshot(root, limits)?;
     let staged = git(index.path(), &["ls-files", "--stage", "-z"])?;
     let modules: BTreeSet<&str> = staged
         .split(|b| *b == 0)
@@ -327,7 +361,7 @@ fn inventory(root: &Root) -> Result<BTreeMap<String, Entry>> {
         {
             Entry::Excluded(Reason::Submodule)
         } else {
-            match read_file(&root.directory, name) {
+            match read_file(&root.directory, name, limits.file_max_bytes) {
                 Ok(Some((bytes, stamp))) => classify(name, &bytes, stamp),
                 Ok(None) => Entry::Excluded(Reason::Deleted),
                 Err(error) => {
@@ -342,14 +376,23 @@ fn inventory(root: &Root) -> Result<BTreeMap<String, Entry>> {
         if let Entry::File { record, .. } = &entry {
             count += 1;
             total += record.bytes;
-            ensure!(
-                count <= MAX_FILES,
-                "workspace exceeds the {MAX_FILES}-file delivery limit; reduce scope"
-            );
-            ensure!(
-                total <= MAX_CONTENT_BYTES,
-                "workspace expanded-byte limit exceeded; reduce scope"
-            );
+            for (parameter, limit, actual) in [
+                (
+                    "max_files",
+                    limits.max_files.map(|limit| limit as u64),
+                    count as u64,
+                ),
+                ("content_max_bytes", limits.content_max_bytes, total),
+            ] {
+                if let Some(limit) = limit.filter(|&limit| actual > limit) {
+                    return Err(limits::WorkspaceLimitExceeded {
+                        parameter,
+                        limit,
+                        actual,
+                    }
+                    .into());
+                }
+            }
         }
         result.insert(name.to_owned(), entry);
     }
@@ -418,7 +461,7 @@ impl std::fmt::Display for Blocked {
 impl std::error::Error for Blocked {}
 
 /// Never follows a workspace symlink, including intermediate directory components.
-fn read_file(root: &File, path: &str) -> Result<Option<(Vec<u8>, Stamp)>> {
+fn read_file(root: &File, path: &str, limit: Option<u64>) -> Result<Option<(Vec<u8>, Stamp)>> {
     let mut directory = root.try_clone()?;
     let mut parts = path.split('/').peekable();
     let mut file = None;
@@ -452,14 +495,17 @@ fn read_file(root: &File, path: &str) -> Result<Option<(Vec<u8>, Stamp)>> {
     if !before.is_file() {
         bail!(Blocked(Reason::NonRegular));
     }
-    if before.len() > MAX_FILE_BYTES {
+    if limit.is_some_and(|limit| before.len() > limit) {
         bail!(Blocked(Reason::FileTooLarge));
     }
     let stamp = Stamp::from(before);
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    match limit {
+        Some(limit) => (&mut file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?,
+        None => file.read_to_end(&mut bytes)?,
+    };
     ensure!(
         Stamp::from(file.metadata()?) == stamp && bytes.len() as u64 == stamp.bytes,
         "workspace file changed while reading: {path}"
@@ -471,12 +517,15 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-struct BoundedArchive(Vec<u8>);
+struct BoundedArchive(Vec<u8>, Option<u64>);
 impl Write for BoundedArchive {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.0.len() as u64 + bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        if self
+            .1
+            .is_some_and(|limit| self.0.len() as u64 + bytes.len() as u64 > limit)
+        {
             return Err(std::io::Error::other(
-                "archive exceeds 100 MiB; reduce scope",
+                "archive exceeds the configured size limit",
             ));
         }
         self.0.extend_from_slice(bytes);
@@ -497,8 +546,19 @@ pub fn validate_package(
     manifest: &Manifest,
     confirmation: &Confirmation,
 ) -> Result<()> {
+    validate_with_limits(bytes, manifest, confirmation, WorkspaceLimits::default())
+}
+
+pub fn validate_with_limits(
+    bytes: &[u8],
+    manifest: &Manifest,
+    confirmation: &Confirmation,
+    limits: WorkspaceLimits,
+) -> Result<()> {
     ensure!(
-        bytes.len() as u64 <= MAX_ARCHIVE_BYTES,
+        limits
+            .archive_max_bytes
+            .is_none_or(|limit| bytes.len() as u64 <= limit),
         "archive limit exceeded"
     );
     ensure!(
@@ -515,8 +575,12 @@ pub fn validate_package(
     );
     ensure!(
         manifest.file_count == manifest.files.len()
-            && manifest.file_count <= MAX_FILES
-            && manifest.content_bytes <= MAX_CONTENT_BYTES,
+            && limits
+                .max_files
+                .is_none_or(|limit| manifest.file_count <= limit)
+            && limits
+                .content_max_bytes
+                .is_none_or(|limit| manifest.content_bytes <= limit),
         "manifest limits exceeded"
     );
     let expected: BTreeMap<_, _> = manifest
@@ -550,7 +614,10 @@ pub fn validate_package(
             .get(path.as_str())
             .context("archive file missing from manifest")?;
         ensure!(
-            entry.size() == expected.bytes && entry.size() <= MAX_FILE_BYTES,
+            entry.size() == expected.bytes
+                && limits
+                    .file_max_bytes
+                    .is_none_or(|limit| entry.size() <= limit),
             "archive file size differs"
         );
         ensure!(

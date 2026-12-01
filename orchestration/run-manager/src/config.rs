@@ -47,10 +47,12 @@ pub struct Configuration {
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
     /// Maximum job and selected-result delivery call duration, clamped to the run deadline when set.
-    #[serde(default = "default_job_timeout")]
-    pub job_timeout_ms: u64,
-    #[serde(default = "default_export_limit")]
-    pub export_max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub limits: crate::limits::Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_max_bytes: Option<u64>,
     /// Distribution root containing plugins/opencode and skills/xg-go.
     pub package_directory: Option<PathBuf>,
 }
@@ -62,18 +64,6 @@ pub struct RunDefaults {
 }
 
 impl Configuration {
-    pub fn run_budget(&self, max_tokens: Option<u64>, max_time_ms: Option<u64>) -> BudgetLimits {
-        let defaults = self
-            .defaults
-            .as_ref()
-            .and_then(|value| value.budget.as_ref());
-        BudgetLimits {
-            max_tokens: max_tokens.or_else(|| defaults.and_then(|budget| budget.max_tokens)),
-            max_time_ms: max_time_ms.or_else(|| defaults.and_then(|budget| budget.max_time_ms)),
-            max_cost_microunits: defaults.and_then(|budget| budget.max_cost_microunits),
-        }
-    }
-
     pub fn resolve_model(&self, name: &str) -> Result<ResolvedModel> {
         let entry = self
             .models
@@ -107,7 +97,11 @@ impl Configuration {
                 *directory = parent.join(&directory);
             }
         }
-        if config.job_timeout_ms == 0 {
+        config.limits.apply_environment()?;
+        if config.export_max_bytes == Some(0) {
+            return Err("export_max_bytes=0 must be positive when configured".into());
+        }
+        if config.job_timeout_ms == Some(0) {
             return Err("job_timeout_ms must be positive".into());
         }
         if config.lease_ttl_ms < 300 {
@@ -116,15 +110,13 @@ impl Configuration {
         Ok(config)
     }
 
-    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: Option<u64>) -> u64 {
-        let limit = match method {
-            "host.agent_turn" | "host.exec" => self.job_timeout_ms,
-            "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
-            _ => 30_000,
-        };
-        remaining_ms
-            .map_or(limit, |remaining| remaining.min(limit))
-            .max(1)
+    pub(crate) fn operation_timeout_ms(
+        &self,
+        method: &str,
+        remaining_ms: Option<u64>,
+    ) -> Option<u64> {
+        self.limits
+            .operation_timeout_ms(method, self.job_timeout_ms, remaining_ms)
     }
 
     pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
@@ -407,18 +399,11 @@ pub struct GitWorkspace {
     pub commit: String,
 }
 
-fn default_job_timeout() -> u64 {
-    1_800_000
-}
-
 fn default_lease() -> u64 {
     30_000
 }
 fn default_python() -> PathBuf {
     "python3".into()
-}
-fn default_export_limit() -> u64 {
-    256 * 1024 * 1024
 }
 pub(crate) struct TaskRegistration {
     aliases: &'static [&'static str],
@@ -546,8 +531,16 @@ impl Configuration {
                 ),
             )?),
         };
-        orchestration_workspace_pack::prepare(path, target)
-            .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
+        let path = std::path::absolute(path)?;
+        orchestration_workspace_pack::prepare_with_limits(
+            &path,
+            &path,
+            None,
+            target,
+            &[],
+            self.limits.workspace,
+        )
+        .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
     }
 
     /// A managed SWE solve and its official evaluation share one instance.
@@ -686,23 +679,31 @@ mod tests {
 
     #[test]
     fn job_deadlines_obey_configuration_and_remaining_budget() {
-        let mut config: Configuration = serde_json::from_value(serde_json::json!({
+        let mut input = serde_json::json!({
             "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {}
-        }))
-        .unwrap();
+        });
+        let config: Configuration = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(config.operation_timeout_ms("host.exec", None), None);
         assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", None),
-            1_800_000
+            config.operation_timeout_ms("host.exec", Some(900_000)),
+            Some(900_000)
         );
-        config.job_timeout_ms = 2_400_000;
-        assert_eq!(config.operation_timeout_ms("host.exec", None), 2_400_000);
+        input["limits"] = serde_json::json!({"agent_turn_timeout_s": 1});
+        let config: Configuration = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(config.operation_timeout_ms("host.agent_turn", None), None);
+        input["job_timeout_ms"] = serde_json::json!(2_400_000);
+        let config: Configuration = serde_json::from_value(input).unwrap();
         assert_eq!(
-            config.operation_timeout_ms("host.exec", Some(3_600_000)),
-            2_400_000
+            config.operation_timeout_ms("host.exec", None),
+            Some(2_400_000)
+        );
+        assert_eq!(
+            config.operation_timeout_ms("host.agent_turn", Some(3_600_000)),
+            Some(2_400_000)
         );
         assert_eq!(
             config.operation_timeout_ms("host.agent_turn", Some(900_000)),
-            900_000
+            Some(900_000)
         );
     }
 }

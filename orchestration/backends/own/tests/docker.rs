@@ -77,7 +77,7 @@ async fn execution_interface_on_docker() {
         let context = CallContext {
             plugin_id: "compat".into(),
             run_id: case.into(),
-            timeout_ms: 180_000,
+            timeout_ms: Some(180_000),
         };
         let backend = OwnBackend::open_docker(
             &root.join(format!("{case}.db")),
@@ -259,7 +259,7 @@ impl ExecutionBackend for BoundedFork<'_> {
         self.0.capabilities()
     }
     async fn fork(&self, mut request: ForkRequest) -> BackendResult<Branch> {
-        request.context.call.timeout_ms = 1;
+        request.context.call.timeout_ms = Some(1);
         self.0.fork(request).await
     }
     async fn snapshot(&self, request: SnapshotRequest) -> BackendResult<Snapshot> {

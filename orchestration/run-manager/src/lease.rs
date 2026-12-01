@@ -62,7 +62,11 @@ impl Heartbeat {
             .contains(&Capability::RenewRunLease);
         let interval_ms = (ttl_ms / 6).max(1);
         let period = Duration::from_millis(interval_ms);
-        context.timeout_ms = context.timeout_ms.min(interval_ms);
+        context.timeout_ms = Some(
+            context
+                .timeout_ms
+                .map_or(interval_ms, |ms| ms.min(interval_ms)),
+        );
         let mut heartbeat = Self {
             backend,
             context,
@@ -122,7 +126,7 @@ impl Heartbeat {
             },
             ttl_ms: self.ttl_ms,
         };
-        let deadline = Duration::from_millis(self.context.timeout_ms);
+        let deadline = Duration::from_millis(self.context.timeout_ms.expect("bounded heartbeat"));
         let reason = match timeout(deadline, self.backend.renew_run_lease(request)).await {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(error @ BackendError::Rejected { .. })) => error.to_string(),

@@ -24,6 +24,14 @@ impl OwnBackend {
                         .is_ok_and(|expiry| expiry > chrono::Utc::now())
             }))
     }
+    pub(super) fn run_lease_expiry(&self) -> BackendResult<String> {
+        self.0
+            .store
+            .get::<LeaseRecord>("lease", "run")?
+            .map(|lease| lease.expires_at)
+            .ok_or_else(|| error(ErrorCode::RunNotFound, "run lease missing"))
+    }
+
     pub(super) fn require_live(&self) -> BackendResult<()> {
         if self.run_live()? {
             Ok(())
@@ -43,7 +51,7 @@ impl OwnBackend {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
-                let backend = OwnBackend(inner);
+                let backend = OwnBackend(inner, Default::default());
                 if tokio::time::Instant::now() >= next_maintenance
                     && matches!(backend.run_live(), Ok(true))
                 {
@@ -246,7 +254,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
  if '.git' in files: os.unlink(os.path.join(parent,'.git'))
 
 "#;
-                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: Some(request.context.call.timeout_ms), ..Default::default() }).await.map_err(internal)?;
+                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: request.context.call.timeout_ms, ..Default::default() }).await.map_err(internal)?;
                     if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into()); }
                     }
                 }
@@ -473,7 +481,13 @@ for parent, dirs, files in os.walk('.', onerror=fail):
     ) -> BackendResult<RunReclaimed> {
         self.check(&r.context.call, Some(Capability::ReclaimRun))?;
         let b = self.clone();
-        let budget = Duration::from_millis(r.context.call.timeout_ms.saturating_sub(100));
+        let budget = Duration::from_millis(
+            r.context
+                .call
+                .timeout_ms
+                .unwrap_or(120_000)
+                .saturating_sub(100),
+        );
         match self
             .mutation(&r.context, "host.reclaim_run", &r, async move {
                 b.reclaim_resources(budget, false, &[])
@@ -493,7 +507,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
     ) -> BackendResult<WorkspaceExported> {
         let deadline = startup_deadline(&r.context.call);
         self.check(&r.context.call, Some(Capability::ExportWorkspace))?;
-        if r.max_bytes == 0 {
+        if r.max_bytes == Some(0) {
             return Err(error(
                 ErrorCode::InvalidParams,
                 "positive export limit required",
@@ -545,11 +559,14 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                     "-B".into(),
                     "-c".into(),
                     script.into(),
-                    request.max_bytes.to_string(),
+                    request
+                        .max_bytes
+                        .map(|limit| limit.to_string())
+                        .unwrap_or_default(),
                     request.include_vcs_metadata.to_string(),
                 ],
                 cwd: Some(backend.paths().workspace_root().clone()),
-                timeout_ms: Some(request.context.call.timeout_ms),
+                timeout_ms: request.context.call.timeout_ms,
                 ..Default::default()
             })
             .await
@@ -589,7 +606,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                     break;
                 }
                 size += count as u64;
-                if size > request.max_bytes {
+                if request.max_bytes.is_some_and(|limit| size > limit) {
                     return Err(error(
                         ErrorCode::ExportTooLarge,
                         "complete workspace archive exceeds limit",
@@ -959,7 +976,7 @@ mod tests {
         let call = CallContext {
             plugin_id: "test".into(),
             run_id: "run".into(),
-            timeout_ms: 5000,
+            timeout_ms: Some(5000),
         };
         let backend = OwnBackend::open(
             Path::new(":memory:"),

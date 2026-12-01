@@ -4,8 +4,11 @@ pub mod config;
 pub mod entry;
 mod export;
 mod lease;
+pub mod limits;
 mod recording;
+mod redaction;
 pub mod service;
+mod stdio;
 mod store;
 pub mod worker;
 

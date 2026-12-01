@@ -317,7 +317,7 @@ impl OwnBackend {
         root: &str,
         selection: Value,
         llm: Option<ResolvedModel>,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(), MutationFailure> {
         self.require_live()?;
         let branch_gate = self.branch_lock(branch);
@@ -506,12 +506,15 @@ impl OwnBackend {
         } else {
             chrono::Utc::now()
         };
-        let expires_at = if self.0.worktree.is_some() {
-            provider_expiry.ok_or_else(|| internal("worktree checkpoint expiry missing"))?
-        } else {
-            ttl_start + self.0.snapshot_ttl
-        }
-        .to_rfc3339();
+        let expires_at = match self.0.environment {
+            Environment::E2b => self.run_lease_expiry()?,
+            Environment::Docker => {
+                (ttl_start + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
+            }
+            Environment::Worktree(_) => provider_expiry
+                .ok_or_else(|| internal("worktree checkpoint expiry missing"))?
+                .to_rfc3339(),
+        };
         self.0.store.insert(
             "state",
             &state_id,
@@ -532,7 +535,7 @@ impl OwnBackend {
         state_id: &str,
         branch: &str,
         inherit: bool,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(), MutationFailure> {
         let _snapshot = self.0.snapshots.restoring(state_id).await;
         let state = self.state(state_id)?;
@@ -593,7 +596,7 @@ impl OwnBackend {
         branch: &str,
         inherit: bool,
         purpose: AdmissionPurpose,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(), MutationFailure> {
         if manifest.backend_id != self.backend_id() {
             return Err(error(
@@ -723,7 +726,7 @@ impl OwnBackend {
         self.stop_branch_target(&target).await
     }
 
-    async fn stop_branch_target(
+    pub(super) async fn stop_branch_target(
         &self,
         target: &platform_sandbox::quota::CleanupTarget,
     ) -> BackendResult<()> {
@@ -1030,6 +1033,9 @@ impl OwnBackend {
     }
 
     pub(super) async fn expire_snapshots(&self, blocked: &[String]) -> BackendResult<()> {
+        if self.0.environment == Environment::E2b {
+            return Ok(());
+        }
         let mut first = None;
         for (id, state) in self.0.store.list::<StateRecord>("state")? {
             let source = &state.manifest.workspace.workspace_id;
@@ -1145,6 +1151,164 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn host_exec_reclaims_only_the_instance_with_a_lost_receipt() {
+        use crate::e2b_test_fixture::{run, ADDRESS};
+        use platform_contracts_sandbox::{ProviderInstance, ProviderKind};
+        use platform_sandbox::ProviderInstanceLedger;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let Ok(address) = std::env::var(ADDRESS) else {
+            run(
+                "runtime::tests::host_exec_reclaims_only_the_instance_with_a_lost_receipt",
+                include_str!("../tests/fixtures/e2b_exec.py"),
+                Duration::from_secs(40),
+            )
+            .await;
+            return;
+        };
+        let provider = Arc::new(E2bProvider::new().with_cleanup_options(json!({
+            "api_base": address, "api_key":"fixture", "domain":"fixture.invalid",
+            "envd_scheme":"http", "workspace_root":"/workspace"
+        })));
+        let ledger = Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap());
+        for id in ["branch", "sibling"] {
+            let instance: ProviderInstance = serde_json::from_value(json!({
+                "backend_id":"e2b", "provider":"e2b", "instance_id":id, "state":"active",
+                "metadata":{"workspace_root":"/workspace", "owner_ref":"owner"},
+                "created_at_ms":1, "updated_at_ms":1,
+            }))
+            .unwrap();
+            ledger.record_created(id, "owner", &instance).await.unwrap();
+        }
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider,
+            ledger.clone(),
+            ProviderKind("e2b".into()),
+            InstanceManagerConfig::new(2),
+        ));
+        assert_eq!(manager.reconcile().await.unwrap().confirmed.len(), 2);
+        let sibling = manager.backend_for("sibling").unwrap();
+        let context = CallContext {
+            plugin_id: "plugin".into(),
+            run_id: "run".into(),
+            timeout_ms: None,
+        };
+        let host = OwnBackend::open(
+            Path::new(":memory:"),
+            provider_fixture_runtime(true),
+            manager.clone(),
+            json!({}),
+            "owner".into(),
+            context.clone(),
+            [Capability::Exec].into(),
+            NetworkPolicy::Offline,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        host.0
+            .store
+            .put(
+                "lease",
+                "run",
+                &crate::host::LeaseRecord {
+                    expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    reclaiming: false,
+                },
+            )
+            .unwrap();
+        host.0
+            .store
+            .put(
+                "branch",
+                "branch",
+                &BranchRecord {
+                    released: false,
+                    output: String::new(),
+                    root: false,
+                },
+            )
+            .unwrap();
+        for command in ["receipt", "disconnect"] {
+            let job = host
+                .exec(ExecRequest {
+                    context: MutationContext {
+                        call: context.clone(),
+                        idempotency_key: command.into(),
+                    },
+                    branch_id: "branch".into(),
+                    argv: vec![command.into()],
+                    cwd: "/workspace".into(),
+                })
+                .await
+                .unwrap();
+            if command == "disconnect" {
+                let endpoint = address.strip_prefix("http://").unwrap();
+                let mut fixture = TcpStream::connect(endpoint).await.unwrap();
+                fixture
+                    .write_all(b"GET /fixture/reconnected HTTP/1.0\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut status = String::new();
+                fixture.read_to_string(&mut status).await.unwrap();
+                assert!(status.starts_with("HTTP/1.0 200"));
+                assert!(matches!(
+                    host.job(&job.job_id).unwrap().state,
+                    JobState::Accepted
+                ));
+                manager
+                    .backend_for("branch")
+                    .unwrap()
+                    .execution_control()
+                    .unwrap()
+                    .block_turn(&job.job_id)
+                    .unwrap();
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                host.wait_job(context.clone(), &job.job_id),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if command == "receipt" {
+                assert!(
+                    matches!(result, JobState::Completed(job) if job.output == "receipt" && job.exit_code == Some(7))
+                );
+                assert!(manager.backend_for("branch").is_ok());
+            } else {
+                assert!(matches!(&result, JobState::Failed(job)
+                    if job.failure.code == "operation_result_unknown" && job.partial_output.as_deref() == Some("stdout:\npartial")));
+                assert!(matches!(
+                    host.job(&job.job_id).unwrap().state,
+                    JobState::Accepted
+                ));
+                assert!(host.heartbeat().await.is_err());
+                assert!(manager.backend_for("branch").is_ok());
+                host.heartbeat().await.unwrap();
+                assert_eq!(host.job(&job.job_id).unwrap().state, result);
+                assert!(manager.backend_for("branch").is_err());
+                let retired = ledger
+                    .recorded_instance(&ProviderKind("e2b".into()), "branch")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retired.instance_id.0, "branch");
+                assert_eq!(
+                    retired.state,
+                    platform_contracts_sandbox::ProviderLifecycleState::Deleted
+                );
+            }
+            assert!(Arc::ptr_eq(
+                &sibling,
+                &manager.backend_for("sibling").unwrap()
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn managed_stop_skips_a_replaced_generation() {
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::local::LocalProvider;
@@ -1165,14 +1329,14 @@ pub(crate) mod tests {
             CallContext {
                 plugin_id: "plugin".into(),
                 run_id: "run".into(),
-                timeout_ms: 1000,
+                timeout_ms: Some(1000),
             },
             BTreeSet::new(),
             NetworkPolicy::Offline,
             None,
             Default::default(),
             Environment::Docker,
-            chrono::Duration::hours(24),
+            Some(chrono::Duration::hours(24)),
             None,
         )
         .unwrap();
@@ -1209,7 +1373,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn snapshot_test_backend(path: &Path) -> OwnBackend {
+    fn snapshot_test_backend(path: &Path, environment: Environment) -> OwnBackend {
         use platform_sandbox::docker::{DockerConfig, DockerLimits, DockerProvider};
 
         let provider = Arc::new(
@@ -1223,6 +1387,9 @@ pub(crate) mod tests {
             })
             .unwrap(),
         );
+        let ttl = provider
+            .snapshot_ttl()
+            .map(|value| chrono::Duration::from_std(value).unwrap());
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider,
@@ -1230,7 +1397,7 @@ pub(crate) mod tests {
             platform_contracts_sandbox::ProviderKind("docker".into()),
             InstanceManagerConfig::new(1),
         ));
-        OwnBackend::open(
+        OwnBackend::open_for_environment(
             &path.join("own.sqlite"),
             Arc::new(OpenCodeRuntime::new("unused")),
             manager,
@@ -1239,12 +1406,15 @@ pub(crate) mod tests {
             CallContext {
                 plugin_id: "plugin".into(),
                 run_id: "run".into(),
-                timeout_ms: 1000,
+                timeout_ms: Some(1000),
             },
             BTreeSet::new(),
             NetworkPolicy::Offline,
             None,
             Default::default(),
+            environment,
+            ttl,
+            None,
         )
         .unwrap()
     }
@@ -1252,7 +1422,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn root_rejection_precedes_the_provider_intent() {
         let dir = SnapshotTestDir(std::env::temp_dir().join(id()));
-        let backend = snapshot_test_backend(&dir.0);
+        let backend = snapshot_test_backend(&dir.0, Environment::E2b);
         let expires_at = chrono::Utc::now() + chrono::Duration::minutes(1);
         let lease = json!({"expires_at": expires_at.to_rfc3339(), "reclaiming": false});
         backend.0.store.put("lease", "run", &lease).unwrap();
@@ -1279,7 +1449,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn heartbeat_settles_uncreated_snapshot_by_exact_reference() {
         let dir = SnapshotTestDir(std::env::temp_dir().join(id()));
-        let backend = snapshot_test_backend(&dir.0);
+        let backend = snapshot_test_backend(&dir.0, Environment::E2b);
         backend
             .0
             .store
@@ -1309,7 +1479,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unreadable_runtime_rows_protect_snapshots_during_heartbeat_and_cleanup() {
         let dir = SnapshotTestDir(std::env::temp_dir().join(id()));
-        let backend = snapshot_test_backend(&dir.0);
+        let backend = snapshot_test_backend(&dir.0, Environment::Docker);
         let db = rusqlite::Connection::open(dir.0.join("own.sqlite")).unwrap();
         for (kind, runtime) in [
             ("branch", "damaged-branch"),
@@ -1458,7 +1628,7 @@ pub(crate) mod tests {
             CallContext {
                 plugin_id: "plugin".into(),
                 run_id: "run".into(),
-                timeout_ms: 1000,
+                timeout_ms: Some(1000),
             },
             BTreeSet::new(),
             NetworkPolicy::Offline,
@@ -1466,6 +1636,11 @@ pub(crate) mod tests {
             Default::default(),
         )
         .unwrap();
+        let lease = |minutes| crate::host::LeaseRecord {
+            expires_at: (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339(),
+            reclaiming: false,
+        };
+        backend.0.store.put("lease", "run", &lease(1)).unwrap();
         let published = backend
             .capture_prepared_root("root", async {
                 // The provider lookup can see the new snapshot while the capture
@@ -1484,7 +1659,7 @@ pub(crate) mod tests {
                     },
                 )?;
                 backend.heartbeat().await?;
-                let expires_at = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+                let expires_at = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
                 let manifest = SnapshotManifest::new(
                     BackendId("e2b".into()),
                     ProviderSnapshotId("snapshot-live".into()),
@@ -1513,7 +1688,16 @@ pub(crate) mod tests {
                 })
             })
             .await;
-        assert_eq!(published.unwrap().state_id, state_id);
+        let published = published.unwrap();
+        assert_eq!(published.state_id, state_id);
+        backend.heartbeat().await.unwrap();
+        assert!(backend.state(state_id).is_ok());
+        let renewed = lease(2);
+        backend.0.store.put("lease", "run", &renewed).unwrap();
+        assert_eq!(
+            backend.snapshot_receipt(published).unwrap().expires_at,
+            renewed.expires_at
+        );
         assert!(
             !provider_snapshot_deleted.load(Ordering::Acquire),
             "heartbeat deleted the provider snapshot before root publication"
@@ -1579,7 +1763,7 @@ pub(crate) mod tests {
             CallContext {
                 plugin_id: "plugin".into(),
                 run_id: "run".into(),
-                timeout_ms: 1000,
+                timeout_ms: Some(1000),
             },
             BTreeSet::new(),
             NetworkPolicy::Offline,

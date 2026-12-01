@@ -23,7 +23,7 @@ def manifest(maximum):
     for parent, dirs, files, directory in os.fwalk(".", onerror=scan_error):
         dirs[:] = [name for name in dirs if name != ".git"]
         for name in files:
-            if len(result) >= maximum:
+            if maximum is not None and len(result) >= maximum:
                 sys.exit(42)
             path = os.path.relpath(os.path.join(parent, name))
             path.encode("utf-8")
@@ -52,9 +52,8 @@ def read_file(path, maximum):
         os.close(directory)
 
 
-def read_changed(paths):
+def read_changed(paths, remaining):
     result = {}
-    remaining = 16 * 1024 * 1024
     for path in paths:
         if any(part in ("", ".", "..") for part in path.split("/")):
             raise ValueError("diff requires workspace-relative paths")
@@ -67,6 +66,6 @@ def read_changed(paths):
 
 
 if sys.argv[1] == "manifest":
-    print(json.dumps(manifest(int(sys.argv[2]))))
+    print(json.dumps(manifest(int(sys.argv[2]) if sys.argv[2] else None)))
 else:
-    print(json.dumps(read_changed(sys.argv[2:])))
+    print(json.dumps(read_changed(sys.argv[3:], int(sys.argv[2]))))

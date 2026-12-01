@@ -1,0 +1,164 @@
+use std::{
+    collections::VecDeque,
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant},
+};
+
+use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::{self, Event, KeyCode, KeyModifiers},
+    execute, queue,
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use orchestration_mcp::{
+    display::Settings,
+    follow::{Follow, REFRESH},
+    RunClient,
+};
+use orchestration_run_manager::Result;
+
+struct Screen;
+impl Screen {
+    fn open() -> io::Result<Self> {
+        let screen = Self;
+        terminal::enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        Ok(screen)
+    }
+}
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+pub async fn run(
+    client: &impl RunClient,
+    run: &str,
+    after: Option<u64>,
+    frames: bool,
+) -> Result<()> {
+    let screen = (io::stdout().is_terminal() && io::stdin().is_terminal() && !frames)
+        .then(Screen::open)
+        .transpose()?;
+    let mut history = Vec::new();
+    let result = observe(client, run, after, frames, screen.is_some(), &mut history).await;
+    drop(screen);
+    if !history.is_empty() {
+        println!("{}", history.join("\n"));
+    }
+    result
+}
+
+async fn observe(
+    client: &impl RunClient,
+    run: &str,
+    mut after: Option<u64>,
+    frames: bool,
+    interactive: bool,
+    history: &mut Vec<String>,
+) -> Result<()> {
+    let mut physical = VecDeque::new();
+    let mut wrapped = 0;
+    let mut last_width = None;
+    let mut scroll = 0usize;
+    let mut follow = Follow::default();
+    loop {
+        let page = follow.read(client, run, after).await?;
+        after = Some(page.next_sequence);
+        let delay = if page.has_more {
+            Duration::ZERO
+        } else {
+            REFRESH
+        };
+        if !interactive {
+            if frames {
+                println!("{}", serde_json::to_string(&page)?);
+            } else if !page.text.is_empty() {
+                println!("{}", page.text);
+            }
+            if page.terminal {
+                return Ok(());
+            }
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        history.extend(page.details);
+        // Reconnecting without a cursor starts at the latest known view.
+        if history.is_empty() {
+            history.extend(
+                page.frame
+                    .lines()
+                    .skip(1)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        let until = Instant::now() + delay;
+        loop {
+            let (width, height) = terminal::size()?;
+            let mut layout = Settings::from_env()?;
+            layout.width = layout.width.min(usize::from(width)).max(1);
+            let header = layout.rows(&page.state);
+            let header = &header[..header.len().min(usize::from(height).saturating_sub(2))];
+            layout.height = layout
+                .height
+                .min(usize::from(height).saturating_sub(header.len() + 1));
+            if last_width != Some(layout.width) {
+                last_width = Some(layout.width);
+                physical.clear();
+                wrapped = 0;
+            }
+            let previous = physical.len();
+            physical.extend(history[wrapped..].iter().flat_map(|line| layout.rows(line)));
+            if scroll > 0 && wrapped > 0 {
+                scroll += physical.len() - previous;
+            }
+            wrapped = history.len();
+            scroll = scroll.min(physical.len().saturating_sub(layout.height));
+            let end = physical.len() - scroll;
+            let start = end.saturating_sub(layout.height);
+            let mut output = io::stdout().lock();
+            queue!(output, MoveTo(0, 0), Clear(ClearType::All))?;
+            for (idx, line) in header
+                .iter()
+                .chain(physical.range(start..end))
+                .take(height.into())
+                .enumerate()
+            {
+                queue!(output, MoveTo(0, idx as u16))?;
+                write!(output, "{line}")?;
+            }
+            queue!(output, MoveTo(0, height.saturating_sub(1)))?;
+            write!(output, "↑↓ / PgUp PgDn · End 跟随 · q 脱离")?;
+            output.flush()?;
+            drop(output);
+            if page.terminal {
+                history.extend(page.finished);
+                return Ok(());
+            }
+            if !event::poll(until.saturating_duration_since(Instant::now()))? {
+                break;
+            }
+            if let Event::Key(key) = event::read()? {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(())
+                    }
+                    KeyCode::Up => scroll = scroll.saturating_add(1),
+                    KeyCode::Down => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageUp => scroll = scroll.saturating_add(layout.height),
+                    KeyCode::PageDown => scroll = scroll.saturating_sub(layout.height),
+                    KeyCode::Home => scroll = physical.len(),
+                    KeyCode::End => scroll = 0,
+                    _ => {}
+                }
+            }
+            if Instant::now() >= until {
+                break;
+            }
+        }
+    }
+}
