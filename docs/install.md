@@ -13,14 +13,14 @@
 
 ## 安装
 
-安装包在发布页 `<发布地址>` 提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
+安装包在[发布页](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
 
 ### 在线安装
 
 主机可以访问发布页时，执行以下命令下载并安装：
 
 ```bash
-(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://<发布地址>/install.sh | sh -s -- --base-url https://<发布地址>)
+(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0/install.sh | sh -s -- --base-url https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0)
 ```
 
 ### 离线安装
@@ -47,7 +47,7 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
 
 ```bash
 # 在线安装：选项写在 --base-url 的地址之后
-(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://<发布地址>/install.sh | sh -s -- --base-url https://<发布地址> --plugin opencode --plugin xiaoo --with-server)
+(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0/install.sh | sh -s -- --base-url https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0 --plugin opencode --plugin xiaoo --with-server)
 
 # 离线安装：选项写在 --from 的目录之后
 sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode --plugin xiaoo --with-server
