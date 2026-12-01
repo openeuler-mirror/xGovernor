@@ -31,9 +31,19 @@ const MAX_CONTENT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SlashOptions {
+pub(crate) struct SlashOptions {
     config: RunConfig,
     approval: Option<StartApproval>,
+}
+
+impl SlashOptions {
+    pub(crate) fn from_turn(turn: &SessionTurnRequest) -> serde_json::Result<Option<Self>> {
+        turn.ext
+            .get("xg_go")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+    }
 }
 
 pub struct SessionRunApplication {
@@ -72,7 +82,6 @@ impl SessionRunApplication {
                 if !path.is_absolute() {
                     return Err("allowed workspace root must be absolute".into());
                 }
-                let path = path.canonicalize()?;
                 if !path.is_dir() {
                     return Err("allowed workspace root must be a directory".into());
                 }
@@ -136,14 +145,8 @@ impl SessionRunApplication {
         ctx: &SecurityContext,
         turn: SessionTurnRequest,
         goal: &str,
+        options: Option<SlashOptions>,
     ) -> std::result::Result<Value, EntryError> {
-        let options = turn
-            .ext
-            .get("mcts")
-            .cloned()
-            .map(serde_json::from_value::<SlashOptions>)
-            .transpose()
-            .map_err(|error| EntryError::BadRequest(error.to_string()))?;
         let Some(SlashOptions {
             config,
             approval: Some(approval),
@@ -161,7 +164,7 @@ impl SessionRunApplication {
                 "start_key": turn.client_request_id,
                 "goal": goal,
                 "budget": options.as_ref().map(|options| &options.config.budget),
-                "message": "Confirm the budget in ext.mcts.approval and submit with client_request_id."
+                "message": "Confirm the budget in ext.xg_go.approval and submit with client_request_id."
             }));
         };
         let request = StartRequest {
@@ -221,6 +224,10 @@ impl SessionRunApplication {
                 "approved budget must match the requested budget".into(),
             ));
         }
+        orchestration_run_manager::config::check_request_cost(&self.entry.config, &request)
+            .map_err(|error| SessionDomainError::InvalidRequest {
+                message: error.to_string(),
+            })?;
         request.source_session = Some(source);
         let key = request.start_key.clone();
         let id = format!(
@@ -322,6 +329,12 @@ impl SessionRunApplication {
             job.receipt = Some(receipt);
             return Ok(());
         }
+        if let Err(error) =
+            orchestration_run_manager::config::check_request_cost(&self.entry.config, &job.request)
+        {
+            job.rejection = Some(error.to_string());
+            return Ok(());
+        }
         match self
             .sessions
             .authorize_hosted_run(ctx, &job.runtime_id, job.generation, lease)
@@ -420,7 +433,7 @@ impl SessionRunApplication {
         Ok(())
     }
 
-    async fn start_standalone(&self, mut request: StartRequest) -> Result<Value> {
+    async fn start_standalone(&self, request: StartRequest) -> Result<Value> {
         if request.start_key.starts_with(HOSTED_KEY_PREFIX) {
             return Err(RunError::new(
                 RunErrorCode::InvalidRequest,
@@ -444,20 +457,17 @@ impl SessionRunApplication {
             )
             .into());
         }
-        match &mut request.code_source {
+        match &request.code_source {
             CodeSource::Task { .. } => {}
             CodeSource::LocalRepository { path } => {
-                let canonical = path.canonicalize().map_err(|_| {
-                    RunError::new(
-                        RunErrorCode::InvalidRequest,
-                        "repository is not an allowed workspace",
-                    )
-                })?;
                 if !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
                     || !self
                         .workspace_roots
                         .iter()
-                        .any(|root| canonical.starts_with(root))
+                        .any(|root| path.starts_with(root))
                 {
                     return Err(RunError::new(
                         RunErrorCode::InvalidRequest,
@@ -465,7 +475,6 @@ impl SessionRunApplication {
                     )
                     .into());
                 }
-                *path = canonical;
             }
             _ => {
                 return Err(RunError::new(

@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from xgovernor_mcts.tests.mock_search import run_mock_search
-from xgovernor_mcts.benchmarks.scripted_host import ScriptedHost
+from mock_search import run_mock_search
+from scripted_host import ScriptedHost
 
 
 class ScriptedHostTest(unittest.TestCase):

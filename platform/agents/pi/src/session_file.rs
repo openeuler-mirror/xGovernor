@@ -284,7 +284,7 @@ fn validate_last_line_is_complete_turn(path: &Path) -> Result<(), SessionFileErr
 
 /// Maximum characters retained per exported user/assistant message. The host
 /// only needs enough text to consolidate a task description, so capping each
-/// message keeps the `/mcts` extraction payload bounded.
+/// message keeps the `/xg-go` extraction payload bounded.
 const MESSAGE_TEXT_LIMIT: usize = 8_000;
 
 /// Reads the newest session `*.jsonl` and returns the most recent user and

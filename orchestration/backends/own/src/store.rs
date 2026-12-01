@@ -1,11 +1,52 @@
 use std::sync::Mutex;
 
 use orchestration_contract::execution::*;
+use platform_sandbox::valid_resource_identifier;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
 use crate::{error, internal};
+
+fn validate_object(kind: &str, id: &str, body: &Value) -> BackendResult<()> {
+    let optional_id = |name: &str| {
+        body[name].is_null() || body[name].as_str().is_some_and(valid_resource_identifier)
+    };
+    let valid = valid_resource_identifier(kind)
+        && valid_resource_identifier(id)
+        && match kind {
+            "provision" => ["resolved_instance", "observed_generation", "provider_step"]
+                .into_iter()
+                .all(optional_id),
+            "capture" => {
+                body["source"]
+                    .as_str()
+                    .is_some_and(valid_resource_identifier)
+                    && ["snapshot", "provider_step"].into_iter().all(optional_id)
+            }
+            _ => true,
+        };
+    if valid {
+        Ok(())
+    } else {
+        Err(error(
+            ErrorCode::InvalidParams,
+            "invalid managed resource identity",
+        ))
+    }
+}
+
+fn decode_object<T: DeserializeOwned>(kind: &str, id: &str, body: &str) -> BackendResult<T> {
+    let body = serde_json::from_str(body).map_err(internal)?;
+    validate_object(kind, id, &body)?;
+    serde_json::from_value(body).map_err(internal)
+}
+
+fn encode_object<T: Serialize>(kind: &str, id: &str, body: &T) -> BackendResult<String> {
+    let body = serde_json::to_value(body).map_err(internal)?;
+    validate_object(kind, id, &body)?;
+    Ok(body.to_string())
+}
 
 /// Run-private durable identities. An unresolved row survives process loss;
 /// callers must reclaim it rather than dispatching a replacement mutation.
@@ -37,13 +78,11 @@ impl Store {
             )
             .optional()
             .map_err(internal)?;
-        value
-            .map(|v| serde_json::from_str(&v).map_err(internal))
-            .transpose()
+        value.map(|v| decode_object(kind, id, &v)).transpose()
     }
     pub fn put<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> BackendResult<()> {
         self.0.lock().unwrap().execute("INSERT INTO own_objects VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
-            params![kind,id,serde_json::to_string(value).map_err(internal)?]).map_err(internal)?;
+            params![kind,id,encode_object(kind, id, value)?]).map_err(internal)?;
         Ok(())
     }
     pub fn insert<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> BackendResult<()> {
@@ -52,7 +91,7 @@ impl Store {
             .unwrap()
             .execute(
                 "INSERT INTO own_objects VALUES (?1,?2,?3)",
-                params![kind, id, serde_json::to_string(value).map_err(internal)?],
+                params![kind, id, encode_object(kind, id, value)?],
             )
             .map_err(internal)?;
         Ok(())
@@ -84,30 +123,50 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(internal)?;
-        let mut value: T = serde_json::from_str(&value).map_err(internal)?;
+        let mut value: T = decode_object(kind, id, &value)?;
         update(&mut value);
         db.execute(
             "UPDATE own_objects SET body=?3 WHERE kind=?1 AND id=?2",
-            params![kind, id, serde_json::to_string(&value).map_err(internal)?],
+            params![kind, id, encode_object(kind, id, &value)?],
         )
         .map_err(internal)?;
         Ok(value)
     }
     pub fn list<T: DeserializeOwned>(&self, kind: &str) -> BackendResult<Vec<(String, T)>> {
+        self.scan(kind).map(|(records, _)| records)
+    }
+
+    pub fn scan<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+    ) -> BackendResult<(Vec<(String, T)>, Vec<String>)> {
         let db = self.0.lock().unwrap();
         let mut statement = db
             .prepare("SELECT id,body FROM own_objects WHERE kind=?1")
             .map_err(internal)?;
-        let rows = statement
-            .query_map([kind], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(internal)?;
-        rows.map(|r| {
-            let (id, body) = r.map_err(internal)?;
-            Ok((id, serde_json::from_str(&body).map_err(internal)?))
-        })
-        .collect()
+        let mut rows = statement.query([kind]).map_err(internal)?;
+        let mut records = Vec::new();
+        let mut quarantined = Vec::new();
+        while let Some(row) = rows.next().map_err(internal)? {
+            match row.get::<_, String>(0) {
+                Ok(id) => match row
+                    .get::<_, String>(1)
+                    .ok()
+                    .and_then(|body| decode_object(kind, &id, &body).ok())
+                {
+                    Some(body) => records.push((id, body)),
+                    None => {
+                        eprintln!("skipped unreadable managed resource {kind:?}/{id:?}");
+                        quarantined.push(id);
+                    }
+                },
+                Err(_) => {
+                    eprintln!("skipped managed resource with unreadable ID in {kind:?}");
+                    quarantined.push(String::new());
+                }
+            }
+        }
+        Ok((records, quarantined))
     }
     pub fn begin(
         &self,
@@ -115,8 +174,8 @@ impl Store {
         key: &str,
         args: Value,
     ) -> BackendResult<Option<Result<MutationResult, BackendError>>> {
-        if key.trim().is_empty() {
-            return Err(error(ErrorCode::InvalidParams, "empty idempotency key"));
+        if key.trim().is_empty() || !valid_resource_identifier(key) {
+            return Err(error(ErrorCode::InvalidParams, "invalid idempotency key"));
         }
         let db = self.0.lock().unwrap();
         let existing: Option<(String, Option<String>)> = db
@@ -187,19 +246,34 @@ impl Store {
             .map_err(internal)?;
         let mut unresolved = Vec::new();
         for row in rows {
-            let (method, key, result) = row.map_err(internal)?;
-            if result.is_none()
-                || result.as_ref().is_some_and(|s| {
-                    serde_json::from_str::<Result<MutationResult, BackendError>>(s)
-                        .is_ok_and(|r| matches!(r, Err(BackendError::OutcomeUnknown { .. })))
-                })
-            {
+            let (method, key, result) = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    eprintln!("unreadable managed operation record: {error}");
+                    unresolved.push("quarantined".into());
+                    continue;
+                }
+            };
+            let pending = match result {
+                Some(result) => {
+                    match serde_json::from_str::<Result<MutationResult, BackendError>>(&result) {
+                        Ok(result) => matches!(result, Err(BackendError::OutcomeUnknown { .. })),
+                        Err(_) => {
+                            eprintln!("unreadable managed operation result {method:?}/{key:?}");
+                            unresolved.push(format!("quarantined:{method}:{key}"));
+                            continue;
+                        }
+                    }
+                }
+                None => true,
+            };
+            if pending {
                 let identity = format!("{method}:{key}");
                 let reclaimed: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM own_objects WHERE kind='reclaimed_operation' AND id=?1)",
                     [&identity], |r| r.get(0),
                 ).map_err(internal)?;
-                if method != "host.fork" || !reclaimed {
+                if !matches!(method.as_str(), "host.fork" | "host.prepare_root") || !reclaimed {
                     unresolved.push(identity);
                 }
             }
@@ -231,5 +305,50 @@ impl Store {
                 Err(BackendError::OutcomeUnknown { .. }) => OperationResolution::Unknown,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_keep_unreadable_resources_and_operations_visible() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.put("branch", "healthy", &true).unwrap();
+        let invalid = serde_json::json!({"source": "branch\u{0}suffix"});
+        assert!(store.put("capture", "invalid", &invalid).is_err());
+        let db = store.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO own_objects(kind,id,body) VALUES('capture','invalid',?1)",
+            [invalid.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO own_objects(kind,id,body) VALUES('branch','bad','{')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let (records, damaged) = store.scan::<bool>("branch").unwrap();
+        assert_eq!(records, vec![("healthy".into(), true)]);
+        assert_eq!(damaged, vec!["bad"]);
+        let (captures, damaged) = store.scan::<Value>("capture").unwrap();
+        assert!(captures.is_empty());
+        assert_eq!(damaged, vec!["invalid"]);
+        assert!(store.get::<bool>("branch", "bad").is_err());
+        store
+            .begin("host.fork", "bad", serde_json::json!({}))
+            .unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute("UPDATE own_mutations SET result='{' WHERE key='bad'", [])
+            .unwrap();
+        assert_eq!(
+            store.unresolved().unwrap(),
+            vec!["quarantined:host.fork:bad"]
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::backend::{parse_error_message, E2bBackendState, DEFAULT_SHELL};
+use super::backend::{E2bBackendState, DEFAULT_SHELL};
 use super::control::Flight;
 use super::error::E2bFailure;
 use crate::execution::OPERATION_CONTEXT;
@@ -358,7 +358,7 @@ async fn start_process_raw(
 
     let started_at = Instant::now();
     let response = builder.send().await.map_err(|error| {
-        let failure = E2bFailure::from_reqwest("failed to start e2b process", &error);
+        let failure = E2bFailure::from_reqwest("failed to start e2b process", error);
         failure.log(
             "start_process",
             Some(state.sandbox_id.as_str()),
@@ -370,9 +370,8 @@ async fn start_process_raw(
 
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = parse_error_message(text.as_str()).unwrap_or(text);
-        let failure = E2bFailure::from_status("start e2b process", status, message.clone());
+        let failure = E2bFailure::from_response("start e2b process", response).await;
+        let message = failure.message.clone();
         failure.log(
             "start_process",
             Some(state.sandbox_id.as_str()),
@@ -384,9 +383,7 @@ async fn start_process_raw(
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 OperationError::PermissionDenied { path: message }
             }
-            _ => OperationError::Transport {
-                message: failure.message.clone(),
-            },
+            _ => OperationError::Transport { message },
         };
         return Err(E2bExecFailure::operation(failure, operation_error));
     }
@@ -418,7 +415,7 @@ async fn start_process_raw(
                 }
             }
             Err(error) => {
-                let failure = E2bFailure::from_reqwest("failed to read e2b process stream", &error);
+                let failure = E2bFailure::from_reqwest("failed to read e2b process stream", error);
                 failure.log(
                     "read_process_stream",
                     Some(state.sandbox_id.as_str()),
@@ -522,7 +519,7 @@ impl StartStreamCollector {
                     // envd repeats normal nonzero exit metadata in end.error.
                     // A matching exit report is process metadata, not stderr data.
                     if reported_exit.is_none() || reported_exit != self.exit_code {
-                        self.stderr.extend(error.as_bytes());
+                        self.stderr.extend(b"E2B reported a process error");
                     }
                 }
                 self.completed = true;
@@ -736,9 +733,7 @@ fn parse_end_stream_payload(payload: &[u8]) -> Result<(), E2bFailure> {
         return Ok(());
     };
     if let Some(error) = value.get("error").filter(|value| !value.is_null()) {
-        return Err(E2bFailure::retryable_protocol(format!(
-            "e2b process stream ended with error: {error}"
-        )));
+        return Err(E2bFailure::from_connect_end(error));
     }
     Ok(())
 }
@@ -799,7 +794,7 @@ mod tests {
             execution: Default::default(),
             timeout_secs: 3600,
             activity_refresh_throttle: crate::e2b::backend::ACTIVITY_REFRESH_THROTTLE,
-            last_refresh: Mutex::new(Instant::now()),
+            last_refresh: Arc::new(tokio::sync::Mutex::new(Some(Instant::now()))),
             self_weak: self_weak.clone(),
         }))
     }
@@ -894,6 +889,23 @@ mod tests {
 
         assert_eq!(parsed.stdout, b"hello\n");
         assert_eq!(parsed.exit_code, Some(0));
+    }
+
+    #[test]
+    fn projects_end_errors_without_exposing_provider_text() {
+        let end = br#"{"error":{"code":"unavailable","message":"synthetic-secret","details":[{"value":"synthetic-secret"}]}}"#;
+        let mut bytes = connect_envelope(end);
+        bytes[0] = 2;
+        let error = parse_start_stream(&bytes).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "transport error: e2b process stream ended with an error; code=unavailable"
+        );
+
+        let exit = br#"{"event":{"end":{"exitCode":1,"error":"synthetic-secret"}}}"#;
+        let output = parse_start_stream(&connect_envelope(exit)).unwrap();
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(output.stderr, b"E2B reported a process error");
     }
 
     #[test]
@@ -1016,20 +1028,20 @@ mod tests {
     }
 
     #[test]
-    fn nonmatching_end_errors_are_preserved() {
+    fn nonmatching_end_errors_are_projected() {
         for error in ["permission denied", "exit status 8", "diagnostic 7"] {
             let end = format!(r#"{{"event":{{"end":{{"exitCode":7,"error":"{error}"}}}}}}"#);
             let parsed = parse_start_stream(&framed_payloads(&[end.as_bytes()])).unwrap();
-            assert_eq!(parsed.stderr, error.as_bytes());
+            assert_eq!(parsed.stderr, b"E2B reported a process error");
             assert_eq!(parsed.exit_code, Some(7));
         }
     }
 
     #[test]
-    fn unknown_exit_retains_end_error() {
+    fn unknown_exit_projects_end_error() {
         let end = br#"{"event":{"end":{"error":"exit status 7"}}}"#;
         let parsed = parse_start_stream(&framed_payloads(&[end])).unwrap();
-        assert_eq!(parsed.stderr, b"exit status 7");
+        assert_eq!(parsed.stderr, b"E2B reported a process error");
         assert_eq!(parsed.exit_code, None);
     }
 }

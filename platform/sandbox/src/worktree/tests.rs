@@ -254,7 +254,7 @@ async fn ttl_reclaims_only_its_own_ledger_resources_after_restart() {
     let instance_expiry = root.metadata["expires_at_ms"].as_u64().unwrap();
     assert_eq!(
         provider
-            .with_ledger(move |p, l| reap(&p.config.state_dir, l, snapshot_expiry))
+            .with_ledger(move |p, l| reap(&p.config.state_dir, l, "run-owner", snapshot_expiry))
             .await
             .unwrap(),
         1
@@ -266,7 +266,7 @@ async fn ttl_reclaims_only_its_own_ledger_resources_after_restart() {
     assert!(workspace(&root).exists());
     assert_eq!(
         provider
-            .with_ledger(move |p, l| reap(&p.config.state_dir, l, instance_expiry))
+            .with_ledger(move |p, l| reap(&p.config.state_dir, l, "run-owner", instance_expiry))
             .await
             .unwrap(),
         1
@@ -372,7 +372,7 @@ else:
         .await;
     assert!(matches!(
         capture,
-        Err(ProviderControlError::Conflict { .. })
+        Err(ProviderControlError::UnsupportedCapability { .. })
     ));
     control.cancel_turn("running").await.unwrap();
     assert_eq!(command.await.unwrap().unwrap().exit_code, None);

@@ -48,17 +48,15 @@ until the job publishes a terminal. Repeated mutation keys replay the original
 result and job identity; changed payloads are rejected. Unknown token usage is
 an empty usage map.
 
-`diff` restores its explicit base snapshot and compares workspace contents,
-including untracked files. Export is bounded to 16 MiB and 10,000 regular files;
-non-regular files fail explicitly. `.git` directories are excluded. Temporary
-base branches remain tracked until deletion completes, even if the read times
-out.
+`diff` compares workspace manifests, reading only changed files. The run
+store caches the immutable baseline manifest and tracks temporary branch
+release. The provider lifecycle may continue release after the query returns.
+See the [configuration reference](../../../docs/configuration.md#后端) for the
+distribution's supported backend settings.
 
-The ignored `e2b` integration test invokes the shared compatibility cases on
-real E2B. It requires `E2B_API_KEY`, `OWN_E2B_STATE_DIR`, `OWN_PI_WORKER`,
-`DEEPSEEK_LLM_MODEL`, `XGOVERNOR_LLM_API_BASE` and `MODEL_API_KEY`. Run it on the
-E2B validation server under its heavy lock and resource limits. Normal workspace
-tests do not start cloud resources or a model.
+```sh
+cargo test --locked -p orchestration-backend-own
+```
 
 `export_workspace` publishes a complete tar with a byte limit and SHA-256, using
 descriptor-relative paths to reject traversal and symlink destinations. It

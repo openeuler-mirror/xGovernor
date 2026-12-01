@@ -57,7 +57,7 @@
     record.format = FORMAT;
     record.events = Array.isArray(input.events) ? input.events.filter((e) => e && typeof e === "object") : [];
     record.events.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
-    // A saved `mcts result` response wraps the run result; unwrap it.
+    // A saved `xg-go result` response wraps the run result; unwrap it.
     const wrapped = record.result;
     if (wrapped && typeof wrapped === "object" && "run" in wrapped && "result" in wrapped && !("summary" in wrapped)) {
       record.result = wrapped.result;

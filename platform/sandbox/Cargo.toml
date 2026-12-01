@@ -2,9 +2,11 @@
 name = "platform-sandbox"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-contracts-agent = { path = "../contracts/agent" }
 platform-contracts-sandbox = { path = "../contracts/sandbox" }
 platform-contracts-operation = { path = "../contracts/operation" }
 async-trait.workspace = true
@@ -15,6 +17,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "time", "sync"] }
 glob = "0.3"
 reqwest = { workspace = true, features = ["stream"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 base64.workspace = true
 futures.workspace = true
 uuid.workspace = true

@@ -8,22 +8,24 @@ use platform_sandbox::{
 };
 use serde_json::Value;
 use std::{
-    ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::OpenOptionsExt,
-        },
-    },
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
 /// The worker and external reaper serialize on the same run-local file.
-/// Keep the descriptor open for the whole worker or recovery attempt.
-pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
+pub struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A concurrent fork can inherit this description until exec closes
+        // its descriptor. Release the lock when the guarded operation ends.
+        // SAFETY: the descriptor belongs to this guard and is still open.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub fn lock_run(directory: &Path) -> io::Result<Option<RunLock>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -34,71 +36,13 @@ pub fn lock_run(directory: &Path) -> io::Result<Option<File>> {
         .open(directory.join("execution.lock"))?;
     // SAFETY: the file descriptor remains open for the lifetime of the guard.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+        return Ok(Some(RunLock(file)));
     }
     let error = io::Error::last_os_error();
     if error.kind() == io::ErrorKind::WouldBlock {
         return Ok(None);
     }
     Err(error)
-}
-
-const WORKTREE_STORE: &str = "worktree/backend-store";
-
-/// Bind the provider journal to the trusted store that carries its run lease.
-pub(super) fn bind_worktree_store(directory: &Path, path: &Path) -> BackendResult<()> {
-    let path = fs::canonicalize(path).map_err(internal)?;
-    let binding = directory.join(WORKTREE_STORE);
-    let bytes = path.as_os_str().as_bytes();
-    match fs::read(&binding) {
-        Ok(saved) if saved == bytes => return Ok(()),
-        Ok(_) => {
-            return Err(error(
-                ErrorCode::CapabilityDenied,
-                "worktree run store differs",
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(internal(error)),
-    }
-    // The run lock serializes publication. An interrupted write leaves no
-    // partial binding for the reaper to mistake for a persisted store path.
-    let temporary = binding.with_extension("tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)
-        .map_err(internal)?;
-    file.write_all(bytes).map_err(internal)?;
-    file.sync_all().map_err(internal)?;
-    fs::rename(temporary, binding).map_err(internal)?;
-    File::open(directory.join("worktree"))
-        .and_then(|directory| directory.sync_all())
-        .map_err(internal)
-}
-
-fn worktree_lease_is_live(path: &Path, run_id: &str) -> BackendResult<bool> {
-    match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(internal("run ledger must be a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(internal(error)),
-    }
-    let store = store::Store::open_existing(path)?;
-    let Some(admission) = store.get::<Admission>("admission", "run")? else {
-        return Ok(false);
-    };
-    if admission.run != run_id || admission.environment.as_deref() != Some("worktree") {
-        return Ok(false);
-    }
-    let Some(lease) = store.get::<LeaseRecord>("lease", "run")? else {
-        return Ok(false);
-    };
-    let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
-    Ok(!lease.reclaiming && expiry > chrono::Utc::now())
 }
 
 #[derive(Deserialize)]
@@ -118,6 +62,7 @@ impl OwnBackend {
     pub async fn reap_expired_worktree(
         directory: &Path,
         run_id: &str,
+        owner: &str,
     ) -> BackendResult<Option<usize>> {
         if !directory.join("worktree").try_exists().map_err(internal)? {
             return Ok(None);
@@ -125,29 +70,34 @@ impl OwnBackend {
         let Some(_lock) = lock_run(directory).map_err(internal)? else {
             return Ok(None);
         };
-        let stores = match fs::read(directory.join(WORKTREE_STORE)) {
-            Ok(binding) => {
-                let path = PathBuf::from(OsString::from_vec(binding));
-                if !path.is_absolute() {
-                    return Err(internal("worktree run store binding is invalid"));
-                }
-                vec![path]
-            }
+        let path = directory.join("backend.sqlite");
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(internal("worktree run ledger must be a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Earlier worktree workers used these run-local store names.
-                vec![
-                    directory.join("backend.sqlite"),
-                    directory.join("backend.db"),
-                ]
+                return Err(internal(
+                    "worktree run ledger is missing. Verify ownership before manual cleanup.",
+                ))
             }
             Err(error) => return Err(internal(error)),
-        };
-        for path in stores {
-            if worktree_lease_is_live(&path, run_id)? {
-                return Ok(None);
-            }
         }
-        WorktreeProvider::reap_expired_in(directory)
+        let store = store::Store::open_existing(&path)?;
+        let admission = store
+            .get::<Admission>("admission", "run")?
+            .filter(|admission| {
+                admission.run == run_id
+                    && admission.owner == owner
+                    && admission.environment.as_deref() == Some("worktree")
+            })
+            .ok_or_else(|| internal("worktree run ownership could not be verified"))?;
+        let lease = store
+            .get::<LeaseRecord>("lease", "run")?
+            .ok_or_else(|| internal("worktree run lease could not be verified"))?;
+        let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
+        if expiry > chrono::Utc::now() {
+            return Ok(None);
+        }
+        WorktreeProvider::reap_expired_in(directory, &admission.owner)
             .await
             .map_err(internal)
     }
@@ -231,19 +181,10 @@ impl OwnBackend {
             .map_err(internal)?,
         );
         let kind = ProviderKind("e2b".into());
-        let reservations = ledger
-            .run_capacity_reservations(kind.clone())
+        let (reservations, mut unverified) = ledger
+            .scan_run_capacity_reservations(kind.clone())
             .await
             .map_err(internal)?;
-        if reservations
-            .iter()
-            .any(|row| row.owner_ref != owner || Uuid::parse_str(&row.runtime_id).is_err())
-        {
-            return Err(error(
-                ErrorCode::CapabilityDenied,
-                "unrecognized capacity identity in this run's scope",
-            ));
-        }
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider,
@@ -271,12 +212,26 @@ impl OwnBackend {
             None,
         )?;
         for row in reservations {
-            backend.recover_reservation(&row.runtime_id, row.created_at_ms)?;
+            if row.owner_ref != owner || Uuid::parse_str(&row.runtime_id).is_err() {
+                eprintln!(
+                    "retained unverified capacity reservation for {:?}",
+                    row.runtime_id
+                );
+                unverified.push(row.runtime_id);
+            } else if let Err(error) =
+                backend.recover_reservation(&row.runtime_id, row.created_at_ms)
+            {
+                eprintln!(
+                    "retained capacity reservation {:?}: {error}",
+                    row.runtime_id
+                );
+                unverified.push(row.runtime_id);
+            }
         }
         // Make one pass. An inconclusive provider result remains in the
         // journals, without delaying the other runs in the timer batch.
         backend
-            .reclaim_resources(Duration::ZERO, true)
+            .reclaim_resources(Duration::ZERO, true, &unverified)
             .await
             .map(Some)
     }
@@ -285,6 +240,11 @@ impl OwnBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orchestration_contract::run::{BackendKind, CleanupStatus, ResultRequest, RunStatus};
+    use orchestration_run_manager::{
+        config::{BackendRegistration, Configuration},
+        worker, RunManager,
+    };
     use platform_contracts_agent::{
         RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
     };
@@ -293,21 +253,338 @@ mod tests {
     };
     use platform_sandbox::ProviderInstanceLedger;
     use serde_json::json;
+    use std::{fs, path::PathBuf};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn releasing_run_lock_does_not_wait_for_inherited_descriptor() {
+        let root = Scratch(std::env::temp_dir().join(id()));
+        fs::create_dir(&root.0).unwrap();
+        let guard = lock_run(&root.0).unwrap().unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(lock_run(&root.0).unwrap().is_none());
+        drop(guard);
+        let next = lock_run(&root.0).unwrap().unwrap();
+        drop(inherited);
+        assert!(lock_run(&root.0).unwrap().is_none());
+        drop(next);
+    }
+
+    #[tokio::test]
+    async fn interrupted_root_creation_reclaims_only_after_provider_confirmation() {
+        let root = Scratch(std::env::temp_dir().join(id()));
+        fs::create_dir(&root.0).unwrap();
+        for scenario in ["created", "absent", "query_failed"] {
+            let run_root = root.0.join(scenario);
+            let config: Configuration = serde_json::from_value(json!({
+                "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
+                "tasks": {"fixture": {
+                    "image": "fixture-image", "working_directory": "/testbed",
+                    "default_network_policy": "offline",
+                    "instances": {"example": {
+                        "repository": "https://example.invalid/repo", "commit": "a".repeat(40),
+                    }},
+                }},
+            }))
+            .unwrap();
+            let runs = RunManager::open(
+                run_root,
+                vec![BackendRegistration {
+                    kind: BackendKind::E2b,
+                    capabilities: BackendCapabilities {
+                        capabilities: BTreeSet::new(),
+                        network_policies: [NetworkPolicy::Offline].into(),
+                        isolation: Isolation::None,
+                        joint_snapshots: false,
+                        independent_branches: false,
+                        can_reset_history: false,
+                    },
+                }],
+            )
+            .unwrap();
+            let run = runs
+                .start_run(serde_json::from_value(json!({
+                    "start_key": scenario, "goal": "repair", "content": "",
+                    "code_source": {"kind": "task", "task": "fixture", "reference": "example"},
+                    "config": {
+                        "budget": {"max_tokens": 1, "max_time_ms": 180000},
+                        "network_policy": "offline", "backend": {"selection": "auto"},
+                        "requirements": {"capabilities": [], "isolation": "none",
+                            "joint_snapshots": false, "independent_branches": false},
+                        "algorithm": {"namespace": "test", "version": "1", "schema": "v1", "parameters": {}},
+                    },
+                    "approval": {"budget": {"max_tokens": 1, "max_time_ms": 180000}},
+                })).unwrap())
+                .unwrap()
+                .run_id;
+            let dir = runs.run_directory(&run).unwrap();
+            let store_path = dir.join("backend.sqlite");
+            let deployment = root.0.join("deployment.sqlite");
+            let ledger = Arc::new(
+                SqliteProviderInstanceLedger::open_with_deployment_quota(
+                    &dir.join("platform.sqlite"),
+                    &deployment,
+                    &run,
+                )
+                .unwrap(),
+            );
+            let kind = ProviderKind("e2b".into());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("http://{}", listener.local_addr().unwrap());
+            let options =
+                json!({"api_base": api_base, "api_key": "fixture-api-key", "timeout_secs": 3600});
+            let descriptor = json!({"api_base": api_base});
+            let provider = Arc::new(E2bProvider::new().with_cleanup_options(options.clone()));
+            let runtime = Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused"));
+            let backend = OwnBackend::open_for_environment(
+                &store_path,
+                runtime.clone(),
+                Arc::new(InstanceManager::new(
+                    provider.clone(),
+                    provider.clone(),
+                    ledger.clone(),
+                    kind.clone(),
+                    InstanceManagerConfig::new(1),
+                )),
+                options,
+                "fixture-owner".into(),
+                CallContext {
+                    run_id: run.clone(),
+                    plugin_id: "test".into(),
+                    timeout_ms: 30_000,
+                },
+                [
+                    Capability::PrepareRoot,
+                    Capability::RenewRunLease,
+                    Capability::ReclaimRun,
+                ]
+                .into(),
+                NetworkPolicy::Offline,
+                None,
+                Default::default(),
+                Environment::E2b,
+                chrono::Duration::hours(24),
+                None,
+            )
+            .unwrap();
+            backend.record_recovery_connection(&descriptor).unwrap();
+            backend
+                .register_image_template("fixture-image", "base")
+                .unwrap();
+            let backend = Arc::new(backend);
+
+            let counts = Arc::new(Mutex::new([0; 3]));
+            let observed = counts.clone();
+            let server = tokio::spawn(async move {
+                let mut inventory = json!([]);
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    socket.read_line(&mut request).await.unwrap();
+                    let mut content_length = 0;
+                    loop {
+                        let mut header = String::new();
+                        assert!(socket.read_line(&mut header).await.unwrap() > 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    let mut body = vec![0; content_length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let (status, body) = if request.starts_with("POST /sandboxes ") {
+                        observed.lock().unwrap()[0] += 1;
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["timeout"], 900);
+                        let metadata = &body["metadata"];
+                        assert_eq!(metadata["xgovernor_owner_ref"], "fixture-owner");
+                        assert_eq!(metadata["xgovernor_backend_id"], "e2b");
+                        let branch = metadata["xgovernor_create_request"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("create:")
+                            .unwrap();
+                        assert!(Uuid::parse_str(branch).is_ok());
+                        if scenario == "created" {
+                            inventory = json!([{
+                                "sandboxID":"fixture-sandbox", "templateID":"base",
+                                "state":"running", "metadata":metadata,
+                            }]);
+                        }
+                        continue; // Close only after the complete POST has arrived.
+                    } else if request.starts_with("GET /v2/sandboxes?") {
+                        let mut counts = observed.lock().unwrap();
+                        counts[1] += 1;
+                        if scenario == "query_failed" || (scenario == "absent" && counts[1] == 1) {
+                            ("503 Service Unavailable", "{}".to_owned())
+                        } else {
+                            ("200 OK", inventory.to_string())
+                        }
+                    } else {
+                        assert!(request.starts_with("DELETE /sandboxes/fixture-sandbox "));
+                        observed.lock().unwrap()[2] += 1;
+                        inventory = json!([]);
+                        ("404 Not Found", String::new())
+                    };
+                    socket.write_all(format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    ).as_bytes()).await.unwrap();
+                }
+            });
+
+            let lock = lock_run(&dir).unwrap().unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                worker::execute(&runs, &config, backend.clone(), &run),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(lock);
+            let result = runs
+                .result_run(ResultRequest {
+                    run_id: run.clone(),
+                })
+                .unwrap();
+            assert_eq!(result.run.status, RunStatus::Failed);
+            let failure = result.failure.unwrap().message;
+            let connection_failure = "connection closed before message completed";
+            assert!(failure.contains(connection_failure), "{failure}");
+            let original: String = rusqlite::Connection::open(&store_path)
+                .unwrap()
+                .query_row(
+                    "SELECT result FROM own_mutations WHERE method = 'host.prepare_root'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(original.contains(connection_failure), "{original}");
+            assert!(!failure.contains(&api_base) && !original.contains(&api_base));
+            assert!(!failure.contains("fixture-api-key") && !original.contains("fixture-api-key"));
+
+            let reap = || async {
+                OwnBackend::reap_expired_e2b(
+                    &dir,
+                    &deployment,
+                    &run,
+                    "fixture-owner",
+                    &descriptor,
+                    provider.clone(),
+                    runtime.clone(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            let mut cleanup = reap().await;
+            if scenario == "absent" {
+                assert_eq!(cleanup.status, ReclaimStatus::Unknown);
+                assert!(cleanup.message.contains("absence is not yet confirmed"));
+                let store = store::Store::open_existing(&store_path).unwrap();
+                let intents = store.list::<Value>("provision").unwrap();
+                assert_eq!(intents.len(), 1);
+                let (branch, intent) = &intents[0];
+                assert!(
+                    intent["request_finished_ms"].as_i64().unwrap()
+                        >= intent["started_ms"].as_i64().unwrap()
+                );
+                // The old start-based rule would settle on the first pass.
+                for (finished_ago, first_absence_ago, expected) in [
+                    (115_000, 6_000, ReclaimStatus::Unknown),
+                    (121_000, 1_000, ReclaimStatus::Unknown),
+                    (121_000, 6_000, ReclaimStatus::Complete),
+                ] {
+                    store
+                        .update("provision", branch, |intent: &mut Value| {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            intent["started_ms"] = json!(now - 230_000);
+                            intent["request_finished_ms"] = json!(now - finished_ago);
+                            intent["absent_since_ms"] = json!(now - first_absence_ago);
+                        })
+                        .unwrap();
+                    cleanup = reap().await;
+                    assert_eq!(cleanup.status, expected, "{cleanup:?}");
+                }
+                let original =
+                    serde_json::from_str::<Result<MutationResult, BackendError>>(&original)
+                        .unwrap()
+                        .unwrap_err();
+                let BackendError::OutcomeUnknown { operation, .. } = &original else {
+                    panic!("expected an unknown root result");
+                };
+                let request = PrepareRootRequest {
+                    context: MutationContext {
+                        call: CallContext {
+                            run_id: run.clone(),
+                            plugin_id: "test".into(),
+                            timeout_ms: 1000,
+                        },
+                        idempotency_key: operation.idempotency_key.clone(),
+                    },
+                    root: config
+                        .root_description(&runs.request(&run).unwrap())
+                        .unwrap(),
+                };
+                assert_eq!(backend.prepare_root(request).await, Err(original));
+            }
+            let reservations = ledger.run_capacity_reservations(kind).await.unwrap();
+            let counts = *counts.lock().unwrap();
+            if scenario == "query_failed" {
+                assert_eq!(result.run.cleanup, CleanupStatus::Unknown);
+                assert_eq!(cleanup.status, ReclaimStatus::Unknown);
+                assert!(cleanup.message.contains("503"), "{cleanup:?}");
+                assert!(cleanup
+                    .remaining
+                    .iter()
+                    .any(|item| item.kind == "operation"));
+                assert_eq!(reservations.len(), 1);
+                assert_eq!(counts, [1, 2, 0]);
+            } else {
+                assert_eq!(
+                    result.run.cleanup,
+                    if scenario == "created" {
+                        CleanupStatus::Complete
+                    } else {
+                        CleanupStatus::Unknown
+                    }
+                );
+                assert_eq!(cleanup.status, ReclaimStatus::Complete);
+                assert!(cleanup.remaining.is_empty() && cleanup.message.is_empty());
+                assert!(reservations.is_empty());
+                assert_eq!(
+                    counts,
+                    if scenario == "created" {
+                        [1, 1, 1]
+                    } else {
+                        [1, 3, 0]
+                    }
+                );
+            }
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn independent_reaper_settles_expired_capacity_and_preserves_unproven_ownership() {
         let root = std::env::temp_dir().join(id());
         std::fs::create_dir(&root).unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _scratch = Scratch(root.clone());
         let deployment = root.join("xgovernor.db");
         let kind = ProviderKind("e2b".into());
@@ -352,15 +629,54 @@ mod tests {
             make_run(owner, now + chrono::Duration::minutes(10));
         let (foreign_run, foreign_dir, _, foreign_ledger) = make_run("foreign", expiry);
         let (known, pending, absent, ambiguous) = (id(), id(), id(), id());
-        for key in [&known, &pending, &absent, &ambiguous] {
-            ledger.reserve_capacity(&kind, key, owner, 6).await.unwrap();
+        let known_generation = ledger
+            .reserve_capacity(&kind, &known, owner, 6, None)
+            .await
+            .unwrap();
+        let prior = ProviderInstance {
+            backend_id: BackendId("e2b".into()),
+            provider: kind.clone(),
+            instance_id: ProviderInstanceId("historical".into()),
+            state: ProviderLifecycleState::Active,
+            endpoint: None,
+            snapshot: None,
+            capabilities: Default::default(),
+            resources: Default::default(),
+            metadata: json!({
+                "owner_ref": "previous-owner",
+                (platform_sandbox::ledger::INSTANCE_GENERATION): "previous-generation",
+            }),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        ledger
+            .record_created(&pending, "previous-owner", &prior)
+            .await
+            .unwrap();
+        ledger.record_deleted(&pending, &prior).await.unwrap();
+        store
+            .put(
+                "provision",
+                &pending,
+                &json!({
+                    "kind":"create","started_ms":expiry.timestamp_millis(),
+                    "absent_since_ms":null,"resolved_instance":"historical",
+                    "observed_generation":"previous-generation",
+                }),
+            )
+            .unwrap();
+        for key in [&pending, &absent, &ambiguous] {
+            ledger
+                .reserve_capacity(&kind, key, owner, 6, None)
+                .await
+                .unwrap();
         }
         live_ledger
-            .reserve_capacity(&kind, &id(), owner, 6)
+            .reserve_capacity(&kind, &id(), owner, 6, None)
             .await
             .unwrap();
         foreign_ledger
-            .reserve_capacity(&kind, &id(), "foreign", 6)
+            .reserve_capacity(&kind, &id(), "foreign", 6, None)
             .await
             .unwrap();
         rusqlite::Connection::open(&deployment)
@@ -383,7 +699,10 @@ mod tests {
                     snapshot: None,
                     capabilities: Default::default(),
                     resources: Default::default(),
-                    metadata: json!({"owner_ref":owner}),
+                    metadata: json!({
+                        "owner_ref":owner,
+                        (platform_sandbox::ledger::INSTANCE_GENERATION): known_generation,
+                    }),
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 },
@@ -399,7 +718,7 @@ mod tests {
                         BackendId("e2b".into()),
                         ProviderSnapshotId("owned-checkpoint".into()),
                         RuntimeWorkspace {
-                            workspace_id: known,
+                            workspace_id: known.clone(),
                             root: "/testbed".into(),
                             access: RuntimeWorkspaceAccess::ReadWrite,
                             revision: None,
@@ -474,12 +793,84 @@ mod tests {
         assert!(deletes.lock().unwrap().is_empty());
         drop(lock);
 
+        // A corrupt reservation must fence even a healthy branch and its
+        // published state before the generic cleanup can stop or delete them.
+        store
+            .put(
+                "branch",
+                &known,
+                &json!({
+                    "released":false, "output":"", "root":false,
+                }),
+            )
+            .unwrap();
+        let quota = rusqlite::Connection::open(&deployment).unwrap();
+        quota
+            .execute(
+                "UPDATE provider_capacity SET created_at_ms=-1 WHERE runtime_id=?1",
+                [&known],
+            )
+            .unwrap();
+        let quarantined = reap(dir.clone(), run.clone()).await.unwrap();
+        assert_eq!(quarantined.status, ReclaimStatus::Unknown);
+        assert!(quarantined
+            .remaining
+            .iter()
+            .any(|resource| resource.kind == "quarantined" && resource.id == known));
+        assert!(deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path != "/sandboxes/known" && !path.contains("owned-checkpoint")));
+        assert!(store
+            .get::<StateRecord>("state", "owned-checkpoint")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            ledger
+                .recorded_instance(&kind, &known)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ProviderLifecycleState::Active
+        );
+        let stored: i64 = quota
+            .query_row(
+                "SELECT created_at_ms FROM provider_capacity WHERE runtime_id=?1",
+                [&known],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, -1);
+        quota
+            .execute(
+                "UPDATE provider_capacity SET created_at_ms=?2 WHERE runtime_id=?1",
+                rusqlite::params![known, expiry.timestamp_millis()],
+            )
+            .unwrap();
+
         let result = reap(dir.clone(), run.clone()).await.unwrap();
         assert_eq!(result.status, ReclaimStatus::Unknown);
         let remaining = ledger
             .run_capacity_reservations(kind.clone())
             .await
             .unwrap();
+        let history = ledger
+            .recorded_instance(&kind, &pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.instance_id, prior.instance_id);
+        assert_eq!(history.state, ProviderLifecycleState::Deleted);
+        let deleted = deletes.lock().unwrap();
+        assert!(deleted.iter().any(|id| id == "/sandboxes/pending"));
+        assert!(!deleted.iter().any(|id| id == "/sandboxes/historical"));
+        drop(deleted);
+        assert!(store
+            .get::<runtime::ProvisionIntent>("provision", &pending)
+            .unwrap()
+            .is_none());
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|entry| entry.runtime_id == absent));
         assert!(remaining.iter().any(|entry| entry.runtime_id == ambiguous));
@@ -488,11 +879,28 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Simulate the next timer pass after the required absence interval.
+        // A legacy record must allow the HTTP deadline before observing absence.
         store
             .update("provision", &absent, |intent: &mut Value| {
                 assert!(intent["absent_since_ms"].is_number());
+                assert!(intent.get("request_finished_ms").is_none());
+                intent["started_ms"] = json!(now.timestamp_millis() - 180_000);
                 intent["absent_since_ms"] = json!(expiry.timestamp_millis());
+            })
+            .unwrap();
+        assert_eq!(
+            reap(dir.clone(), run.clone()).await.unwrap().status,
+            ReclaimStatus::Unknown
+        );
+        assert!(ledger
+            .run_capacity_reservations(kind.clone())
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.runtime_id == absent));
+        store
+            .update("provision", &absent, |intent: &mut Value| {
+                intent["started_ms"] = json!(expiry.timestamp_millis());
             })
             .unwrap();
         let result = reap(dir, run).await.unwrap();

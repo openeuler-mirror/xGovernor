@@ -2,6 +2,7 @@
 name = "platform-agent-pi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -17,6 +18,9 @@ platform-contracts-operation = { path = "../../contracts/operation" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 reqwest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }

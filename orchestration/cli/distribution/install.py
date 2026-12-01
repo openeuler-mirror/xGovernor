@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ def main():
     try:
         prefix.mkdir(parents=True, mode=0o700)
         prefix_created = True
-        for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples']:
+        for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples', 'share']:
             shutil.copytree(source / name, prefix / name)
         shutil.copy2(source / 'distribution.json', prefix / 'distribution.json')
         subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)
@@ -55,9 +56,18 @@ def main():
         configuration = json.loads((prefix / 'examples/config.json').read_text())
         configuration.update(runs_dir=str(prefix / 'runs'), algorithms_dir=str(prefix / 'algorithms'),
                              python_executable=str(python), package_directory=str(prefix))
+        opencode = shutil.which('opencode')
+        if opencode:
+            for backend in configuration['backends']:
+                if 'e2b' in backend:
+                    backend['e2b']['opencode_executable'] = str(Path(opencode).absolute())
         config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         credentials.mkdir(mode=0o700)
         credentials_created = True
+        approval_key = credentials / 'workspace-approval.key'
+        with open(approval_key, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+            stream.write(secrets.token_bytes(32))
+        configuration['workspace_approval_key_ref'] = f'file:{approval_key}'
         credential_settings = [
             *configuration['models'].values(),
             *(backend['e2b'] for backend in configuration['backends'] if 'e2b' in backend),
@@ -83,6 +93,19 @@ def main():
     print('Installed xg-go into ' + str(prefix))
     print('Add to your shell: export PATH=' + shlex.quote(str(prefix / 'bin')) + ':"$PATH"')
     print('Configuration: ' + str(config_path))
+    if not opencode:
+        print('OpenCode was not found on PATH. Install it, then update the E2B executable path:')
+        config_arg = shlex.quote(str(config_path))
+        update = (
+            'import json, sys; from pathlib import Path; '
+            'p = Path(sys.argv[1]); config = json.loads(p.read_text()); '
+            'config["backends"][0]["e2b"]["opencode_executable"] = str(Path(sys.argv[2]).absolute()); '
+            'p.write_text(json.dumps(config, indent=2) + chr(10))'
+        )
+        print(
+            '  opencode="$(command -v opencode)" && python3 -c '
+            + shlex.quote(update) + ' ' + config_arg + ' "$opencode"'
+        )
     print('Fill the credential files you use with one API key per file (reviewer.key is optional):')
     for path in credential_files:
         print('  ' + str(path))

@@ -2,40 +2,6 @@ use crate::ResolvedLlm;
 use platform_contracts_agent as agent;
 use session_contract as wire;
 
-pub(crate) fn runtime_llm_override(
-    request: &wire::LlmOverrideRequest,
-) -> agent::LlmOverrideRequest {
-    agent::LlmOverrideRequest {
-        provider: request.provider.clone(),
-        model: request.model.clone(),
-        api_base: request.api_base.clone(),
-        api: request.api.map(|api| match api {
-            wire::LlmApi::OpenaiCompletions => agent::LlmApi::OpenaiCompletions,
-            wire::LlmApi::OpenaiResponses => agent::LlmApi::OpenaiResponses,
-            wire::LlmApi::AnthropicMessages => agent::LlmApi::AnthropicMessages,
-        }),
-        capabilities: request
-            .capabilities
-            .as_ref()
-            .map(|caps| agent::LlmCapabilities {
-                reasoning: caps.reasoning,
-                input: caps.input.as_ref().map(|input| {
-                    input
-                        .iter()
-                        .map(|kind| match kind {
-                            wire::LlmInput::Text => agent::LlmInput::Text,
-                            wire::LlmInput::Image => agent::LlmInput::Image,
-                        })
-                        .collect()
-                }),
-                context_window: caps.context_window,
-                max_tokens: caps.max_tokens,
-            }),
-        api_key_env: request.api_key_env.clone(),
-        api_key: request.api_key.clone(),
-    }
-}
-
 impl From<agent::ResolvedLlmDescriptor> for ResolvedLlm {
     fn from(value: agent::ResolvedLlmDescriptor) -> Self {
         Self {

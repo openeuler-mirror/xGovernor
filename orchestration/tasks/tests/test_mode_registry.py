@@ -77,8 +77,6 @@ class ModeRegistryTest(unittest.TestCase):
         self.assertNotIn("patch", task.row)
         self.assertNotIn("test_patch", task.row)
         self.assertEqual(task.testcases_path, "/home/user/workspace/repo/testcases.py")
-        self.assertTrue(task.materialize_script().startswith("set -euo pipefail"))
-        self.assertIn("SWEBENCH_REPO_READY", task.materialize_script())
 
     def test_swe_task_loader_unknown_instance(self) -> None:
         spec = mode.MODES.get("sweverified")

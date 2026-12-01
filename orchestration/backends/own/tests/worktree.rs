@@ -18,7 +18,10 @@ use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::*;
-use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
+use platform_contracts_sandbox::{
+    BackendId, ProviderDeleteRequest, ProviderKind, ProviderLifecycle, ProviderLifecycleReason,
+    ProviderSnapshotId,
+};
 use platform_sandbox::{
     quota::{InstanceManager, InstanceManagerConfig},
     worktree::{WorktreeConfig, WorktreeDeployment, WorktreeProvider},
@@ -27,8 +30,7 @@ use platform_sandbox::{
 
 #[derive(Default)]
 struct TestAgent {
-    delay_start: AtomicBool,
-    start_gate: Option<Arc<StartGate>>,
+    start_gate: Mutex<Option<Arc<StartGate>>>,
     stop_gate: Option<Arc<StopGate>>,
 }
 
@@ -62,10 +64,8 @@ impl AgentRuntime for TestAgent {
         request: RuntimeStartRequest,
         _: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        if self.delay_start.swap(false, Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-        }
-        if let Some(gate) = &self.start_gate {
+        let gate = self.start_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
             gate.started.notify_one();
             gate.resume.notified().await;
         }
@@ -223,6 +223,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
         "diff",
         "release",
         "outcome_unknown",
+        "missing_fork_source",
         "empty_patch",
     ] {
         if selected.is_some_and(|selected| selected != case) {
@@ -320,7 +321,8 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             "diff" => compat::diff(&fixture).await,
             "release" => compat::release(&fixture).await,
             "outcome_unknown" => {
-                agent.delay_start.store(true, Ordering::SeqCst);
+                let gate = Arc::new(StartGate::default());
+                *agent.start_gate.lock().unwrap() = Some(gate.clone());
                 let fixture = compat::Fixture {
                     context: CallContext {
                         timeout_ms: 1000,
@@ -328,7 +330,43 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                     },
                     ..fixture
                 };
-                compat::outcome_unknown(&fixture).await;
+                compat::outcome_unknown_resuming(&fixture, async {
+                    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+                        .await
+                        .expect("fork never reached the Agent start");
+                    gate.resume.notify_one();
+                })
+                .await;
+            }
+            "missing_fork_source" => {
+                let deleted = provider
+                    .delete(ProviderDeleteRequest {
+                        backend_id: BackendId("worktree".into()),
+                        instance_id: None,
+                        snapshot_id: Some(ProviderSnapshotId(format!(
+                            "request:{}",
+                            state.state_id
+                        ))),
+                        reason: ProviderLifecycleReason::UserRequested,
+                        correlation: serde_json::Value::Null,
+                    })
+                    .await
+                    .unwrap();
+                assert!(!deleted.deleted_snapshots.is_empty());
+                assert!(matches!(
+                    backend
+                        .fork(fixture.fork_request("missing-source", &state.state_id))
+                        .await,
+                    Err(BackendError::OutcomeUnknown { .. })
+                ));
+                let mut context = mutation("reclaim-missing-fork");
+                context.call.timeout_ms = 1_000;
+                let reclaimed = backend
+                    .reclaim_run(ReclaimRunRequest { context })
+                    .await
+                    .unwrap();
+                assert_eq!(reclaimed.status, ReclaimStatus::Complete, "{reclaimed:?}");
+                assert!(reclaimed.remaining.is_empty());
             }
             "empty_patch" => {
                 let first = backend
@@ -407,7 +445,7 @@ fn assemble(
     network: NetworkPolicy,
     context: CallContext,
     agent: Arc<dyn AgentRuntime>,
-    llm: Option<LlmOverrideRequest>,
+    llm: Option<ResolvedModel>,
 ) -> (OwnBackend, Arc<WorktreeProvider>) {
     let provider = Arc::new(
         WorktreeProvider::open(WorktreeConfig {
@@ -435,7 +473,7 @@ fn assemble(
         InstanceManagerConfig::new(8),
     ));
     let backend = OwnBackend::open_worktree(
-        &state_dir.join("backend.db"),
+        &state_dir.join("backend.sqlite"),
         agent,
         manager,
         "fixture".into(),
@@ -459,10 +497,26 @@ async fn diff_fixture(
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "-q"]);
+    fs::write(source.join("baseline.sh"), "#!/bin/sh\n").unwrap();
+    git(&source, &["add", "baseline.sh"]);
     if large_file {
         let file = fs::File::create(source.join("unchanged.dat")).unwrap();
         file.set_len(17 * 1024 * 1024).unwrap();
-        git(&source, &["add", "unchanged.dat"]);
+        for index in 0..3 {
+            fs::write(
+                source.join(format!("unchanged-{index}.txt")),
+                "unchanged\n".repeat(40_000),
+            )
+            .unwrap();
+        }
+        for module in ["tarfile.py", "hashlib.py"] {
+            fs::write(
+                source.join(module),
+                "raise RuntimeError('workspace module loaded')\n",
+            )
+            .unwrap();
+        }
+        git(&source, &["add", "."]);
     }
     git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
     let commit = git(&source, &["rev-parse", "HEAD"]);
@@ -547,7 +601,7 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
         })
         .await
         .unwrap();
-    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
     let branch_records = || {
         db.query_row(
             "SELECT count(*) FROM own_objects WHERE kind='branch'",
@@ -561,12 +615,123 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
     assert!(first.content.contains("+change\n"));
     assert!(!first.content.contains("unchanged.dat"));
     assert_eq!(branch_records(), original_count + 1);
-    assert_eq!(backend.diff(request).await.unwrap().content, first.content);
+    assert_eq!(
+        backend.diff(request.clone()).await.unwrap().content,
+        first.content
+    );
     assert_eq!(
         branch_records(),
         original_count + 1,
         "no second baseline restore for an addition"
     );
+    let state_dir = root.0.join("state");
+    backend
+        .export_workspace(ExportWorkspaceRequest {
+            context: diff_mutation(&request.context, "archive"),
+            source: WorkspaceRef::Branch(request.branch_id),
+            run_directory: state_dir.to_string_lossy().into(),
+            path: "workspace.tar".into(),
+            max_bytes: 32 * 1024 * 1024,
+            include_vcs_metadata: false,
+        })
+        .await
+        .unwrap();
+    let archive = state_dir.join("workspace.tar");
+    assert!(archive.metadata().unwrap().len() > 1024 * 1024);
+    let contents = Command::new("tar")
+        .arg("-xOf")
+        .arg(&archive)
+        .arg("added.txt")
+        .output()
+        .unwrap();
+    assert!(contents.status.success(), "{:?}", contents.stderr);
+    assert_eq!(contents.stdout, b"change\n");
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn diff_rescans_a_cached_manifest_without_executable_modes() {
+    use sha2::{Digest, Sha256};
+
+    let root = TestDirectory::new();
+    let (backend, _, request) = diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let state = request.base_state_id.clone();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
+    let contents = b"#!/bin/sh\n";
+    let legacy = serde_json::json!({
+        "baseline.sh": {
+            "sha256": format!("{:x}", Sha256::digest(contents)),
+            "size": contents.len(),
+        },
+    });
+    db.execute(
+        "INSERT INTO own_objects VALUES ('diff_manifest', ?1, ?2)",
+        rusqlite::params![state, legacy.to_string()],
+    )
+    .unwrap();
+
+    assert!(backend.diff(request).await.unwrap().content.is_empty());
+    let body: String = db
+        .query_row(
+            "SELECT body FROM own_objects WHERE kind='diff_manifest' AND id=?1",
+            [&state],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let refreshed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refreshed["baseline.sh"]["executable"], false);
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_patch_reproduces_chmod_and_new_executable() {
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let branch_request = format!("load:{}", request.branch_id);
+    let instances = provider.list_instances().await.unwrap();
+    let instance = instances
+        .iter()
+        .find(|instance| instance.metadata["request_id"] == branch_request)
+        .unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    fs::set_permissions(
+        workspace.join("baseline.sh"),
+        fs::Permissions::from_mode(0o655),
+    )
+    .unwrap();
+    fs::write(workspace.join("new.sh"), "#!/bin/sh\necho ready\n").unwrap();
+    fs::set_permissions(workspace.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let patch = backend.diff(request).await.unwrap();
+    let source = root.0.join("source");
+    let mut apply = Command::new("git")
+        .args(["apply", "-"])
+        .current_dir(&source)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    apply
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(patch.content.as_bytes())
+        .unwrap();
+    assert!(apply.wait().unwrap().success(), "{}", patch.content);
+    for name in ["baseline.sh", "new.sh"] {
+        let installed = source.join(name);
+        let selected = workspace.join(name);
+        assert_eq!(fs::read(&installed).unwrap(), fs::read(&selected).unwrap());
+        let is_executable = |path| fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0;
+        assert_eq!(
+            is_executable(&installed),
+            is_executable(&selected),
+            "{name}"
+        );
+        assert!(is_executable(&installed), "{name} must remain executable");
+    }
     backend.cleanup().await.unwrap();
 }
 
@@ -618,7 +783,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         .await
         .unwrap();
     assert_eq!(reclaimed.status, ReclaimStatus::Unknown);
-    let db = rusqlite::Connection::open(root.0.join("state/backend.db")).unwrap();
+    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
     let lease: String = db
         .query_row(
             "SELECT body FROM own_objects WHERE kind='lease' AND id='run'",
@@ -808,7 +973,7 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
     let directory = manager.run_directory(&run_id).unwrap();
     let gate = Arc::new(StartGate::default());
     let agent = Arc::new(TestAgent {
-        start_gate: Some(gate.clone()),
+        start_gate: Mutex::new(Some(gate.clone())),
         ..Default::default()
     });
     let (backend, provider) = assemble(
@@ -859,13 +1024,13 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
             .unwrap(),
         1
     );
-    let lease_db = rusqlite::Connection::open(directory.join("backend.db")).unwrap();
+    let lease_db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
     assert_eq!(lease_db.execute(
         "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
         [],
     ).unwrap(), 1);
 
-    let reaped = OwnBackend::reap_expired_worktree(&directory, &run_id).await;
+    let reaped = OwnBackend::reap_expired_worktree(&directory, &run_id, "fixture").await;
     let preserved = workspace.is_dir();
     gate.resume.notify_one();
 
@@ -904,12 +1069,19 @@ async fn swe_search_on_worktree() {
     };
     let model = &config.models["solver"];
     let agent = Arc::new(OpenCodeRuntime::new(input("OPENCODE_EXECUTABLE")));
-    let llm = LlmOverrideRequest {
-        provider: Some(model.provider.clone()),
-        model: Some(model.model.clone()),
-        api_base: Some(model.api_base.clone()),
-        api_key_env: Some(model.credential_ref.strip_prefix("env:").unwrap().into()),
-        ..Default::default()
+    let llm = ResolvedModel {
+        profile: "solver".into(),
+        revision: 1,
+        provider: model.provider.clone(),
+        model: model.model.clone(),
+        api_base: model.api_base.clone(),
+        api: LlmApi::OpenaiCompletions,
+        capabilities: None,
+        credential: ModelCredential::new(
+            std::env::var(model.credential_ref.strip_prefix("env:").unwrap())
+                .unwrap()
+                .into_bytes(),
+        ),
     };
     let deployment = WorktreeDeployment {
         container_isolated: true,
@@ -975,3 +1147,6 @@ async fn swe_search_on_worktree() {
                 .any(|artifact| artifact.kind == "patch")));
     assert!(state.join("selected.patch").metadata().unwrap().len() > 0);
 }
+
+#[path = "workspace_package/transport.rs"]
+mod workspace_package_transport;

@@ -9,16 +9,17 @@ use platform_contracts_operation::{
 };
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::control::E2bExecutionControl;
 use super::error::E2bFailure;
 use super::exec::E2bExec;
 use super::filesystem::E2bFileSystem;
+use super::http::send_replayable;
 use super::path::E2bPathResolver;
 use super::search::E2bSearch;
 
@@ -73,11 +74,11 @@ pub(crate) struct E2bBackendState {
     pub(crate) http: reqwest::Client,
     pub(crate) lifecycle: Mutex<E2bLifecycle>,
     pub(crate) execution: E2bExecutionControl,
-    /// Timeout (seconds) this sandbox was provisioned with — resent verbatim
-    /// on each keep-alive refresh via `POST /sandboxes/{id}/timeout`.
+    /// Configured lease in seconds, renewed on activity once the sandbox ID
+    /// is known. The initial create can request a shorter lease.
     pub(crate) timeout_secs: u64,
     pub(crate) activity_refresh_throttle: Duration,
-    pub(crate) last_refresh: Mutex<Instant>,
+    pub(crate) last_refresh: Arc<AsyncMutex<Option<Instant>>>,
     /// Lets `touch_activity` (called from `&self`) obtain an owned `Arc` to
     /// spawn a `'static` refresh task. Set via `Arc::new_cyclic` at
     /// construction — see `provider.rs`.
@@ -235,14 +236,15 @@ impl E2bBackendState {
 
     pub(crate) async fn delete_sandbox(&self) -> Result<(), OperationError> {
         let started_at = Instant::now();
-        let response = self
+        let request = self
             .http
             .delete(self.platform_url(format!("/sandboxes/{}", self.sandbox_id).as_str()))
             .header("X-API-Key", self.api_key.as_str())
-            .send()
+            .timeout(Duration::from_secs(30));
+        let response = send_replayable(request, "delete_sandbox")
             .await
             .map_err(|error| {
-                let failure = E2bFailure::from_reqwest("failed to call e2b delete sandbox", &error);
+                let failure = E2bFailure::from_reqwest("failed to call e2b delete sandbox", error);
                 failure.log(
                     "delete_sandbox",
                     Some(self.sandbox_id.as_str()),
@@ -268,21 +270,19 @@ impl E2bBackendState {
     /// call runs on a detached task so it never delays the caller's real
     /// operation.
     pub(crate) fn touch_activity(&self) {
-        let mut last_refresh = match self.last_refresh.try_lock() {
+        let mut last_refresh = match self.last_refresh.clone().try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        if last_refresh.elapsed() < self.activity_refresh_throttle {
+        if last_refresh.is_some_and(|last| last.elapsed() < self.activity_refresh_throttle) {
             return;
         }
-        *last_refresh = Instant::now();
-        drop(last_refresh);
 
         let Some(state) = self.self_weak.upgrade() else {
             return;
         };
         tokio::spawn(async move {
-            if let Err(error) = state.refresh_timeout().await {
+            if let Err(error) = state.refresh_timeout(&mut last_refresh).await {
                 tracing::warn!(
                     sandbox_id = %state.sandbox_id,
                     error = %error,
@@ -292,21 +292,29 @@ impl E2bBackendState {
         });
     }
 
+    pub(crate) async fn renew_configured_lease(&self) -> Result<(), OperationError> {
+        let mut last_refresh = self.last_refresh.lock().await;
+        self.refresh_timeout(&mut last_refresh).await
+    }
+
     /// `POST /sandboxes/{id}/timeout` — E2B's timeout is absolute ("kill at
     /// last-set + timeout", not additive), so this resends the sandbox's
     /// full `timeout_secs` to push the deadline back out.
-    pub(crate) async fn refresh_timeout(&self) -> Result<(), OperationError> {
+    async fn refresh_timeout(
+        &self,
+        last_refresh: &mut Option<Instant>,
+    ) -> Result<(), OperationError> {
         let started_at = Instant::now();
         let response = self
             .http
             .post(self.platform_url(format!("/sandboxes/{}/timeout", self.sandbox_id).as_str()))
             .header("X-API-Key", self.api_key.as_str())
             .json(&serde_json::json!({ "timeout": self.timeout_secs }))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .map_err(|error| {
-                let failure =
-                    E2bFailure::from_reqwest("failed to call e2b refresh timeout", &error);
+                let failure = E2bFailure::from_reqwest("failed to call e2b refresh timeout", error);
                 failure.log(
                     "refresh_timeout",
                     Some(self.sandbox_id.as_str()),
@@ -319,6 +327,7 @@ impl E2bBackendState {
             })?;
 
         if response.status().is_success() {
+            *last_refresh = Some(Instant::now());
             return Ok(());
         }
 
@@ -449,55 +458,45 @@ pub(crate) fn envd_host(port: u16, sandbox_id: &str, domain: &str) -> String {
 
 pub(crate) async fn http_error(context: &str, response: reqwest::Response) -> OperationError {
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    let message = parse_error_message(text.as_str()).unwrap_or(text);
+    let E2bFailure { message, .. } = E2bFailure::from_response(context, response).await;
     match status {
         StatusCode::NOT_FOUND => OperationError::NotFound { path: message },
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             OperationError::PermissionDenied { path: message }
         }
-        _ => OperationError::Transport {
-            message: format!("{context} failed with HTTP {status}: {message}"),
-        },
+        _ => OperationError::Transport { message },
     }
 }
 
-pub(crate) fn parse_error_message(text: &str) -> Option<String> {
-    serde_json::from_str::<E2bError>(text)
-        .ok()
-        .map(|error| error.message)
-        .filter(|message| !message.is_empty())
-}
-
-pub(crate) async fn connect_json<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn connect_json<T: serde::de::DeserializeOwned>(
     state: &E2bBackendState,
     path: &str,
     body: Value,
 ) -> Result<T, OperationError> {
     let started_at = Instant::now();
-    let response = state
+    let request = state
         .envd_request(Method::POST, path)
         .header("Connect-Protocol-Version", "1")
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            let failure = E2bFailure::from_reqwest(
-                format!("failed to call e2b envd {path}").as_str(),
-                &error,
-            );
-            failure.log(
-                "envd_json",
-                Some(state.sandbox_id.as_str()),
-                None,
-                started_at.elapsed().as_millis(),
-            );
-            OperationError::Transport {
-                message: failure.message,
-            }
-        })?;
+        .json(&body);
+    let response = match path {
+        "/filesystem.Filesystem/Stat" => send_replayable(request, "envd_stat").await,
+        _ => request.send().await,
+    }
+    .map_err(|error| {
+        let failure =
+            E2bFailure::from_reqwest(format!("failed to call e2b envd {path}").as_str(), error);
+        failure.log(
+            "envd_json",
+            Some(state.sandbox_id.as_str()),
+            None,
+            started_at.elapsed().as_millis(),
+        );
+        OperationError::Transport {
+            message: failure.message,
+        }
+    })?;
 
     if !response.status().is_success() {
         return Err(http_error(path, response).await);
@@ -507,11 +506,10 @@ pub(crate) async fn connect_json<T: for<'de> Deserialize<'de>>(
         .json::<T>()
         .await
         .map_err(|error| OperationError::Transport {
-            message: format!("failed to decode e2b envd {path} response: {error}"),
+            message: E2bFailure::from_reqwest(
+                &format!("failed to decode e2b envd {path} response"),
+                error,
+            )
+            .message,
         })
-}
-
-#[derive(Debug, Deserialize)]
-struct E2bError {
-    message: String,
 }

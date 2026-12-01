@@ -54,7 +54,8 @@ async function runProbe(config){
     let timer;
     try{
         return await new Promise((resolve,reject)=>{
-            timer=setTimeout(()=>reject(new Error(`Probe timed out: ${stderr}`)),15000);
+            // The extension allows the provider request to run for 60 seconds.
+            timer=setTimeout(()=>reject(new Error(`Probe timed out: ${stderr}`)),70000);
             child.on("error",reject);child.on("exit",()=>reject(new Error(`Pi exited: ${stderr}`)));
             lines.on("line",line=>{try{let event=JSON.parse(line);if(event.type==="extension_ui_request" && event.method==="notify")event=JSON.parse(event.message);if(event.type==="xgovernor_probe")resolve(event);}catch{}});
         });
@@ -105,7 +106,7 @@ test("probe rejects unavailable catalogue models and conflicting protocols",asyn
     assert.equal((await runProbe({provider:"openai",model:"gpt-4o",api:"anthropic-messages"})).code,"llm_config");
 });
 
-test("stalled endpoint times out and connection failures are classified",{timeout:30000},async()=>{
+test("stalled endpoint times out and connection failures are classified",{timeout:80000},async()=>{
     const server=createServer(()=>{});
     await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
     const apiBase=`http://127.0.0.1:${server.address().port}/v1`;

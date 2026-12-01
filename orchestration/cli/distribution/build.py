@@ -36,6 +36,10 @@ def main():
         shutil.copytree(root / 'orchestration/cli/examples', package / 'examples')
         for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
             shutil.copytree(root / 'orchestration' / directory, package / directory, ignore=shutil.ignore_patterns('__pycache__'))
+        bootstrap = package / 'share/xgovernor/docker-bootstrap'
+        bootstrap.mkdir(parents=True)
+        for name in ('bootstrap.py', 'helper.py'):
+            shutil.copy2(root / 'platform/sandbox/src/docker/image' / name, bootstrap / name)
         (package / 'wheelhouse').mkdir()
         sources = []
         for name, relative in [

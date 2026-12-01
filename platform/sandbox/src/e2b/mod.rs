@@ -6,6 +6,7 @@ mod control;
 mod error;
 mod exec;
 mod filesystem;
+mod http;
 mod path;
 mod provider;
 mod search;

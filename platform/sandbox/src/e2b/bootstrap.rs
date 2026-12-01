@@ -193,7 +193,11 @@ async fn upload_bytes(
     }
     .await
     .map_err(|error| E2bBootstrapError::UploadFailed {
-        message: format!("failed to upload bootstrap archive: {error}"),
+        message: super::error::E2bFailure::from_reqwest(
+            "failed to upload bootstrap archive",
+            error,
+        )
+        .message,
     })?;
 
     if response.status().is_success() {

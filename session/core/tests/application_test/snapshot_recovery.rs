@@ -17,6 +17,8 @@ struct RecoveryRuntime {
     stops: Mutex<Vec<String>>,
     archive_deletes: Mutex<Vec<platform_contracts_agent::RuntimeStateSnapshot>>,
     fail_archive_delete: AtomicBool,
+    reject_restore: AtomicBool,
+    probes: AtomicU64,
 }
 
 #[async_trait]
@@ -27,6 +29,25 @@ impl AgentRuntime for RecoveryRuntime {
 
     fn capabilities(&self) -> BTreeSet<platform_contracts_agent::RuntimeCapability> {
         self.inner.capabilities()
+    }
+
+    async fn verify_restore_state(
+        &self,
+        _runtime_id: &str,
+        _state: &platform_contracts_agent::RuntimeStateSnapshot,
+        _binding: &platform_contracts_agent::DeploymentBinding,
+    ) -> Result<(), RuntimeError> {
+        if self.reject_restore.load(Ordering::SeqCst) {
+            return Err(RuntimeError::StateCorrupt {
+                message: "invalid checkpoint state".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn probe_llm(&self, _request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn start(
@@ -109,6 +130,136 @@ fn recovery_application(
         Arc::new(SnapshotTestEnvironment),
         clock,
     )
+}
+
+#[tokio::test]
+async fn rejected_restore_keeps_the_original_session_and_provider() {
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    let runtime = Arc::new(RecoveryRuntime::default());
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let providers = snapshot_provider_managers_with_deletes(true, Some(deletes.clone()));
+    let app = recovery_application(
+        records,
+        runtime.clone(),
+        providers.clone(),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    let original = app
+        .open(&service_ctx(), sandbox_request("original", "local"))
+        .await
+        .unwrap();
+    let manager = &providers["local"];
+    let before = manager.backend_for("original").unwrap();
+    let mut checkpoint = checkpoint_manager_record().runtime_state;
+    checkpoint.state = serde_json::json!({"checkpoint": "corrupt"});
+    runtime.reject_restore.store(true, Ordering::SeqCst);
+    let outcome = platform_execution::restore_instance(
+        runtime.as_ref(),
+        manager,
+        platform_contracts_sandbox::BackendId("local".into()),
+        service_ctx().owner_ref(),
+        platform_contracts_sandbox::ProviderSnapshotId("source".into()),
+        serde_json::Value::Null,
+        RuntimeStartRequest {
+            runtime_id: original.runtime_id,
+            conversation_id: "original".into(),
+            sender_id: "test".into(),
+            workspace: platform_contracts_agent::RuntimeWorkspace {
+                workspace_id: "original".into(),
+                root: "/workspace".into(),
+                access: platform_contracts_agent::RuntimeWorkspaceAccess::ReadWrite,
+                revision: None,
+                metadata: serde_json::Value::Null,
+            },
+            state: Some(checkpoint),
+            model: None,
+            binding: platform_contracts_agent::DeploymentBinding {
+                version: 1,
+                ..Default::default()
+            },
+            ext: Default::default(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Err(platform_execution::RestoreInstanceError::Preflight(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &before,
+        &manager.backend_for("original").unwrap()
+    ));
+    assert!(runtime.check_alive("original").await.unwrap());
+    assert!(runtime.stops.lock().await.is_empty());
+    assert!(deletes.lock().await.is_empty());
+}
+
+struct RecoveryDeployment;
+
+impl session_core::SessionDeploymentPolicy for RecoveryDeployment {
+    fn resolve_model(
+        &self,
+        _profile: &str,
+    ) -> Result<platform_contracts_agent::ResolvedModel, SessionDomainError> {
+        unreachable!("the test has no selected model")
+    }
+
+    fn binding(
+        &self,
+        backend: &str,
+        template: Option<&str>,
+        _profile: Option<&str>,
+    ) -> Result<platform_contracts_agent::DeploymentBinding, SessionDomainError> {
+        Ok(
+            platform_contracts_agent::DeploymentBinding::from_description(
+                None,
+                backend,
+                template,
+                &serde_json::json!({"endpoint":"current"}),
+            ),
+        )
+    }
+}
+
+#[tokio::test]
+async fn foreground_retry_preserves_an_isolated_intent_without_probing() {
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    let runtime = Arc::new(RecoveryRuntime::default());
+    let faults = Arc::new(IntentFaults::default());
+    let app = recovery_application(
+        records.clone(),
+        runtime.clone(),
+        intent_fault_managers(faults.clone()),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    )
+    .with_deployment_policy(Arc::new(RecoveryDeployment));
+    let old_binding = platform_contracts_agent::DeploymentBinding::from_description(
+        None,
+        "e2b",
+        None,
+        &serde_json::json!({"endpoint":"retired"}),
+    );
+    let id = "create:isolated";
+    let (isolated, inserted) = records
+        .register_operation_intent(
+            id,
+            serde_json::json!({
+                "kind":"create","provider":"e2b","runtime_kind":"test","target":"isolated",
+                "binding":old_binding,"retry_count":3,"last_error":"previous deployment",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+    app.reconcile_snapshot_intents().await.unwrap();
+    assert!(matches!(
+        app.open(&service_ctx(), sandbox_request("isolated", "e2b"))
+            .await,
+        Err(SessionDomainError::Conflict { .. })
+    ));
+    assert_eq!(records.operation_intent(id).await.unwrap(), Some(isolated));
+    assert_eq!(runtime.probes.load(Ordering::SeqCst), 0);
+    assert!(faults.created.lock().await.is_empty());
 }
 
 fn checkpoint_intent(checkpoint: &CheckpointRecord) -> serde_json::Value {
@@ -238,7 +389,7 @@ async fn published_checkpoint_is_preserved_when_recovering_a_stale_publication_i
         records.save_checkpoint(checkpoint.clone()).await.unwrap();
         // Simulate interruption after publication but before intent retirement.
         records
-            .save_operation_intent(&checkpoint.checkpoint_id, checkpoint_intent(&checkpoint))
+            .register_operation_intent(&checkpoint.checkpoint_id, checkpoint_intent(&checkpoint))
             .await
             .unwrap();
     }
@@ -292,7 +443,7 @@ async fn abandoned_checkpoint_cleanup_preserves_published_sibling_and_source() {
         records.save_checkpoint(sibling.clone()).await.unwrap();
         // Simulate interruption after external capture but before publication.
         records
-            .save_operation_intent(&abandoned.checkpoint_id, checkpoint_intent(&abandoned))
+            .register_operation_intent(&abandoned.checkpoint_id, checkpoint_intent(&abandoned))
             .await
             .unwrap();
     }
@@ -345,11 +496,11 @@ async fn load_recovery_reclaims_only_the_unpublished_target() {
         records.save_checkpoint(checkpoint.clone()).await.unwrap();
         for target in ["abandoned", "sibling"] {
             records
-                .save_operation_intent(
+                .register_operation_intent(
                     &format!("load:{target}"),
                     serde_json::json!({
                         "kind": "load", "provider": "local", "runtime_kind": "test",
-                        "target": target, "checkpoint": checkpoint.checkpoint_id,
+                        "target": target, "provider_dispatched": true, "checkpoint": checkpoint.checkpoint_id,
                         "snapshot": checkpoint.provider_snapshot_id,
                     }),
                 )
@@ -361,8 +512,23 @@ async fn load_recovery_reclaims_only_the_unpublished_target() {
     let runtime = Arc::new(RecoveryRuntime::default());
     let deletes = Arc::new(Mutex::new(Vec::new()));
     let providers = snapshot_provider_managers_with_deletes(true, Some(deletes.clone()));
-    for id in ["runtime-1", "sibling", "abandoned"] {
-        start_test_provider(&providers, id).await;
+    start_test_provider(&providers, "runtime-1").await;
+    for target in ["sibling", "abandoned"] {
+        let key = format!("load:{target}");
+        let intent = records.operation_intent(&key).await.unwrap().unwrap();
+        let request = format!("{key}:{}", intent["generation"].as_str().unwrap());
+        providers["local"]
+            .start_instance(
+                target.into(),
+                platform_contracts_sandbox::BackendId("local".into()),
+                "test".into(),
+                serde_json::json!({
+                    "workspace_root": std::env::current_dir().unwrap(),
+                    "xgovernor_operation_request": request,
+                }),
+            )
+            .await
+            .unwrap();
     }
     let app = recovery_application(
         records.clone(),
@@ -472,7 +638,7 @@ async fn failed_recovery_retains_its_intent_without_blocking_an_independent_publ
         records.save_checkpoint(published.clone()).await.unwrap();
         for checkpoint in [&abandoned, &published] {
             records
-                .save_operation_intent(&checkpoint.checkpoint_id, checkpoint_intent(checkpoint))
+                .register_operation_intent(&checkpoint.checkpoint_id, checkpoint_intent(checkpoint))
                 .await
                 .unwrap();
         }
@@ -612,6 +778,108 @@ fn intent_fault_managers(faults: Arc<IntentFaults>) -> HashMap<String, Arc<Insta
 }
 
 #[tokio::test]
+async fn e2b_start_uses_inline_options_without_storing_or_returning_secrets() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sessions.db");
+    let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
+    let faults = Arc::new(IntentFaults::default());
+    let app = recovery_application(
+        records.clone(),
+        Arc::new(RecoveryRuntime::default()),
+        intent_fault_managers(faults.clone()),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    let mut request = sandbox_request("e2b-private", "e2b");
+    let options = serde_json::json!({
+        "api_key": "synthetic-inline-key",
+        "api_key_env": "TEST_E2B_KEY_REFERENCE",
+        "envVars": {"TOKEN": "synthetic-env-secret"},
+        "mcp": {"nested": {"api_key": "synthetic-nested-secret"}},
+        "network": {"allowPublicTraffic": false},
+        "apiBase": "https://synthetic-url-secret@e2b.invalid",
+        "templateID": "test-template",
+        "timeout_secs": 90
+    });
+    request.deployment.options = serde_json::json!({"provider_options": options});
+    let response = app.open(&service_ctx(), request.clone()).await.unwrap();
+
+    let create_options = faults.create_options.lock().await.clone().unwrap();
+    for key in [
+        "api_key",
+        "api_key_env",
+        "envVars",
+        "mcp",
+        "network",
+        "apiBase",
+        "templateID",
+        "timeout_secs",
+    ] {
+        assert_eq!(create_options[key], options[key]);
+    }
+    let expected_public = serde_json::json!({"templateID":"test-template","timeout_secs":90});
+    assert_eq!(
+        response.isolation.metadata["provider_options"],
+        expected_public
+    );
+
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let isolation_json = || {
+        db.query_row("SELECT isolation_json FROM sessions", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let durable = isolation_json();
+    for secret in [
+        "synthetic-inline-key",
+        "synthetic-env-secret",
+        "synthetic-nested-secret",
+        "synthetic-url-secret",
+    ] {
+        assert!(!durable.contains(secret));
+        assert!(!serde_json::to_string(&response).unwrap().contains(secret));
+    }
+    let mut legacy: serde_json::Value = serde_json::from_str(&durable).unwrap();
+    assert_eq!(
+        legacy["metadata"]["provider_options"]["api_key_env"],
+        "TEST_E2B_KEY_REFERENCE"
+    );
+
+    let record = records.get("e2b-private").await.unwrap().unwrap();
+    let mut checkpoint = checkpoint_manager_record();
+    checkpoint.isolation = record.isolation;
+    let checkpoint_id = checkpoint.checkpoint_id.clone();
+    records.save_checkpoint(checkpoint).await.unwrap();
+    let load: SessionLoadRequest = serde_json::from_value(serde_json::json!({
+        "checkpoint_id": checkpoint_id,
+        "deployment": {"options": {"provider_options": {"api_key_env": "TEST_E2B_KEY_REFERENCE"}}}
+    }))
+    .unwrap();
+    let error = app.load_checkpoint(&service_ctx(), load).await.unwrap_err();
+    assert!(
+        matches!(error, SessionDomainError::InvalidRequest { message } if message.contains("network"))
+    );
+
+    // Simulate a database created by a release that stored the entire request.
+    legacy["metadata"]["provider_options"] = options;
+    db.execute(
+        "UPDATE sessions SET isolation_json = ?1",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    let reopened = app.open(&service_ctx(), request).await.unwrap();
+    assert_eq!(
+        reopened.isolation.metadata["provider_options"],
+        expected_public
+    );
+    records
+        .save(records.get("e2b-private").await.unwrap().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(isolation_json(), durable);
+}
+
+#[tokio::test]
 async fn lost_create_response_retains_intent_until_correlated_cleanup_after_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");
@@ -634,7 +902,10 @@ async fn lost_create_response_retains_intent_until_correlated_cleanup_after_reop
     let created = faults.created.lock().await[0].clone();
     assert_eq!(
         created.metadata["platform_metadata"]["xgovernor_create_request"],
-        "create:lost-create"
+        format!(
+            "create:lost-create:{}",
+            pending[0].1["generation"].as_str().unwrap()
+        )
     );
     drop(app);
     drop(records);
@@ -656,6 +927,59 @@ async fn lost_create_response_retains_intent_until_correlated_cleanup_after_reop
         faults.created.lock().await.is_empty(),
         "the correlated instance must be deleted"
     );
+}
+
+#[tokio::test]
+async fn foreground_query_failure_resets_e2b_absence_observations_and_backs_off() {
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    let faults = Arc::new(IntentFaults::default());
+    faults.lose_create.store(true, Ordering::SeqCst);
+    let clock = Arc::new(RecoveryClock(AtomicU64::new(100)));
+    let app = recovery_application(
+        records.clone(),
+        Arc::new(RecoveryRuntime::default()),
+        intent_fault_managers(faults.clone()),
+        clock.clone(),
+    );
+    let target = "unknown-create";
+    let key = format!("create:{target}");
+    let request = sandbox_request(target, "e2b");
+    assert!(app.open(&service_ctx(), request.clone()).await.is_err());
+    assert_eq!(faults.created.lock().await.len(), 1);
+    faults.created.lock().await.clear();
+
+    for now in [100, 3_600_100, 3_630_100] {
+        clock.0.store(now, Ordering::SeqCst);
+        assert!(app.reconcile_snapshot_intents().await.is_err());
+    }
+    let observed = records.operation_intent(&key).await.unwrap().unwrap();
+    assert_eq!(observed["instance_absence"]["absent_observations"], 2);
+    faults.fail_query.store(true, Ordering::SeqCst);
+    clock.0.store(3_660_100, Ordering::SeqCst);
+    let error = app.open(&service_ctx(), request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("query failed"), "{error}");
+    let failed = records.operation_intent(&key).await.unwrap().unwrap();
+    assert_eq!(failed["generation"], observed["generation"]);
+    assert!(failed["instance_absence"].is_null());
+    assert_eq!(
+        failed["retry_count"].as_u64(),
+        observed["retry_count"].as_u64().map(|count| count + 1),
+    );
+    assert!(failed["retry_at_ms"].as_u64().unwrap() > 3_660_100);
+    assert!(failed["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("query failed"));
+
+    faults.fail_query.store(false, Ordering::SeqCst);
+    assert!(app.open(&service_ctx(), request).await.is_err());
+    assert_eq!(records.operation_intent(&key).await.unwrap(), Some(failed));
+    clock.0.store(3_690_100, Ordering::SeqCst);
+    assert!(app.reconcile_snapshot_intents().await.is_err());
+    let pending = records.operation_intent(&key).await.unwrap().unwrap();
+    assert_eq!(pending["generation"], observed["generation"]);
+    assert!(pending["instance_absence"]["absent_observations"].is_null());
+    assert!(records.get(target).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -706,7 +1030,7 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
         .await
         .is_err());
     assert!(records.operation_intents().await.unwrap().is_empty());
-    records.save_operation_intent("unknown", serde_json::json!({"kind":"checkpoint","provider":"e2b","runtime_kind":"test","snapshot_request_id":"unknown","created_at_ms":100})).await.unwrap();
+    records.register_operation_intent("unknown", serde_json::json!({"kind":"checkpoint","provider":"e2b","runtime_kind":"test","snapshot_request_id":"unknown","created_at_ms":100})).await.unwrap();
     faults.block_query.store(true, Ordering::SeqCst);
     let task = tokio::spawn({
         let app = app.clone();
@@ -744,6 +1068,20 @@ async fn rejected_checkpoint_retires_intent_and_unknown_queries_do_not_block_for
 
 #[tokio::test]
 async fn restore_cleanup_recovers_deleted_ledger_identity_without_guessing_absence() {
+    verify_e2b_cleanup(false, false).await;
+}
+
+#[tokio::test]
+async fn displaced_e2b_restore_reclaims_only_the_correlated_paused_instance() {
+    verify_e2b_cleanup(true, false).await;
+}
+
+#[tokio::test]
+async fn uncommitted_e2b_observation_invalidates_old_absence_after_reopen() {
+    verify_e2b_cleanup(true, true).await;
+}
+
+async fn verify_e2b_cleanup(displaced: bool, lost_delete: bool) {
     use platform_sandbox::ProviderInstanceLedger;
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("sessions.db");
@@ -763,16 +1101,59 @@ async fn restore_cleanup_recovers_deleted_ledger_identity_without_guessing_absen
     .await
     .unwrap();
     instance.provider = platform_contracts_sandbox::ProviderKind("e2b".into());
-    faults.created.lock().await.push(instance.clone());
+    let replacement;
     {
+        let records = SqliteSessionRepository::open(&database).unwrap();
+        let (body, _) = records
+            .register_operation_intent(
+                "load:lost-restore",
+                serde_json::json!({
+                    "kind":"load","runtime_kind":"test","provider":"e2b","target":"lost-restore",
+                    "provider_dispatched":true,"created_at_ms":100
+                }),
+            )
+            .await
+            .unwrap();
+        let request = format!("load:lost-restore:{}", body["generation"].as_str().unwrap());
+        instance.metadata[platform_sandbox::ledger::INSTANCE_GENERATION] =
+            serde_json::json!(request);
+        instance.metadata["platform_metadata"]["xgovernor_load_request"] =
+            serde_json::json!(request);
         let ledger = platform_sandbox::SqliteProviderInstanceLedger::open(&database).unwrap();
         ledger
             .record_created("lost-restore", "test", &instance)
             .await
             .unwrap();
-        ledger.record_deleted("lost-restore").await.unwrap();
-        let records = SqliteSessionRepository::open(&database).unwrap();
-        records.save_operation_intent("load:lost-restore",serde_json::json!({"kind":"load","runtime_kind":"test","provider":"e2b","target":"lost-restore"})).await.unwrap();
+        ledger
+            .record_deleted("lost-restore", &instance)
+            .await
+            .unwrap();
+        if displaced {
+            instance.state = platform_contracts_sandbox::ProviderLifecycleState::Paused;
+            let mut current = instance.clone();
+            current.instance_id.0 = "current-e2b".into();
+            current.state = platform_contracts_sandbox::ProviderLifecycleState::Active;
+            current.metadata = serde_json::json!({"xgovernor_instance_generation":"current"});
+            ledger
+                .reserve_capacity(
+                    &current.provider,
+                    "lost-restore",
+                    "test",
+                    10,
+                    Some("current"),
+                )
+                .await
+                .unwrap();
+            ledger
+                .record_created("lost-restore", "test", &current)
+                .await
+                .unwrap();
+            faults.created.lock().await.push(current.clone());
+            replacement = Some(current);
+        } else {
+            replacement = None;
+        }
+        faults.created.lock().await.push(instance.clone());
     }
     let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
     let manager = Arc::new(InstanceManager::new(
@@ -788,13 +1169,92 @@ async fn restore_cleanup_recovers_deleted_ledger_identity_without_guessing_absen
         platform_sandbox::quota::InstanceManagerConfig::new(10),
     ));
     let clock = Arc::new(RecoveryClock(AtomicU64::new(100)));
-    let app = recovery_application(
+    let providers = HashMap::from([("e2b".into(), manager)]);
+    let app = Arc::new(recovery_application(
         records.clone(),
         Arc::new(RecoveryRuntime::default()),
-        HashMap::from([("e2b".into(), manager)]),
+        providers.clone(),
         clock.clone(),
-    );
-    faults.fail_query.store(true, Ordering::SeqCst);
+    ));
+    faults.fail_query.store(!displaced, Ordering::SeqCst);
+    if lost_delete {
+        faults
+            .created
+            .lock()
+            .await
+            .retain(|candidate| candidate.instance_id != instance.instance_id);
+        for now in [100, 3_600_100, 3_630_100] {
+            clock.0.store(now, Ordering::SeqCst);
+            assert!(app.reconcile_snapshot_intents().await.is_err());
+        }
+        let before = records
+            .operation_intent("load:lost-restore")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before["instance_absence"]["absent_observations"], 2);
+
+        faults.created.lock().await.push(instance.clone());
+        faults.pause_inventory_result.store(true, Ordering::SeqCst);
+        clock.0.store(3_660_100, Ordering::SeqCst);
+        let reconciling = tokio::spawn(async move { app.reconcile_snapshot_intents().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            faults.inventory_result.notified(),
+        )
+        .await
+        .unwrap();
+        reconciling.abort();
+        assert!(reconciling.await.unwrap_err().is_cancelled());
+        drop(records);
+
+        faults
+            .created
+            .lock()
+            .await
+            .retain(|candidate| candidate.instance_id != instance.instance_id);
+        faults.pause_inventory_result.store(false, Ordering::SeqCst);
+        let reopened = Arc::new(SqliteSessionRepository::open(&database).unwrap());
+        let app = recovery_application(
+            reopened.clone(),
+            Arc::new(RecoveryRuntime::default()),
+            providers,
+            clock.clone(),
+        );
+        let pending = reopened
+            .operation_intent("load:lost-restore")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pending["resolved_load_instance"].is_null());
+        assert_eq!(pending["instance_absence"]["absent_observations"], 2);
+        assert_eq!(pending["provider_step"]["kind"], "observe-instance");
+        assert_eq!(
+            pending["provider_step"]["sequence"],
+            pending["provider_step_sequence"]
+        );
+        for now in [3_690_100, 7_290_100, 7_320_100] {
+            clock.0.store(now, Ordering::SeqCst);
+            assert!(app.reconcile_snapshot_intents().await.is_err());
+            let pending = reopened
+                .operation_intent("load:lost-restore")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pending["provider_step"].is_null());
+            if now == 3_690_100 {
+                assert!(pending["instance_absence"]["absent_observations"].is_null());
+            }
+        }
+        clock.0.store(7_350_100, Ordering::SeqCst);
+        app.reconcile_snapshot_intents().await.unwrap();
+        assert!(reopened.operation_intents().await.unwrap().is_empty());
+        assert_eq!(
+            *faults.created.lock().await,
+            replacement.into_iter().collect::<Vec<_>>()
+        );
+        return;
+    }
     faults.fail_instance_delete.store(true, Ordering::SeqCst);
     assert!(app.reconcile_snapshot_intents().await.is_err());
     let pending = records.operation_intents().await.unwrap();
@@ -807,5 +1267,146 @@ async fn restore_cleanup_recovers_deleted_ledger_identity_without_guessing_absen
     clock.0.store(10_000, Ordering::SeqCst);
     app.reconcile_snapshot_intents().await.unwrap();
     assert!(records.operation_intents().await.unwrap().is_empty());
-    assert!(faults.created.lock().await.is_empty());
+    assert_eq!(
+        *faults.created.lock().await,
+        replacement.into_iter().collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn legacy_intent_is_quarantined_before_using_a_replacement_reservation() {
+    use platform_contracts_sandbox::{ProviderInstance, ProviderKind};
+    use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sessions.db");
+    let ledger = Arc::new(SqliteProviderInstanceLedger::open(&path).unwrap());
+    let records = Arc::new(SqliteSessionRepository::open(&path).unwrap());
+    let kind = ProviderKind("e2b".into());
+    let old: ProviderInstance = serde_json::from_value(serde_json::json!({
+        "backend_id":"e2b","provider":"e2b","instance_id":"old","state":"active",
+        "created_at_ms":1,"updated_at_ms":1,"metadata":{"xgovernor_instance_generation":"old"}
+    }))
+    .unwrap();
+    ledger.record_created("reused", "test", &old).await.unwrap();
+    ledger.record_deleted("reused", &old).await.unwrap();
+    ledger
+        .reserve_capacity(&kind, "reused", "test", 1, Some("current"))
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO snapshot_operations VALUES('load:reused',?1)",
+            [serde_json::json!({
+                "kind":"load","runtime_kind":"test","provider":"e2b","target":"reused",
+                "resolved_load_instance":old
+            })
+            .to_string()],
+        )
+        .unwrap();
+    let local = Arc::new(platform_sandbox::local::LocalProvider::new());
+    let manager = Arc::new(InstanceManager::new(
+        local.clone(),
+        local,
+        ledger.clone(),
+        kind,
+        platform_sandbox::quota::InstanceManagerConfig::new(1),
+    ));
+    let runtime = Arc::new(RecoveryRuntime::default());
+    let app = recovery_application(
+        records.clone(),
+        runtime.clone(),
+        HashMap::from([("e2b".into(), manager)]),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    app.quarantine_legacy_snapshot_intents().await.unwrap();
+    app.reconcile_snapshot_intents().await.unwrap();
+    let body = records
+        .operation_intent("load:reused")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["quarantined"], "missing_generation");
+    assert_eq!(
+        ledger
+            .capacity_reservation("reused")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation
+            .as_deref(),
+        Some("current")
+    );
+    assert!(runtime.stops.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn corrupt_intents_leave_their_reservation_and_allow_independent_reconciliation() {
+    use platform_contracts_sandbox::ProviderKind;
+    use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("sessions.db");
+    let records = Arc::new(SqliteSessionRepository::open(&database).unwrap());
+    let ledger = SqliteProviderInstanceLedger::open(&database).unwrap();
+    ledger
+        .reserve_capacity(
+            &ProviderKind("local".into()),
+            "bad",
+            "owner",
+            2,
+            Some("reserved"),
+        )
+        .await
+        .unwrap();
+    let raw = rusqlite::Connection::open(&database).unwrap();
+    raw.execute("INSERT INTO snapshot_operations VALUES ('create:bad',?1),('create:broken','{')",
+        [r#"{"kind":"create","target":"bad","provider":"local","runtime_kind":"test","generation":123}"#],
+    ).unwrap();
+    records
+        .register_operation_intent(
+            "create:healthy",
+            serde_json::json!({
+                "kind":"create", "target":"healthy","provider":"local","runtime_kind":"test",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let app = recovery_application(
+        records.clone(),
+        Arc::new(RecoveryRuntime::default()),
+        snapshot_provider_managers_with_deletes(false, None),
+        Arc::new(RecoveryClock(AtomicU64::new(100))),
+    );
+    app.quarantine_legacy_snapshot_intents().await.unwrap();
+    app.reconcile_snapshot_intents().await.unwrap();
+    assert!(records
+        .operation_intent("create:healthy")
+        .await
+        .unwrap()
+        .is_none());
+    let isolated = records
+        .operation_intent("create:bad")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(isolated["generation"], 123);
+    assert_eq!(isolated["quarantined"], "invalid_intent");
+    assert!(records.operation_intent("create:broken").await.is_err());
+    assert!(records
+        .register_operation_intent("load:broken", serde_json::json!({"target":"broken"}))
+        .await
+        .is_err());
+    assert_eq!(
+        ledger
+            .capacity_reservation("bad")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation
+            .as_deref(),
+        Some("reserved")
+    );
 }

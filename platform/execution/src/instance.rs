@@ -4,13 +4,13 @@ use platform_contracts_agent::{
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{BackendId, ProviderControlError};
 use platform_sandbox::docker::{DockerNetworkMode, DockerProviderOptions};
-use platform_sandbox::quota::InstanceManager;
+use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use serde_json::Value;
 use std::sync::Arc;
 
 pub enum StartInstanceError {
     Provider(ProviderControlError),
-    Runtime(RuntimeError),
+    Runtime { error: RuntimeError, released: bool },
 }
 
 /// Provision an environment for the caller-supplied owner and start the
@@ -22,18 +22,22 @@ pub async fn start_instance(
     owner_ref: String,
     provider_options: Value,
     request: RuntimeStartRequest,
-) -> Result<(), StartInstanceError> {
-    let runtime_id = request.runtime_id.clone();
-    let backend = manager
-        .start_instance(runtime_id.clone(), backend_id, owner_ref, provider_options)
+) -> Result<AcquiredInstance, StartInstanceError> {
+    let acquired = manager
+        .start_acquired_instance(
+            request.runtime_id.clone(),
+            backend_id,
+            owner_ref,
+            provider_options,
+        )
         .await
         .map_err(StartInstanceError::Provider)?;
 
-    if let Err(error) = start_runtime(runtime, request, backend).await {
-        let _ = manager.stop_instance(&runtime_id).await;
-        return Err(StartInstanceError::Runtime(error));
+    if let Err(error) = start_runtime(runtime, request, acquired.backend()).await {
+        let released = manager.stop_acquired(&acquired).await.is_ok();
+        return Err(StartInstanceError::Runtime { error, released });
     }
-    Ok(())
+    Ok(acquired)
 }
 
 /// Start the runtime bound to an existing environment. The environment's

@@ -1,11 +1,14 @@
 //! Requires a real E2B account, Pi worker and host-only model credentials.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use orchestration_backend_own::OwnBackend;
+use orchestration_backend_own::{OwnBackend, WorkspaceUpload};
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use orchestration_workspace_pack::{prepare, BackendTarget, Confirmation};
 use platform_agent_pi::PiRuntime;
-use platform_contracts_agent::{AgentRuntime, LlmOverrideRequest, RuntimeExtensions};
+use platform_contracts_agent::{
+    AgentRuntime, LlmApi, LlmCapabilities, LlmInput, ModelCredential, ResolvedModel,
+    RuntimeExtensions,
+};
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use serde_json::json;
@@ -41,7 +44,21 @@ async fn execution_interface_on_e2b() {
             .unwrap(),
         )
     };
-    let llm:LlmOverrideRequest=serde_json::from_value(json!({"provider":"deepseek","model":std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),"api_base":std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),"api":"openai-completions","api_key_env":"MODEL_API_KEY","capabilities":{"reasoning":false,"input":["text"],"context_window":32000,"max_tokens":256}})).unwrap();
+    let llm = ResolvedModel {
+        profile: "solver".into(),
+        revision: 1,
+        provider: "deepseek".into(),
+        model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
+        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
+        api: LlmApi::OpenaiCompletions,
+        capabilities: Some(LlmCapabilities {
+            reasoning: Some(false),
+            input: Some(vec![LlmInput::Text]),
+            context_window: Some(32000),
+            max_tokens: Some(256),
+        }),
+        credential: ModelCredential::new(std::env::var("MODEL_API_KEY").unwrap().into_bytes()),
+    };
     let bootstrap:RuntimeExtensions=serde_json::from_value(json!({"runtime_pi":{"backend_id":"e2b","executable":"/usr/local/bin/pi","extension_dir":std::env::var("OWN_PI_EXTENSION").ok(),"tools_enabled":false,"discovery":{"extensions":false,"skills":false,"context_files":false}}})).unwrap();
     for case in [
         "opencode_restore",
@@ -73,7 +90,6 @@ async fn execution_interface_on_e2b() {
         }
         let mut selected_llm = llm.clone();
         if opencode {
-            selected_llm.api = None;
             selected_llm.capabilities = None;
         }
         let case_llm = (case == "agent_turn" || opencode).then_some(selected_llm.clone());
@@ -83,12 +99,22 @@ async fn execution_interface_on_e2b() {
             run_id: case.into(),
             timeout_ms: 90_000,
         };
+        let options = if case == "workspace_package" {
+            json!({
+                "api_base": std::env::var("E2B_API_URL").unwrap_or_else(|_| "https://api.e2b.app".into()),
+                "domain": std::env::var("E2B_DOMAIN").unwrap_or_else(|_| "e2b.app".into()),
+                "envd_scheme": std::env::var("E2B_ENVD_SCHEME").unwrap_or_else(|_| "https".into()),
+                "api_key": std::env::var("E2B_API_KEY").unwrap(),
+            })
+        } else {
+            json!({})
+        };
         let assemble = |llm| {
             OwnBackend::open(
                 &root.join(format!("{case}.db")),
                 runtime.clone(),
                 manager.clone(),
-                json!({}),
+                options.clone(),
                 owner.clone(),
                 context.clone(),
                 [
@@ -144,6 +170,19 @@ async fn execution_interface_on_e2b() {
             let confirmation = Confirmation {
                 binding_sha256: pack.binding_sha256().unwrap(),
             };
+            backend
+                .accept_workspace_upload(WorkspaceUpload {
+                    api_base: options["api_base"].as_str().unwrap().into(),
+                    domain: options["domain"].as_str().unwrap().into(),
+                    envd_scheme: options["envd_scheme"].as_str().unwrap().into(),
+                    template: "base".into(),
+                    working_directory: "/home/user/workspace/repo".into(),
+                    policy: NetworkPolicy::Offline,
+                    target: target.clone(),
+                    archive_sha256: pack.manifest().archive_sha256.clone(),
+                    manifest_sha256: confirmation.binding_sha256.clone(),
+                })
+                .unwrap();
             let request = PrepareRootRequest {
                 context: MutationContext {
                     call: context.clone(),
@@ -412,7 +451,11 @@ async fn execution_interface_on_e2b() {
             // The restored runtime must resolve the current host credential reference.
             drop(backend);
             std::env::remove_var("MODEL_API_KEY");
-            selected_llm.api_key_env = Some("RESTORED_MODEL_API_KEY".into());
+            selected_llm.credential = ModelCredential::new(
+                std::env::var("RESTORED_MODEL_API_KEY")
+                    .unwrap()
+                    .into_bytes(),
+            );
             let backend = assemble(Some(selected_llm));
             let fork = |key: &str| {
                 backend.fork(ForkRequest {

@@ -1,8 +1,8 @@
 use platform_agent_pi::{PiEnvironment, PiRuntime};
 use platform_agent_xiaoo::{XiaooEnvironment, XiaooRuntime};
-use platform_contracts_sandbox::ProviderKind;
+use platform_contracts_sandbox::{ProviderControlError, ProviderKind};
+use platform_sandbox::docker::{DockerConfig, DockerProvider};
 use platform_sandbox::e2b::E2bProvider;
-use platform_sandbox::local::LocalProvider;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{ProviderInstanceLedger, SqliteProviderInstanceLedger};
 use session_core::{
@@ -10,6 +10,7 @@ use session_core::{
     ReclaimSweeperConfig, RuntimeIdGenerator, RuntimeRegistration, SessionApplication,
     SessionEnvironment, SessionLeaseTable, SqliteSessionRepository, TurnIdGenerator,
 };
+use session_server::httpserver::deployment::{is_https_endpoint, SessionDeployment};
 use session_server::{create_router, ServiceToken, SessionHttpState};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -55,15 +56,6 @@ fn configured_duration_secs(name: &str, default_secs: u64) -> Duration {
     }
 }
 
-/// Environment variable gating whether the `e2b` `InstanceManager` is
-/// constructed at all (see [`build_e2b_instance_manager`] and its call site in
-/// [`main`]). Same variable `platform_sandbox::e2b::provider::resolve_api_key` reads by
-/// default when a session's `provider_options` doesn't override
-/// `api_key_env`/`api_key` — kept in sync deliberately: this is a startup
-/// pre-check, not an independent config surface, so it must ask the identical
-/// question the provider itself will ask again on every `create` call.
-const E2B_API_KEY_ENV: &str = "E2B_API_KEY";
-
 fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderInstanceLedger> {
     Arc::new(SqliteProviderInstanceLedger::open(db_path).unwrap_or_else(|error| {
         eprintln!(
@@ -74,41 +66,54 @@ fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderIns
     }))
 }
 
-fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManager> {
-    let prefix = format!("XGOVERNOR_{}", backend_id.to_ascii_uppercase());
+fn warn_docker_recovery(image: &str, error: &ProviderControlError) {
+    if matches!(error, ProviderControlError::NotFound { resource_ref } if resource_ref == image) {
+        tracing::warn!(%image, "Docker unavailable: tool image is missing locally; provision the image or set XGOVERNOR_DOCKER_IMAGE to an installed image");
+    } else {
+        tracing::warn!(%error, "Docker unavailable or recovery pending");
+    }
+}
+
+fn new_docker_recovery_error(
+    last_error: &mut Option<ProviderControlError>,
+    result: Result<(), ProviderControlError>,
+) -> Option<&ProviderControlError> {
+    let error = result.err();
+    if *last_error == error {
+        return None;
+    }
+    *last_error = error;
+    last_error.as_ref()
+}
+
+fn build_e2b_instance_manager(
+    db_path: &Path,
+    deployment: &SessionDeployment,
+) -> Arc<InstanceManager> {
     let config = InstanceManagerConfig::new(configured_sandbox_limit(
-        &format!("{prefix}_MAX_SANDBOXES_GLOBAL"),
+        "XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL",
         DEFAULT_MAX_SANDBOXES_GLOBAL,
     ));
     tracing::info!(
-        backend_id,
         max_sandboxes_global = config.max_sandboxes_global,
-        "configured sandbox limits"
+        "configured E2B sandbox limits"
     );
-    let ledger = open_provider_ledger(db_path, backend_id);
-    match backend_id {
-        "local" => {
-            let provider = Arc::new(LocalProvider::new());
-            Arc::new(InstanceManager::new(
-                provider.clone(),
-                provider,
-                ledger,
-                ProviderKind("local".into()),
-                config,
-            ))
-        }
-        "e2b" => {
-            let provider = Arc::new(E2bProvider::new());
-            Arc::new(InstanceManager::new(
-                provider.clone(),
-                provider,
-                ledger,
-                ProviderKind("e2b".into()),
-                config,
-            ))
-        }
-        _ => panic!("unknown backend id: {backend_id}"),
-    }
+    let deployments = deployment.provider_deployments("e2b");
+    let cleanup_options = deployments
+        .first()
+        .map(|entry| entry.options.clone())
+        .unwrap_or(serde_json::Value::Null);
+    let provider = Arc::new(E2bProvider::new().with_cleanup_options(cleanup_options));
+    Arc::new(
+        InstanceManager::new(
+            provider.clone(),
+            provider,
+            open_provider_ledger(db_path, "e2b"),
+            ProviderKind("e2b".into()),
+            config,
+        )
+        .with_deployments(deployments),
+    )
 }
 
 /// Reconciles `manager` against its ledger (`InstanceManager::reconcile` —
@@ -349,16 +354,16 @@ fn configured_hosted_runs(
     else {
         return Ok(state);
     };
-    let workspace_roots = std::env::var_os("XGOVERNOR_MCTS_WORKSPACE_ROOTS")
+    let workspace_roots = std::env::var_os("XG_GO_WORKSPACE_ROOTS")
         .map(|roots| std::env::split_paths(&roots).collect())
         .unwrap_or_default();
-    let origin = std::env::var("XGOVERNOR_MCTS_ALLOWED_ORIGIN").ok();
+    let origin = std::env::var("XG_GO_ALLOWED_ORIGIN").ok();
     if let Some(origin) = &origin {
         let url = reqwest::Url::parse(origin)?;
         if !matches!(url.scheme(), "http" | "https")
             || url.origin().ascii_serialization() != *origin
         {
-            return Err("XGOVERNOR_MCTS_ALLOWED_ORIGIN must be an HTTP(S) origin".into());
+            return Err("XG_GO_ALLOWED_ORIGIN must be an HTTP(S) origin".into());
         }
     }
     let app = Arc::new(SessionRunApplication::open(
@@ -380,6 +385,10 @@ async fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if let Err(error) = session_server::httpserver::mcts_context::validate_model_config() {
+        eprintln!("refusing to start: {error}");
+        std::process::exit(1);
     }
     let _log_guard = install_logging(&xgovernor_data_dir());
 
@@ -404,55 +413,62 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let local_manager = build_instance_manager(&db_path, "local");
-    let _local_retry_loop = reconcile_and_spawn_retry_loop("local", &local_manager).await;
+    let deployment = Arc::new(SessionDeployment::from_env());
+    let session_configured = deployment.model_configuration_error().is_none();
+    if let Some(message) = deployment.template_configuration_error() {
+        tracing::warn!("{message}");
+    }
+
+    if let Some(message) = deployment.docker_template_configuration_error() {
+        tracing::warn!("{message}");
+    }
 
     let mut runtime_managers: HashMap<String, Arc<InstanceManager>> = HashMap::new();
-    runtime_managers.insert("local".to_string(), local_manager);
-
-    let e2b_configured = std::env::var(E2B_API_KEY_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .is_some();
+    let e2b_configured = session_configured
+        && deployment.has_e2b_templates()
+        && std::env::var("E2B_API_URL").is_ok_and(|url| is_https_endpoint(&url))
+        && std::env::var("E2B_API_KEY").is_ok_and(|key| !key.trim().is_empty());
     let _e2b_retry_loop = if e2b_configured {
-        let e2b_manager = build_instance_manager(&db_path, "e2b");
+        let e2b_manager = build_e2b_instance_manager(&db_path, &deployment);
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
         runtime_managers.insert("e2b".to_string(), e2b_manager);
         Some(retry_loop)
     } else {
-        tracing::info!(
-            env_var = E2B_API_KEY_ENV,
-            "not set; Pi sessions requesting ext.runtime_pi.backend_id \"e2b\" will be \
-             rejected (local-only mode)"
-        );
+        tracing::info!("E2B sessions require an explicit E2B_API_URL, E2B_API_KEY, and XGOVERNOR_E2B_TEMPLATES");
         None
     };
 
-    let docker_snapshots;
-    let _docker_retry_loop = {
-        let mut config = platform_sandbox::docker::DockerConfig::from_env()
-            .expect("invalid Docker configuration");
+    let (docker_snapshots, _docker_retry_loop) = if let Some(image) = deployment
+        .docker_preflight_image()
+        .filter(|_| session_configured)
+    {
+        let mut config = DockerConfig::from_env().expect("invalid Docker configuration");
+        config.image = image.to_owned();
         if std::env::var_os("XGOVERNOR_DOCKER_STATE_DIR").is_none() {
             config.state_dir = xgovernor_data_dir().join("docker-state");
         }
-        docker_snapshots = config.limits.snapshot_enabled;
+        let snapshots = config.limits.snapshot_enabled;
         let max = config.limits.max_containers;
         let monitor_ms = config.limits.monitor_ms;
-        let provider = Arc::new(
-            platform_sandbox::docker::DockerProvider::new(config).expect("invalid Docker provider"),
+        let image = config.image.clone();
+        let provider = Arc::new(DockerProvider::new(config).expect("invalid Docker provider"));
+        let preflight = provider.preflight().await;
+        let manager = Arc::new(
+            InstanceManager::new(
+                provider.clone(),
+                provider.clone(),
+                open_provider_ledger(&db_path, "docker"),
+                ProviderKind("docker".into()),
+                InstanceManagerConfig::new(max),
+            )
+            .with_deployments(deployment.provider_deployments("docker")),
         );
-        if let Err(error) = provider.preflight().await {
-            tracing::warn!(%error,"Docker unavailable; retaining ledger and retrying in background");
-        }
-        let manager = Arc::new(InstanceManager::new(
-            provider.clone(),
-            provider.clone(),
-            open_provider_ledger(&db_path, "docker"),
-            ProviderKind("docker".into()),
-            InstanceManagerConfig::new(max),
-        ));
-        if let Err(error) = manager.reconcile().await {
-            tracing::warn!(%error,"Docker recovery pending");
+        let reconciliation = manager.reconcile().await;
+        let mut last_error = None;
+        if let Some(error) =
+            new_docker_recovery_error(&mut last_error, preflight.and(reconciliation.map(|_| ())))
+        {
+            warn_docker_recovery(&image, error);
         }
         let recovering = manager.clone();
         let retry = tokio::spawn(async move {
@@ -461,26 +477,28 @@ async fn main() {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let result = async {
                     provider.preflight().await?;
-                    provider.maintenance().await?;
                     recovering.reconcile().await?;
                     provider
-                        .cleanup_unbound(&recovering.ledger_instance_ids().await?)
+                        .maintain_instances(recovering.verified_instances().await?)
                         .await?;
-                    Ok::<(), platform_contracts_sandbox::ProviderControlError>(())
+                    Ok::<(), ProviderControlError>(())
                 }
                 .await;
                 recovering.retry_pending_releases_once().await;
-                match result {
-                    Ok(()) => delay = monitor_ms,
-                    Err(error) => {
-                        tracing::warn!(%error,"Docker unavailable or recovery pending");
-                        delay = (delay * 2).min(30_000);
-                    }
+                delay = if result.is_ok() {
+                    monitor_ms
+                } else {
+                    (delay * 2).min(30_000)
+                };
+                if let Some(error) = new_docker_recovery_error(&mut last_error, result) {
+                    warn_docker_recovery(&image, error);
                 }
             }
         });
         runtime_managers.insert("docker".into(), manager);
-        Some(retry)
+        (snapshots, Some(retry))
+    } else {
+        (false, None)
     };
 
     // Snapshot the configured `backend_id`s before `PiRuntime::new` moves
@@ -517,27 +535,25 @@ async fn main() {
     let lease_table = Arc::new(SessionLeaseTable::with_stale_threshold_ms(
         lease_stale.as_millis().min(u64::MAX as u128) as u64,
     ));
+    let pi_environment = PiEnvironment::new(
+        default_workspace_root.clone(),
+        configured_backend_ids.clone(),
+    )
+    .with_docker_snapshots(docker_snapshots);
+    let xiaoo_environment = XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
+        .with_docker_snapshots(docker_snapshots);
     let application = SessionApplication::with_runtime_registry(
         "pi",
         [
             RuntimeRegistration::with_providers(
                 pi_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(SessionEnvironment::new(
-                    PiEnvironment::new(
-                        default_workspace_root.clone(),
-                        configured_backend_ids.clone(),
-                    )
-                    .with_docker_snapshots(docker_snapshots),
-                )),
+                Arc::new(SessionEnvironment::new(pi_environment).with_deployment_templates()),
             ),
             RuntimeRegistration::with_providers(
                 xiaoo_runtime.clone(),
                 runtime_managers.clone(),
-                Arc::new(SessionEnvironment::new(
-                    XiaooEnvironment::new(default_workspace_root, configured_backend_ids)
-                        .with_docker_snapshots(docker_snapshots),
-                )),
+                Arc::new(SessionEnvironment::new(xiaoo_environment).with_deployment_templates()),
             ),
         ],
         Arc::new(session_repository),
@@ -549,6 +565,7 @@ async fn main() {
         eprintln!("refusing to start: invalid runtime registry: {error}");
         std::process::exit(1);
     })
+    .with_deployment_policy(deployment.clone())
     .with_lease_table(lease_table.clone());
     let snapshot_recovery = application.clone();
     let _snapshot_recovery = tokio::spawn(async move {
@@ -595,7 +612,9 @@ async fn main() {
     );
 
     let stream_entry_ttl = configured_duration_secs("XGOVERNOR_STREAM_ENTRY_TTL_SECS", 30);
-    let state = SessionHttpState::new(application).with_stream_entry_ttl(stream_entry_ttl);
+    let state = SessionHttpState::with_deployment(application, deployment)
+        .with_provider_ledger(open_provider_ledger(&db_path, "quarantine"))
+        .with_stream_entry_ttl(stream_entry_ttl);
     let state = configured_hosted_runs(state, &db_path).unwrap_or_else(|error| {
         eprintln!("refusing to start hosted run service: {error}");
         std::process::exit(1);
@@ -647,6 +666,24 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_warns_once_per_failure_until_recovery() {
+        let missing = ProviderControlError::NotFound {
+            resource_ref: "tool-image".into(),
+        };
+        let mut last_error = None;
+        assert_eq!(
+            new_docker_recovery_error(&mut last_error, Err(missing.clone())),
+            Some(&missing)
+        );
+        assert!(new_docker_recovery_error(&mut last_error, Err(missing.clone())).is_none());
+        assert!(new_docker_recovery_error(&mut last_error, Ok(())).is_none());
+        assert_eq!(
+            new_docker_recovery_error(&mut last_error, Err(missing.clone())),
+            Some(&missing)
+        );
+    }
 
     #[test]
     fn hosted_runs_discover_the_default_cli_installation() {

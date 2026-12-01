@@ -302,6 +302,15 @@ pub async fn release(f: &Fixture<'_>) {
 
 /// Fixture must inject loss of the first fork result after its side effect.
 pub async fn outcome_unknown(f: &Fixture<'_>) {
+    outcome_unknown_resuming(f, std::future::ready(())).await;
+}
+
+/// Resume a paused fixture after observing the lost reply, before polling for
+/// the original result.
+pub async fn outcome_unknown_resuming(
+    f: &Fixture<'_>,
+    resume: impl std::future::Future<Output = ()>,
+) {
     let request = f.fork_request("uncertain-fork", &f.root_state_id);
     let Err(BackendError::OutcomeUnknown { operation, .. }) = f.backend.fork(request.clone()).await
     else {
@@ -310,6 +319,7 @@ pub async fn outcome_unknown(f: &Fixture<'_>) {
     assert_eq!(operation.run_id, f.context.run_id);
     assert_eq!(operation.method, "host.fork");
     assert_eq!(operation.idempotency_key, "uncertain-fork");
+    resume.await;
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(f.context.timeout_ms);
     let branch = loop {

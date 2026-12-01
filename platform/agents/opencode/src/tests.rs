@@ -1,11 +1,283 @@
 use super::*;
 use futures_util::FutureExt;
-use platform_contracts_agent::LlmOverrideRequest;
+use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
 use platform_contracts_operation::capability::filesystem::ReadBytesRequest;
 use platform_contracts_sandbox::*;
 use platform_sandbox::{e2b::E2bProvider, OperationAttach};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, format!("#!/bin/sh\nset -eu\n{script}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory() -> TestResult
+{
+    use std::os::unix::fs::symlink;
+    const FIXTURE: &str = "XG_TEST_OPENCODE_WORKER";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let run = Path::new(&dir);
+        let root = checked(private_runtime_directory(Some(run)).await)?;
+        let mut child = private_opencode_command(&run.join("opencode"), root.path())
+            .arg("serve")
+            .spawn()?;
+        let port = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await?
+            .unwrap();
+        println!("PORT={port}");
+        child.wait().await?;
+        return Ok(());
+    }
+    let run = tempfile::tempdir()?;
+    fake_opencode(
+        &run.path().join("opencode"),
+        r#"exec python3 -I -B -u -c '
+import socket, time
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+sock.listen()
+print(sock.getsockname()[1])
+time.sleep(60)
+'"#,
+    )?;
+    let protected = tempfile::tempdir()?;
+    symlink(protected.path(), run.path().join("opencode-ABC123"))?;
+    let mut worker = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory",
+            "--nocapture",
+        ])
+        .env(FIXTURE, run.path())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let port = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await? {
+            if let Some(port) = line.strip_prefix("PORT=") {
+                return Ok(port.parse::<u16>().unwrap());
+            }
+        }
+        Err(std::io::Error::other("worker exited before serve started"))
+    })
+    .await??;
+    let address = ("127.0.0.1", port);
+    tokio::net::TcpStream::connect(address).await?;
+    worker.kill().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(OpenCodeRuntime::reap_run_directory(run.path())?, 1);
+    assert_eq!(OpenCodeRuntime::reap_run_directory(run.path())?, 0);
+    assert!(protected.path().is_dir());
+    assert!(run.path().join("opencode-ABC123").is_symlink());
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_probe_and_serve_use_the_same_private_directories() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let executable = fixture.path().join("opencode");
+    let account_home = fixture.path().join("account-home");
+    std::fs::create_dir(&account_home)?;
+    fake_opencode(
+        &executable,
+        &format!(
+            r#"
+HOME=${{HOME:-${{0%/*}}/account-home}}
+touch "$HOME/touched"
+printf '%s\n' "$PWD" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" \
+    "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" > "$HOME/env-${{1}}"
+if [ "$1" = --version ]; then
+    printf 'opencode v{OPENCODE_VERSION}\n'
+fi
+"#,
+        ),
+    )?;
+    let root = checked(private_runtime_directory(None).await)?;
+    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    assert_eq!(std::fs::read_dir(&account_home)?.count(), 0);
+    assert!(private_opencode_command(&executable, root.path())
+        .arg("serve")
+        .status()
+        .await?
+        .success());
+    let home = root.path().join("home");
+    let probe_environment = std::fs::read_to_string(home.join("env---version"))?;
+    assert_eq!(
+        probe_environment,
+        std::fs::read_to_string(home.join("env-serve"))?
+    );
+    let expected = [
+        "workspace",
+        "home",
+        "xdg-config",
+        "data",
+        "cache",
+        "state",
+        "tmp",
+    ]
+    .map(|name| root.path().join(name));
+    assert_eq!(
+        probe_environment
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    // A regular file makes the passwd-home stand-in unusable even as root.
+    std::fs::remove_dir(&account_home)?;
+    std::fs::write(&account_home, b"unusable as a directory")?;
+    checked(verify_opencode_version(&executable, root.path(), "").await)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_probe_distinguishes_process_failure_from_incompatible_version() -> TestResult {
+    let root = checked(private_runtime_directory(None).await)?;
+    let executable = root.path().join("opencode");
+    fake_opencode(
+        &executable,
+        r#"
+printf '%03000d\n' 0 >&2
+printf 'HOME=/private\n\033EROFS: cannot create logs\a\nkey: fixture-secret\n' >&2
+exit 23
+"#,
+    )?;
+    let RuntimeError::WorkerUnavailable { message, .. } =
+        verify_opencode_version(&executable, root.path(), "fixture-secret")
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected a version probe process failure");
+    };
+    assert!(message.contains("exit status: 23") && message.contains("EROFS: cannot create logs"));
+    assert!(message.contains("[redacted]"));
+    assert!(!message.contains("fixture-secret") && !message.contains("HOME="));
+    assert!(!message.chars().any(char::is_control));
+    assert!(!message.contains("00000000"));
+
+    fake_opencode(&executable, "printf 'opencode v1.9.0\\n'\n")?;
+    let RuntimeError::InvalidRequest { message, .. } =
+        verify_opencode_version(&executable, root.path(), "")
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected a version mismatch");
+    };
+    assert!(message.contains("version mismatch") && message.contains("reported opencode v1.9.0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_requests_use_fresh_connections_at_the_idle_close_boundary() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let connections = accepted.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    let headers = async {
+                        loop {
+                            line.clear();
+                            if socket.read_line(&mut line).await? == 0 {
+                                return Ok::<_, std::io::Error>(false);
+                            }
+                            if line == "\r\n" {
+                                return Ok(true);
+                            }
+                        }
+                    };
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(1), headers).await,
+                        Ok(Ok(true))
+                    ) {
+                        break;
+                    }
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await?;
+                }
+                socket.get_mut().shutdown().await
+            });
+        }
+    });
+
+    let api = Api {
+        client: opencode_control_client()?,
+        url: format!("http://{address}"),
+        password: "control-password".into(),
+    };
+    let delays_ms = [0, 950, 995, 1_000, 1_005, 1_050];
+    for delay in delays_ms {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        checked(api.get("/api/info").await)?;
+    }
+    server.abort();
+    assert_eq!(accepted.load(Ordering::Relaxed), delays_ms.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_stream_failure_keeps_transport_cause_without_request_url() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await?);
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\n").await?;
+        socket.shutdown().await
+    });
+    let error = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?
+        .get(format!("http://{address}/api/event?token=private-value"))
+        .basic_auth("opencode", Some("private-password"))
+        .send()
+        .await
+        .unwrap_err();
+    server.await??;
+
+    let RuntimeError::WorkerUnavailable { message, .. } =
+        event_stream_failure("open failed", error)
+    else {
+        panic!("expected a transport error");
+    };
+    assert!(
+        message.contains("connection closed before message completed"),
+        "{message}"
+    );
+    assert!(!message.contains("http://"));
+    assert!(!message.contains("private-"));
+    Ok(())
+}
 
 #[test]
 fn cleanup_failure_message_keeps_category_and_redacts_before_truncating() {
@@ -39,13 +311,17 @@ fn request(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest
             metadata: Value::Null,
         },
         state,
-        llm: Some(LlmOverrideRequest {
-            provider: Some("openai-compatible".into()),
-            model: Some(std::env::var("DEEPSEEK_LLM_MODEL").unwrap()),
-            api_base: Some(std::env::var("XGOVERNOR_LLM_API_BASE").unwrap()),
-            api_key_env: Some("MODEL_API_KEY".into()),
-            ..Default::default()
+        model: Some(ResolvedModel {
+            profile: "test".into(),
+            revision: 1,
+            provider: "openai-compatible".into(),
+            model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
+            api: LlmApi::OpenaiCompletions,
+            api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
+            capabilities: None,
+            credential: ModelCredential::new(std::env::var("MODEL_API_KEY").unwrap().into_bytes()),
         }),
+        binding: Default::default(),
         ext: Default::default(),
     }
 }
@@ -69,7 +345,7 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
         let marker=s.root.path().join("host-only.txt");
         tokio::fs::write(&marker,"host-private-marker").await?;
         let text=format!("Use each of these six tools exactly once in this order: write path probe.txt content before; read path probe.txt; edit path probe.txt oldString before newString after; glob pattern probe.txt; grep pattern after path .; shell command `printf sandbox-ok; test ! -e {}; test -z \"$MODEL_API_KEY$E2B_API_KEY$XG_OPERATION_TOKEN$OPENCODE_PASSWORD\"` . No other tools. Then reply routing-done.",marker.display());
-        let mut rx=checked(runtime.submit_turn(RuntimeTurnRequest {runtime_id:"source".into(),turn_id:"source-turn".into(),text,entry:Default::default(),llm:None,reasoning_effort:None,ext:Default::default()}).await)?;
+        let mut rx=checked(runtime.submit_turn(RuntimeTurnRequest {runtime_id:"source".into(),turn_id:"source-turn".into(),text,entry:Default::default(),model:None,binding:Default::default(),reasoning_effort:None,ext:Default::default()}).await)?;
         let mut seen=BTreeSet::new();let mut log=String::new();let mut complete=false;
         while let Some(event)=rx.recv().await {
             log.push_str(&serde_json::to_string(&event)?);
@@ -225,7 +501,8 @@ async fn controlled_active_plugins_and_model_tools() -> TestResult {
                 turn_id: "catalog".into(),
                 text: "Reply boundary-ok without using tools.".into(),
                 entry: Default::default(),
-                llm: None,
+                model: None,
+                binding: Default::default(),
                 reasoning_effort: None,
                 ext: Default::default(),
             })
@@ -298,7 +575,7 @@ async fn turn_step_limit_completes_with_usage() -> TestResult {
         let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "bounded".into(), turn_id: "bounded-turn".into(),
             text: "Use shell to run `printf step` exactly once per model step. Repeat 100 times, making a separate tool call each time and waiting for its result. Start with the first shell call now. Do not read files or inspect the environment.".into(),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut terminal = None;
         let mut tools = 0;
@@ -389,7 +666,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "timed".into(), turn_id: "timed-turn".into(),
             text: format!("Use shell with workdir {0} to execute `printf timeout-kept > {0}/candidate.txt; sleep 110` with timeout 120000. Repeat this five times, making separate tool calls and waiting for each result. Do not do any other work or stop early.", dir.path().display()),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut terminal = None;
         while let Some(event) = rx.recv().await {
@@ -455,7 +732,7 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         let mut events = checked(runtime.submit_turn(RuntimeTurnRequest {
             runtime_id: "restored".into(), turn_id: "restored-turn".into(),
             text: format!("Use shell with workdir {} to run `printf restored-ok`, then reply done. No other tools.",dir.path().display()),
-            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
         }).await)?;
         let mut tool = false; let mut completed = false;
         while let Some(event) = events.recv().await {
@@ -527,6 +804,75 @@ async fn model_token_allowance_blocks_the_next_provider_request() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     proxy.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn model_post_is_not_replayed_when_an_idle_connection_closes() -> TestResult {
+    use axum::{body::Bytes, extract::State, http::HeaderMap};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_post(socket: &mut BufReader<tokio::net::TcpStream>) -> std::io::Result<()> {
+        let mut line = String::new();
+        socket.read_line(&mut line).await?;
+        assert_eq!(line, "POST /chat/completions HTTP/1.1\r\n");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await?, 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        socket.read_exact(&mut vec![0; length.unwrap()]).await?;
+        Ok(())
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut socket = BufReader::new(listener.accept().await?.0);
+        read_post(&mut socket).await?;
+        let usage = br#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        socket
+            .get_mut()
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usage.len()).as_bytes(),
+            )
+            .await?;
+        socket.get_mut().write_all(usage).await?;
+        // Read the next POST near the idle-close boundary, then close before headers.
+        tokio::time::timeout(Duration::from_secs(2), read_post(&mut socket))
+            .await
+            .unwrap()?;
+        drop(socket);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, std::io::Error>(())
+    });
+
+    let directory = tempfile::tempdir()?;
+    let backend =
+        platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
+    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
+    *bridge.turn.write().await = Some("active".into());
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {}", bridge.token).parse()?);
+    let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"ready"}]}"#);
+    let response = crate::bridge::model(State(bridge.clone()), headers.clone(), body.clone()).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), 1024).await?;
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    let failed = crate::bridge::model(State(bridge.clone()), headers, body).await;
+    assert_eq!(failed.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(!bridge.usage_complete.load(Ordering::Acquire));
+    server.await??;
+    Ok(())
 }
 
 #[tokio::test]

@@ -6,13 +6,13 @@
   "models": {
     "solver": {
       "provider": "openai-compatible",
-      "model": "DeepSeek-V4.1-Flash-1017",
+      "model": "model-name",
       "api_base": "https://model.example.invalid/v1",
       "credential_ref": "file:/home/your-user/.config/xg-go/credentials/solver.key"
     },
     "reviewer": {
       "provider": "openai-compatible",
-      "model": "DeepSeek-V4.1-Flash-1017",
+      "model": "model-name",
       "api_base": "https://model.example.invalid/v1",
       "credential_ref": "file:/home/your-user/.config/xg-go/credentials/reviewer.key"
     }

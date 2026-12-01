@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +29,6 @@ MAX_ARTIFACT_CHARS = 60_000
 MAX_TOTAL_ARTIFACT_CHARS = 360_000
 MAX_CANDIDATES = 10
 
-_PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "roles" / "tasks"
 _DIMENSIONS_RE = re.compile(
     r"^\s*DIMENSIONS\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
 )
@@ -62,13 +60,7 @@ def _node_score(node: Any) -> float:
 
 
 def _selector_prompt_path(task: Any) -> Path | None:
-    """Resolve a role override or the registered selector profile."""
-    override = os.environ.get("XIAOO_PROMPT_SUBMISSION_SELECTOR")
-    if override:
-        for relative in (override, override.replace("/prompts/", "/")):
-            candidate = _PROMPTS_ROOT / relative
-            if candidate.is_file():
-                return candidate
+    """Resolve the registered selector profile."""
     mode = getattr(getattr(task, "spec", None), "id", None)
     if mode == "opencode-generic":
         mode = "generic"

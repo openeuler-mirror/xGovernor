@@ -19,7 +19,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 fn start(
     id: &str,
-    llm: Option<LlmOverrideRequest>,
+    model: ResolvedModel,
     state: Option<RuntimeStateSnapshot>,
 ) -> RuntimeStartRequest {
     RuntimeStartRequest {
@@ -34,7 +34,13 @@ fn start(
             metadata: Value::Null,
         },
         state,
-        llm,
+        binding: DeploymentBinding::from_description(
+            Some(&model),
+            "docker",
+            None,
+            &json!({"kind":"docker"}),
+        ),
+        model: Some(model),
         ext: Default::default(),
     }
 }
@@ -102,12 +108,15 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     let runtime = XiaooRuntime::new();
     let model = std::env::var("DEEPSEEK_LLM_MODEL").unwrap();
     let secret = std::env::var("MODEL_API_KEY").unwrap();
-    let model_config = LlmOverrideRequest {
-        model: Some(model.clone()),
-        provider: Some("openai-compatible".into()),
-        api_key_env: Some("MODEL_API_KEY".into()),
-        api_base: Some(std::env::var("XGOVERNOR_LLM_API_BASE").unwrap()),
-        ..Default::default()
+    let model_config = ResolvedModel {
+        profile: "test".into(),
+        revision: 1,
+        model: model.clone(),
+        provider: "openai-compatible".into(),
+        api: LlmApi::OpenaiCompletions,
+        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
+        capabilities: None,
+        credential: ModelCredential::new(secret.as_bytes().to_vec()),
     };
     let original = manager
         .start_instance(
@@ -141,7 +150,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     );
     start_runtime(
         &runtime,
-        start("original", Some(model_config), None),
+        start("original", model_config.clone(), None),
         original.clone(),
     )
     .await
@@ -149,7 +158,9 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     let mut updates = runtime.submit_turn(RuntimeTurnRequest{
         runtime_id:"original".into(), turn_id:"fix-normalize".into(), entry:Default::default(),
         text:"Fix normalize.py so normalize_name strips surrounding whitespace, lowercases and collapses any internal whitespace to a single space. First use file_read on normalize.py, then edit it with file_edit or file_write, and run bash with /opt/miniconda3/bin/python check.py to verify. Keep check.py unchanged.".into(),
-        llm:None, reasoning_effort:None, ext:[("xiaoo".into(), json!({
+        model: None,
+        binding: start("original", model_config.clone(), None).binding,
+        reasoning_effort:None, ext:[("xiaoo".into(), json!({
             "tool_policy":{"allow":["file_read","file_edit","file_write","bash"]}
         }))].into(),
     }).await.unwrap();
@@ -252,7 +263,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
             owner.into(),
             snapshot.snapshot_id.clone(),
             options.clone(),
-            start(id, None, Some(saved.clone())),
+            start(id, model_config.clone(), Some(saved.clone())),
         )
         .await
         .unwrap();

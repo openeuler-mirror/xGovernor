@@ -19,7 +19,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use super::backend::{connect_json, http_error, shell_quote, E2bBackendState};
+use super::error::E2bFailure;
 use super::exec::E2bExec;
+use super::http::send_replayable;
 
 pub(crate) struct E2bFileSystem {
     state: Arc<E2bBackendState>,
@@ -53,7 +55,7 @@ impl E2bFileSystem {
         }
         .await
         .map_err(|error| OperationError::Transport {
-            message: format!("failed to upload e2b file {}: {error}", path.0),
+            message: E2bFailure::from_reqwest("failed to upload e2b file", error).message,
         })?;
 
         if response.status().is_success() {
@@ -111,15 +113,15 @@ impl OperationFileSystem for E2bFileSystem {
 
     async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
         self.state.ensure_active()?;
-        let response = self
+        let download = self
             .state
             .envd_request(Method::GET, "/files")
             .query(&[("path", request.path.0.as_str())])
-            .header(ACCEPT, "application/octet-stream")
-            .send()
+            .header(ACCEPT, "application/octet-stream");
+        let response = send_replayable(download, "envd_read_file")
             .await
             .map_err(|error| OperationError::Transport {
-                message: format!("failed to download e2b file {}: {error}", request.path.0),
+                message: E2bFailure::from_reqwest("failed to download e2b file", error).message,
             })?;
 
         if response.status() == StatusCode::NOT_FOUND {
@@ -136,7 +138,8 @@ impl OperationFileSystem for E2bFileSystem {
             .await
             .map(|bytes| bytes.to_vec())
             .map_err(|error| OperationError::Transport {
-                message: format!("failed to read e2b file response: {error}"),
+                message: E2bFailure::from_reqwest("failed to read e2b file response", error)
+                    .message,
             })
     }
 

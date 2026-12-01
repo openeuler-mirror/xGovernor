@@ -25,9 +25,9 @@ def swe_task(
     testbench: str,
     instance_id: str,
     split: str = "test",
-    prepared_root: bool = False,
     official_python: str | None = None,
     instance_file: str | None = None,
+    verified_instance: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> SweTask:
     """从 HuggingFace 数据集加载 SWE-bench 实例，剔除 patch/test_patch 等禁止列。"""
@@ -35,15 +35,20 @@ def swe_task(
         raise SystemExit(f"Unknown testbench: {testbench!r}; use swepro, swelite, or sweverified")
     if testbench == "sweverified" and split != "test":
         raise SystemExit("SWE-bench Verified only has the test split; use --split test")
-    if instance_file:
-        import json
-        from pathlib import Path
-        row = json.loads(Path(instance_file).read_text())
+    if verified_instance is not None or instance_file:
+        if verified_instance is not None:
+            row = verified_instance
+        else:
+            import json
+            from pathlib import Path
+            row = json.loads(Path(instance_file).read_text())
         if row.get("instance_id") != instance_id:
             raise ValueError("instance file does not match requested task")
         row = {k: v for k, v in row.items() if k not in FORBIDDEN_COLUMNS}
-        return SweTask(spec, testbench=testbench, row=row, split=split,
-                       prepared_root=prepared_root, official_python=official_python)
+        task = SweTask(spec, testbench=testbench, row=row, split=split,
+                       official_python=official_python)
+        task.verified_instance = verified_instance is not None
+        return task
     try:
         from datasets import load_dataset
     except ImportError as exc:
@@ -62,4 +67,4 @@ def swe_task(
     for column in FORBIDDEN_COLUMNS.intersection(row):
         row.pop(column, None)
     return SweTask(spec=spec, testbench=testbench, row=row, split=split,
-                   prepared_root=prepared_root, official_python=official_python)
+                   official_python=official_python)

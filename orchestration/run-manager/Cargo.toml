@@ -2,6 +2,7 @@
 name = "orchestration-run-manager"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -12,6 +13,7 @@ base64.workspace = true
 orchestration-mcp = { path = "../mcp" }
 orchestration-backend-own = { path = "../backends/own" }
 platform-agent-opencode = { path = "../../platform/agents/opencode" }
+platform-agent-xiaoo = { path = "../../platform/agents/xiaoo" }
 platform-contracts-agent = { path = "../../platform/contracts/agent" }
 platform-contracts-sandbox = { path = "../../platform/contracts/sandbox" }
 platform-sandbox = { path = "../../platform/sandbox" }

@@ -2,8 +2,23 @@
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(dirname -- "$(dirname -- "$script_dir")")"
-venv_dir="${XGOVERNOR_SWE_VENV:-$(dirname -- "$repo_dir")/.cache/swebench-runner-venv}"
+venv_dir="${XGOVERNOR_SWE_VENV:-${XDG_CACHE_HOME:-$HOME/.cache}/xgovernor/swebench-runner-venv}"
 runner_python="${XGOVERNOR_SWE_PYTHON:-$venv_dir/bin/python}"
+
+parser_python=python3
+if [[ -x "$runner_python" ]]; then
+    parser_python="$runner_python"
+fi
+help_text="$("$parser_python" -B -c '
+import runpy
+import sys
+
+runpy.run_path(sys.argv[1])["parse_args"](sys.argv[2:])
+' "$script_dir/run_swebench.py" "$@")"
+if [[ -n "$help_text" ]]; then
+    printf '%s\n' "$help_text"
+    exit 0
+fi
 
 if [[ ! -x "$runner_python" ]]; then
     mkdir -p "$(dirname -- "$venv_dir")"

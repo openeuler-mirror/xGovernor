@@ -24,6 +24,11 @@ pub struct Configuration {
     pub python_executable: PathBuf,
     #[serde(default)]
     pub swebench_python: Option<PathBuf>,
+    #[serde(default)]
+    pub zsoft_tasks_dir: Option<PathBuf>,
+    /// Private signing key for local workspace approvals (file:/absolute/path).
+    #[serde(default)]
+    pub workspace_approval_key_ref: Option<String>,
     pub models: BTreeMap<String, ModelDescriptor>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
@@ -71,7 +76,10 @@ impl Configuration {
         {
             config.python_executable = parent.join(&config.python_executable);
         }
-        if let Some(directory) = &mut config.package_directory {
+        for directory in [&mut config.package_directory, &mut config.zsoft_tasks_dir]
+            .into_iter()
+            .flatten()
+        {
             if directory.is_relative() {
                 *directory = parent.join(&directory);
             }
@@ -92,6 +100,36 @@ impl Configuration {
             _ => 30_000,
         };
         remaining_ms.min(limit).max(1)
+    }
+
+    pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
+        let algorithm = &request.config.algorithm;
+        let zsoft_source =
+            matches!(&request.code_source, CodeSource::Task { task, .. } if task == "zsoft");
+        let zsoft_mode = algorithm.namespace == "mcts"
+            && algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task["mode"].as_str())
+                == Some("zsoft");
+        if !zsoft_source && !zsoft_mode {
+            return Ok(None);
+        }
+        let directory = self.zsoft_tasks_dir.as_ref().ok_or_else(|| {
+            RunError::new(
+                RunErrorCode::InvalidRequest,
+                "ZSoft requires zsoft_tasks_dir in the xg-go configuration",
+            )
+        })?;
+        let invalid = |_| {
+            RunError::new(
+                RunErrorCode::InvalidRequest,
+                "zsoft_tasks_dir must point to a readable ZSoft tasks directory",
+            )
+        };
+        let directory = directory.canonicalize().map_err(invalid)?;
+        std::fs::read_dir(&directory).map_err(invalid)?;
+        Ok(Some(directory))
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -120,6 +158,7 @@ pub fn select_backend(
     backends: &[BackendRegistration],
 ) -> Result<BackendKind> {
     let selected = preferred_backend(&request.config.backend, backends, |backend| backend.kind)?;
+    validate_cost_budget(request, selected.kind)?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
     if !needs.capabilities.is_subset(&caps.capabilities)
@@ -138,6 +177,39 @@ pub fn select_backend(
         .into());
     }
     Ok(selected.kind)
+}
+
+pub(crate) fn validate_cost_budget(request: &StartRequest, kind: BackendKind) -> Result<()> {
+    // Zero stops the run before backend preparation and requires no cost accounting.
+    if request
+        .config
+        .budget
+        .max_cost_microunits
+        .is_some_and(|limit| limit > 0)
+    {
+        return Err(RunError::new(
+            RunErrorCode::CapabilityMismatch,
+            format!(
+                "selected {kind:?} backend cannot enforce a monetary budget: cost accounting is unavailable. Use token and time limits instead"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Check monetary admission without assembling the backend.
+pub fn check_request_cost(config: &Configuration, request: &StartRequest) -> Result<()> {
+    if request
+        .config
+        .budget
+        .max_cost_microunits
+        .is_some_and(|limit| limit > 0)
+    {
+        let backend = configured_backend(config, &request.config.backend)?;
+        validate_cost_budget(request, backend.kind)?;
+    }
+    Ok(())
 }
 
 /// Resolve the configured backend before performing live admission checks.
@@ -227,6 +299,8 @@ pub struct E2bDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_agent: Option<SolverAgent>,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
 }
@@ -242,6 +316,32 @@ pub struct DockerDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_agent: Option<SolverAgent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverAgentKind {
+    Opencode,
+    Xiaoo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolverAgent {
+    pub kind: SolverAgentKind,
+    pub executable: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SolverIdentity {
+    pub kind: SolverAgentKind,
+    pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
 }
 
 fn default_docker_socket() -> String {
@@ -313,10 +413,12 @@ fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
     .collect()
 }
 
-const PACKAGE_TEMPLATE: &str = "base";
-const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
+pub(crate) const PACKAGE_TEMPLATE: &str = "base";
+pub(crate) const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
 
 impl Configuration {
+    /// Prepare a content fixture for an injected execution backend. Live uploads
+    /// use the signed approval path in entry.
     pub fn prepare_local_workspace(
         &self,
         path: &Path,
@@ -359,6 +461,50 @@ impl Configuration {
         };
         orchestration_workspace_pack::prepare(path, target)
             .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
+    }
+
+    /// A managed SWE solve and its official evaluation share one instance.
+    pub(crate) fn swebench_identity<'a>(
+        &'a self,
+        request: &'a StartRequest,
+    ) -> Result<Option<(&'a str, &'a GitWorkspace)>> {
+        let algorithm = &request.config.algorithm;
+        if algorithm.namespace != "mcts"
+            || algorithm
+                .parameters
+                .get("task")
+                .and_then(|task| task["mode"].as_str())
+                != Some("sweverified")
+        {
+            return Ok(None);
+        }
+        let mismatch = |message| RunError::new(RunErrorCode::InvalidRequest, message);
+        let CodeSource::Task { task, reference } = &request.code_source else {
+            return Err(mismatch(
+                "SWE-bench requires a task code source with an instance reference",
+            )
+            .into());
+        };
+        let requested = algorithm
+            .parameters
+            .get("task")
+            .and_then(|task| task["arguments"]["instance_id"].as_str());
+        if !matches!(task.as_str(), "swe_bench" | "swe-bench" | "sweverified")
+            || requested != Some(reference.as_str())
+        {
+            return Err(mismatch(
+                "SWE-bench code_source.reference must match task.arguments.instance_id",
+            )
+            .into());
+        }
+        let source = self
+            .tasks
+            .get(task)
+            .and_then(|task| task.instances.get(reference))
+            .ok_or_else(|| {
+                mismatch("SWE-bench instance repository and base commit are not configured")
+            })?;
+        Ok(Some((reference, source)))
     }
 
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {

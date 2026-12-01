@@ -54,13 +54,7 @@ impl Deployment {
         let credential = if let Some(env) = settings.credential_ref.strip_prefix("env:") {
             std::env::var(env).map_err(|_| invalid("E2B credential is unavailable"))?
         } else if let Some(file) = settings.credential_ref.strip_prefix("file:") {
-            if !Path::new(file).is_absolute() {
-                return Err(invalid("E2B credential path must be absolute"));
-            }
-            std::fs::read_to_string(file)
-                .map_err(|_| invalid("E2B credential is unavailable"))?
-                .trim()
-                .to_owned()
+            super::assembly::read_credential_file(Path::new(file))?
         } else {
             return Err(invalid("E2B credential reference is invalid"));
         };

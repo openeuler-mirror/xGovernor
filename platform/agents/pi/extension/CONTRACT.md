@@ -141,12 +141,9 @@ These were resolved by reading `platform/agents/pi/src/bridge.rs` and the
    does for the same reason.
 
 8. **Host-cwd paths are rewritten onto the sandbox workspace root before
-   forwarding.** Pi's session cwd is the spawned `pi` process's
-   `process.cwd()` (the daemon's working directory), and pi puts that host
-   path into its system prompt — the model then hands it back verbatim as
-   tool arguments. Observed in the real E2B run: `ls` was called with
-   `/Users/hypo/Github/xGovernor` and failed with `Path not found` inside
-   the sandbox. Every file/exec Operations implementation therefore passes
+   forwarding.** Native Pi runs with a private working directory and includes
+   that path in its system prompt. The model can return the path in tool
+   arguments. Every file and command operation therefore passes
    incoming paths through `rewriteHostCwdPath` first: paths at/under the
    host `process.cwd()` are remapped onto `XGOVERNOR_WORKSPACE_ROOT`
    (preserving the relative structure), paths already inside the sandbox
@@ -164,49 +161,51 @@ means all seven; an empty list means none. Deny wins and duplicates are removed.
 turn boundary, provided arrays replace their previous values; omitted fields
 inherit. The extension checks both tool exposure and actual tool calls.
 
-`ext.runtime_pi.discovery` accepts optional booleans `extensions`, `skills`,
-`prompt_templates`, `themes`, `context_files`. False maps to the corresponding
-Pi `--no-*` flag; omitted/true keeps native discovery. The bridge extension is
-always loaded explicitly with `-e`. Discovery is open-only: turn overrides are
-rejected, including null. Both policies survive checkpoints, restores and forks
-through the saved role configuration; old configurations retain their defaults.
+The adapter disables native extension, skill, prompt template, theme and context
+file discovery at launch. It loads `index.ts` explicitly, and model probes use
+the same discovery flags with `probe.ts`. Both files are installed in
+`share/xgovernor/pi-extension` under the service installation prefix.
+Deployments can set `XGOVERNOR_PI_EXTENSION_DIR` to an absolute location.
+Requests cannot set `ext.runtime_pi.executable`, `ext.runtime_pi.extension_dir`
+or `ext.runtime_pi.discovery`.
 
-Example: `{"tool_policy":{"allow":["read","ls","find","grep"]},"discovery":{"extensions":false,"skills":false,"prompt_templates":false,"themes":false,"context_files":false}}`.
-Read-only tool selection is not filesystem isolation. Host operations and sandbox
-permissions remain governed by backend capability/lease enforcement. Discovered
-extensions execute host code; tool filtering is not an extension sandbox.
+Example: `{"tool_policy":{"allow":["read","ls","find","grep"]}}`.
+Tool filtering selects exposed tools. Backend capabilities and leases govern
+filesystem access.
 
 ## Model protocols and capabilities
 
-`llm.api` accepts `openai-completions`, `openai-responses`, or
-`anthropic-messages`. Custom `api_base` without `api` keeps the legacy Chat
-Completions default. Without `api_base`, the built-in catalogue protocol is
-preserved and conflicting declarations fail. Use the exact model ID. OpenAI
-base URLs usually include `/v1`; Anthropic bases usually omit it because its SDK
-appends `/v1/messages`.
+The deployment model catalogue declares `api_base` and one `api` from
+`openai-completions`, `openai-responses`, and `anthropic-messages`.
+Use the exact model ID. OpenAI base URLs usually include `/v1`. The
+Anthropic SDK appends `/v1/messages`.
 
-`llm.capabilities` optionally overrides `reasoning`, `input` (`text`/`image`),
+The catalogue's `capabilities` optionally overrides `reasoning`, `input` (`text`/`image`),
 `context_window`, and `max_tokens`, field by field. Built-in capabilities are
 inherited; uncatalogued custom models default to text-only, no reasoning,
 128000 context, 32000 output and zero cost. These are compatibility assumptions.
 Merged limits must be positive and output cannot exceed context.
 
 `model-config.ts` resolves against a clean built-in catalogue and is shared by
-extension startup, `/xgovernor-model`, and `probe.ts`. Rust writes a minimal
-private bootstrap models.json; extension startup replaces it with the resolved
-model, using an environment reference for credentials. The worker checks the
-configuration command and correlated `set_model` response before Ready and
-before submitting a switched turn. Saved configuration carries the declared
-protocol and capabilities through checkpoint/fork/restore. The runtime reports
-credential-free model metadata after startup/restoration and at each terminal
-turn event, so rejected switches do not change the public descriptor.
+extension startup, the worker's authenticated loopback model channel, and
+`probe.ts`. The extension registers models only from these launch and control
+inputs. Prompt text goes to the native prompt RPC as conversation data.
+Rust writes a minimal private `models.json` with an environment reference
+for the credential. The worker registers the resolved model through the
+authenticated channel and checks the correlated `set_model` response before
+Ready. A model change starts a new worker and native Pi process. Checkpoint,
+fork, and restore use the deployment binding to resolve the saved profile
+from the current catalogue. The runtime reports credential-free model
+metadata after startup or restoration and at each terminal turn event.
 
 The open-time probe starts the same Pi executable with an isolated agent directory,
 all discovery disabled, no tools and no session history. It loads only `probe.ts`,
-uses Pi's provider completion API and reports a structured result through an RPC
-UI notification. Provider bodies, URLs and secrets are never returned as probe
-errors. A 10-second request deadline and 20-second process deadline bound the
-probe; cleanup kills/reaps the process and removes its temporary directory.
+reads the model descriptor from a private temporary file, and receives a
+single model credential through the isolated environment. It uses Pi's
+provider completion API and reports a structured result through an RPC UI
+notification. Provider bodies, URLs and secrets are excluded from probe
+errors. The Rust launcher bounds the probe process to 60 seconds and reaps
+it before removing its temporary directory.
 
 Validation: `npm run typecheck`, `npm test`, `npm run test:integration` (requires
 Pi 0.84.2 and local loopback access). Full runtime integration:

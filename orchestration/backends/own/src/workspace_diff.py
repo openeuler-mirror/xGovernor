@@ -18,22 +18,23 @@ def scan_error(error):
     raise error
 
 
-def manifest():
+def manifest(maximum):
     result = {}
     for parent, dirs, files, directory in os.fwalk(".", onerror=scan_error):
         dirs[:] = [name for name in dirs if name != ".git"]
         for name in files:
-            if len(result) >= 10000:
-                raise ValueError("diff workspace has too many files")
+            if len(result) >= maximum:
+                sys.exit(42)
             path = os.path.relpath(os.path.join(parent, name))
             path.encode("utf-8")
             digest = hashlib.sha256()
             size = 0
             with file_at(directory, name) as file:
+                executable = bool(os.fstat(file.fileno()).st_mode & 0o111)
                 for chunk in iter(lambda: file.read(65536), b""):
                     digest.update(chunk)
                     size += len(chunk)
-            result[path] = {"sha256": digest.hexdigest(), "size": size}
+            result[path] = {"sha256": digest.hexdigest(), "size": size, "executable": executable}
     return result
 
 
@@ -66,6 +67,6 @@ def read_changed(paths):
 
 
 if sys.argv[1] == "manifest":
-    print(json.dumps(manifest()))
+    print(json.dumps(manifest(int(sys.argv[2]))))
 else:
     print(json.dumps(read_changed(sys.argv[2:])))

@@ -1,4 +1,4 @@
-use crate::{LlmOverrideRequest, SessionExtensions, SessionLeaseClaim};
+use crate::{SessionExtensions, SessionLeaseClaim, SessionModelSelection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,7 +23,7 @@ pub struct SessionTurnRequest {
     #[serde(default)]
     pub entry: SessionEntryContext,
     #[serde(default)]
-    pub llm: Option<LlmOverrideRequest>,
+    pub llm: Option<SessionModelSelection>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Client-chosen idempotency key, unique per session from the client's
@@ -35,6 +35,8 @@ pub struct SessionTurnRequest {
     /// submission starts a new turn).
     #[serde(default)]
     pub client_request_id: Option<String>,
+    /// A leading `/xg-go` command reads its run configuration and budget
+    /// approval from the `xg_go` extension.
     #[serde(default)]
     pub ext: SessionExtensions,
     #[serde(default)]
@@ -118,10 +120,10 @@ mod tests {
         let request: SessionTurnRequest = serde_json::from_value(json!({
             "runtime_id": "runtime-1",
             "text": "hello",
-            "llm": {"provider": "openai", "model": "gpt", "api_key": "secret"}
+            "llm": {"profile": "solver"}
         }))
         .unwrap();
-        assert_eq!(request.llm.unwrap().api_key.as_deref(), Some("secret"));
+        assert_eq!(request.llm.unwrap().profile, "solver");
 
         let descriptor = crate::ResolvedLlmDescriptor {
             provider: "openai".into(),

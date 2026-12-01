@@ -250,35 +250,11 @@ impl LlmCapabilities {
     }
 }
 
-/// Request-only LLM configuration. `api_key` must be consumed during request
-/// handling and must never be projected into a descriptor or persistent state.
-#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+/// Named deployment model selected by a session client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LlmOverrideRequest {
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub api_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<LlmApi>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<LlmCapabilities>,
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
-
-impl std::fmt::Debug for LlmOverrideRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LlmOverrideRequest")
-            .field("provider", &self.provider)
-            .field("model", &self.model)
-            .field("api_key", &"[REDACTED]")
-            .finish_non_exhaustive()
-    }
+pub struct SessionModelSelection {
+    pub profile: String,
 }
 
 /// Safe response/persistence projection: a key value cannot be represented.
@@ -300,33 +276,12 @@ mod llm_tests {
     use super::*;
     #[test]
     fn protocol_and_capability_wire_validation() {
-        let legacy: LlmOverrideRequest =
-            serde_json::from_str(r#"{"provider":"openai","model":"gpt-4o"}"#).unwrap();
-        assert!(legacy.api.is_none() && legacy.capabilities.is_none());
-        for api in [
-            "openai-completions",
-            "openai-responses",
-            "anthropic-messages",
-        ] {
-            let config: LlmOverrideRequest = serde_json::from_value(serde_json::json!({"api":api,"capabilities":{"input":["text","image"],"context_window":100,"max_tokens":10}})).unwrap();
-            config.capabilities.as_ref().unwrap().validate().unwrap();
-            assert_eq!(serde_json::to_value(config).unwrap()["api"], api);
-        }
-        for bad in [
-            serde_json::json!({"api":"invalid"}),
-            serde_json::json!({"capabilities":{"input":["audio"]}}),
-        ] {
-            assert!(serde_json::from_value::<LlmOverrideRequest>(bad).is_err());
-        }
-        for caps in [
-            serde_json::json!({"input":[]}),
-            serde_json::json!({"max_tokens":0}),
-            serde_json::json!({"context_window":10,"max_tokens":11}),
-        ] {
-            assert!(serde_json::from_value::<LlmCapabilities>(caps)
-                .unwrap()
-                .validate()
-                .is_err());
-        }
+        let selection: SessionModelSelection =
+            serde_json::from_value(serde_json::json!({"profile": "solver"})).unwrap();
+        assert_eq!(selection.profile, "solver");
+        assert!(serde_json::from_value::<SessionModelSelection>(
+            serde_json::json!({"profile": "solver", "api_key": null})
+        )
+        .is_err());
     }
 }

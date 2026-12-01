@@ -2,7 +2,7 @@
 const command = ["xg-go", "mcp"];
 
 function connection() {
-  const endpoint = process.env.XGOVERNOR_MCTS_MCP_URL;
+  const endpoint = process.env.XG_GO_MCP_URL;
   if (endpoint === undefined) return { type: "local", command };
 
   const url = new URL(endpoint);
@@ -20,9 +20,9 @@ function connection() {
   if (!token || /\s/.test(token)) throw new Error("Configure XGOVERNOR_BEARER_TOKEN");
   const headers = { Authorization: `Bearer ${token}` };
   if (bound) {
-    const clientId = process.env.XGOVERNOR_MCTS_CLIENT_ID;
+    const clientId = process.env.XG_GO_CLIENT_ID;
     if (!clientId || !/^[\x20-\x7e]{1,256}$/.test(clientId) || clientId !== clientId.trim()) {
-      throw new Error("Configure XGOVERNOR_MCTS_CLIENT_ID with the session lease holder");
+      throw new Error("Configure XG_GO_CLIENT_ID with the session lease holder");
     }
     headers["X-XGovernor-Client-Id"] = clientId;
   }

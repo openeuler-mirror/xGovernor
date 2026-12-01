@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,49 @@ use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::store::{atomic_json, atomic_write};
 use crate::{Result, RunManager, Usage};
+
+fn verify_swebench_row(
+    reference: &str,
+    source: &crate::config::GitWorkspace,
+    row: &mut Value,
+) -> Result<()> {
+    fn repository_name(repository: &str) -> &str {
+        let repository = repository.trim_end_matches('/');
+        let repository = repository.strip_suffix(".git").unwrap_or(repository);
+        for prefix in [
+            "https://github.com/",
+            "http://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+        ] {
+            if let Some(name) = repository.strip_prefix(prefix) {
+                return name;
+            }
+        }
+        repository
+    }
+    let repository = repository_name(&source.repository);
+    if row["instance_id"].as_str() != Some(reference)
+        || row["repo"]
+            .as_str()
+            .is_none_or(|value| !repository_name(value).eq_ignore_ascii_case(repository))
+        || source.commit.len() != 40
+        || !source.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || row["base_commit"]
+            .as_str()
+            .is_none_or(|commit| !source.commit.eq_ignore_ascii_case(commit))
+    {
+        return Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            "SWE-bench instance ID, repository, and base commit must match the configured task source",
+        ).into());
+    }
+    row["repo"] = json!(repository);
+    let fields = row.as_object_mut().expect("verified SWE row");
+    fields.remove("patch");
+    fields.remove("test_patch");
+    Ok(())
+}
 
 const CALL_MS: u64 = 1000;
 const MAX_LINE: u64 = 1024 * 1024;
@@ -63,29 +106,7 @@ impl StderrTail {
         } else {
             bytes
         };
-        let refs = config
-            .models
-            .values()
-            .map(|model| model.credential_ref.as_str())
-            .chain(
-                config
-                    .backends
-                    .iter()
-                    .filter_map(|backend| backend.e2b.as_ref())
-                    .map(|backend| backend.credential_ref.as_str()),
-            );
-        // The CLI resolves file credentials into private environment bindings.
-        let mut secrets: Vec<_> = refs
-            .filter_map(|reference| reference.strip_prefix("env:"))
-            .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
-            .filter_map(|name| std::env::var(name).ok())
-            .filter(|value| !value.is_empty())
-            .collect();
-        secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        let mut text = String::from_utf8_lossy(bytes).into_owned();
-        for secret in secrets {
-            text = text.replace(&secret, "[REDACTED]");
-        }
+        let text = redact_diagnostic(String::from_utf8_lossy(bytes).into_owned(), config);
         let mut tail = Vec::new();
         let mut remaining = STDERR_TAIL_BYTES;
         let mut truncated = self.truncated || partial;
@@ -101,6 +122,32 @@ impl StderrTail {
         tail.reverse();
         (tail.join("\n"), truncated)
     }
+}
+
+pub(crate) fn redact_diagnostic(mut text: String, config: &Configuration) -> String {
+    let refs = config
+        .models
+        .values()
+        .map(|model| model.credential_ref.as_str())
+        .chain(
+            config
+                .backends
+                .iter()
+                .filter_map(|backend| backend.e2b.as_ref())
+                .map(|backend| backend.credential_ref.as_str()),
+        );
+    // The CLI resolves file credentials into private environment bindings.
+    let mut secrets: Vec<_> = refs
+        .filter_map(|reference| reference.strip_prefix("env:"))
+        .chain(["MCTS_OWN_MODEL_KEY", "MCTS_OWN_E2B_KEY"])
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|value| !value.is_empty())
+        .collect();
+    secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    for secret in secrets {
+        text = text.replace(&secret, "[REDACTED]");
+    }
+    text
 }
 
 #[derive(Debug, Serialize)]
@@ -132,9 +179,10 @@ struct EventValidator {
 }
 
 impl EventValidator {
-    fn start(python: &std::path::Path) -> Result<Self> {
+    fn start(python: &std::path::Path, directory: &std::path::Path) -> Result<Self> {
         let mut child = Command::new(python)
-            .args(["-u", "-m", "xgovernor_mcts.bridge.event_validator"])
+            .args(["-I", "-u", "-m", "xgovernor_mcts.bridge.event_validator"])
+            .current_dir(directory)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -173,6 +221,8 @@ struct Resources {
     operations: BTreeMap<String, OperationIdentity>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     turn_reservations: BTreeMap<String, TurnReservation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    soft_turn_jobs: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     token_cutoff: bool,
 }
@@ -209,10 +259,40 @@ pub async fn execute(
     backend: Arc<dyn ExecutionBackend>,
     run_id: &str,
 ) -> Result<()> {
-    let request = match manager.claim(run_id) {
-        Ok(request) => request,
-        Err(_) => return Ok(()),
+    let Some(request) = manager.try_claim(run_id)? else {
+        return Ok(());
     };
+    if settle_zero_cost_budget(manager, run_id, &request)? {
+        return Ok(());
+    }
+    execute_claimed(manager, config, backend, run_id, request, None).await
+}
+
+pub(crate) fn settle_zero_cost_budget(
+    manager: &RunManager,
+    run_id: &str,
+    request: &StartRequest,
+) -> Result<bool> {
+    if request.config.budget.max_cost_microunits != Some(0) {
+        return Ok(false);
+    }
+    manager.finish(
+        run_id,
+        RunStatus::Failed,
+        CleanupStatus::Complete,
+        Some(stopped_result("budget_exhausted")),
+    )?;
+    Ok(true)
+}
+
+pub(crate) async fn execute_claimed(
+    manager: &RunManager,
+    config: &Configuration,
+    backend: Arc<dyn ExecutionBackend>,
+    run_id: &str,
+    request: StartRequest,
+    root: Option<RootDescription>,
+) -> Result<()> {
     let directory = manager.run_directory(run_id)?;
     let mut backend = backend;
     let recording = if config.record_execution {
@@ -232,7 +312,7 @@ pub async fn execute(
         None
     };
     let mut worker = Worker::new(manager, config, request, backend, run_id, directory);
-    let outcome = worker.run().await;
+    let outcome = worker.run(root).await;
     let mut result = None;
     let mut status = RunStatus::Failed;
     let mut diagnostic = Ok(());
@@ -354,7 +434,18 @@ impl<'a> Worker<'a> {
         self.next_key += 1;
         let mut call = self.context();
         if name == "reclaim" {
-            call.timeout_ms = 120_000;
+            // An unresolved root may need the provider's full absence
+            // observation window plus a final inventory request.
+            call.timeout_ms = if self
+                .resources
+                .operations
+                .values()
+                .any(|op| op.method == "host.prepare_root")
+            {
+                160_000
+            } else {
+                120_000
+            };
         } else if matches!(name, "selected" | "export") {
             call.timeout_ms = self.delivery_timeout();
         }
@@ -404,17 +495,21 @@ impl<'a> Worker<'a> {
                 Err(BackendError::Rejected { code, message })
             }
             unknown => {
-                let operation = match unknown {
-                    Ok(Err(BackendError::OutcomeUnknown { operation, .. }))
+                let message = match unknown {
+                    Ok(Err(BackendError::OutcomeUnknown { operation, message }))
                         if operation == identity =>
                     {
-                        operation
+                        message
                     }
-                    _ => identity.clone(),
+                    Err(_) => format!(
+                        "host call timed out after {} ms; mutation remains unresolved",
+                        context.call.timeout_ms
+                    ),
+                    _ => "mutation remains unresolved".into(),
                 };
                 let resolution = tokio::time::timeout(
                     Duration::from_millis(CALL_MS),
-                    self.backend.reconcile(self.context(), operation.clone()),
+                    self.backend.reconcile(self.context(), identity.clone()),
                 )
                 .await;
                 match resolution {
@@ -426,8 +521,8 @@ impl<'a> Worker<'a> {
                         Err(BackendError::Rejected { code, message })
                     }
                     _ => Err(BackendError::OutcomeUnknown {
-                        operation,
-                        message: "mutation remains unresolved".into(),
+                        operation: identity,
+                        message,
                     }),
                 }
             }
@@ -454,6 +549,14 @@ impl<'a> Worker<'a> {
             }
             if let Some(id) = value["job_id"].as_str() {
                 self.resources.jobs.entry(id.into()).or_insert(false);
+                if method == "host.agent_turn"
+                    && !self
+                        .resources
+                        .turn_reservations
+                        .contains_key(&context.idempotency_key)
+                {
+                    self.resources.soft_turn_jobs.insert(id.into());
+                }
             }
         }
         self.persist()?;
@@ -480,7 +583,17 @@ impl<'a> Worker<'a> {
             .resources
             .turn_reservations
             .values()
-            .any(|reservation| !reservation.settled);
+            .any(|reservation| !reservation.settled)
+            || self
+                .resources
+                .soft_turn_jobs
+                .iter()
+                .any(|job| self.resources.jobs.get(job) == Some(&false))
+            || self
+                .resources
+                .operations
+                .values()
+                .any(|operation| operation.method == "host.agent_turn");
         let _ = self.manager.account_usage(&self.run_id, self.usage.clone());
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
@@ -492,13 +605,9 @@ impl<'a> Worker<'a> {
                         self.resources
                             .turn_reservations
                             .retain(|_, turn| !turn.settled);
-                        self.resources.operations.retain(|_, operation| {
-                            operation.method == "host.agent_turn"
-                                && self
-                                    .resources
-                                    .turn_reservations
-                                    .contains_key(&operation.idempotency_key)
-                        });
+                        self.resources
+                            .operations
+                            .retain(|_, operation| operation.method == "host.agent_turn");
                         let unresolved_jobs: BTreeSet<_> = self
                             .resources
                             .turn_reservations
@@ -509,8 +618,12 @@ impl<'a> Worker<'a> {
                             })
                             .collect();
                         self.resources
-                            .jobs
-                            .retain(|id, _| unresolved_jobs.contains(id.as_str()));
+                            .soft_turn_jobs
+                            .retain(|id| self.resources.jobs.get(id) == Some(&false));
+                        self.resources.jobs.retain(|id, _| {
+                            unresolved_jobs.contains(id.as_str())
+                                || self.resources.soft_turn_jobs.contains(id)
+                        });
                         let _ = self.persist();
                         CleanupStatus::Complete
                     }
@@ -529,19 +642,31 @@ impl<'a> Worker<'a> {
     }
 
     async fn reconcile_turn_receipts(&mut self) -> Result<()> {
-        let pending: Vec<_> = self
+        let pending_hard = self
             .resources
             .turn_reservations
             .iter()
             .filter(|(_, turn)| turn.reply.is_none())
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in pending {
-            let operation = OperationIdentity {
+            .map(|(key, _)| OperationIdentity {
                 run_id: self.run_id.clone(),
                 method: "host.agent_turn".into(),
                 idempotency_key: key.clone(),
-            };
+            });
+        let pending_soft = self
+            .resources
+            .operations
+            .values()
+            .filter(|operation| {
+                operation.method == "host.agent_turn"
+                    && !self
+                        .resources
+                        .turn_reservations
+                        .contains_key(&operation.idempotency_key)
+            })
+            .cloned();
+        let pending: Vec<_> = pending_hard.chain(pending_soft).collect();
+        for operation in pending {
+            let key = operation.idempotency_key.clone();
             let mut context = self.context();
             context.timeout_ms = CALL_MS;
             let resolution = tokio::time::timeout(
@@ -558,7 +683,21 @@ impl<'a> Worker<'a> {
                 }
                 _ => continue,
             };
-            self.bind_turn_receipt(&key, reply)?;
+            if self.resources.turn_reservations.contains_key(&key) {
+                self.bind_turn_receipt(&key, reply)?;
+            } else {
+                if let Ok(receipt) = reply {
+                    self.resources
+                        .jobs
+                        .entry(receipt.job_id.clone())
+                        .or_insert(false);
+                    self.resources.soft_turn_jobs.insert(receipt.job_id);
+                }
+                self.resources
+                    .operations
+                    .remove(&format!("host.agent_turn:{key}"));
+                self.persist()?;
+            }
         }
         Ok(())
     }
@@ -599,7 +738,12 @@ impl<'a> Worker<'a> {
             .resources
             .jobs
             .iter()
-            .filter(|(id, done)| !**done && (!turns_only || turn_jobs.contains(id.as_str())))
+            .filter(|(id, done)| {
+                !**done
+                    && (!turns_only
+                        || turn_jobs.contains(id.as_str())
+                        || self.resources.soft_turn_jobs.contains(*id))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in pending {
@@ -620,7 +764,59 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    async fn run(&mut self) -> Result<(RunStatus, RunResult)> {
+    async fn swebench_instance(&self) -> Result<Option<Value>> {
+        let Some((reference, source)) = self.config.swebench_identity(&self.request)? else {
+            return Ok(None);
+        };
+        let parameters = &self.request.config.algorithm.parameters;
+        let arguments = &parameters.get("task").expect("verified SWE task")["arguments"];
+        let invalid = |message| RunError::new(RunErrorCode::InvalidRequest, message);
+        let mut row = if let Some(path) = arguments["instance_file"].as_str() {
+            let path = self.directory.join(path);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| invalid("cannot read the SWE-bench instance file"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("the SWE-bench instance file must contain a JSON record"))?
+        } else {
+            let mut command = Command::new(&self.config.python_executable);
+            command
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import json, sys
+from xgovernor_tasks.common.mode import MODES
+spec = MODES.get("sweverified")
+arguments = json.loads(sys.argv[1])
+arguments.pop("verified_instance", None)
+arguments.setdefault("testbench", "sweverified")
+print(json.dumps(spec.loader()(spec, **arguments).row))
+"#,
+                ])
+                .arg(arguments.to_string())
+                .current_dir(&self.directory)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+                .await
+                .map_err(|_| invalid("SWE-bench instance lookup timed out"))??;
+            if !output.status.success() {
+                return Err(invalid(
+                    "cannot load the SWE-bench instance; check the dataset or instance_file",
+                )
+                .into());
+            }
+            serde_json::from_slice(&output.stdout)
+                .map_err(|_| invalid("SWE-bench instance lookup returned an invalid record"))?
+        };
+        verify_swebench_row(reference, source, &mut row)?;
+        Ok(Some(row))
+    }
+
+    async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
+        let zsoft_directory = self.config.zsoft_directory_for(&self.request)?;
+        let swebench_instance = self.swebench_instance().await?;
         if !self
             .backend
             .capabilities()
@@ -645,7 +841,10 @@ impl<'a> Worker<'a> {
         tokio::pin!(heartbeat);
         let mut root = PrepareRootRequest {
             context: self.mutation("root"),
-            root: self.config.root_description(&self.request)?,
+            root: match root {
+                Some(root) => root,
+                None => self.config.root_description(&self.request)?,
+            },
         };
         root.context.call.timeout_ms = self.call_timeout("host.prepare_root");
         let backend = self.backend.clone();
@@ -662,7 +861,10 @@ impl<'a> Worker<'a> {
             .algorithm_entry(&self.request.config.algorithm.namespace)?;
         atomic_json(
             &self.directory.join("task-runtime.json"),
-            &json!({"swebench_python":self.config.swebench_python}),
+            &json!({
+                "swebench_python": self.config.swebench_python,
+                "swebench_instance": swebench_instance,
+            }),
         )?;
         let mut command = Command::new(&self.config.python_executable);
         command
@@ -676,19 +878,10 @@ impl<'a> Worker<'a> {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
-        // Kill the algorithm if its owning worker disappears unexpectedly.
-        let parent = std::process::id();
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(std::io::Error::other("worker disappeared during spawn"));
-                }
-                Ok(())
-            });
+        if let Some(directory) = zsoft_directory {
+            command.env("ZSOFT_TASKS_DIR", directory);
         }
+        platform_sandbox::process_group::kill_on_parent_death(command.as_std_mut());
         let launched_at = Instant::now();
         let mut child = command.spawn()?;
         let outcome = tokio::select! {
@@ -818,7 +1011,10 @@ impl<'a> Worker<'a> {
             plugin_id: self.context().plugin_id, supported_api_versions: versions.clone(), host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
         let mut validator = if self.request.config.algorithm.namespace == "mcts" {
-            Some(EventValidator::start(&self.config.python_executable)?)
+            Some(EventValidator::start(
+                &self.config.python_executable,
+                &self.directory,
+            )?)
         } else {
             None
         };
@@ -1025,6 +1221,7 @@ impl<'a> Worker<'a> {
             && (usage.contains_key("total_tokens")
                 || usage.contains_key("tokens")
                 || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens")));
+        delta.token_usage_incomplete = !known && self.resources.soft_turn_jobs.contains(job);
         let turn = reservation.as_ref().map(|(key, _)| (key.as_str(), known));
         self.usage = self
             .manager
@@ -1512,8 +1709,9 @@ impl<'a> Worker<'a> {
         });
         let mut command = Command::new(&self.config.python_executable);
         command
-            .args(["-B", "-P", "-m", "xgovernor_tasks.common.patch_export"])
+            .args(["-I", "-B", "-m", "xgovernor_tasks.common.patch_export"])
             .args(mode)
+            .current_dir(&self.directory)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -1782,6 +1980,46 @@ mod tests {
                 "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
             "approval":{"budget":{"max_tokens":1,"max_time_ms":90_000}}
         })).unwrap()
+    }
+
+    #[test]
+    fn soft_token_usage_keeps_the_observed_lower_bound_and_marks_missing_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            dir.path().join("runs"),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": dir.path().join("runs"), "algorithms_dir": dir.path(), "models": {},
+        }))?;
+        let request = test_request("test");
+        let run_id = manager.start_run(request.clone())?.run_id;
+        manager.claim(&run_id)?;
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            request,
+            backend,
+            &run_id,
+            manager.run_directory(&run_id)?,
+        );
+        worker.account_job("command", &BTreeMap::new(), false)?;
+        assert!(!worker.usage.token_usage_incomplete);
+        worker
+            .resources
+            .soft_turn_jobs
+            .extend(["partial".into(), "missing".into()]);
+        let observed = [("observed_total_tokens".into(), 17)].into();
+        worker.account_job("partial", &observed, false)?;
+        worker.account_job("partial", &observed, false)?;
+        worker.account_job("missing", &BTreeMap::new(), false)?;
+        assert_eq!(worker.usage.tokens, 17);
+        assert!(worker.usage.token_usage_incomplete);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2070,6 +2308,148 @@ read()
     }
 
     #[tokio::test]
+    async fn zsoft_validates_and_exports_the_task_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let algorithms = root.path().join("algorithms/mcts");
+        std::fs::create_dir_all(&algorithms)?;
+        std::fs::write(
+            algorithms.join("__main__.py"),
+            "import os\nfrom pathlib import Path\ninput()\nPath('zsoft-path').write_text(os.environ['ZSOFT_TASKS_DIR'])\n",
+        )?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            root.path().join("runs"),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let path = root.path().join("config.json");
+        let mut config_json = json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{}
+        });
+        std::fs::write(&path, config_json.to_string())?;
+        let config = Configuration::load(&path)?;
+        let mut request = test_request("mcts");
+        request
+            .config
+            .algorithm
+            .parameters
+            .insert("task".into(), json!({"mode": "zsoft"}));
+        let service = crate::service::Service {
+            manager,
+            configuration: path.clone(),
+            executable: "unused".into(),
+        };
+        let error = crate::entry::admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<RunError>().unwrap().code,
+            RunErrorCode::InvalidRequest
+        );
+        assert!(error.to_string().contains("zsoft_tasks_dir"));
+
+        let tasks = root.path().join("task-bundle");
+        std::fs::create_dir(&tasks)?;
+        config_json["zsoft_tasks_dir"] = json!("task-bundle");
+        std::fs::write(&path, config_json.to_string())?;
+        let config = Configuration::load(&path)?;
+        let run_id = service.manager.start_run(request)?.run_id;
+        execute(&service.manager, &config, backend, &run_id).await?;
+        let run = service.manager.run_directory(&run_id)?;
+        assert_eq!(
+            std::fs::read_to_string(run.join("zsoft-path"))?,
+            tasks.canonicalize()?.to_str().unwrap(),
+        );
+        Ok(())
+    }
+
+    fn test_python_site(root: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
+        let virtualenv = root.join("venv");
+        assert!(std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&virtualenv)
+            .status()?
+            .success());
+        let python = virtualenv.join("bin/python3");
+        let site = std::process::Command::new(&python)
+            .args([
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ])
+            .output()?;
+        assert!(site.status.success());
+        let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
+        Ok((python, site))
+    }
+
+    #[tokio::test]
+    async fn event_validator_uses_installed_module_in_isolated_mode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (python, site) = test_python_site(root.path())?;
+        let bridge = site.join("xgovernor_mcts/bridge");
+        std::fs::create_dir_all(&bridge)?;
+        std::fs::write(
+            bridge.join("event_validator.py"),
+            "import json, os, sys\nfor line in sys.stdin:\n    print(json.dumps({'valid': bool(sys.flags.isolated and os.path.exists('run-directory'))}))\n",
+        )?;
+        let directory = root.path().join("run");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join("run-directory"), "")?;
+        std::fs::write(
+            directory.join("xgovernor_mcts.py"),
+            "raise RuntimeError('loaded from the working directory')\n",
+        )?;
+
+        let mut validator = EventValidator::start(&python, &directory)?;
+        validator.validate(&json!({})).await
+    }
+
+    #[tokio::test]
+    async fn admits_zero_but_rejects_unenforceable_monetary_budgets() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RunManager::open(
+            directory.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: TestBackend::default().capabilities(),
+            }],
+        )
+        .unwrap();
+        let mut request = test_request("mcts");
+        request.config.budget.max_cost_microunits = Some(100);
+        request.approval.budget = request.config.budget.clone();
+        let error = manager.start_run(request.clone()).unwrap_err();
+
+        assert_eq!(error.code, RunErrorCode::CapabilityMismatch);
+        assert!(error.message.contains("cost accounting is unavailable"));
+        assert!(error.message.contains("token and time limits"));
+        request.config.budget.max_cost_microunits = Some(0);
+        request.approval.budget = request.config.budget.clone();
+        let accepted = manager.start_run(request).unwrap();
+        assert_eq!(accepted.status, RunStatus::Accepted);
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+        }))
+        .unwrap();
+        let run_id = accepted.run_id;
+        execute(&manager, &config, Arc::new(TestBackend::default()), &run_id)
+            .await
+            .unwrap();
+        assert!(!manager
+            .run_directory(&run_id)
+            .unwrap()
+            .join("execution.json")
+            .exists());
+        let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
+        assert_eq!(terminal.run.cleanup, CleanupStatus::Complete);
+        assert_eq!(terminal.result.unwrap().stop_reason, "budget_exhausted");
+    }
+
+    #[tokio::test]
     async fn initialization_timeout_records_process_and_redacted_stderr_tail() {
         const SECRET_ENV: &str = "XG_TEST_INITIALIZATION_TIMEOUT_CREDENTIAL";
         const SECRET: &str = "synthetic-test-credential-not-for-logs";
@@ -2146,28 +2526,74 @@ read()
         assert!(!events.contains(SECRET));
     }
 
+    #[test]
+    fn swebench_requires_the_configured_instance_repository_and_commit() {
+        let commit = "a".repeat(40);
+        let source = crate::config::GitWorkspace {
+            repository: "https://github.com/example/repository.git".into(),
+            commit: commit.clone(),
+        };
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {},
+            "tasks": {"swe_bench": {
+                "image": "fixture", "working_directory": "/testbed",
+                "default_network_policy": "offline",
+                "instances": {"example__repository-1": source},
+            }},
+        }))
+        .unwrap();
+        let mut request = test_request("mcts");
+        request.code_source = CodeSource::Task {
+            task: "swe_bench".into(),
+            reference: "example__repository-1".into(),
+        };
+        request.config.algorithm.parameters.insert(
+            "task".into(),
+            json!({
+                "mode":"sweverified", "arguments":{"instance_id":"example__repository-2"},
+            }),
+        );
+        let error = config.swebench_identity(&request).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("must match task.arguments.instance_id"));
+        request.config.algorithm.parameters.get_mut("task").unwrap()["arguments"]["instance_id"] =
+            json!("example__repository-1");
+        assert_eq!(
+            config.swebench_identity(&request).unwrap().unwrap().0,
+            "example__repository-1",
+        );
+        let row = json!({
+            "instance_id": "example__repository-1",
+            "repo": "example/repository",
+            "base_commit": commit,
+            "patch": "hidden",
+            "test_patch": "hidden"
+        });
+        for (field, value) in [
+            ("instance_id", json!("example__repository-2")),
+            ("repo", json!("other/repository")),
+            ("base_commit", json!("b".repeat(40))),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = value;
+            assert!(verify_swebench_row("example__repository-1", &source, &mut wrong).is_err());
+        }
+        let mut checked = row;
+        verify_swebench_row("example__repository-1", &source, &mut checked).unwrap();
+        assert!(checked.get("patch").is_none() && checked.get("test_patch").is_none());
+    }
+
     #[tokio::test]
     async fn delivery_timeout_preserves_selection_and_published_patch() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
-        symlink(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tasks"),
-            directory.path().join("xgovernor_tasks"),
-        )
-        .unwrap();
-        symlink(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
-            directory.path().join("xgovernor_sdk"),
-        )
-        .unwrap();
-        let python = directory.path().join("python");
-        std::fs::write(
-            &python,
-            "#!/bin/sh\nexport PYTHONPATH=\"$(dirname \"$0\")\" PYTHONDONTWRITEBYTECODE=1\nexec python3 \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (python, site) = test_python_site(directory.path()).unwrap();
+        let orchestration = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (source, package) in [("tasks", "xgovernor_tasks"), ("sdk", "xgovernor_sdk")] {
+            symlink(orchestration.join(source), site.join(package)).unwrap();
+        }
         let backend = Arc::new(TestBackend::default());
         let manager = RunManager::open(
             directory.path(),

@@ -15,7 +15,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{select_backend, BackendRegistration};
+use crate::config::{select_backend, BackendRegistration, SolverIdentity};
 use crate::entry::HostedStartError;
 use crate::export;
 use crate::Result;
@@ -63,6 +63,8 @@ impl ProcessIdentity {
 struct Record {
     request: StartRequest,
     summary: RunSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    solver_agent: Option<SolverIdentity>,
     owner: Option<ProcessIdentity>,
     accepted_ms: u64,
     started_ms: Option<u64>,
@@ -92,6 +94,7 @@ impl Record {
 pub struct RunManager {
     root: PathBuf,
     backends: Vec<BackendRegistration>,
+    admitted_solver: Option<(BackendKind, SolverIdentity)>,
 }
 
 impl RunManager {
@@ -99,7 +102,11 @@ impl RunManager {
         fs::create_dir_all(root.as_ref())?;
         fs::set_permissions(root.as_ref(), fs::Permissions::from_mode(0o700))?;
         let root = fs::canonicalize(root)?;
-        let manager = Self { root, backends };
+        let manager = Self {
+            root,
+            backends,
+            admitted_solver: None,
+        };
         manager.connection()?.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS runs (
@@ -117,6 +124,36 @@ impl RunManager {
         Ok(manager)
     }
 
+    pub(crate) fn with_admitted_solver(
+        mut self,
+        backend: BackendKind,
+        solver: SolverIdentity,
+    ) -> Self {
+        self.admitted_solver = Some((backend, solver));
+        self
+    }
+
+    pub(crate) fn solver_identity(&self, run_id: &str) -> Result<Option<SolverIdentity>> {
+        self.read(run_id, |_, record| Ok(record.solver_agent.clone()))
+    }
+
+    pub(crate) fn recorded_solver(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(Option<BackendKind>, Option<SolverIdentity>)>> {
+        let json = self
+            .reader_connection()?
+            .query_row("SELECT record FROM runs WHERE id=?1", [run_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        json.map(|json| {
+            let record: Record = serde_json::from_str(&json)?;
+            Ok((record.summary.backend, record.solver_agent))
+        })
+        .transpose()
+    }
+
     fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(self.root.join("runs.sqlite"))?;
         connection.busy_timeout(Duration::from_secs(10))?;
@@ -129,6 +166,7 @@ impl RunManager {
         let manager = Self {
             root: fs::canonicalize(root)?,
             backends: Vec::new(),
+            admitted_solver: None,
         };
         manager.reader_connection()?;
         Ok(manager)
@@ -303,6 +341,10 @@ impl RunManager {
                 cleanup: CleanupStatus::Pending,
                 source_session: request.source_session.clone(),
             },
+            solver_agent: self
+                .admitted_solver
+                .as_ref()
+                .and_then(|(kind, identity)| (*kind == backend).then(|| identity.clone())),
             request,
             owner: None,
             accepted_ms: now_ms(),
@@ -341,12 +383,19 @@ impl RunManager {
     /// create resources. An accepted run whose worker never claims is interrupted
     /// after the launch grace period; first implementation never resumes it.
     pub fn claim(&self, run_id: &str) -> Result<StartRequest> {
+        self.try_claim(run_id)?
+            .ok_or_else(|| "run cannot be claimed in its current state".into())
+    }
+
+    pub(crate) fn try_claim(&self, run_id: &str) -> Result<Option<StartRequest>> {
         self.update(run_id, |tx, record| {
-            if !matches!(
-                record.summary.status,
-                RunStatus::Accepted | RunStatus::Cancelling
-            ) {
-                return Err("run cannot be claimed in its current state".into());
+            if record.owner.is_some()
+                || !matches!(
+                    record.summary.status,
+                    RunStatus::Accepted | RunStatus::Cancelling
+                )
+            {
+                return Ok(None);
             }
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
             record.started_ms = Some(now_ms());
@@ -355,7 +404,7 @@ impl RunManager {
             }
             record.summary.summary = "worker running".into();
             append_lifecycle(tx, record)?;
-            Ok(record.request.clone())
+            Ok(Some(record.request.clone()))
         })
     }
 
@@ -588,6 +637,7 @@ impl RunManager {
             let already_settled =
                 turn.is_some_and(|(key, _)| !record.pending_token_turns.contains(key));
             if record.accounted_jobs.insert(job.into()) && !already_settled {
+                record.usage.token_usage_incomplete |= delta.token_usage_incomplete;
                 record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
                 record.usage.cost_microunits = record
                     .usage
@@ -654,6 +704,28 @@ impl RunManager {
     pub fn run_directory(&self, run_id: &str) -> Result<PathBuf> {
         self.request(run_id)?;
         Ok(self.root.join(run_id))
+    }
+
+    pub(crate) fn fail_initialization(
+        &self,
+        run_id: &str,
+        code: &str,
+        message: String,
+    ) -> Result<()> {
+        self.update(run_id, |tx, record| {
+            require_owner(record)?;
+            if terminal(record.summary.status) {
+                return Ok(());
+            }
+            record.summary.status = RunStatus::Failed;
+            record.summary.cleanup = CleanupStatus::Complete;
+            record.summary.summary = message.clone();
+            record.failure = Some(orchestration_contract::execution::Failure {
+                code: code.into(),
+                message,
+            });
+            append_lifecycle(tx, record)
+        })
     }
 
     pub fn fail(&self, run_id: &str, message: String) -> Result<()> {

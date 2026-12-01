@@ -37,9 +37,9 @@ def main():
         arguments.setdefault("task_id", params["run_id"])
         if spec.id == "sweverified":
             arguments.setdefault("testbench", "sweverified")
-            arguments["prepared_root"] = True
             runtime = json.loads(Path("task-runtime.json").read_text())
             arguments["official_python"] = runtime.get("swebench_python")
+            arguments["verified_instance"] = runtime["swebench_instance"]
         if spec.id == "deepswe":
             arguments.update(oracle_dir=Path("oracles"), root_state_id=params["root_state_id"])
         task = spec.loader()(spec, **arguments)

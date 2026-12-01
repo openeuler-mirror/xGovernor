@@ -286,6 +286,20 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let db = rusqlite::Connection::open(directory.path().join("sessions.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO hosted_run_preparations VALUES('bad','writer','bad-run',1,0,'{')",
+            [],
+        )
+        .unwrap();
+        job.feedback = Feedback::Submitting;
+        store.save(&job).unwrap();
+        store.reconcile_uncertain_feedback().unwrap();
+        assert!(matches!(
+            store.by_run("run").unwrap().unwrap().feedback,
+            Feedback::Undelivered { .. }
+        ));
+        assert!(store.by_run("bad-run").is_err());
         for error in [
             SessionDomainError::Unavailable {
                 message: "runtime unreachable".into(),

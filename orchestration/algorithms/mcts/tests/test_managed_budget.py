@@ -13,17 +13,43 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from xgovernor_mcts.bridge import managed
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_mcts.engine.mcts_coordinator import Expansion
-from xgovernor_mcts.tests.test_plugin_safety_gates import _params
-from xgovernor_mcts.tests.test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
+from test_plugin_safety_gates import _params
+from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
 from xgovernor_sdk.protocol import AgentTurnUsageIncomplete, notification, request, result
 from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_tasks.common.paths import SANDBOX_PATHS
 
 
 class ManagedBudgetTests(unittest.TestCase):
+    def test_generic_outputs_use_run_directory_even_with_path_like_task_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            external = root / "escape"
+            external.mkdir()
+            protected = external / "artifact.txt"
+            protected.write_text("untouched")
+            run_ids = ("../escape", str(external), "a/b", "../escape")
+            for index, task_id in enumerate(run_ids):
+                run = root / str(index)
+                run.mkdir()
+                (run / "artifact.txt").symlink_to(protected)
+                task = SimpleNamespace(spec=SimpleNamespace(id="generic"), instance_id=task_id)
+                with chdir(run):
+                    executor = RunExecutor(
+                        _params(100), None, lambda *_: None,
+                        strategy=SimpleNamespace(task=task), managed_parameters={},
+                    )
+                executor._write_output("artifact.txt", str(index))
+                executor._write_output("search.log", task_id)
+            self.assertEqual(protected.read_text(), "untouched")
+            self.assertEqual(list(external.iterdir()), [protected])
+            for index, task_id in enumerate(run_ids):
+                self.assertEqual((root / str(index) / "artifact.txt").read_text(), str(index))
+                self.assertEqual((root / str(index) / "search.log").read_text(), task_id)
+
     def test_incomplete_usage_fences_search_without_reporting_a_balance(self):
         self._run_managed_stop(usage_incomplete=True)
         executor = RunExecutor(_params(1000), MockTransport(), lambda *_: None)
@@ -39,7 +65,7 @@ class ManagedBudgetTests(unittest.TestCase):
         managed._record_job_usage("partial", terminal)
         self.assertEqual(managed.tokens, 5)
 
-    def test_managed_entry_selects_and_exports_after_early_cutoff(self):
+    def test_managed_entry_selects_without_exporting_workspace_files(self):
         self._run_managed_stop(usage_incomplete=False)
 
     def _run_managed_stop(self, *, usage_incomplete):
@@ -102,6 +128,7 @@ class ManagedBudgetTests(unittest.TestCase):
                     outcome = {}
                     job_failed = False
                     if method == "host.fork":
+                        self.assertFalse(payload["idempotency_key"].endswith("-export-fork"))
                         response = {"branch_id": f"branch-{serial}"}
                     elif method == "host.snapshot":
                         response = {"state_id": f"state-{serial}", "expires_at": "2099-01-01T00:00:00Z"}
@@ -147,9 +174,10 @@ class ManagedBudgetTests(unittest.TestCase):
                 self.assertEqual(completion["stop_reason"], "token_usage_incomplete" if usage_incomplete else "token_budget")
                 self.assertEqual(stopped, {"reason": completion["stop_reason"], "remaining_tokens": None if usage_incomplete else 991})
                 self.assertEqual(completion["selected_candidate_id"], "root/c0")
-                self.assertIn(product.strip(), completion["answer"])
-                self.assertEqual(completion["files"]["repo/answer.py"], product)
-                self.assertTrue(Path("output/generic/r1/artifact.txt").is_file())
+                self.assertNotIn("files", completion)
+                self.assertEqual(completion["apply_plan"]["state_id"], completion["candidates"][0]["state_id"])
+                self.assertFalse(Path("artifact.txt").exists())
+                self.assertTrue(Path("search.log").is_file())
                 transport.inject(request("shutdown", "plugin.shutdown", {"plugin_id": "mcts", "grace_period_ms": 0}))
                 server.join(timeout=2)
             finally:
@@ -185,30 +213,24 @@ class ManagedBudgetTests(unittest.TestCase):
             managed_peer.dispatch(notification)
             if budget_kind == "time":
                 clock[0] = 0.95
-            return Expansion(1.0, "checked", output="fixed")
-
-        def export(node):
-            self.assertGreater(executor.remaining_ms(), 0)
-            executor.check()
-            finished.append("export")
-            return "patch"
+            return Expansion(1.0, "checked" * 300_000, output="fixed")
 
         strategy.expand = expand
         with patch("xgovernor_mcts.engine.executor.time.monotonic", side_effect=lambda: clock[0]), \
              patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: finished.append("select") or fallback), \
              patch.object(executor, "_official_target", return_value=None), \
-             patch.object(executor, "_export_final_artifact", side_effect=export), \
-             patch.object(executor, "_export_final_files", return_value={}), \
+             patch.object(executor, "_export_final_artifact", side_effect=AssertionError("managed artifact export")), \
+             patch.object(executor, "_export_final_files", side_effect=AssertionError("managed file export")), \
              patch.object(executor, "_run_official", side_effect=lambda node: finished.append("official") or (True, "report")), \
              patch.object(executor, "_write_search_trace"):
             executor.run()
         self.assertEqual(expanded, ["root/c0"])
-        self.assertEqual(finished, ["select", "export", "official"])
+        self.assertEqual(finished, ["select", "official"])
         method, data = events[-1]
         self.assertEqual(method, "plugin.completed")
         self.assertEqual(data["result"]["stop_reason"], budget_kind + "_budget")
         self.assertEqual(data["result"]["selected_candidate_id"], "root/c0")
-        self.assertEqual(data["result"]["answer"], "patch")
+        self.assertLess(len(json.dumps(data).encode()), 1 << 20)
 
     def test_failed_turns_keep_candidates_and_finish_without_fabricating_any(self):
         class Jobs(dict):
@@ -250,8 +272,8 @@ class ManagedBudgetTests(unittest.TestCase):
                 run.host = Host(profile)
                 with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: finished.append("select") or fallback), \
                      patch.object(run, "_official_target", return_value=None), \
-                     patch.object(run, "_export_final_artifact", side_effect=lambda node: finished.append("export") or "patch"), \
-                     patch.object(run, "_export_final_files", return_value={}), \
+                     patch.object(run, "_export_final_artifact", side_effect=AssertionError("managed artifact export")), \
+                     patch.object(run, "_export_final_files", side_effect=AssertionError("managed file export")), \
                      patch.object(run, "_run_official", side_effect=lambda node: finished.append("official") or (True, "report")), \
                      patch.object(run, "_write_search_trace"):
                     run.run()
@@ -267,7 +289,7 @@ class ManagedBudgetTests(unittest.TestCase):
                 self.assertEqual(events[-1][0], "plugin.completed")
                 result = events[-1][1]["result"]
                 self.assertEqual(len(result["candidates"]), expected_count)
-                self.assertEqual(finished, ["select", "export", "official"] if expected_count else [])
+                self.assertEqual(finished, ["select", "official"] if expected_count else [])
                 self.assertTrue(any('"status": "failed"' in d.get("summary", "") for m, d in events))
                 if not expected_count:
                     self.assertIsNone(result["selected_candidate_id"])

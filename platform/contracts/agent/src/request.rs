@@ -1,4 +1,4 @@
-use crate::{LlmOverrideRequest, RuntimeInteractionAnswer, RuntimeStateSnapshot};
+use crate::{DeploymentBinding, ResolvedModel, RuntimeInteractionAnswer, RuntimeStateSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -32,8 +32,10 @@ pub struct RuntimeStartRequest {
     pub workspace: RuntimeWorkspace,
     #[serde(default)]
     pub state: Option<RuntimeStateSnapshot>,
+    #[serde(skip)]
+    pub model: Option<ResolvedModel>,
     #[serde(default)]
-    pub llm: Option<LlmOverrideRequest>,
+    pub binding: DeploymentBinding,
     #[serde(default)]
     pub ext: RuntimeExtensions,
 }
@@ -57,8 +59,10 @@ pub struct RuntimeTurnRequest {
     pub text: String,
     #[serde(default)]
     pub entry: RuntimeEntryContext,
+    #[serde(skip)]
+    pub model: Option<ResolvedModel>,
     #[serde(default)]
-    pub llm: Option<LlmOverrideRequest>,
+    pub binding: DeploymentBinding,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]

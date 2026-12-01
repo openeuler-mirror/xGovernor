@@ -1,7 +1,8 @@
 """Container-only initialization, invoked by the provider before exposing tools."""
 import os
-import sys
+import shutil
 import tempfile
+import sys
 from pathlib import Path
 
 with open('/proc/self/status', encoding='ascii') as status_file:
@@ -22,18 +23,14 @@ if not workspace.is_dir():
 
 helper = Path('/usr/local/lib/xgovernor/helper.py')
 helper.parent.mkdir(parents=True, exist_ok=True)
-# Root owns this directory in supported images; the agent cannot replace the helper.
 fd, temporary_helper = tempfile.mkstemp(prefix='.helper.py.', dir=helper.parent)
 try:
-    with os.fdopen(fd, 'wb') as stream:
-        stream.write(sys.stdin.buffer.read())
+    with os.fdopen(fd, 'wb') as stream, Path('/opt/xgovernor-bootstrap/helper.py').open('rb') as source:
+        shutil.copyfileobj(source, stream)
     os.chmod(temporary_helper, 0o555)
-    # Atomic replacement also handles a previous 0555 helper and never follows
-    # a pre-existing symlink at the destination.
     os.replace(temporary_helper, helper)
 finally:
-    if os.path.exists(temporary_helper):
-        os.unlink(temporary_helper)
+    Path(temporary_helper).unlink(missing_ok=True)
 python = Path('/usr/local/bin/python3')
 python.parent.mkdir(parents=True, exist_ok=True)
 if os.path.realpath(python) != os.path.realpath(sys.executable):

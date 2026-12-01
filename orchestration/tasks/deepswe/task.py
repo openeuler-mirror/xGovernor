@@ -15,13 +15,6 @@ class DeepSWETask(GenericTask):
         self.root_state_id = root_state_id
         self._oracle_dir = oracle_dir
 
-    def init_solver(self) -> str:
-        return self.goal
-
-    def step_solver(self, prior=None) -> str:
-        # The benchmark hook receives the same raw task text on every turn.
-        return self.goal
-
     @property
     def oracle_host_path(self) -> Path:
         return self._oracle_dir / self.spec.oracle_host_name

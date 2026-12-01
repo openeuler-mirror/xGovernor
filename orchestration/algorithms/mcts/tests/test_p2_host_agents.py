@@ -1,6 +1,6 @@
 import unittest
 
-from xgovernor_mcts.bridge.mock_host import FakeHostCapabilities
+from mock_host import FakeHostCapabilities
 from xgovernor_mcts.engine.agents import host_agent_turn
 from xgovernor_tasks.common.host_benchmark import HostTaskWorkspace
 

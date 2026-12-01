@@ -22,6 +22,87 @@ fn target() -> BackendTarget {
 }
 
 #[test]
+fn rejects_upload_above_the_delivery_file_limit() -> Result<()> {
+    let repo = fixture();
+    for index in 0..=MAX_FILES {
+        fs::write(repo.path().join(format!("file-{index}")), "")?;
+    }
+    let error = prepare_scoped(repo.path(), repo.path(), None, target())
+        .err()
+        .expect("oversized workspace must be refused before upload");
+    assert!(error
+        .to_string()
+        .contains(&format!("{MAX_FILES}-file delivery limit")));
+    Ok(())
+}
+
+#[test]
+fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
+    let allowed = tempfile::tempdir()?;
+    let main = allowed.path().join("main");
+    let linked = allowed.path().join("linked");
+    fs::create_dir(&main)?;
+    git(&main, &["init", "-q", "--object-format=sha256"])?;
+    fs::write(main.join("tracked.txt"), "tracked")?;
+    git(&main, &["add", "."])?;
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    )?;
+    git(&main, &["worktree", "add", "--detach", "../linked", "HEAD"])?;
+    fs::write(main.join(".git/info/exclude"), "ignored.txt\n")?;
+    fs::write(linked.join("tracked.txt"), "changed")?;
+    fs::write(linked.join("ignored.txt"), "ignored")?;
+    fs::write(linked.join("untracked.txt"), "untracked")?;
+
+    for (repo, expected) in [
+        (&main, &["tracked.txt"][..]),
+        (&linked, &["tracked.txt", "untracked.txt"][..]),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::open(allowed.path(), repo, None)?;
+        let mirror = crate::git_index::snapshot(&root)?;
+        assert_eq!(
+            mirror.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
+        let pack = prepare_scoped(allowed.path(), repo, None, target())?;
+        let files: Vec<_> = pack
+            .manifest()
+            .files
+            .iter()
+            .map(|record| record.path.as_str())
+            .collect();
+        assert_eq!(files, expected);
+    }
+
+    assert!(prepare_scoped(&linked, &linked, None, target())
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("Git metadata is outside the allowed workspace root"));
+    let linked_pack = prepare_scoped_with_git_roots(&linked, &linked, None, target(), &[main])?;
+    assert_eq!(
+        linked_pack
+            .manifest()
+            .files
+            .iter()
+            .map(|record| record.path.as_str())
+            .collect::<Vec<_>>(),
+        ["tracked.txt", "untracked.txt"],
+    );
+    Ok(())
+}
+
+#[test]
 fn working_tree_policy_and_confirmation() -> Result<()> {
     let temp = fixture();
     let root = temp.path();
@@ -143,6 +224,27 @@ fn rejects_change_during_packaging() -> Result<()> {
     .err()
     .expect("concurrent edit must reject package");
     assert!(error.to_string().contains("workspace changed"));
+    Ok(())
+}
+
+#[test]
+fn rejects_replaced_allowed_root_even_if_the_repository_inode_is_unchanged() -> Result<()> {
+    let checkout = fixture();
+    let scope = tempfile::tempdir()?;
+    let allowed = scope.path().join("allowed");
+    let old = scope.path().join("old");
+    let repository = allowed.join("checkout");
+    fs::create_dir(&allowed)?;
+    fs::rename(checkout.path(), &repository)?;
+    fs::write(repository.join("source"), "fixture")?;
+    let pack = prepare_scoped(&allowed, &repository, None, target())?;
+    fs::rename(&allowed, &old)?;
+    fs::create_dir(&allowed)?;
+    fs::rename(old.join("checkout"), &repository)?;
+    let error = prepare_scoped(&allowed, &repository, Some(pack.root_identity()), target())
+        .err()
+        .context("replaced root must be rejected")?;
+    assert_eq!(error.to_string(), "allowed root changed");
     Ok(())
 }
 

@@ -1,4 +1,6 @@
-use super::response::session_error;
+use super::deployment::{unavailable, SessionDeployment};
+use super::json::{decode, invalid_fields, SessionJson};
+use super::{admission, response::session_error};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -6,13 +8,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use platform_contracts_sandbox::ProviderKind;
+use platform_sandbox::{quota::InstanceManager, ProviderInstanceLedger};
 use serde::Deserialize;
+use serde_json::Value;
 use session_contract::{
     SessionCancelRequest, SessionCheckpointDeleteRequest, SessionCheckpointRequest,
     SessionCloseRequest, SessionDetachRequest, SessionEvent, SessionExecRequest,
     SessionFileReadRequest, SessionFileWriteRequest, SessionForkRequest, SessionHeartbeatRequest,
-    SessionInteractionRequest, SessionLoadRequest, SessionOpenRequest, SessionTurnRequest,
-    SessionWireError,
+    SessionInteractionRequest, SessionLoadRequest, SessionTurnRequest, SessionWireError,
 };
 use session_core::{project_session_error, SecurityContext, SessionApplication};
 use std::collections::HashMap;
@@ -44,7 +48,7 @@ impl CheckpointListQuery {
         if !(1..=MAX_CHECKPOINT_LIST_LIMIT).contains(&limit) {
             return Err(SessionWireError::InvalidRequest {
                 message: format!(
-                    "limit must be between 1 and {MAX_CHECKPOINT_LIST_LIMIT} (received {limit})"
+                    "Field 'limit' must be between 1 and {MAX_CHECKPOINT_LIST_LIMIT}."
                 ),
             });
         }
@@ -62,6 +66,8 @@ struct StreamEntry {
 #[derive(Clone)]
 pub struct SessionHttpState {
     application: SessionApplication,
+    deployment: Arc<SessionDeployment>,
+    provider_ledger: Option<Arc<dyn ProviderInstanceLedger>>,
     stream_entry_ttl: Duration,
     streams: Arc<Mutex<HashMap<String, HashMap<String, StreamEntry>>>>,
     pub(super) hosted_runs: Option<Arc<crate::run_entry::SessionRunApplication>>,
@@ -70,13 +76,27 @@ pub struct SessionHttpState {
 
 impl SessionHttpState {
     pub fn new(application: SessionApplication) -> Self {
+        Self::with_deployment(application, Arc::new(SessionDeployment::from_env()))
+    }
+
+    pub fn with_deployment(
+        application: SessionApplication,
+        deployment: Arc<SessionDeployment>,
+    ) -> Self {
         Self {
             application,
+            deployment,
+            provider_ledger: None,
             stream_entry_ttl: DEFAULT_STREAM_ENTRY_TTL,
             streams: Arc::new(Mutex::new(HashMap::new())),
             hosted_runs: None,
             mcp_origin: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(application: SessionApplication) -> Self {
+        Self::with_deployment(application, Arc::new(SessionDeployment::for_test()))
     }
 
     /// Configure how long an unclaimed turn event stream is retained.
@@ -85,9 +105,18 @@ impl SessionHttpState {
         &self.application
     }
 
+    pub(super) fn deployment_error(&self) -> Option<&str> {
+        self.deployment.model_configuration_error()
+    }
+
     pub fn with_stream_entry_ttl(mut self, ttl: Duration) -> Self {
         assert!(!ttl.is_zero(), "stream entry TTL must be positive");
         self.stream_entry_ttl = ttl;
+        self
+    }
+
+    pub fn with_provider_ledger(mut self, ledger: Arc<dyn ProviderInstanceLedger>) -> Self {
+        self.provider_ledger = Some(ledger);
         self
     }
 
@@ -193,13 +222,65 @@ pub fn session_router(state: Arc<SessionHttpState>) -> Router {
         )
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/checkpoints", get(list_checkpoints))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_deployment,
+        ))
+        .route(
+            "/api/v1/provider-instances/quarantined",
+            get(list_quarantined_instances),
+        )
         .with_state(state)
+}
+
+async fn list_quarantined_instances(State(state): State<Arc<SessionHttpState>>) -> Response {
+    let items = if let Some(ledger) = &state.provider_ledger {
+        let mut items = Vec::new();
+        for backend in ["docker", "e2b", "local"] {
+            let kind = ProviderKind(backend.into());
+            let deployments = state.deployment.provider_deployments(backend);
+            let result =
+                InstanceManager::quarantined_in_ledger(ledger.as_ref(), &kind, &deployments).await;
+            match result {
+                Ok(entries) => items.extend(
+                    entries
+                        .into_iter()
+                        .map(|(runtime, instance)| (backend.to_owned(), runtime, instance)),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read quarantined provider instances");
+                    return session_error(unavailable("Provider instance ledger is unavailable."));
+                }
+            }
+        }
+        items.sort_unstable();
+        Ok(items)
+    } else {
+        state.application.quarantined_provider_instances().await
+    };
+    match items {
+        Ok(items) => Json(serde_json::json!({"instances": items.into_iter().map(|(backend, runtime_id, instance_id)| {
+            serde_json::json!({"backend":backend,"runtime_id":runtime_id,"instance_id":instance_id})
+        }).collect::<Vec<_>>()})).into_response(),
+        Err(error) => session_error(project_session_error(error)),
+    }
+}
+
+async fn require_deployment(
+    State(state): State<Arc<SessionHttpState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match state.deployment.require_models() {
+        Ok(()) => next.run(request).await,
+        Err(error) => session_error(error),
+    }
 }
 
 async fn exec_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionExecRequest>,
+    SessionJson(request): SessionJson<SessionExecRequest>,
 ) -> Response {
     match state.application.exec(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
@@ -210,7 +291,7 @@ async fn exec_session(
 async fn read_session_file(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionFileReadRequest>,
+    SessionJson(request): SessionJson<SessionFileReadRequest>,
 ) -> Response {
     match state.application.read_file(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
@@ -221,7 +302,7 @@ async fn read_session_file(
 async fn write_session_file(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionFileWriteRequest>,
+    SessionJson(request): SessionJson<SessionFileWriteRequest>,
 ) -> Response {
     match state.application.write_file(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
@@ -232,8 +313,12 @@ async fn write_session_file(
 async fn open_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionOpenRequest>,
+    SessionJson(body): SessionJson<Value>,
 ) -> Response {
+    let (request, _) = match admission::open(body, &state.deployment) {
+        Ok(input) => input,
+        Err(error) => return session_error(error),
+    };
     match state.application.open(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => session_error(project_session_error(error)),
@@ -261,7 +346,7 @@ fn unattachable_receipt_body(
     body
 }
 
-fn leading_mcts_goal(text: &str) -> Option<String> {
+fn leading_xg_go_goal(text: &str) -> Option<String> {
     const COMMAND: &str = "/xg-go";
     let trimmed = text.trim_start();
     let head = trimmed.get(..COMMAND.len())?;
@@ -281,22 +366,21 @@ fn leading_mcts_goal(text: &str) -> Option<String> {
     Some(rest.trim_start().to_string())
 }
 
-async fn handle_mcts_turn(
+async fn handle_xg_go_turn(
     state: &Arc<SessionHttpState>,
     ctx: &SecurityContext,
     request: SessionTurnRequest,
     goal: &str,
+    options: Option<crate::run_entry::SlashOptions>,
 ) -> Response {
     use crate::run_entry::EntryError;
 
     let Some(hosted) = &state.hosted_runs else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "xg-go worker configuration is unavailable"})),
-        )
-            .into_response();
+        return session_error(unavailable(
+            "Configure the xg-go worker for hosted session runs.",
+        ));
     };
-    match hosted.slash(ctx, request, goal).await {
+    match hosted.slash(ctx, request, goal, options).await {
         Ok(receipt) => {
             let status = match receipt["status"].as_str() {
                 Some("budget_confirmation_required") => StatusCode::OK,
@@ -306,35 +390,46 @@ async fn handle_mcts_turn(
             (status, Json(receipt)).into_response()
         }
         Err(EntryError::Session(error)) => session_error(project_session_error(error)),
-        Err(error) => {
-            let status = match error {
-                EntryError::Conflict => StatusCode::CONFLICT,
-                EntryError::BadRequest(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::SERVICE_UNAVAILABLE,
-            };
-            (
-                status,
-                Json(serde_json::json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
+        Err(EntryError::Conflict) => session_error(SessionWireError::Conflict {
+            message: "Start key is already bound to a different request.".into(),
+        }),
+        Err(EntryError::BadRequest(_)) => session_error(invalid_fields()),
+        Err(EntryError::Unavailable) => session_error(unavailable(
+            "The hosted session run is temporarily unavailable.",
+        )),
     }
 }
 
 async fn submit_turn(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionTurnRequest>,
+    SessionJson(body): SessionJson<Value>,
 ) -> Response {
-    if let Some(goal) = leading_mcts_goal(&request.text) {
-        if goal.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "usage: /xg-go <task goal>"})),
-            )
-                .into_response();
+    let mut body = body;
+    let validated = (|| {
+        let profile = admission::take_model(&mut body)?;
+        admission::check_extensions(&body, false)?;
+        let request: SessionTurnRequest = decode(body)?;
+        SessionApplication::validate_runtime_id(&request.runtime_id)
+            .map_err(project_session_error)?;
+        let options =
+            crate::run_entry::SlashOptions::from_turn(&request).map_err(|_| invalid_fields())?;
+        if leading_xg_go_goal(&request.text).is_some() {
+            admission::check_model(&state.deployment, profile.as_deref())?;
         }
-        return handle_mcts_turn(&state, &ctx, request, &goal).await;
+        Ok((request, options))
+    })();
+    let (request, options) = match validated {
+        Ok(input) => input,
+        Err(error) => return session_error(error),
+    };
+    if let Some(goal) = leading_xg_go_goal(&request.text) {
+        if goal.is_empty() {
+            return session_error(SessionWireError::InvalidRequest {
+                message: "Provide a task goal after /xg-go.".into(),
+            });
+        }
+        return handle_xg_go_turn(&state, &ctx, request, &goal, options).await;
     }
     match state.application.submit_turn(&ctx, request).await {
         Ok(submission) => {
@@ -376,8 +471,16 @@ async fn submit_turn(
 async fn answer_interaction(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionInteractionRequest>,
+    SessionJson(body): SessionJson<Value>,
 ) -> Response {
+    let checked = (|| {
+        admission::check_extensions(&body, false)?;
+        decode(body)
+    })();
+    let request: SessionInteractionRequest = match checked {
+        Ok(request) => request,
+        Err(error) => return session_error(error),
+    };
     match state.application.answer_interaction(&ctx, request).await {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => session_error(project_session_error(error)),
@@ -387,7 +490,7 @@ async fn answer_interaction(
 async fn close_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionCloseRequest>,
+    SessionJson(request): SessionJson<SessionCloseRequest>,
 ) -> Response {
     let result = state
         .application
@@ -407,7 +510,7 @@ async fn close_session(
 async fn detach_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionDetachRequest>,
+    SessionJson(request): SessionJson<SessionDetachRequest>,
 ) -> Response {
     match state
         .application
@@ -422,7 +525,7 @@ async fn detach_session(
 async fn heartbeat_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionHeartbeatRequest>,
+    SessionJson(request): SessionJson<SessionHeartbeatRequest>,
 ) -> Response {
     match state
         .application
@@ -444,7 +547,7 @@ async fn heartbeat_session(
 async fn cancel_turn(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionCancelRequest>,
+    SessionJson(request): SessionJson<SessionCancelRequest>,
 ) -> Response {
     match state
         .application
@@ -459,8 +562,16 @@ async fn cancel_turn(
 async fn fork_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionForkRequest>,
+    SessionJson(body): SessionJson<Value>,
 ) -> Response {
+    let checked = (|| {
+        admission::check_restore_options(&body)?;
+        decode(body)
+    })();
+    let request: SessionForkRequest = match checked {
+        Ok(request) => request,
+        Err(error) => return session_error(error),
+    };
     match state.application.fork(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => session_error(project_session_error(error)),
@@ -470,7 +581,7 @@ async fn fork_session(
 async fn checkpoint_session(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionCheckpointRequest>,
+    SessionJson(request): SessionJson<SessionCheckpointRequest>,
 ) -> Response {
     match state.application.checkpoint(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
@@ -481,8 +592,19 @@ async fn checkpoint_session(
 async fn load_checkpoint(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionLoadRequest>,
+    SessionJson(body): SessionJson<Value>,
 ) -> Response {
+    let mut body = body;
+    let checked = (|| {
+        admission::take_model(&mut body)?;
+        admission::check_restore_options(&body)?;
+        let request: SessionLoadRequest = decode(body)?;
+        Ok(request)
+    })();
+    let request: SessionLoadRequest = match checked {
+        Ok(request) => request,
+        Err(error) => return session_error(error),
+    };
     match state.application.load_checkpoint(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => session_error(project_session_error(error)),
@@ -492,7 +614,7 @@ async fn load_checkpoint(
 async fn delete_checkpoint(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Json(request): Json<SessionCheckpointDeleteRequest>,
+    SessionJson(request): SessionJson<SessionCheckpointDeleteRequest>,
 ) -> Response {
     match state.application.delete_checkpoint(&ctx, request).await {
         Ok(response) => Json(response).into_response(),
@@ -517,8 +639,11 @@ async fn list_sessions(
 async fn list_checkpoints(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Query(query): Query<CheckpointListQuery>,
+    query: Result<Query<CheckpointListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return session_error(invalid_fields());
+    };
     let limit = match query.validated_limit() {
         Ok(limit) => limit,
         Err(error) => return session_error(error),
@@ -537,8 +662,11 @@ async fn list_checkpoints(
 async fn stream_turn_events(
     State(state): State<Arc<SessionHttpState>>,
     Extension(ctx): Extension<SecurityContext>,
-    Path((runtime_id, turn_id)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
 ) -> Response {
+    let Ok(Path((runtime_id, turn_id))) = path else {
+        return session_error(invalid_fields());
+    };
     // Ownership must be checked before the stream table is touched at all:
     // otherwise a cross-tenant caller could learn whether a `runtime_id`
     // exists (and had a live stream) purely from a 404-vs-nothing-consumed
@@ -609,11 +737,11 @@ mod tests {
     #[test]
     fn slash_command_requires_a_leading_whole_word_and_ignores_case() {
         assert_eq!(
-            leading_mcts_goal("/Xg-Go fix it").as_deref(),
+            leading_xg_go_goal("/Xg-Go fix it").as_deref(),
             Some("fix it")
         );
-        assert_eq!(leading_mcts_goal("/xg-gox fix it"), None);
-        assert_eq!(leading_mcts_goal("please /xg-go fix it"), None);
+        assert_eq!(leading_xg_go_goal("/xg-gox fix it"), None);
+        assert_eq!(leading_xg_go_goal("please /xg-go fix it"), None);
     }
 
     #[test]

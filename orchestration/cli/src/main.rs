@@ -142,8 +142,9 @@ async fn run() -> Result<()> {
     if let Action::View { port } = args.action {
         let mut command = std::process::Command::new(&config.python_executable);
         command
-            .args(["-m", "xgovernor_viewer", "serve", "--runs-dir"])
+            .args(["-I", "-m", "xgovernor_viewer", "serve", "--runs-dir"])
             .arg(&config.runs_dir)
+            .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin");
         if let Some(port) = port {

@@ -23,7 +23,7 @@ For E2B roots, use [the template builder](../../../tools/swebench/README.md#e2b-
 The run configuration specifies the instance's immutable Git commit,
 its offline network policy and the resulting template ID.
 
-For a managed run, official evaluation uses the selected patch, a SWE-bench
+Official evaluation uses the selected patch, a SWE-bench
 harness installed on the host, and the host's existing instance image.
 The output includes the patch and the official verdict or a reason the
 harness could not run. The official verdict is separate from the search

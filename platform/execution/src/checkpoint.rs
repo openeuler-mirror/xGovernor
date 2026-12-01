@@ -1,6 +1,6 @@
 use platform_contracts_agent::{AgentRuntime, RuntimeError, RuntimeStateSnapshot};
 use platform_contracts_sandbox::{ProviderControlError, ProviderSnapshot};
-use platform_sandbox::quota::InstanceManager;
+use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use std::future::Future;
 
 pub enum CaptureCheckpointError<E> {
@@ -150,8 +150,8 @@ pub enum QuiescentCheckpointError<E> {
 }
 
 /// Capture under the caller's exclusive instance admission guard. A strict
-/// provider turn fence rules out unfinished Agent or host commands for E2B.
-/// Docker's checkpoint requires an idle container and stops it before capture.
+/// provider turn fence rules out unfinished Agent or host commands for E2B
+/// and worktree. Docker fences its container during capture.
 pub async fn capture_quiescent_checkpoint<E, F>(
     runtime: &dyn AgentRuntime,
     manager: &InstanceManager,
@@ -165,7 +165,7 @@ where
     F: Future<Output = Result<RuntimeStateSnapshot, E>>,
 {
     match backend_id.0.as_str() {
-        "e2b" => {}
+        "e2b" | "worktree" => {}
         // The Docker provider fences its container during capture. Local has
         // no independently running remote operations outside the caller guard.
         "docker" | "local" => {
@@ -194,17 +194,23 @@ where
     })?;
     let control = operation.execution_control().ok_or_else(|| {
         QuiescentCheckpointError::Control(OperationError::Unsupported {
-            message: "E2B checkpoint requires supervised execution".into(),
+            message: "checkpoint requires supervised execution".into(),
         })
     })?;
+    let quiescence_error = |error| {
+        QuiescentCheckpointError::Control(if backend_id.0 == "worktree" {
+            OperationError::Unsupported {
+                message: format!("worktree checkpoint requires an idle execution: {error}"),
+            }
+        } else {
+            error
+        })
+    };
     let fence = format!("checkpoint:{request_id}");
-    control
-        .begin_turn(&fence)
-        .await
-        .map_err(QuiescentCheckpointError::Control)?;
+    control.begin_turn(&fence).await.map_err(quiescence_error)?;
     if let Err(error) = control.block_turn(&fence) {
         let _ = control.finish_turn(&fence).await;
-        return Err(QuiescentCheckpointError::Control(error));
+        return Err(quiescence_error(error));
     }
     let result = capture_checkpoint(
         runtime,
@@ -236,7 +242,23 @@ where
 #[derive(Debug)]
 pub enum RestoreInstanceError {
     Provider(ProviderControlError),
-    Runtime(RuntimeError),
+    Preflight(RuntimeError),
+    Runtime { error: RuntimeError, released: bool },
+}
+
+/// Check durable Agent state before reserving a restore or writing its intent.
+pub async fn verify_restore_request(
+    runtime: &dyn AgentRuntime,
+    runtime_id: &str,
+    state: Option<&RuntimeStateSnapshot>,
+    binding: &platform_contracts_agent::DeploymentBinding,
+) -> Result<(), RuntimeError> {
+    if let Some(state) = state.filter(|state| binding.version != 0 && !state.state.is_null()) {
+        runtime
+            .verify_restore_state(runtime_id, state, binding)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Materialize a new provider instance and bind the Agent to its operation
@@ -251,9 +273,17 @@ pub async fn restore_instance(
     snapshot_id: ProviderSnapshotId,
     provider_options: serde_json::Value,
     request: RuntimeStartRequest,
-) -> Result<(), RestoreInstanceError> {
-    let backend = manager
-        .load_instance_from_snapshot(
+) -> Result<AcquiredInstance, RestoreInstanceError> {
+    verify_restore_request(
+        runtime,
+        &request.runtime_id,
+        request.state.as_ref(),
+        &request.binding,
+    )
+    .await
+    .map_err(RestoreInstanceError::Preflight)?;
+    let acquired = manager
+        .load_acquired_instance(
             request.runtime_id.clone(),
             backend_id,
             owner_ref,
@@ -262,7 +292,9 @@ pub async fn restore_instance(
         )
         .await
         .map_err(RestoreInstanceError::Provider)?;
-    crate::start_runtime(runtime, request, backend)
-        .await
-        .map_err(RestoreInstanceError::Runtime)
+    if let Err(error) = crate::start_runtime(runtime, request, acquired.backend()).await {
+        let released = manager.stop_acquired(&acquired).await.is_ok();
+        return Err(RestoreInstanceError::Runtime { error, released });
+    }
+    Ok(acquired)
 }

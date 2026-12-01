@@ -3,9 +3,10 @@ mod borrowed_root;
 mod diff;
 mod host;
 mod package;
+pub use package::WorkspaceUpload;
 mod reap;
 pub use borrowed_root::{borrowed_root_ready, BorrowedRoot};
-pub use reap::lock_run;
+pub use reap::{lock_run, RunLock};
 mod runtime;
 mod store;
 
@@ -13,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::{
-    AgentRuntime, LlmOverrideRequest, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
+    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
     RuntimeTurnRequest, RuntimeUsage,
 };
 use platform_contracts_operation::capability::filesystem::{
@@ -26,6 +27,7 @@ use platform_sandbox::{
     quota::InstanceManager,
     worktree::{WorktreeDeployment, WorktreeProvider},
 };
+use runtime::{CaptureIntent, ProvisionIntent};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -145,7 +147,7 @@ impl Environment {
 struct WorktreeSource {
     provider: Arc<WorktreeProvider>,
     repository: String,
-    _execution_lock: std::fs::File,
+    _execution_lock: RunLock,
 }
 
 struct Inner {
@@ -159,8 +161,9 @@ struct Inner {
     environment: Environment,
     snapshot_ttl: chrono::Duration,
     borrowed_root: OnceLock<BorrowedRoot>,
+    workspace_upload: OnceLock<WorkspaceUpload>,
     worktree: Option<WorktreeSource>,
-    llm: Option<LlmOverrideRequest>,
+    llm: Option<ResolvedModel>,
     bootstrap: RuntimeExtensions,
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -181,7 +184,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
     ) -> BackendResult<Self> {
         let backend = Self::open_for_environment(
@@ -214,7 +217,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         provider: &platform_sandbox::docker::DockerProvider,
     ) -> BackendResult<Self> {
@@ -264,7 +267,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         provider: Arc<WorktreeProvider>,
         repository: String,
@@ -309,7 +312,6 @@ impl OwnBackend {
                 _execution_lock: execution_lock,
             }),
         )?;
-        reap::bind_worktree_store(&directory, path)?;
         backend.start_reaper();
         Ok(backend)
     }
@@ -324,7 +326,7 @@ impl OwnBackend {
         context: CallContext,
         grants: BTreeSet<Capability>,
         policy: NetworkPolicy,
-        llm: Option<LlmOverrideRequest>,
+        llm: Option<ResolvedModel>,
         bootstrap: RuntimeExtensions,
         environment: Environment,
         snapshot_ttl: chrono::Duration,
@@ -339,12 +341,6 @@ impl OwnBackend {
             return Err(error(
                 ErrorCode::Unsupported,
                 "strict E2B cleanup is required",
-            ));
-        }
-        if llm.as_ref().is_some_and(|llm| llm.api_key.is_some()) {
-            return Err(error(
-                ErrorCode::InvalidParams,
-                "use host environment model credentials",
             ));
         }
         if owner.is_empty() || context.run_id.is_empty() || context.plugin_id.is_empty() {
@@ -388,6 +384,7 @@ impl OwnBackend {
             environment,
             snapshot_ttl,
             borrowed_root: OnceLock::new(),
+            workspace_upload: OnceLock::new(),
             worktree,
             llm,
             bootstrap,
@@ -514,6 +511,9 @@ impl OwnBackend {
             &c.idempotency_key,
             serde_json::to_value(request).map_err(internal)?,
         )? {
+            if matches!(&result, Err(BackendError::OutcomeUnknown { .. })) {
+                return result;
+            }
             return match self.0.store.resolution(&op)? {
                 OperationResolution::Unknown => Err(unknown(&op)),
                 _ => result,
@@ -653,23 +653,74 @@ impl OwnBackend {
     /// Retry run-owned cleanup and expire published snapshots.
     pub async fn heartbeat(&self) -> BackendResult<()> {
         let _run = self.0.run_gate.read().await;
-        self.reconcile_diff_baselines()?;
-        self.reconcile_provisions().await?;
-        self.reconcile_capture_intents().await?;
-        self.expire_snapshots().await
+        let blocked = self.quarantined_runtimes(&[]).await?;
+        let diff = self.reconcile_diff_baselines(&blocked);
+        let provisions = self.reconcile_provisions(&blocked).await;
+        let captures = self.reconcile_capture_intents_except(&blocked).await;
+        let snapshots = self.expire_snapshots(&blocked).await;
+        diff.and(provisions).and(captures).and(snapshots)
     }
 
     /// Reclaim only run-owned resources. Failed or uncertain identities
     /// remain durable until the provider confirms settlement.
     pub async fn cleanup(&self) -> BackendResult<()> {
+        self.cleanup_except(&[]).await
+    }
+
+    async fn quarantined_runtimes(&self, unverified: &[String]) -> BackendResult<Vec<String>> {
+        let (branches, mut blocked) = self.0.store.scan::<BranchRecord>("branch")?;
+        let (provisions, damaged_provisions) = self.0.store.scan::<ProvisionIntent>("provision")?;
+        let (baselines, damaged_baselines) = self.0.store.scan::<bool>(diff::BASELINE)?;
+        blocked.extend_from_slice(unverified);
+        blocked.extend(damaged_provisions);
+        blocked.extend(damaged_baselines);
+        if blocked.iter().any(String::is_empty) {
+            return Err(internal(
+                "cannot identify the runtime of a quarantined record",
+            ));
+        }
+        let mut runtimes = branches
+            .into_iter()
+            .map(|(runtime, _)| runtime)
+            .chain(provisions.into_iter().map(|(runtime, _)| runtime))
+            .chain(baselines.into_iter().map(|(runtime, _)| runtime))
+            .collect::<std::collections::HashSet<_>>();
+        runtimes.extend(
+            self.0
+                .store
+                .list::<CaptureIntent>("capture")?
+                .into_iter()
+                .map(|(_, capture)| capture.source),
+        );
+        runtimes.extend(
+            self.0
+                .store
+                .list::<StateRecord>("state")?
+                .into_iter()
+                .map(|(_, state)| state.manifest.workspace.workspace_id),
+        );
+        for runtime in runtimes.into_iter().filter(|runtime| !runtime.is_empty()) {
+            if let Err(error) = self.0.manager.validate_cleanup_reservation(&runtime).await {
+                eprintln!("retained unverified runtime {runtime:?}: {error}");
+                blocked.push(runtime);
+            }
+        }
+        Ok(blocked)
+    }
+
+    async fn cleanup_except(&self, unverified: &[String]) -> BackendResult<()> {
+        let blocked = self.quarantined_runtimes(unverified).await?;
+        let branches = self.0.store.list::<BranchRecord>("branch")?;
         for (job, record) in self.0.store.list::<JobRecord>("job")? {
-            if !matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
+            if !blocked.contains(&record.branch)
+                && !matches!(record.state, JobState::Completed(_) | JobState::Failed(_))
+            {
                 let _ = self.cancel_inner(&job).await;
             }
         }
         let mut failure = None;
-        for (branch, record) in self.0.store.list::<BranchRecord>("branch")? {
-            if !record.released {
+        for (branch, record) in branches {
+            if !record.released && !blocked.contains(&branch) {
                 let result = if self.0.store.get::<bool>(diff::BASELINE, &branch)?.is_some() {
                     self.reclaim_diff_baseline(&branch).await
                 } else {
@@ -680,13 +731,21 @@ impl OwnBackend {
                 }
             }
         }
-        for (snapshot, _) in self.0.store.list::<StateRecord>("state")? {
+        for (snapshot, record) in self.0.store.list::<StateRecord>("state")? {
+            let source = &record.manifest.workspace.workspace_id;
+            if blocked.contains(source) || (source.is_empty() && !blocked.is_empty()) {
+                continue;
+            }
             if let Err(error) = self.delete_snapshot(&snapshot).await {
                 failure.get_or_insert(error);
             }
         }
-        if let Err(error) = self.reconcile_capture_intents().await {
+        if let Err(error) = self.reconcile_capture_intents_except(&blocked).await {
             failure.get_or_insert(error);
+        }
+        if !blocked.is_empty() {
+            failure
+                .get_or_insert_with(|| internal("managed recovery retained quarantined runtimes"));
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1133,7 +1192,8 @@ impl ExecutionBackend for OwnBackend {
             b.0.store.put("job", &job, &record)?;
             let input = RuntimeTurnRequest {
                 runtime_id: request.branch_id.clone(), turn_id: job.clone(),
-                text: request.input, entry: Default::default(), llm: None,
+                text: request.input, entry: Default::default(), model: None,
+                binding: b.agent_binding(b.0.llm.as_ref()),
                 reasoning_effort: None, ext: Default::default(),
             };
             let mut events = execution::submit_turn_with_budget(
@@ -1175,7 +1235,7 @@ impl ExecutionBackend for OwnBackend {
                                 };
                             }
                             Some(RuntimeEvent::Failed { error, usage }) => {
-                                break failed_runtime_turn(error, usage, request.token_budget.is_some());
+                                break failed_runtime_turn(error, usage, request.token_budget.is_some(), expired);
                             }
                             None => {
                                 if worker.stop_branch(&request.branch_id).await.is_err() { return; }
@@ -1213,6 +1273,7 @@ fn failed_runtime_turn(
     error: platform_contracts_agent::RuntimeFailure,
     usage: RuntimeUsage,
     budgeted: bool,
+    expired: bool,
 ) -> JobState {
     let observed = &error.details["observed_usage"];
     let counts = if error.details["usage_complete"] != false {
@@ -1234,7 +1295,11 @@ fn failed_runtime_turn(
     } else {
         BTreeMap::new()
     };
-    failed(&error.code, &error.message, counts)
+    if expired && error.code != "operation_result_unknown" {
+        failed("deadline_exceeded", "Agent deadline expired", counts)
+    } else {
+        failed(&error.code, &error.message, counts)
+    }
 }
 
 fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
@@ -1253,7 +1318,7 @@ mod tests {
     use runtime::classify_restore_error;
 
     #[test]
-    fn incomplete_runtime_cancellation_preserves_only_observed_counts_in_receipt() {
+    fn expired_turn_preserves_only_observed_counts_in_receipt() {
         let state = failed_runtime_turn(
             platform_contracts_agent::RuntimeFailure {
                 code: "cancelled".into(),
@@ -1267,11 +1332,12 @@ mod tests {
                 total_tokens: 7,
             },
             false,
+            true,
         );
         let JobState::Failed(receipt) = state else {
             panic!("expected cancellation receipt")
         };
-        assert_eq!(receipt.failure.code, "cancelled");
+        assert_eq!(receipt.failure.code, "deadline_exceeded");
         assert_eq!(
             receipt.usage,
             [

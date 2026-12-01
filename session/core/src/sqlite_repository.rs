@@ -37,7 +37,7 @@ use crate::domain::{
     SessionDomainError, SessionLease, SessionRecord, SessionStatus, WorkspaceFacts,
 };
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -231,6 +231,21 @@ fn row_to_record(row: &Row) -> rusqlite::Result<Result<SessionRecord, String>> {
     Ok(decoded)
 }
 
+fn validate_operation_write(body: &serde_json::Value) -> Result<(), SessionDomainError> {
+    if let Some(reason) = crate::application::operation_intent_invalid(body) {
+        return Err(SessionDomainError::InvalidRequest {
+            message: format!("invalid operation intent: {reason}"),
+        });
+    }
+    Ok(())
+}
+
+fn corrupt_intent(id: &str) -> SessionDomainError {
+    SessionDomainError::Conflict {
+        message: format!("operation intent {id} is unreadable and retained"),
+    }
+}
+
 fn internal_error(message: impl Into<String>) -> SessionDomainError {
     SessionDomainError::Internal {
         message: message.into(),
@@ -267,10 +282,11 @@ impl SessionRepository for SqliteSessionRepository {
         result.map_err(|error| internal_error(format!("sqlite get failed: {error}")))
     }
 
-    async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
+    async fn save(&self, mut record: SessionRecord) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let workspace_json = json_encode(&record.workspace)?;
+            crate::provider_options::retain_in_metadata(&mut record.isolation.metadata);
             let isolation_json = json_encode(&record.isolation)?;
             let capabilities_json = json_encode(&record.capabilities)?;
             let runtime_json = json_encode(&record.runtime)?;
@@ -331,11 +347,143 @@ impl SessionRepository for SqliteSessionRepository {
         result.map_err(|error| internal_error(format!("sqlite save failed: {error}")))
     }
 
+    async fn register_operation_intent(
+        &self,
+        id: &str,
+        mut body: serde_json::Value,
+    ) -> Result<(serde_json::Value, bool), SessionDomainError> {
+        let conn = self.conn.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let failed = |error: rusqlite::Error| internal_error(error.to_string());
+            let mut db = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed)?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT body FROM snapshot_operations WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(failed)?;
+            if let Some(existing) = existing {
+                return serde_json::from_str(&existing)
+                    .map(|body| (body, false))
+                    .map_err(|_| corrupt_intent(&id));
+            }
+            let conflict: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM snapshot_operations
+                   WHERE id IN ('create:' || ?1, 'load:' || ?1, 'fork:' || ?1)
+                      OR CASE WHEN json_valid(body) THEN json_extract(body, '$.target') END=?1)
+                 OR EXISTS(SELECT 1 FROM checkpoint_run_references
+                   WHERE checkpoint_id=substr(?2,8) AND substr(?2,1,7)='delete:')",
+                    params![body["target"].as_str(), id],
+                    |row| row.get(0),
+                )
+                .map_err(failed)?;
+            if conflict {
+                return Err(SessionDomainError::Conflict {
+                    message: "target already has a pending operation or is pinned by a run".into(),
+                });
+            }
+            let generation: String = tx
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+                .map_err(failed)?;
+            if !body.is_object() {
+                return Err(corrupt_intent(&id));
+            }
+            body["generation"] = serde_json::json!(generation);
+            validate_operation_write(&body)?;
+            tx.execute(
+                "INSERT INTO snapshot_operations VALUES(?1,?2)",
+                params![id, body.to_string()],
+            )
+            .map_err(failed)?;
+            tx.commit().map_err(failed)?;
+            Ok((body, true))
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+    }
+
+    async fn operation_intent(
+        &self,
+        id: &str,
+    ) -> Result<Option<serde_json::Value>, SessionDomainError> {
+        let conn = self.conn.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let db = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?;
+            let body: Option<String> = db
+                .query_row(
+                    "SELECT body FROM snapshot_operations WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| internal_error(error.to_string()))?;
+            body.map(|body| serde_json::from_str(&body).map_err(|_| corrupt_intent(&id)))
+                .transpose()
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+    }
+
+    async fn quarantine_operation_intent(
+        &self,
+        id: &str,
+        scanned: &serde_json::Value,
+        reason: &str,
+    ) -> Result<(), SessionDomainError> {
+        let conn = self.conn.clone();
+        let (id, scanned, reason) = (id.to_owned(), scanned.clone(), reason.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let failed = |e: rusqlite::Error| internal_error(e.to_string());
+            let mut db = conn.lock().map_err(|e| internal_error(e.to_string()))?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT body FROM snapshot_operations WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(failed)?;
+            if let Some(raw) = raw {
+                if let Ok(mut current) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if current == scanned {
+                        if let Some(fields) = current.as_object_mut() {
+                            fields.insert("quarantined".into(), serde_json::json!(reason));
+                            tx.execute(
+                                "UPDATE snapshot_operations SET body=?2 WHERE id=?1",
+                                params![id, current.to_string()],
+                            )
+                            .map_err(failed)?;
+                        }
+                    }
+                }
+            }
+            tx.commit().map_err(failed)
+        })
+        .await
+        .map_err(|e| internal_error(e.to_string()))?
+    }
+
     async fn save_operation_intent(
         &self,
         id: &str,
         body: serde_json::Value,
     ) -> Result<(), SessionDomainError> {
+        validate_operation_write(&body)?;
         let conn = self.conn.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -344,18 +492,14 @@ impl SessionRepository for SqliteSessionRepository {
                 .map_err(|error| internal_error(error.to_string()))?;
             let changed = db
                 .execute(
-                    "INSERT INTO snapshot_operations(id, body)
-                 SELECT ?1, ?2 WHERE NOT EXISTS(
-                     SELECT 1 FROM checkpoint_run_references WHERE checkpoint_id=substr(?1,8)
-                         AND substr(?1,1,7)='delete:'
-                 )
-                 ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                    params![id, body.to_string()],
+                    "UPDATE snapshot_operations SET body=?2 WHERE id=?1
+                   AND CASE WHEN json_valid(body) THEN json_extract(body, '$.generation') END=?3",
+                    params![id, body.to_string(), body["generation"].as_str()],
                 )
                 .map_err(|error| internal_error(error.to_string()))?;
             if changed == 0 {
                 return Err(SessionDomainError::Conflict {
-                    message: "checkpoint is pinned by an admitted or pending run".into(),
+                    message: "operation generation changed or checkpoint is pinned by a run".into(),
                 });
             }
             Ok(())
@@ -454,40 +598,75 @@ impl SessionRepository for SqliteSessionRepository {
             let mut q = db
                 .prepare("SELECT id,body FROM snapshot_operations ORDER BY id")
                 .map_err(|e| internal_error(e.to_string()))?;
-            let rows = q
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| internal_error(e.to_string()))?;
-            rows.map(|row| {
-                let (id, body) = row.map_err(|e| internal_error(e.to_string()))?;
-                Ok((
-                    id,
-                    serde_json::from_str(&body).map_err(|e| internal_error(e.to_string()))?,
-                ))
-            })
-            .collect()
+            let mut rows = q.query([]).map_err(|e| internal_error(e.to_string()))?;
+            let mut intents = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| internal_error(e.to_string()))? {
+                let id = match row.get::<_, String>(0) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        tracing::warn!("skipped operation intent with unreadable ID");
+                        continue;
+                    }
+                };
+                match row
+                    .get::<_, String>(1)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                {
+                    Some(body) => intents.push((id, body)),
+                    None => {
+                        tracing::warn!(intent = %id, "skipped unreadable operation intent");
+                        intents.push((id, serde_json::Value::Null));
+                    }
+                }
+            }
+            Ok(intents)
         })
         .await
         .map_err(|e| internal_error(e.to_string()))?
     }
     async fn delete_operation_intent(&self, id: &str) -> Result<(), SessionDomainError> {
+        self.finish_operation_intent(id, &serde_json::Value::Null)
+            .await
+    }
+
+    async fn finish_operation_intent(
+        &self,
+        id: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let id = id.to_owned();
+        let generation = body["generation"].as_str().map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            conn.lock()
-                .unwrap()
-                .execute("DELETE FROM snapshot_operations WHERE id=?1", [id])
-                .map(|_| ())
-                .map_err(|e| internal_error(e.to_string()))
+            let changed = conn
+                .lock()
+                .map_err(|error| internal_error(error.to_string()))?
+                .execute(
+                    "DELETE FROM snapshot_operations WHERE id=?1
+                       AND CASE WHEN json_valid(body)
+                         THEN json_extract(body, '$.generation') IS ?2 ELSE 0 END",
+                    params![id, generation],
+                )
+                .map_err(|error| internal_error(error.to_string()))?;
+            if changed == 0 && generation.is_some() {
+                return Err(SessionDomainError::Conflict {
+                    message: "operation generation changed".into(),
+                });
+            }
+            Ok(())
         })
         .await
         .map_err(|e| internal_error(e.to_string()))?
     }
+
     async fn save_checkpoint(
         &self,
-        record: crate::CheckpointRecord,
+        mut record: crate::CheckpointRecord,
     ) -> Result<(), SessionDomainError> {
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            crate::provider_options::retain_in_metadata(&mut record.isolation.metadata);
             let runtime_json = json_encode(&record.runtime_state)?; let workspace_json = json_encode(&record.workspace)?; let isolation_json = json_encode(&record.isolation)?; let capabilities_json = json_encode(&record.capabilities)?;
             let conn = conn.lock().map_err(|_| "sqlite session repository lock poisoned".to_string())?;
             conn.execute("INSERT INTO checkpoints (checkpoint_id,source_runtime_id,provider_snapshot_id,runtime_json,workspace_json,isolation_json,capabilities_json,owner_ref,tenant_id,created_by,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![record.checkpoint_id,record.source_runtime_id,record.provider_snapshot_id,runtime_json,workspace_json,isolation_json,capabilities_json,record.owner_ref,record.tenant_id,record.created_by,record.created_at_ms as i64]).map_err(|e| e.to_string())?; Ok(())
@@ -577,7 +756,10 @@ impl SessionRepository for SqliteSessionRepository {
                 .map_err(|error| error.to_string())?;
             let mut checkpoints = Vec::new();
             for row in rows {
-                checkpoints.push(row.map_err(|error| error.to_string())?);
+                match row {
+                    Ok(checkpoint) => checkpoints.push(checkpoint),
+                    Err(error) => tracing::warn!(%error, "skipped unreadable checkpoint list entry"),
+                }
             }
             Ok(CheckpointListPage {
                 checkpoints,
@@ -605,7 +787,6 @@ impl SessionRepository for SqliteSessionRepository {
     ) -> Result<SessionListPage, SessionDomainError> {
         let conn = self.conn.clone();
         let tenant_id = tenant_id.map(str::to_string);
-        let limit = limit as i64;
         let result = tokio::task::spawn_blocking(move || -> Result<SessionListPage, String> {
             const ACTIVE_STATUSES: &str = "status IN ('opening','idle','running','paused')";
             let conn = conn
@@ -627,15 +808,17 @@ impl SessionRepository for SqliteSessionRepository {
                 .prepare(&format!(
                     "SELECT * FROM sessions \
                      WHERE {ACTIVE_STATUSES} AND (tenant_id = ?1 OR ?1 IS NULL) \
-                     ORDER BY updated_at_ms DESC LIMIT ?2"
+                     ORDER BY updated_at_ms DESC"
                 ))
                 .map_err(|error| error.to_string())?;
-            let rows = stmt
-                .query_map(params![tenant_id, limit], row_to_record)
-                .map_err(|error| error.to_string())?;
+            let mut rows = stmt.query([tenant_id]).map_err(|error| error.to_string())?;
             let mut sessions = Vec::new();
-            for row in rows {
-                sessions.push(row.map_err(|error| error.to_string())??);
+            while sessions.len() < limit {
+                let Some(row) = rows.next().map_err(|error| error.to_string())? else { break; };
+                match row_to_record(row) {
+                    Ok(Ok(session)) => sessions.push(session),
+                    _ => tracing::warn!(runtime_id = ?row.get::<_, String>("runtime_id"), "skipped unreadable session"),
+                }
             }
 
             Ok(SessionListPage {
@@ -711,6 +894,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operation_progress_and_completion_require_the_registered_generation() {
+        let repo = SqliteSessionRepository::open_in_memory().unwrap();
+        let proposal = serde_json::json!({"kind":"create","target":"runtime","provider":"local","runtime_kind":"test"});
+        let (first, inserted) = repo
+            .register_operation_intent("create:runtime", proposal.clone())
+            .await
+            .unwrap();
+        assert!(inserted);
+        let (retry, inserted) = repo
+            .register_operation_intent("create:runtime", proposal.clone())
+            .await
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(retry, first);
+        assert!(repo
+            .register_operation_intent("load:runtime", proposal.clone())
+            .await
+            .is_err());
+        repo.finish_operation_intent("create:runtime", &first)
+            .await
+            .unwrap();
+        let (second, inserted) = repo
+            .register_operation_intent("create:runtime", proposal)
+            .await
+            .unwrap();
+        assert!(inserted);
+        assert_ne!(first["generation"], second["generation"]);
+        assert!(repo
+            .save_operation_intent("create:runtime", first.clone())
+            .await
+            .is_err());
+        assert!(repo
+            .finish_operation_intent("create:runtime", &first)
+            .await
+            .is_err());
+        assert_eq!(
+            repo.operation_intent("create:runtime").await.unwrap(),
+            Some(second)
+        );
+    }
+
+    #[tokio::test]
     async fn save_then_get_round_trips_the_full_record() {
         let repo = SqliteSessionRepository::open_in_memory().expect("open in-memory db");
         let record = sample_record("runtime-1");
@@ -768,10 +993,10 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let deletion = serde_json::json!({"kind":"delete","checkpoint":"cp"});
+        let deletion = serde_json::json!({"kind":"delete","checkpoint":"cp","provider":"local","runtime_kind":"test"});
         repo.rollback_checkpoint_pin(&retry).await.unwrap();
         assert!(matches!(
-            repo.save_operation_intent("delete:cp", deletion.clone())
+            repo.register_operation_intent("delete:cp", deletion.clone())
                 .await,
             Err(SessionDomainError::Conflict { .. }),
         ));
@@ -780,13 +1005,13 @@ mod tests {
             .await
             .unwrap();
         assert!(repo
-            .save_operation_intent("delete:cp", deletion.clone())
+            .register_operation_intent("delete:cp", deletion.clone())
             .await
             .is_err());
         repo.rollback_checkpoint_pin(&first).await.unwrap();
-        repo.save_operation_intent(
+        repo.register_operation_intent(
             "delete:cp",
-            serde_json::json!({"kind":"delete","checkpoint":"cp"}),
+            serde_json::json!({"kind":"delete","checkpoint":"cp","provider":"local","runtime_kind":"test"}),
         )
         .await
         .unwrap();
@@ -801,7 +1026,10 @@ mod tests {
         assert!(repo.get_checkpoint("cp").await.unwrap().is_none());
         assert_eq!(repo.list_checkpoints(None, 200, 0).await.unwrap().total, 0);
         assert!(repo.delete_checkpoint("cp").await.unwrap());
-        repo.delete_operation_intent("delete:cp").await.unwrap();
+        let receipt = repo.operation_intent("delete:cp").await.unwrap().unwrap();
+        repo.finish_operation_intent("delete:cp", &receipt)
+            .await
+            .unwrap();
         assert!(repo.operation_intents().await.unwrap().is_empty());
     }
 

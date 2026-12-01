@@ -9,12 +9,14 @@ use platform_contracts_operation::OperationError;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    error::Error,
+    path::{Path, PathBuf},
+    process::Stdio,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, watch, Mutex, RwLock},
 };
@@ -81,6 +83,7 @@ const PLUGIN: &str = include_str!("../plugin/bridge.js");
 #[derive(Clone)]
 pub struct OpenCodeRuntime {
     executable: PathBuf,
+    run_directory: Option<PathBuf>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
     starting: Arc<Mutex<HashSet<String>>>,
 }
@@ -199,11 +202,233 @@ struct Api {
     url: String,
     password: String,
 }
+fn opencode_control_client() -> Result<reqwest::Client, reqwest::Error> {
+    // OpenCode closes idle HTTP connections. Reusing one from the pool can
+    // race that close and lose the response headers, including for event streams.
+    reqwest::Client::builder().pool_max_idle_per_host(0).build()
+}
+
+const RUNTIME_DIRECTORY_PREFIX: &str = "opencode-";
+
+async fn private_runtime_directory(run: Option<&Path>) -> Result<tempfile::TempDir, RuntimeError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(RUNTIME_DIRECTORY_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let root = match run {
+        Some(directory) => builder.tempdir_in(directory),
+        None => builder.tempdir(),
+    }
+    .map_err(|_| failure("Cannot create private runtime directory"))?;
+    for name in [
+        "workspace",
+        "home",
+        "xdg-config",
+        "data",
+        "cache",
+        "state",
+        "tmp",
+    ] {
+        tokio::fs::create_dir(root.path().join(name))
+            .await
+            .map_err(|_| failure("Cannot prepare private runtime directories"))?;
+    }
+    Ok(root)
+}
+
+fn private_opencode_command(executable: &Path, root: &Path) -> Command {
+    // Even --version can initialize OpenCode's log and state directories.
+    let mut command = Command::new(executable);
+    command
+        .current_dir(root.join("workspace"))
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("TMPDIR", root.join("tmp"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    process_group::kill_on_parent_death(command.as_std_mut());
+    command
+}
+
+async fn probe_output_tail(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, bool)> {
+    const CAPACITY: usize = 2048;
+    let mut tail = Vec::with_capacity(CAPACITY);
+    let mut chunk = [0; CAPACITY];
+    let mut truncated = false;
+    loop {
+        let size = pipe.read(&mut chunk).await?;
+        if size == 0 {
+            return Ok((tail, truncated));
+        }
+        let discard = (tail.len() + size).saturating_sub(CAPACITY);
+        if discard > 0 {
+            tail.drain(..discard);
+            truncated = true;
+        }
+        tail.extend_from_slice(&chunk[..size]);
+    }
+}
+
+fn probe_diagnostic(output: &[u8], truncated: bool, key: &str) -> String {
+    let output = if truncated {
+        // A line cut at the capture boundary can contain a partial credential.
+        output
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(&[][..], |newline| &output[newline + 1..])
+    } else {
+        output
+    };
+    let output = String::from_utf8_lossy(output);
+    let lines = output
+        .lines()
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            // Suppress environment assignments if a launcher prints its environment.
+            !line.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if key.is_empty() {
+        lines.trim().to_owned()
+    } else {
+        lines.trim().replace(key, "[redacted]")
+    }
+}
+
+/// Check the configured executable before admitting a new controlled run.
+pub async fn probe_version(executable: &Path) -> Result<&'static str, RuntimeError> {
+    let directory = private_runtime_directory(None).await?;
+    verify_opencode_version(executable, directory.path(), "").await?;
+    Ok(OPENCODE_VERSION)
+}
+
+async fn verify_opencode_version(
+    executable: &Path,
+    root: &Path,
+    key: &str,
+) -> Result<(), RuntimeError> {
+    let mut child = private_opencode_command(executable, root)
+        .arg("--version")
+        .spawn()
+        .map_err(|error| {
+            failure(&format!(
+                "Cannot launch OpenCode version probe ({}): check the configured executable",
+                error.kind()
+            ))
+        })?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (status, (stdout, stdout_truncated), (stderr, stderr_truncated)) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                child.wait(),
+                probe_output_tail(stdout),
+                probe_output_tail(stderr)
+            )
+        })
+        .await
+        .map_err(|_| failure("OpenCode version probe timed out after 10 seconds"))?
+        .map_err(|error| {
+            failure(&format!(
+                "Cannot read OpenCode version probe result ({})",
+                error.kind()
+            ))
+        })?;
+    if !status.success() {
+        let detail = probe_diagnostic(&stderr, stderr_truncated, key);
+        let start = detail
+            .char_indices()
+            .rev()
+            .nth(511)
+            .map_or(0, |(index, _)| index);
+        let tail = &detail[start..];
+        return Err(failure(&format!(
+            "OpenCode version probe failed ({status}). Stderr tail: {}",
+            if tail.is_empty() {
+                "(no diagnostic text)"
+            } else {
+                tail
+            }
+        )));
+    }
+    let expected = format!("opencode v{OPENCODE_VERSION}");
+    if !stdout_truncated && String::from_utf8_lossy(&stdout).trim() == expected {
+        return Ok(());
+    }
+    let actual: String = probe_diagnostic(&stdout, stdout_truncated, key)
+        .chars()
+        .take(128)
+        .collect();
+    Err(invalid(&format!(
+        "OpenCode version mismatch: expected {expected}, reported {}",
+        if actual.is_empty() {
+            "(no version)"
+        } else {
+            &actual
+        }
+    )))
+}
+
 fn failure(message: &str) -> RuntimeError {
     RuntimeError::WorkerUnavailable {
         message: message.into(),
         retryable: false,
     }
+}
+fn event_stream_failure(stage: &str, error: reqwest::Error) -> RuntimeError {
+    let reason = if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_body() {
+        "response body failed"
+    } else if error.is_decode() {
+        "response decoding failed"
+    } else {
+        "HTTP transport failed"
+    };
+    // Transport errors can include URLs, header values and proxy credentials.
+    // Project typed causes without including the original error text.
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return failure(&format!(
+                "OpenCode event stream {stage}: {reason} ({})",
+                io.kind()
+            ));
+        }
+        let detail = match cause.to_string().as_str() {
+            "connection closed before message completed" => {
+                Some("connection closed before message completed")
+            }
+            "message head is too large" => Some("response headers too large"),
+            "invalid HTTP version parsed" => Some("invalid HTTP response version"),
+            "invalid HTTP header parsed" => Some("invalid HTTP response header"),
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            return failure(&format!(
+                "OpenCode event stream {stage}: {reason} ({detail})"
+            ));
+        }
+        source = cause.source();
+    }
+    failure(&format!("OpenCode event stream {stage}: {reason}"))
 }
 fn invalid(message: &str) -> RuntimeError {
     RuntimeError::InvalidRequest {
@@ -279,10 +504,43 @@ impl OpenCodeRuntime {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            run_directory: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             starting: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+    pub fn with_run_directory(mut self, directory: &Path) -> Self {
+        self.run_directory = Some(directory.to_path_buf());
+        self
+    }
+
+    /// Remove private runtime directories once the caller holds the run lock.
+    pub fn reap_run_directory(directory: &Path) -> std::io::Result<usize> {
+        use std::os::unix::fs::MetadataExt;
+
+        let owner = directory.metadata()?.uid();
+        let mut removed = 0;
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let owned_name = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(RUNTIME_DIRECTORY_PREFIX))
+                .is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                });
+            if !owned_name {
+                continue;
+            }
+            let metadata = entry.path().symlink_metadata()?;
+            if metadata.is_dir() && metadata.uid() == owner && metadata.mode() & 0o777 == 0o700 {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
         self.sessions
             .read()
@@ -299,7 +557,7 @@ impl OpenCodeRuntime {
         context: RuntimeExecutionContext,
         plugin_source: &str,
     ) -> Result<Arc<Session>, RuntimeError> {
-        self.validate_llm_config(request.llm.as_ref())?;
+        self.validate_model(request.model.as_ref())?;
         let limits: TurnLimits = serde_json::from_value(
             request
                 .ext
@@ -311,25 +569,20 @@ impl OpenCodeRuntime {
         if limits.steps == 0 || limits.output_tokens == 0 || limits.turn_timeout_s == 0 {
             return Err(invalid("OpenCode turn limits must be positive"));
         }
-        let llm = request
-            .llm
+        let selected = request
+            .model
             .as_ref()
             .ok_or_else(|| invalid("Explicit model configuration is required"))?;
-        let model = llm
-            .model
-            .clone()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("Model is required"))?;
-        let key = llm
-            .api_key
-            .clone()
-            .or_else(|| llm.api_key_env.as_ref().and_then(|k| std::env::var(k).ok()))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("Model credential is required"))?;
-        let base = llm
-            .api_base
-            .clone()
-            .ok_or_else(|| invalid("Model endpoint is required"))?;
+        let provider = selected.provider.clone();
+        let model = selected.model.clone();
+        let base = selected.api_base.clone();
+        let key = selected
+            .credential
+            .as_str()
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("Model credential is required"))?
+            .to_owned();
         let parsed = reqwest::Url::parse(&base).map_err(|_| invalid("Invalid model endpoint"))?;
         if !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()
@@ -346,38 +599,14 @@ impl OpenCodeRuntime {
                 "System OpenCode configuration must be absent in controlled mode",
             ));
         }
-        let version = Command::new(&self.executable)
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .kill_on_drop(true)
-            .output();
-        let version = tokio::time::timeout(Duration::from_secs(10), version)
-            .await
-            .map_err(|_| failure("OpenCode version check timed out"))?
-            .map_err(|_| failure("OpenCode executable unavailable"))?;
-        if !version.status.success()
-            || String::from_utf8_lossy(&version.stdout).trim()
-                != format!("opencode v{OPENCODE_VERSION}")
-        {
-            return Err(invalid("Only OpenCode 2.3.0 is supported"));
-        }
-        let root = tempfile::Builder::new()
-            .prefix("opencode-")
-            .tempdir()
-            .map_err(|_| failure("Cannot create private runtime directory"))?;
+        let control_client = opencode_control_client()
+            .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
+        let root = private_runtime_directory(self.run_directory.as_deref()).await?;
+        verify_opencode_version(&self.executable, root.path(), &key).await?;
         let config_dir = root.path().join("config");
         tokio::fs::create_dir_all(config_dir.join("plugins"))
             .await
             .map_err(|_| failure("Cannot prepare bundled plugin"))?;
-        tokio::fs::create_dir_all(root.path().join("workspace"))
-            .await
-            .map_err(|_| failure("Cannot prepare runtime directory"))?;
-        for name in ["home", "xdg-config", "data", "cache", "state", "tmp"] {
-            tokio::fs::create_dir_all(root.path().join(name))
-                .await
-                .map_err(|_| failure("Cannot prepare private runtime directories"))?;
-        }
         tokio::fs::write(config_dir.join("plugins/bridge.js"), plugin_source)
             .await
             .map_err(|_| failure("Cannot prepare bundled plugin"))?;
@@ -400,18 +629,9 @@ impl OpenCodeRuntime {
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
             limits,
         );
-        let mut command = Command::new(&self.executable);
+        let mut command = private_opencode_command(&self.executable, root.path());
         command
             .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-            .current_dir(root.path().join("workspace"))
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", root.path().join("home"))
-            .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-            .env("XDG_DATA_HOME", root.path().join("data"))
-            .env("XDG_CACHE_HOME", root.path().join("cache"))
-            .env("XDG_STATE_HOME", root.path().join("state"))
-            .env("TMPDIR", root.path().join("tmp"))
             .env("OPENCODE_CONFIG_DIR", &config_dir)
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .env("OPENCODE_PASSWORD", &password)
@@ -423,11 +643,7 @@ impl OpenCodeRuntime {
             .env("OPENCODE_FLAGS", "-all")
             .env("XG_OPERATION_URL", &bridge_url)
             .env("XG_OPERATION_TOKEN", &bridge.token)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+            .process_group(0);
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(_) => {
@@ -491,7 +707,7 @@ impl OpenCodeRuntime {
             output_leaked,
             root,
             api: Api {
-                client: reqwest::Client::new(),
+                client: control_client,
                 url,
                 password,
             },
@@ -501,7 +717,7 @@ impl OpenCodeRuntime {
             poisoned: std::sync::atomic::AtomicBool::new(false),
             cancellation: Mutex::new(()),
             turn_timeout: Duration::from_secs(limits.turn_timeout_s.into()),
-            model: json!({"provider":llm.provider.clone().unwrap_or_else(||"openai-compatible".into()),"model":model,"api_base":base}),
+            model: json!({"provider":provider,"model":model,"api_base":base}),
         });
         let result=async {
             session.wait_ready().await?;
@@ -782,6 +998,23 @@ fn cleanup_failure_message(
 }
 #[async_trait]
 impl AgentRuntime for OpenCodeRuntime {
+    fn validate_model(
+        &self,
+        model: Option<&platform_contracts_agent::ResolvedModel>,
+    ) -> Result<(), RuntimeError> {
+        if model.is_some_and(|model| {
+            model.api != platform_contracts_agent::LlmApi::OpenaiCompletions
+                || model.capabilities.is_some()
+                || model.model.is_empty()
+                || model.credential.as_bytes().is_empty()
+        }) {
+            return Err(invalid(
+                "Unsupported OpenCode model protocol, capabilities or credential",
+            ));
+        }
+        Ok(())
+    }
+
     fn runtime_kind(&self) -> &str {
         "opencode"
     }
@@ -845,7 +1078,7 @@ impl AgentRuntime for OpenCodeRuntime {
         &self,
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        if request.llm.is_some() || request.reasoning_effort.is_some() {
+        if request.model.is_some() || request.reasoning_effort.is_some() {
             return Err(invalid(
                 "Model and reasoning overrides are not supported during a turn",
             ));
@@ -1017,9 +1250,12 @@ async fn drive_turn(
         .basic_auth("opencode", Some(&s.api.password))
         .send()
         .await
-        .map_err(|_| failure("OpenCode event stream unavailable"))?;
+        .map_err(|error| event_stream_failure("open failed", error))?;
     if !response.status().is_success() {
-        return Err(failure("OpenCode event stream rejected"));
+        return Err(failure(&format!(
+            "OpenCode event stream rejected: HTTP {}",
+            response.status().as_u16()
+        )));
     }
     let mut stream = response.bytes_stream();
     s.api
@@ -1051,7 +1287,7 @@ async fn drive_turn(
             }
         }
         .ok_or_else(|| failure("OpenCode event stream ended before terminal"))?
-        .map_err(|_| failure("OpenCode event stream failed"))?;
+        .map_err(|error| event_stream_failure("read failed", error))?;
         buffer.extend_from_slice(&chunk);
         if buffer.len() > 8 * 1024 * 1024 {
             return Err(failure("OpenCode event exceeded size limit"));

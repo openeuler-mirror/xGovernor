@@ -95,7 +95,8 @@ async fn restart_then_submit_turn_triggers_lazy_restoration_and_resumes_the_pers
     // daemon would have.
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-            .expect("bridge must bind");
+            .expect("bridge must bind")
+            .with_pi_installation(support::fake_pi_path(), support::extension_dir());
         let app_a = support::application_with_runtime(
             runtime_a,
             managers.clone(),
@@ -139,7 +140,8 @@ async fn restart_then_submit_turn_triggers_lazy_restoration_and_resumes_the_pers
     // "Daemon B": fresh `PiRuntime` sharing the same managers/session root,
     // with no in-memory instance for "runtime-1" at all.
     let runtime_b = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-        .expect("bridge must bind");
+        .expect("bridge must bind")
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let app_b = support::application_with_runtime(
         runtime_b,
         managers.clone(),
@@ -232,7 +234,8 @@ async fn resume_fails_closed_and_persists_failure_when_the_provider_instance_is_
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-            .expect("bridge must bind");
+            .expect("bridge must bind")
+            .with_pi_installation(support::fake_pi_path(), support::extension_dir());
         let app_a = support::application_with_runtime(
             runtime_a,
             managers.clone(),
@@ -266,7 +269,8 @@ async fn resume_fails_closed_and_persists_failure_when_the_provider_instance_is_
         .expect("stop_instance must succeed while the sandbox is still registered");
 
     let runtime_b = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-        .expect("bridge must bind");
+        .expect("bridge must bind")
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let app_b = support::application_with_runtime(
         runtime_b,
         managers.clone(),
@@ -314,7 +318,8 @@ async fn close_after_restart_destroys_provider_without_spawning_pi() {
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-            .expect("bridge must bind");
+            .expect("bridge must bind")
+            .with_pi_installation(support::fake_pi_path(), support::extension_dir());
         let app_a = support::application_with_runtime(
             runtime_a,
             managers.clone(),
@@ -341,7 +346,8 @@ async fn close_after_restart_destroys_provider_without_spawning_pi() {
     );
 
     let runtime_b = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-        .expect("bridge must bind");
+        .expect("bridge must bind")
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let app_b = support::application_with_runtime(
         runtime_b,
         managers.clone(),
@@ -401,7 +407,8 @@ async fn restart_with_trailing_compaction_record_still_restores_the_session() {
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-            .expect("bridge must bind");
+            .expect("bridge must bind")
+            .with_pi_installation(support::fake_pi_path(), support::extension_dir());
         let app_a = support::application_with_runtime(
             runtime_a,
             managers.clone(),
@@ -437,7 +444,8 @@ async fn restart_with_trailing_compaction_record_still_restores_the_session() {
     }
 
     let runtime_b = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-        .expect("bridge must bind");
+        .expect("bridge must bind")
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let app_b = support::application_with_runtime(
         runtime_b,
         managers.clone(),
@@ -486,7 +494,8 @@ async fn restart_with_a_torn_trailing_turn_truncates_the_tail_and_resumes() {
 
     {
         let runtime_a = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-            .expect("bridge must bind");
+            .expect("bridge must bind")
+            .with_pi_installation(support::fake_pi_path(), support::extension_dir());
         let app_a = support::application_with_runtime(
             runtime_a,
             managers.clone(),
@@ -517,7 +526,8 @@ async fn restart_with_a_torn_trailing_turn_truncates_the_tail_and_resumes() {
     }
 
     let runtime_b = PiRuntime::new_with_worker(session_root.clone(), support::pi_worker_path())
-        .expect("bridge must bind");
+        .expect("bridge must bind")
+        .with_pi_installation(support::fake_pi_path(), support::extension_dir());
     let app_b = support::application_with_runtime(
         runtime_b,
         managers.clone(),

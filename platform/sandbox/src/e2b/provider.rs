@@ -17,18 +17,18 @@
 //! process in E2B's model.
 
 use super::backend::{
-    configured_activity_refresh_throttle, envd_host, join_url, normalize_backend_path,
-    parse_error_message, shell_quote, E2bBackendState, E2bLifecycle, E2bOperationBackend,
-    DEFAULT_API_BASE, DEFAULT_DOMAIN, DEFAULT_ENVD_PORT, DEFAULT_HOME_DIR, DEFAULT_SHELL,
-    DEFAULT_TEMPLATE_ID, DEFAULT_TEMP_ROOT, DEFAULT_TIMEOUT_SECS, DEFAULT_WORKSPACE_ROOT,
-    E2B_PROVIDER_KIND,
+    configured_activity_refresh_throttle, envd_host, join_url, normalize_backend_path, shell_quote,
+    E2bBackendState, E2bLifecycle, E2bOperationBackend, DEFAULT_API_BASE, DEFAULT_DOMAIN,
+    DEFAULT_ENVD_PORT, DEFAULT_HOME_DIR, DEFAULT_SHELL, DEFAULT_TEMPLATE_ID, DEFAULT_TEMP_ROOT,
+    DEFAULT_TIMEOUT_SECS, DEFAULT_WORKSPACE_ROOT, E2B_PROVIDER_KIND,
 };
 use super::bootstrap::{apply_e2b_bootstrap, E2bBootstrapPlan};
 use super::error::E2bFailure;
 use super::exec::{E2bExec, E2bExecFailure, E2bExecOutput};
+use super::http::{new_e2b_http_client, send_replayable};
 use crate::OperationAttach;
 use async_trait::async_trait;
-use platform_contracts_operation::{BackendPath, OperationBackend};
+use platform_contracts_operation::{BackendPath, OperationBackend, OperationError};
 use platform_contracts_sandbox::{
     BackendId, Provider, ProviderCapabilities, ProviderCapability, ProviderCheckpointRequest,
     ProviderControlError, ProviderCreateRequest, ProviderDeleteOutcome, ProviderDeleteRequest,
@@ -46,10 +46,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 
-const E2B_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const E2B_ENVD_SCHEME_ENV: &str = "E2B_ENVD_SCHEME";
 const DEFAULT_ENVD_SCHEME: &str = "https";
+const MAX_INITIAL_SANDBOX_TIMEOUT_SECS: u64 = 900;
 const WORKSPACE_INIT_MAX_ATTEMPTS: usize = 6;
 const WORKSPACE_INIT_BASE_DELAY_MS: u64 = 200;
 const WORKSPACE_INIT_MAX_DELAY_MS: u64 = 2_000;
@@ -238,7 +239,7 @@ impl E2bProvider {
                 .to_string()
         });
 
-        let workspace_root = backend_path(
+        let workspace_root = workspace_path(
             options
                 .workspace_root
                 .as_deref()
@@ -257,13 +258,15 @@ impl E2bProvider {
             .timeout_secs
             .or_else(|| resource_limits.timeout_ms.map(|ms| ms / 1000))
             .unwrap_or_else(configured_default_timeout_secs);
+        // A lost create response leaves no identity the client can renew.
+        let initial_timeout_secs = timeout_secs.min(MAX_INITIAL_SANDBOX_TIMEOUT_SECS);
 
         let created = create_e2b_sandbox(
             &http,
             api_base.as_str(),
             api_key.as_str(),
             template_id.as_str(),
-            timeout_secs,
+            initial_timeout_secs,
             &options,
             backend_id.0.as_str(),
             owner_ref.as_str(),
@@ -310,11 +313,35 @@ impl E2bProvider {
             execution: Default::default(),
             timeout_secs,
             activity_refresh_throttle: configured_activity_refresh_throttle(),
-            last_refresh: Mutex::new(Instant::now()),
+            last_refresh: Arc::new(AsyncMutex::new(Some(Instant::now()))),
             self_weak: self_weak.clone(),
         });
         let backend: Arc<dyn OperationBackend> =
             Arc::new(E2bOperationBackend::new(Arc::clone(&state)));
+
+        if initial_timeout_secs < timeout_secs {
+            if let Err(error) = state.renew_configured_lease().await {
+                let message = format!(
+                    "cannot set configured E2B sandbox lease to {timeout_secs} seconds: {error}"
+                );
+                return Err(self
+                    .abort_provisioning(
+                        &backend_id,
+                        &resource_limits,
+                        &provider_options_value,
+                        &state,
+                        &backend,
+                        "lease setup failed",
+                        message.clone(),
+                    )
+                    .await
+                    .unwrap_or(ProviderControlError::ProviderFailure {
+                        provider: self.kind.clone(),
+                        message,
+                        details: json!({"creation_rejected": true}),
+                    }));
+            }
+        }
 
         if let Err(error) = ensure_remote_roots(&state).await {
             return Err(self
@@ -331,7 +358,7 @@ impl E2bProvider {
                 .unwrap_or(error));
         }
 
-        let bootstrap_summary = if let Some(bootstrap) = options.bootstrap.as_ref() {
+        if let Some(bootstrap) = options.bootstrap.as_ref() {
             let remote_skills_root = bootstrap
                 .skills_root
                 .clone()
@@ -350,7 +377,7 @@ impl E2bProvider {
                 remote_skills_root,
             };
             match apply_e2b_bootstrap(&state, &plan).await {
-                Ok(summary) => Some(summary),
+                Ok(_) => {}
                 Err(error) => {
                     return Err(self
                         .abort_provisioning(
@@ -373,9 +400,7 @@ impl E2bProvider {
                         }))
                 }
             }
-        } else {
-            None
-        };
+        }
 
         let lifecycle_state = ProviderLifecycleStateMachine::begin(None, operation)?;
         let lifecycle_state =
@@ -391,28 +416,7 @@ impl E2bProvider {
             &options,
             owner_ref.as_str(),
         );
-        if let Some(summary) = bootstrap_summary {
-            if let Value::Object(object) = &mut metadata {
-                object.insert(
-                    "bootstrap".to_string(),
-                    json!({
-                        "archive_sha256": summary.archive_sha256,
-                        "archive_size_bytes": summary.archive_size_bytes,
-                        "remote_workspace_root": summary.remote_workspace_root,
-                        "remote_skills_root": summary.remote_skills_root,
-                        "skills": summary
-                            .skills
-                            .iter()
-                            .map(|skill| json!({
-                                "source": skill.source.display().to_string(),
-                                "remote_dir": skill.remote_dir,
-                            }))
-                            .collect::<Vec<_>>(),
-                    }),
-                );
-            }
-        }
-
+        metadata["workspace_root"] = json!(workspace_root.0);
         let instance = ProviderInstance {
             backend_id,
             provider: self.kind.clone(),
@@ -454,13 +458,46 @@ impl E2bProvider {
         instance: &ProviderInstance,
     ) -> Result<(Arc<E2bBackendState>, Arc<dyn OperationBackend>, Value), ProviderControlError>
     {
-        let provider_options_value = instance
-            .metadata
-            .as_object()
-            .and_then(|object| object.get("provider_options"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let options = parse_options(&provider_options_value)?;
+        // Resolve destinations and authentication from the current deployment.
+        let mut provider_options_value = self.cleanup_options.clone();
+        let mut options = parse_options(&provider_options_value)?;
+        if let Some(timeout) = instance.metadata["provider_options"]["timeout_secs"]
+            .as_u64()
+            .filter(|timeout| *timeout > 0)
+        {
+            options.timeout_secs = Some(timeout);
+            if !provider_options_value.is_object() {
+                provider_options_value = json!({});
+            }
+            let stored = provider_options_value
+                .as_object_mut()
+                .expect("options object");
+            stored.remove("timeout");
+            stored.insert("timeout_secs".into(), json!(timeout));
+        }
+        let workspace_root = match instance.metadata.get("workspace_root") {
+            Some(value) => {
+                let root = value
+                    .as_str()
+                    .ok_or_else(|| ProviderControlError::InvalidRequest {
+                        message: "recorded E2B workspace root must be a path".into(),
+                    })?;
+                let normalized = workspace_path(root)?;
+                if normalized.0 != root {
+                    return Err(ProviderControlError::InvalidRequest {
+                        message: "recorded E2B workspace root must be a normalized absolute path"
+                            .into(),
+                    });
+                }
+                normalized
+            }
+            None => workspace_path(
+                options
+                    .workspace_root
+                    .as_deref()
+                    .unwrap_or(DEFAULT_WORKSPACE_ROOT),
+            )?,
+        };
         let api_key = resolve_api_key(&options)?;
         let connection = resolve_connection_options(&options)?;
         let http = new_e2b_http_client()?;
@@ -482,12 +519,6 @@ impl E2bProvider {
             });
         }
 
-        let workspace_root = backend_path(
-            options
-                .workspace_root
-                .as_deref()
-                .unwrap_or(DEFAULT_WORKSPACE_ROOT),
-        )?;
         let home_dir = options
             .home_dir
             .as_deref()
@@ -497,10 +528,8 @@ impl E2bProvider {
         let temp_root = backend_path(options.temp_root.as_deref().unwrap_or(DEFAULT_TEMP_ROOT))?;
         let envd_port = options.envd_port.unwrap_or(DEFAULT_ENVD_PORT);
         let envd_scheme = resolve_envd_scheme(&options)?;
-        // The platform's actual remaining deadline isn't re-fetched here
-        // (`SandboxDetailResponse` doesn't carry it) — re-asserting the
-        // originally-requested timeout on the next keep-alive refresh is
-        // safe regardless of how much of the previous deadline was left.
+        // The detail response does not carry the current deadline. Renew the
+        // configured lease before returning a backend to the caller.
         let timeout_secs = options
             .timeout_secs
             .unwrap_or_else(configured_default_timeout_secs);
@@ -537,17 +566,27 @@ impl E2bProvider {
             execution: Default::default(),
             timeout_secs,
             activity_refresh_throttle: configured_activity_refresh_throttle(),
-            last_refresh: Mutex::new(Instant::now()),
+            last_refresh: Arc::new(AsyncMutex::new(None)),
             self_weak: self_weak.clone(),
         });
         let backend: Arc<dyn OperationBackend> =
             Arc::new(E2bOperationBackend::new(Arc::clone(&state)));
 
+        state.renew_configured_lease().await.map_err(|error| match error {
+            OperationError::NotFound { .. } => ProviderControlError::NotFound {
+                resource_ref: state.sandbox_id.clone(),
+            },
+            error => ProviderControlError::Transport {
+                message: format!(
+                    "cannot renew E2B sandbox lease during reattachment to {timeout_secs} seconds: {error}"
+                ),
+            },
+        })?;
+
         Ok((state, backend, provider_options_value))
     }
 
-    /// Handles a fatal provisioning failure (workspace init or bootstrap
-    /// injection) after a sandbox has already been created on the E2B
+    /// Handles a fatal provisioning failure after a sandbox has already been created on the E2B
     /// platform: attempts to delete the sandbox to avoid leaking it, and
     /// only registers a `Failed` ghost record (recoverable via `delete()`)
     /// if that cleanup delete *also* fails. Returns `Some` with a
@@ -653,17 +692,27 @@ impl E2bProvider {
         let options = parse_options(&self.cleanup_options)?;
         let connection = resolve_connection_options(&options)?;
         let name = snapshot_request_name(id);
-        let response = new_e2b_http_client()?
+        let request = new_e2b_http_client()?
             .get(join_url(&connection.api_base, "/snapshots"))
             .header("X-API-Key", resolve_api_key(&options)?)
             .query(&[("name", name.as_str()), ("limit", "100")])
-            .timeout(Duration::from_secs(30))
-            .send()
+            .timeout(Duration::from_secs(30));
+        let response = send_replayable(request, "list_snapshots")
             .await
-            .map_err(|e| ProviderControlError::Transport {
-                message: e.to_string(),
+            .map_err(|error| ProviderControlError::Transport {
+                message: E2bFailure::from_reqwest("failed to query e2b snapshots", error).message,
             })?;
-        if !response.status().is_success() || response.headers().contains_key("x-next-token") {
+        if !response.status().is_success() {
+            return Err(ProviderControlError::Transport {
+                message: E2bFailure::from_response(
+                    "incomplete E2B snapshot correlation query",
+                    response,
+                )
+                .await
+                .message,
+            });
+        }
+        if response.headers().contains_key("x-next-token") {
             return Err(ProviderControlError::Transport {
                 message: format!(
                     "incomplete E2B snapshot correlation query: {}",
@@ -675,8 +724,9 @@ impl E2bProvider {
             response
                 .json()
                 .await
-                .map_err(|e| ProviderControlError::Transport {
-                    message: e.to_string(),
+                .map_err(|error| ProviderControlError::Transport {
+                    message: E2bFailure::from_reqwest("failed to decode e2b snapshots", error)
+                        .message,
                 })?;
         // A server ignoring filters cannot authorize deletion of unrelated resources.
         if snapshots.iter().any(|s| {
@@ -1347,16 +1397,16 @@ async fn fetch_sandbox_detail(
     api_key: &str,
     sandbox_id: &str,
 ) -> Result<SandboxDetailResponse, ProviderControlError> {
-    let response = http
+    let request = http
         .get(join_url(
             api_base,
             format!("/sandboxes/{}", encode_path_segment(sandbox_id)).as_str(),
         ))
-        .header("X-API-Key", api_key)
-        .send()
+        .header("X-API-Key", api_key);
+    let response = send_replayable(request, "fetch_sandbox_detail")
         .await
         .map_err(|error| {
-            let failure = E2bFailure::from_reqwest("failed to fetch e2b sandbox detail", &error);
+            let failure = E2bFailure::from_reqwest("failed to fetch e2b sandbox detail", error);
             ProviderControlError::Transport {
                 message: failure.message,
             }
@@ -1368,10 +1418,7 @@ async fn fetch_sandbox_detail(
         });
     }
     if response.status() != reqwest::StatusCode::OK {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = parse_error_message(text.as_str()).unwrap_or(text);
-        let failure = E2bFailure::from_status("e2b sandbox detail", status, message);
+        let failure = E2bFailure::from_response("e2b sandbox detail", response).await;
         return Err(ProviderControlError::ProviderFailure {
             provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
             message: failure.message,
@@ -1383,7 +1430,11 @@ async fn fetch_sandbox_detail(
         .json()
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to decode e2b sandbox detail response: {error}"),
+            message: E2bFailure::from_reqwest(
+                "failed to decode e2b sandbox detail response",
+                error,
+            )
+            .message,
         })
 }
 
@@ -1552,14 +1603,11 @@ fn resolve_connection_options_from_values(
     let sandbox_domain = normalize_sandbox_domain(raw_domain)?;
     let api_base = non_empty(options.api_base.as_deref())
         .or_else(|| non_empty(api_url_env))
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if sandbox_domain == DEFAULT_DOMAIN {
-                DEFAULT_API_BASE.to_string()
-            } else {
-                format!("https://api.{sandbox_domain}")
-            }
-        });
+        .or_else(|| (sandbox_domain == DEFAULT_DOMAIN).then_some(DEFAULT_API_BASE))
+        .ok_or_else(|| ProviderControlError::InvalidRequest {
+            message: "a custom E2B data-plane domain requires an explicit E2B API URL".into(),
+        })?
+        .to_string();
 
     Ok(E2bConnectionOptions {
         api_base,
@@ -1608,6 +1656,15 @@ fn resolve_api_key(options: &E2bProviderOptions) -> Result<String, ProviderContr
         .ok_or_else(|| ProviderControlError::InvalidRequest {
             message: format!("e2b provider requires api_key or non-empty env var {env_name}"),
         })
+}
+
+fn workspace_path(value: &str) -> Result<BackendPath, ProviderControlError> {
+    if value.chars().any(char::is_control) {
+        return Err(ProviderControlError::InvalidRequest {
+            message: "E2B workspace root must not contain control characters".into(),
+        });
+    }
+    backend_path(value)
 }
 
 fn backend_path(value: &str) -> Result<BackendPath, ProviderControlError> {
@@ -1677,11 +1734,13 @@ async fn create_e2b_sandbox(
         .post(join_url(api_base, "/sandboxes"))
         .header("X-API-Key", api_key)
         .json(&Value::Object(body))
-        .timeout(Duration::from_secs(120))
+        // Leave time to persist the transport result before the host's default
+        // 120-second provisioning deadline.
+        .timeout(Duration::from_secs(115))
         .send()
         .await
         .map_err(|error| {
-            let failure = E2bFailure::from_reqwest("failed to create e2b sandbox", &error);
+            let failure = E2bFailure::from_reqwest("failed to create e2b sandbox", error);
             failure.log(
                 "create_sandbox",
                 None,
@@ -1695,9 +1754,7 @@ async fn create_e2b_sandbox(
 
     if response.status() != reqwest::StatusCode::CREATED {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = parse_error_message(text.as_str()).unwrap_or(text);
-        let failure = E2bFailure::from_status("e2b create sandbox", status, message.clone());
+        let failure = E2bFailure::from_response("e2b create sandbox", response).await;
         failure.log(
             "create_sandbox",
             None,
@@ -1715,7 +1772,11 @@ async fn create_e2b_sandbox(
         .json::<CreateSandboxResponse>()
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to decode e2b create sandbox response: {error}"),
+            message: E2bFailure::from_reqwest(
+                "failed to decode e2b create sandbox response",
+                error,
+            )
+            .message,
         })
 }
 
@@ -1749,16 +1810,15 @@ async fn create_snapshot(
         .send()
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to create e2b snapshot: {error}"),
+            message: E2bFailure::from_reqwest("failed to create e2b snapshot", error).message,
         })?;
 
     if response.status() != reqwest::StatusCode::CREATED {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = parse_error_message(text.as_str()).unwrap_or(text);
+        let failure = E2bFailure::from_response("e2b create snapshot", response).await;
         return Err(ProviderControlError::ProviderFailure {
             provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
-            message: format!("e2b create snapshot failed with HTTP {status}: {message}"),
+            message: failure.message,
             details: json!({"creation_rejected": matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429)}),
         });
     }
@@ -1767,7 +1827,11 @@ async fn create_snapshot(
         .json::<CreateSnapshotResponse>()
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to decode e2b create snapshot response: {error}"),
+            message: E2bFailure::from_reqwest(
+                "failed to decode e2b create snapshot response",
+                error,
+            )
+            .message,
         })
 }
 
@@ -1781,30 +1845,28 @@ async fn delete_snapshot(
     api_key: &str,
     snapshot_id: &str,
 ) -> Result<bool, ProviderControlError> {
-    let response = http
+    let request = http
         .delete(join_url(
             api_base,
             format!("/templates/{}", encode_path_segment(snapshot_id)).as_str(),
         ))
-        .header("X-API-Key", api_key)
-        .send()
+        .header("X-API-Key", api_key);
+    let response = send_replayable(request, "delete_snapshot")
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to delete e2b snapshot: {error}"),
+            message: E2bFailure::from_reqwest("failed to delete e2b snapshot", error).message,
         })?;
 
     match response.status() {
         reqwest::StatusCode::NO_CONTENT => Ok(true),
         reqwest::StatusCode::NOT_FOUND => Ok(false),
-        status => {
-            let text = response.text().await.unwrap_or_default();
-            let message = parse_error_message(text.as_str()).unwrap_or(text);
-            Err(ProviderControlError::ProviderFailure {
-                provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
-                message: format!("e2b delete snapshot failed with HTTP {status}: {message}"),
-                details: Value::Null,
-            })
-        }
+        _ => Err(ProviderControlError::ProviderFailure {
+            provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
+            message: E2bFailure::from_response("e2b delete snapshot", response)
+                .await
+                .message,
+            details: Value::Null,
+        }),
     }
 }
 
@@ -1820,29 +1882,27 @@ async fn delete_sandbox_by_id(
     api_key: &str,
     sandbox_id: &str,
 ) -> Result<(), ProviderControlError> {
-    let response = http
+    let request = http
         .delete(join_url(
             api_base,
             format!("/sandboxes/{}", encode_path_segment(sandbox_id)).as_str(),
         ))
-        .header("X-API-Key", api_key)
-        .send()
+        .header("X-API-Key", api_key);
+    let response = send_replayable(request, "delete_sandbox")
         .await
         .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to delete e2b sandbox: {error}"),
+            message: E2bFailure::from_reqwest("failed to delete e2b sandbox", error).message,
         })?;
 
     match response.status() {
         reqwest::StatusCode::NO_CONTENT | reqwest::StatusCode::NOT_FOUND => Ok(()),
-        status => {
-            let text = response.text().await.unwrap_or_default();
-            let message = parse_error_message(text.as_str()).unwrap_or(text);
-            Err(ProviderControlError::ProviderFailure {
-                provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
-                message: format!("e2b delete sandbox failed with HTTP {status}: {message}"),
-                details: Value::Null,
-            })
-        }
+        _ => Err(ProviderControlError::ProviderFailure {
+            provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
+            message: E2bFailure::from_response("e2b delete sandbox", response)
+                .await
+                .message,
+            details: Value::Null,
+        }),
     }
 }
 
@@ -1909,12 +1969,35 @@ fn metadata_for_instance(
 }
 
 fn redacted_provider_options(provider_options: &Value, options: &E2bProviderOptions) -> Value {
-    let mut object = provider_options.as_object().cloned().unwrap_or_default();
-    object.remove("api_key");
-    object.remove("env_vars");
-    object.remove("envVars");
+    let mut object = Map::new();
+    for (name, value) in [
+        ("api_base", json!(options.api_base)),
+        ("api_key_env", json!(options.api_key_env)),
+        (
+            "allow_internet_access",
+            json!(options.allow_internet_access),
+        ),
+        ("timeout_secs", json!(options.timeout_secs)),
+        ("template_id", json!(options.template_id)),
+    ] {
+        if !value.is_null() {
+            object.insert(name.into(), value);
+        }
+    }
+    if let Some(network) = provider_options.get("network") {
+        let without_allowlist = network.is_null()
+            || network.as_object().is_some_and(|settings| {
+                settings
+                    .get("allowOut")
+                    .is_none_or(|entries| entries.as_array().is_some_and(Vec::is_empty))
+            });
+        if !without_allowlist {
+            // Keep the fact that outbound exceptions prevent an offline claim.
+            object.insert("network".into(), json!({"allowOut": ["configured"]}));
+        }
+    }
     if options.api_key.is_some() {
-        object.insert("api_key_configured".to_string(), Value::Bool(true));
+        object.insert("api_key_configured".into(), Value::Bool(true));
     }
     Value::Object(object)
 }
@@ -2009,15 +2092,6 @@ fn workspace_init_backoff(attempt: usize) -> Duration {
     Duration::from_millis(base.saturating_sub(spread).saturating_add(jitter))
 }
 
-fn new_e2b_http_client() -> Result<reqwest::Client, ProviderControlError> {
-    reqwest::Client::builder()
-        .connect_timeout(E2B_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|error| ProviderControlError::Transport {
-            message: format!("failed to build e2b HTTP client: {error}"),
-        })
-}
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -2043,16 +2117,17 @@ async fn list_all_instances(
         if let Some(value) = &token {
             request = request.query(&[("nextToken", value)]);
         }
-        let response = request
-            .timeout(Duration::from_secs(30))
-            .send()
+        let response = send_replayable(request.timeout(Duration::from_secs(30)), "list_sandboxes")
             .await
             .map_err(|error| ProviderControlError::Transport {
-                message: format!("failed to list all e2b sandboxes: {error}"),
+                message: E2bFailure::from_reqwest("failed to list all e2b sandboxes", error)
+                    .message,
             })?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(ProviderControlError::Transport {
-                message: format!("e2b all-state listing returned {}", response.status()),
+                message: E2bFailure::from_response("e2b all-state listing", response)
+                    .await
+                    .message,
             });
         }
         token = response
@@ -2068,7 +2143,7 @@ async fn list_all_instances(
                 .json()
                 .await
                 .map_err(|error| ProviderControlError::Transport {
-                    message: format!("failed to decode e2b list: {error}"),
+                    message: E2bFailure::from_reqwest("failed to decode e2b list", error).message,
                 })?;
         instances.extend(
             entries
@@ -2097,6 +2172,165 @@ mod tests {
     use platform_contracts_sandbox::{BackendId, ProviderLifecycleReason};
     use std::cell::Cell;
     use std::future::ready;
+
+    #[tokio::test]
+    async fn workspace_paths_with_control_characters_are_rejected_before_provider_io() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deployment = json!({
+            "api_base": format!("http://{}", listener.local_addr().unwrap()),
+            "api_key": "fixture",
+        });
+        let provider = E2bProvider::new().with_cleanup_options(deployment.clone());
+        let root = "/home/user/work\tspace/repo";
+        let mut options = deployment;
+        options["workspace_root"] = json!(root);
+        let mut instance = provider_instance_from_listed_sandbox(
+            &e2b_kind(),
+            listed_entry("fixture", "running", None),
+        );
+        instance.metadata["workspace_root"] = json!(root);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let created = provider.create(ProviderCreateRequest {
+                backend_id: BackendId("e2b".into()),
+                owner_ref: "fixture".into(),
+                reason: ProviderLifecycleReason::UserRequested,
+                resource_limits: Default::default(),
+                provider_options: options,
+                correlation: Value::Null,
+            }).await;
+            let attached = provider.attach(&instance).await;
+            let expected = "E2B workspace root must not contain control characters";
+            assert!(matches!(created, Err(ProviderControlError::InvalidRequest { message }) if message == expected));
+            assert!(matches!(attached, Err(ProviderControlError::InvalidRequest { message }) if message == expected));
+        }).await.unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn reattachment_renews_lease_and_activity_retries_failed_refresh() {
+        use crate::ProviderInstanceLedger;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let detail = (
+                "GET /sandboxes/fixture ",
+                "200 OK",
+                r#"{"state":"running"}"#,
+            );
+            let renew = "POST /sandboxes/fixture/timeout ";
+            let rejected = (
+                renew,
+                "503 Service Unavailable",
+                r#"{"code":"unavailable","message":"synthetic-lease-secret"}"#,
+            );
+            let accepted = (renew, "204 No Content", "");
+            for (expected, status, body) in [
+                detail, rejected, detail, accepted, rejected, accepted, detail, accepted,
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(expected), "{line}");
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut request = vec![0; content_length];
+                socket.read_exact(&mut request).await.unwrap();
+                if expected == renew {
+                    let request: Value = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(request["timeout"], 3600);
+                }
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = E2bProvider::new().with_cleanup_options(json!({
+            "api_base": api_base, "api_key": "test",
+        }));
+        let mut instance = provider_instance_from_listed_sandbox(
+            &e2b_kind(),
+            listed_entry("fixture", "running", None),
+        );
+        instance.metadata["workspace_root"] = json!("/home/user/workspace/repo");
+        instance.metadata["provider_options"] = json!({
+            "api_base": "https://untrusted.invalid", "api_key": "ignored", "timeout_secs": 3600,
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("provider.db");
+        crate::SqliteProviderInstanceLedger::open(&journal)
+            .unwrap()
+            .record_created("session-fixture", "fixture-owner", &instance)
+            .await
+            .unwrap();
+        let mut invalid = instance.clone();
+        invalid.metadata["workspace_root"] = json!("/home/user/../outside");
+        assert!(matches!(
+            provider.attach(&invalid).await,
+            Err(ProviderControlError::InvalidRequest { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(
+                provider.attach(&instance).await,
+                Err(ProviderControlError::Transport { message }) if message.contains("HTTP 503") && message.contains("code=unavailable") && !message.contains("synthetic-lease-secret")
+            ));
+            assert!(provider.lock_registry().unwrap().is_empty());
+            let attached = provider.attach(&instance).await.unwrap();
+            assert_eq!(attached.paths().workspace_root().0, "/home/user/workspace/repo");
+            let state = Arc::clone(
+                &provider.lock_registry().unwrap()["fixture"]
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .state,
+            );
+            // Make the next activity eligible for refreshing the lease.
+            assert!(state.last_refresh.lock().await.take().is_some());
+            state.touch_activity();
+            assert!(state.last_refresh.lock().await.is_none());
+            state.touch_activity();
+            assert!(state.last_refresh.lock().await.is_some());
+            state.touch_activity();
+            assert!(state.last_refresh.try_lock().is_ok());
+            let ledger = crate::SqliteProviderInstanceLedger::open(&journal).unwrap();
+            let persisted = ledger.recorded_instance(&e2b_kind(), "session-fixture").await.unwrap().unwrap();
+            let restarted = E2bProvider::new().with_cleanup_options(json!({
+                "api_base": api_base, "api_key": "test",
+            }));
+            let cold = restarted.attach(&persisted).await.unwrap();
+            assert_eq!(cold.paths().workspace_root(), attached.paths().workspace_root());
+            assert_eq!(
+                cold.paths().resolve_path(platform_contracts_operation::capability::path::ResolvePathRequest {
+                    raw_path: "changed.txt".into(),
+                    base: platform_contracts_operation::capability::path::ResolveBase::WorkspaceRoot,
+                }).await.unwrap().0,
+                "/home/user/workspace/repo/changed.txt",
+            );
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn all_state_listing_follows_pages_and_retains_paused_restore_identity() {
@@ -2414,27 +2648,25 @@ mod tests {
     }
 
     #[test]
-    fn redacts_direct_api_key_from_metadata() {
-        let options = parse_options(&json!({
+    fn projects_only_allowlisted_instance_options() {
+        let raw = json!({
             "api_key": "secret",
-            "template_id": "base",
-            "envVars": {"TOKEN": "secret"}
-        }))
-        .expect("options");
-
-        let redacted = redacted_provider_options(
-            &json!({
-                "api_key": "secret",
+            "templateID": "base",
+            "envVars": {"TOKEN": "secret"},
+            "bootstrap": {"workspace": "/deployment/private"},
+            "mcp": {"headers":{"Authorization":"secret"}},
+            "metadata": {"owner": "client-value"},
+            "network": {"allowOut":["private.invalid"]},
+        });
+        let options = parse_options(&raw).expect("options");
+        assert_eq!(
+            redacted_provider_options(&raw, &options),
+            json!({
                 "template_id": "base",
-                "envVars": {"TOKEN": "secret"}
-            }),
-            &options,
+                "api_key_configured": true,
+                "network": {"allowOut": ["configured"]},
+            })
         );
-
-        let object = redacted.as_object().expect("object");
-        assert!(!object.contains_key("api_key"));
-        assert!(!object.contains_key("envVars"));
-        assert_eq!(object.get("api_key_configured"), Some(&Value::Bool(true)));
     }
 
     #[test]
@@ -2460,17 +2692,26 @@ mod tests {
     }
 
     #[test]
-    fn connection_options_derive_api_url_from_self_hosted_domain() {
-        let options = parse_options(&json!({})).expect("options");
-        let connection = resolve_connection_options_from_values(
-            &options,
-            None,
-            Some(" self-hosted.example.com. "),
-        )
-        .expect("connection options");
-
-        assert_eq!(connection.api_base, "https://api.self-hosted.example.com");
-        assert_eq!(connection.sandbox_domain, "self-hosted.example.com");
+    fn connection_options_require_explicit_api_url_for_custom_data_plane_domain() {
+        for (options, env_domain) in [
+            (json!({"sandboxDomain":"data.example.invalid"}), None),
+            (json!({}), Some(" data.example.invalid. ")),
+        ] {
+            let options = parse_options(&options).expect("options");
+            assert!(matches!(
+                resolve_connection_options_from_values(&options, None, env_domain),
+                Err(ProviderControlError::InvalidRequest { message })
+                    if message.contains("explicit E2B API URL")
+            ));
+            let connection = resolve_connection_options_from_values(
+                &options,
+                Some("https://control.example.invalid"),
+                env_domain,
+            )
+            .unwrap();
+            assert_eq!(connection.api_base, "https://control.example.invalid");
+            assert_eq!(connection.sandbox_domain, "data.example.invalid");
+        }
     }
 
     #[test]
@@ -2790,11 +3031,9 @@ mod tests {
                 .await
                 .map_err(|error| format!("create unmanaged live E2B sandbox: {error}"))?;
             if response.status() != reqwest::StatusCode::CREATED {
-                return Err(format!(
-                    "unmanaged create failed with {}: {}",
-                    response.status(),
-                    response.text().await.unwrap_or_default()
-                ));
+                return Err(E2bFailure::from_response("unmanaged live E2B create", response)
+                    .await
+                    .message);
             }
             let unmanaged: CreateSandboxResponse = response
                 .json()

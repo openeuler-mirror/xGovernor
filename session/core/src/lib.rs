@@ -7,6 +7,7 @@ pub mod domain;
 mod environment;
 pub mod orphan_reaper;
 pub mod projection;
+mod provider_options;
 pub use platform_contracts_agent::prompt_utils;
 pub mod reclaim_sweeper;
 mod run_checkpoint;
@@ -21,8 +22,9 @@ pub use platform_contracts_agent as runtime_protocol;
 
 pub use application::{
     CheckpointListEntry, CheckpointListPage, Clock, NormalizedSessionEnvironment,
-    RuntimeIdGenerator, RuntimeRegistration, SessionApplication, SessionEnvironmentNormalizer,
-    SessionListPage, SessionRepository, SessionSubmission, TurnIdGenerator,
+    RuntimeIdGenerator, RuntimeRegistration, SessionApplication, SessionDeploymentPolicy,
+    SessionEnvironmentNormalizer, SessionListPage, SessionRepository, SessionSubmission,
+    TurnIdGenerator,
 };
 pub use domain::*;
 pub use environment::SessionEnvironment;

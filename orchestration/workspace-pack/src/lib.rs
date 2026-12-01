@@ -4,18 +4,22 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod git_index;
+mod root;
+use root::{open_at, Root};
+pub use root::{GitMetadataOutsideAllowedRoot, RootIdentity};
 
 pub const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_CONTENT_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-pub const MAX_FILES: usize = 20_000;
+pub const MAX_FILES: usize = 10_000;
 pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const EXTRACT_SCRIPT: &str = include_str!("../scripts/extract.py");
 
@@ -75,7 +79,7 @@ pub struct Confirmation {
 
 /// Owns immutable archive bytes; dropping it releases the package without disk residue.
 pub struct PreparedPack {
-    root: PathBuf,
+    root: Root,
     manifest: Manifest,
     archive: Vec<u8>,
     inventory: BTreeMap<String, Entry>,
@@ -84,6 +88,16 @@ pub struct PreparedPack {
 impl PreparedPack {
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    pub fn root_identity(&self) -> &RootIdentity {
+        self.root.identity()
+    }
+
+    /// Archive produced by this invocation. The caller verifies its signed manifest
+    /// before transferring these bytes.
+    pub fn archive(&self) -> &[u8] {
+        &self.archive
     }
 
     /// A canonical digest of the complete manifest, including archive digest and target.
@@ -124,23 +138,44 @@ pub fn prepare(root: &Path, target: BackendTarget) -> Result<PreparedPack> {
     prepare_inner(root, target, || {})
 }
 
+/// Check both the deployment root and repository identity before Git enumeration.
+pub fn prepare_scoped(
+    allowed: &Path,
+    repository: &Path,
+    expected: Option<&RootIdentity>,
+    target: BackendTarget,
+) -> Result<PreparedPack> {
+    pack(Root::open(allowed, repository, expected)?, target, || {})
+}
+
+/// Allow linked worktree metadata under any explicitly approved deployment root.
+pub fn prepare_scoped_with_git_roots(
+    allowed: &Path,
+    repository: &Path,
+    expected: Option<&RootIdentity>,
+    target: BackendTarget,
+    git_roots: &[PathBuf],
+) -> Result<PreparedPack> {
+    pack(
+        Root::open(allowed, repository, expected)?.with_git_roots(git_roots),
+        target,
+        || {},
+    )
+}
+
 fn prepare_inner(
     root: &Path,
     target: BackendTarget,
     after_write: impl FnOnce(),
 ) -> Result<PreparedPack> {
+    let root = std::path::absolute(root)?;
+    pack(Root::open(&root, &root, None)?, target, after_write)
+}
+
+fn pack(root: Root, target: BackendTarget, after_write: impl FnOnce()) -> Result<PreparedPack> {
     ensure!(
         !target.provider.trim().is_empty() && !target.configuration_fingerprint.trim().is_empty(),
         "provider identity and configuration fingerprint are required"
-    );
-    let root = root.canonicalize()?;
-    let top = git(&root, &["rev-parse", "--show-toplevel"])?;
-    let top = std::str::from_utf8(&top)?
-        .strip_suffix('\n')
-        .unwrap_or(std::str::from_utf8(&top)?);
-    ensure!(
-        Path::new(top).canonicalize()? == root,
-        "expected repository root"
     );
     let initial = inventory(&root)?;
     let mut files = Vec::new();
@@ -148,11 +183,12 @@ fn prepare_inner(
     let mut warnings = Vec::new();
     let mut content_bytes = 0;
     let mut builder = tar::Builder::new(BoundedArchive(Vec::new()));
+    root.recheck()?;
     for (path, entry) in &initial {
         match entry {
             Entry::File { record, .. } => {
-                let (bytes, stamp) =
-                    read_file(&root, path)?.context("file disappeared during packaging")?;
+                let (bytes, stamp) = read_file(&root.directory, path)?
+                    .context("file disappeared during packaging")?;
                 ensure!(
                     &classify(path, &bytes, stamp) == entry,
                     "workspace changed; package and confirm again"
@@ -238,17 +274,14 @@ enum Entry {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    // A parent application's Git context must not redirect this repository selection.
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        command.env_remove(key);
-    }
-    let output = command.arg("-C").arg(root).args(args).output()?;
+    let output = Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()?;
     ensure!(
         output.status.success(),
         "git failed: {}",
@@ -257,8 +290,10 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>> {
-    let staged = git(root, &["ls-files", "--stage", "-z"])?;
+fn inventory(root: &Root) -> Result<BTreeMap<String, Entry>> {
+    root.recheck()?;
+    let index = git_index::snapshot(root)?;
+    let staged = git(index.path(), &["ls-files", "--stage", "-z"])?;
     let modules: BTreeSet<&str> = staged
         .split(|b| *b == 0)
         .filter(|s| s.starts_with(b"160000 "))
@@ -270,7 +305,10 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>> {
             )?)
         })
         .collect::<Result<_>>()?;
-    let listed = git(root, &["ls-files", "-c", "-o", "--exclude-standard", "-z"])?;
+    let listed = git(
+        index.path(),
+        &["ls-files", "-c", "-o", "--exclude-standard", "-z"],
+    )?;
     let names = listed
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())
@@ -278,6 +316,7 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>> {
         .collect::<Result<BTreeSet<_>>>()?;
     let mut result = BTreeMap::new();
     let (mut count, mut total) = (0, 0);
+    root.recheck()?;
     for name in names {
         ensure!(safe_path(name), "unsafe workspace path: {name}");
         let entry = if sensitive(name) {
@@ -288,7 +327,7 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>> {
         {
             Entry::Excluded(Reason::Submodule)
         } else {
-            match read_file(root, name) {
+            match read_file(&root.directory, name) {
                 Ok(Some((bytes, stamp))) => classify(name, &bytes, stamp),
                 Ok(None) => Entry::Excluded(Reason::Deleted),
                 Err(error) => {
@@ -304,8 +343,12 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>> {
             count += 1;
             total += record.bytes;
             ensure!(
-                count <= MAX_FILES && total <= MAX_CONTENT_BYTES,
-                "workspace count or expanded-byte cap exceeded; reduce scope"
+                count <= MAX_FILES,
+                "workspace exceeds the {MAX_FILES}-file delivery limit; reduce scope"
+            );
+            ensure!(
+                total <= MAX_CONTENT_BYTES,
+                "workspace expanded-byte limit exceeded; reduce scope"
             );
         }
         result.insert(name.to_owned(), entry);
@@ -375,37 +418,29 @@ impl std::fmt::Display for Blocked {
 impl std::error::Error for Blocked {}
 
 /// Never follows a workspace symlink, including intermediate directory components.
-fn read_file(root: &Path, path: &str) -> Result<Option<(Vec<u8>, Stamp)>> {
-    let mut directory = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
-    let parts: Vec<_> = path.split('/').collect();
+fn read_file(root: &File, path: &str) -> Result<Option<(Vec<u8>, Stamp)>> {
+    let mut directory = root.try_clone()?;
+    let mut parts = path.split('/').peekable();
     let mut file = None;
-    for (i, part) in parts.iter().enumerate() {
-        let name = CString::new(*part)?;
-        let final_part = i == parts.len() - 1;
-        let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | if final_part {
-                libc::O_NONBLOCK
-            } else {
-                libc::O_DIRECTORY
-            };
-        // Each successful descriptor is owned by File and closed on every return path.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::ENOENT) => Ok(None),
-                Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
-                    Err(Blocked(Reason::SymlinkOrUnsafeAncestor).into())
+    while let Some(part) = parts.next() {
+        let final_part = parts.peek().is_none();
+        let flags = if final_part {
+            libc::O_NONBLOCK
+        } else {
+            libc::O_DIRECTORY
+        };
+        let opened = match open_at(&directory, OsStr::new(part), flags) {
+            Ok(opened) => opened,
+            Err(error) => {
+                return match error.raw_os_error() {
+                    Some(libc::ENOENT) => Ok(None),
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                        Err(Blocked(Reason::SymlinkOrUnsafeAncestor).into())
+                    }
+                    _ => Err(error).with_context(|| format!("read workspace file {path}")),
                 }
-                _ => Err(error).with_context(|| format!("read workspace file {path}")),
-            };
-        }
-        let opened = unsafe { File::from_raw_fd(fd) };
+            }
+        };
         if final_part {
             file = Some(opened);
         } else {

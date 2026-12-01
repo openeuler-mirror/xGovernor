@@ -78,7 +78,7 @@ class PreparedWorkspace:
 class SwePreparedRootTest(unittest.TestCase):
     def test_historyless_materialization_scoring_and_official_patch(self):
         row = {"instance_id": "sample__repo-1", "base_commit": "a" * 40}
-        task = SweTask(MODES.get("sweverified"), testbench="sweverified", row=row, split="test", prepared_root=True)
+        task = SweTask(MODES.get("sweverified"), testbench="sweverified", row=row, split="test")
         with tempfile.TemporaryDirectory() as work:
             host = PreparedWorkspace(Path(work))
             self.assertEqual(interface.prepare(
@@ -89,9 +89,12 @@ class SwePreparedRootTest(unittest.TestCase):
             (host.repository / "testcases.py").write_text("assert True\n")
             self.assertEqual(interface.evaluate(task, host, "candidate", None, wait_job=host.wait),
                              (1.0, "====== 1 passed in 0.01s ======\n"))
-            _, patch = interface.official_evaluate(
+            passed, patch = interface.official_evaluate(
                 task, "selected", Path(work) / "official", host=host, branch_id="candidate", wait_job=host.wait,
             )
+            self.assertIsNone(passed)
+            self.assertEqual(task.official_status, "not_run")
+            self.assertEqual(task.official_reason, "swebench_python is not configured")
             self.assertEqual(patch.read_text(), PRODUCT_PATCH)
             self.assertEqual((patch.parent / "status.txt").read_text(), f"Base commit: {row['base_commit']}\n")
             self.assertEqual(host.diff_calls, [("candidate", "base")])

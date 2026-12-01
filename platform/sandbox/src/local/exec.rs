@@ -315,12 +315,6 @@ mod linux_bubblewrap_tests {
         if !has_bwrap() {
             return;
         }
-        // Serialize against the process-group unit tests: `exec` registers real
-        // child pgids in the shared global registry, and `kill_all_process_groups`
-        // would otherwise clear it (and signal our children) mid-test.
-        let _guard = crate::process_group::process_group_test_lock()
-            .lock()
-            .unwrap();
         let root = super::test_workspace_root("xgovernor-bubblewrap-", "fs");
         let workspace = root.join("workspace");
         let writable = workspace.join("tmp");
@@ -402,9 +396,6 @@ mod linux_bubblewrap_tests {
         if !has_bwrap() {
             return;
         }
-        let _guard = crate::process_group::process_group_test_lock()
-            .lock()
-            .unwrap();
         let root = super::test_workspace_root("xgovernor-bubblewrap-", "net");
         let workspace = root.join("workspace");
         let writable = workspace.join("tmp");
@@ -504,9 +495,6 @@ mod pipe_drain_tests {
     // promptly with the partial output captured before the drain gave up.
     #[test]
     fn exec_returns_promptly_when_background_process_holds_stdout_pipe() {
-        let _guard = crate::process_group::process_group_test_lock()
-            .lock()
-            .unwrap();
         let root = super::test_workspace_root("xgovernor-pipe-", "pipe");
         let workspace = root.join("workspace");
 
@@ -556,9 +544,6 @@ mod pipe_drain_tests {
     // full stream including the background writer's output.
     #[test]
     fn exec_captures_background_output_when_writer_exits_within_grace() {
-        let _guard = crate::process_group::process_group_test_lock()
-            .lock()
-            .unwrap();
         let root = super::test_workspace_root("xgovernor-pipe-", "bg");
         let workspace = root.join("workspace");
 
@@ -600,9 +585,6 @@ mod pipe_drain_tests {
 
     #[test]
     fn workspace_scoped_exec_pins_cwd_to_workspace_and_tmpdir_to_session_temp() {
-        let _guard = crate::process_group::process_group_test_lock()
-            .lock()
-            .unwrap();
         let root = super::test_workspace_root("xgovernor-workspace-cwd-", "cwd");
         let workspace = std::fs::canonicalize(root.join("workspace")).unwrap();
         let temp = workspace.join(".xgovernor").join("tmp");

@@ -18,13 +18,18 @@ use platform_sandbox;
 struct IntentFaults {
     lose_create: std::sync::atomic::AtomicBool,
     fail_instance_delete: std::sync::atomic::AtomicBool,
+    block_instance_delete: std::sync::atomic::AtomicBool,
+    delete_started: tokio::sync::Notify,
     reject_checkpoint: std::sync::atomic::AtomicBool,
     checkpoint_fenced: std::sync::atomic::AtomicBool,
     fail_query: std::sync::atomic::AtomicBool,
     query_started: tokio::sync::Notify,
     query_release: tokio::sync::Notify,
     block_query: std::sync::atomic::AtomicBool,
+    pause_inventory_result: std::sync::atomic::AtomicBool,
+    inventory_result: tokio::sync::Notify,
     created: Mutex<Vec<platform_contracts_sandbox::ProviderInstance>>,
+    create_options: Mutex<Option<serde_json::Value>>,
 }
 
 struct SnapshotLifecycle {
@@ -43,6 +48,14 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
         platform_contracts_sandbox::ProviderInstance,
         platform_contracts_sandbox::ProviderControlError,
     > {
+        if let Some(faults) = &self.faults {
+            if request.backend_id.0 == "e2b" {
+                *faults.create_options.lock().await = Some(request.provider_options.clone());
+                request.provider_options = serde_json::json!({
+                    "workspace_root": request.provider_options["workspace_root"]
+                });
+            }
+        }
         // Use local test resources even when exercising E2B backend routing.
         request
             .provider_options
@@ -61,6 +74,9 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
             .lifecycle
             .insert(platform_contracts_sandbox::ProviderCapability::Snapshot);
         if let Some(f) = &self.faults {
+            if instance.backend_id.0 == "e2b" {
+                instance.provider = platform_contracts_sandbox::ProviderKind("e2b".into());
+            }
             instance.metadata =
                 serde_json::json!({"platform_metadata":{"xgovernor_create_request":request_id}});
             f.created.lock().await.push(instance.clone());
@@ -154,6 +170,12 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
             .map(str::to_owned)
         {
             if let Some(f) = &self.faults {
+                if f.block_instance_delete
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    f.delete_started.notify_one();
+                    std::future::pending::<()>().await;
+                }
                 if f.fail_instance_delete
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
@@ -247,7 +269,14 @@ impl platform_contracts_sandbox::ProviderLifecycle for SnapshotLifecycle {
                     },
                 );
             }
-            return Ok(f.created.lock().await.clone());
+            let observed = f.created.lock().await.clone();
+            if f.pause_inventory_result
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                f.inventory_result.notify_one();
+                std::future::pending::<()>().await;
+            }
+            return Ok(observed);
         }
         self.local.list_instances().await
     }
@@ -877,7 +906,9 @@ async fn capability_gate_rejects_before_runtime_submission() {
                 runtime_id: "runtime-1".into(),
                 text: "hello".into(),
                 entry: Default::default(),
-                llm: Some(Default::default()),
+                llm: Some(::session_contract::SessionModelSelection {
+                    profile: "solver".into(),
+                }),
                 reasoning_effort: None,
                 client_request_id: None,
                 ext: Default::default(),
@@ -1284,11 +1315,7 @@ async fn detach_releases_only_the_callers_own_lease_and_leaves_the_runtime_runni
 }
 
 #[tokio::test]
-async fn open_rejects_an_explicitly_empty_runtime_id() {
-    // `runtime_id: None` is filled from the generator; an explicit `Some("")`
-    // used to be taken at face value and persisted, which is how a row with
-    // `runtime_id = ''` gets into the database in the first place. An empty id
-    // can never name a real session.
+async fn open_rejects_invalid_runtime_ids_and_reattaches_a_valid_id() {
     let application = SessionApplication::new(
         Arc::new(CompletingRuntime::default()),
         test_provider_managers(),
@@ -1299,29 +1326,64 @@ async fn open_rejects_an_explicitly_empty_runtime_id() {
         Arc::new(FixedTurnId),
     );
 
-    let error = application
-        .open(
-            &service_ctx(),
-            SessionOpenRequest {
-                runtime_id: Some(String::new()),
-                runtime_kind: None,
-                conversation_id: "conversation".into(),
-                sender_id: "sender".into(),
-                workspace: Default::default(),
-                deployment: Default::default(),
-                requested_capabilities: Default::default(),
-                llm: None,
-                ext: Default::default(),
-                lease: Default::default(),
-            },
-        )
-        .await
-        .err()
-        .expect("an explicitly empty runtime_id must be rejected");
-    assert!(
-        matches!(error, SessionDomainError::InvalidRequest { .. }),
-        "expected InvalidRequest for an empty runtime_id, got {error:?}"
-    );
+    let request = |id: &str| SessionOpenRequest {
+        runtime_id: Some(id.into()),
+        runtime_kind: None,
+        conversation_id: "conversation".into(),
+        sender_id: "sender".into(),
+        workspace: Default::default(),
+        deployment: Default::default(),
+        requested_capabilities: Default::default(),
+        llm: None,
+        ext: Default::default(),
+        lease: Default::default(),
+    };
+    let ctx = service_ctx();
+    for id in [
+        "",
+        "/absolute",
+        "../other",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        "a\n",
+        "a\0",
+        "中文",
+        &"a".repeat(129),
+    ] {
+        let error = application.open(&ctx, request(id)).await.unwrap_err();
+        assert!(
+            matches!(error, SessionDomainError::InvalidRequest { .. }),
+            "{id:?}: {error:?}"
+        );
+    }
+
+    for operation in [
+        serde_json::json!({"runtime_id":"../other", "checkpoint_id":"missing"}),
+        serde_json::json!({"runtime_id":"../other", "parent_runtime_id":"missing"}),
+    ] {
+        let error = if operation.get("checkpoint_id").is_some() {
+            application
+                .load_checkpoint(&ctx, serde_json::from_value(operation).unwrap())
+                .await
+        } else {
+            application
+                .fork(&ctx, serde_json::from_value(operation).unwrap())
+                .await
+        }
+        .unwrap_err();
+        assert!(
+            matches!(error, SessionDomainError::InvalidRequest { .. }),
+            "{error:?}"
+        );
+    }
+
+    let id = "A_valid.runtime-42";
+    let opened = application.open(&ctx, request(id)).await.unwrap();
+    let reopened = application.open(&ctx, request(id)).await.unwrap();
+    assert_eq!(opened.runtime_id, id);
+    assert_eq!(opened, reopened);
 }
 
 #[tokio::test]
@@ -2679,7 +2741,7 @@ async fn open_claims_the_lease_when_the_open_request_carries_a_client_id() {
 #[tokio::test]
 async fn unknown_checkpoint_intent_survives_failed_cleanup_and_retries() {
     let repository = Arc::new(session_core::SqliteSessionRepository::open_in_memory().unwrap());
-    repository.save_operation_intent("lost-checkpoint", serde_json::json!({
+    repository.register_operation_intent("lost-checkpoint", serde_json::json!({
         "kind":"checkpoint", "provider":"local", "runtime_kind":"test", "snapshot_request_id":"lost-checkpoint"
     })).await.unwrap();
     let application = SessionApplication::new(

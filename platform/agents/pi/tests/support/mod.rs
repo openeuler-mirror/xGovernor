@@ -14,7 +14,7 @@ use platform_contracts_agent::{
 };
 use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
 use platform_sandbox::local::LocalProvider;
-use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
+use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig, ProviderDeployment};
 use platform_sandbox::{OperationAttach, ProviderInstanceLedger, SqliteProviderInstanceLedger};
 use serde_json::{json, Value};
 use session_contract::{SessionExtensions, SessionOpenRequest};
@@ -46,7 +46,7 @@ pub const LOCAL_BACKEND_ID: &str = "local";
 pub fn pi_runtime_ext() -> SessionExtensions {
     [(
         EXT_NAMESPACE.to_string(),
-        json!({ "executable": fake_pi_path(), "backend_id": LOCAL_BACKEND_ID }),
+        json!({ "backend_id": LOCAL_BACKEND_ID }),
     )]
     .into_iter()
     .collect()
@@ -59,30 +59,49 @@ pub fn pi_runtime_ext() -> SessionExtensions {
 /// execution through the exact same `InstanceManager`/`OperationBackend`
 /// plumbing that adapter uses.
 pub fn build_managers() -> HashMap<String, StdArc<InstanceManager>> {
+    build_managers_with_deployment(None)
+}
+
+pub fn build_managers_with_deployment(
+    deployment: Option<ProviderDeployment>,
+) -> HashMap<String, StdArc<InstanceManager>> {
     let local = StdArc::new(LocalProvider::new());
     let lifecycle: StdArc<dyn ProviderLifecycle> = local.clone();
     let attach: StdArc<dyn OperationAttach> = local;
     let ledger: StdArc<dyn ProviderInstanceLedger> = StdArc::new(
         SqliteProviderInstanceLedger::open_in_memory().expect("open in-memory provider ledger"),
     );
-    let manager = StdArc::new(InstanceManager::new(
+    let manager = InstanceManager::new(
         lifecycle,
         attach,
         ledger,
         ProviderKind(LOCAL_BACKEND_ID.to_string()),
         InstanceManagerConfig::new(1024),
-    ));
-    [(LOCAL_BACKEND_ID.to_string(), manager)]
+    );
+    let manager = match deployment {
+        Some(deployment) => manager.with_deployments(vec![deployment]),
+        None => manager,
+    };
+    [(LOCAL_BACKEND_ID.to_string(), StdArc::new(manager))]
         .into_iter()
         .collect()
 }
 
 pub fn new_pi_runtime() -> PiRuntime {
+    new_pi_runtime_with(fake_pi_path())
+}
+
+pub fn extension_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension")
+}
+
+pub fn new_pi_runtime_with(executable: impl Into<std::path::PathBuf>) -> PiRuntime {
     let session_root = TempDir::new()
         .expect("tempdir for pi session-dir root")
         .keep();
     PiRuntime::new_with_worker(session_root, pi_worker_path())
         .expect("bridge http listener must bind")
+        .with_pi_installation(executable, extension_dir())
 }
 
 pub fn workspace_facts(root: &str) -> WorkspaceFacts {
@@ -245,7 +264,8 @@ pub async fn started_runtime(workspace_root: &str) -> PiRuntime {
             sender_id: "sender-1".into(),
             workspace: workspace_facts(workspace_root),
             state: None,
-            llm: None,
+            model: None,
+            binding: Default::default(),
             ext: pi_runtime_ext(),
         },
     )

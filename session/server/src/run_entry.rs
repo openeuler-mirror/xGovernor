@@ -19,8 +19,8 @@ use session_core::{SecurityContext, SessionApplication};
 mod application;
 mod feedback;
 mod preparation_store;
-pub(crate) use application::EntryError;
 pub use application::SessionRunApplication;
+pub(crate) use application::{EntryError, SlashOptions};
 
 /// Assembly uses operator-owned paths. Neither the client nor its selected
 /// algorithm chooses which program receives the private checkpoint binding.

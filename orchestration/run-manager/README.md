@@ -31,6 +31,21 @@ the first configured backend and then checks admission. Failed admission never
 falls through to another backend. Local workspace uploads require the selected
 backend to declare `PrepareWorkspacePackage`.
 
+### Local workspace approval
+
+The installer creates a private signing key and adds
+`workspace_approval_key_ref` to the configuration. For a manual deployment,
+generate 32 random bytes in a service-owned `0600` file and configure
+`"workspace_approval_key_ref": "file:/absolute/path/to/workspace-approval.key"`.
+The entry and worker need access to the same key. Keep the run directory
+private so the worker can retrieve its signed preview records after restart.
+
+The preview binds the manifest and the identities of the allowed root and
+repository to the selected E2B destination, credential and start key. Return
+the approval fields unchanged. Changes to the workspace, destination, E2B
+credential or signing key require a fresh preview.
+
+
 `network_policy(source, override)` resolves SWE-bench to offline and DeepSWE to
 allow internet; unknown task defaults require an explicit policy. The common
 start request already contains the required effective policy and a supplied
@@ -43,23 +58,9 @@ usage and returns whether new work may be admitted. Replayed job usage must be
 deduplicated by the worker before computing cumulative totals. Budget exhaustion
 does not fabricate a successful execution or an evaluation score.
 
-Configuration is an explicit JSON file read with `Configuration::load`. Relative
-paths resolve against its directory. It contains `runs_dir`, `algorithms_dir`
-and named `models` with `provider`, `model`, `api_base`, `credential_ref`.
-Credentials are resolved by the host adapter and never persisted in run records
-or passed into an algorithm. No legacy environment or `config.env` is read.
-
-| Previous configuration | File configuration |
-| --- | --- |
-| `XGOVERNOR_MCTS_DEFAULT_MODEL`, `XIAOO_MCTS_MODEL` | `models.<name>.model` |
-| `XGOVERNOR_LLM_PROVIDER`, `XGOVERNOR_LLM_API_BASE`, `XGOVERNOR_LLM_KEY_ENV` | `models.<name>.provider`, `.api_base`, `.credential_ref` |
-| `XIAOO_MCTS_TOKEN_FUSE_LIMIT` | approved run `config.budget.max_tokens` |
-| `XIAOO_MCTS_*` search settings | `config.algorithm.parameters` |
-| `XIAOO_PROMPT_*` | versioned prompts inside the selected algorithm package |
-| `config.env` | explicit JSON configuration file and typed run request |
-
-The original session host continues to use its own configuration. This library
-does not modify that host or offer compatibility environment aliases.
+Configuration is loaded by `Configuration::load`. See the
+[configuration reference](../../docs/configuration.md). Backend configuration
+and model credentials are resolved on the host.
 
 ## Execution
 
@@ -103,8 +104,7 @@ relative names scoped to the returned run ID, not arbitrary host paths.
 
 Selected-result diff, snapshot restoration and workspace export each use
 `job_timeout_ms` (default 30 minutes), clamped to the remaining run time.
-Restoring the baseline and reading two workspaces can take longer than ordinary
-queries; delivery therefore shares the configurable long-operation ceiling.
+Delivery shares the configurable long-operation ceiling.
 Lease renewal continues while these delivery calls wait. They do not extend the
 approved run budget. If delivery fails or times out, the
 run is failed with a delivery limitation, while its result retains the selected
@@ -112,41 +112,10 @@ candidate, algorithm stop reason, already published artifacts and `selection.jso
 reference. That file preserves the original algorithm result, including official
 evaluation evidence; delivery failure does not change the evaluation verdict.
 
-## Task root configuration
-
-The initial task descriptions live in `tasks` in the unified configuration.
-Defaults are `swe_bench` with image
-`swebench/sweb.eval.x86_64.{reference}:latest`, `/testbed`, offline, and `deepswe`
-with image `deepswe/{reference}:latest`, `/testbed`, internet allowed. Deployments
-can replace these image naming rules. Each `instances.<reference>` supplies
-`repository` and full immutable Git `commit`; missing task data fails preparation.
-The independent task layer will supply these descriptions later. Snapshot
-sources use the backend's `existing-snapshot` template reference.
-
-For a `local_repository` source, the entry displays the upload manifest and
-obtains confirmation. MCP callers copy the returned `workspace_approval` to
-`approval.workspace` after the user confirms. The worker rebuilds the package
-from the local checkout and checks its contents and target against the approval
-before preparing the root. A change to either requires a new confirmation.
-See the [CLI](../cli/README.md) and [MCP](../mcp/README.md) guides.
-
-Additional configuration fields are `backends` (kind and assembled driver),
-`lease_ttl_ms` (default 30000, minimum 300), `export_max_bytes` (default 256 MiB),
-`job_timeout_ms` (default 1800000, positive), optional `package_directory`, and `tasks`.
-Agent turns and commands use the smaller of this job limit, the caller deadline,
-and the remaining run time. Configure the Agent adapter timeout consistently.
-Named model descriptors remain on the host side; the backend assembly is responsible for resolving `credential_ref`
-and injecting credentials into its Agent adapter. No model credential is sent
-to the algorithm or workspace. The CLI owns the native OwnBackend assembly and uses its actual capability declaration.
-
-`python_executable` selects the private installed interpreter (default `python3`).
-It is used for algorithms and plugin installation; algorithms still receive a
-cleared environment. Relative interpreter paths containing a directory resolve
-against the config file. Optional `backends[].e2b` holds connection descriptors
-(`api_url`, `domain`, `envd_scheme`, `credential_ref`, `timeout_secs`) for backend
-assembly. E2B also accepts model (default solver) and an absolute opencode_executable.
-The CLI assembles the own driver; missing host-only backend capabilities remain
-explicit admission/Unsupported failures. See the [installation guide](../README.md) and its config sample.
+For a `local_repository` source, the worker rebuilds the package from the host
+checkout and checks its contents and target against the approval before root
+preparation. Snapshot sources retain the backend's snapshot identity.
+See the [upload flow](../../docs/usage.md#本机工作区上传).
 
 For MCTS finishing, token exhaustion alone does not cancel the algorithm.
 After recording all reported usage, the worker rejects new `agent_turn` calls
@@ -188,22 +157,10 @@ monitoring units: a cgroup-wide stop also kills detached processes in that cgrou
 
 ## Portable run records
 
-`xg-go export <run_id> --output run-record.json` repairs the run projections
-and exports a committed snapshot. The JSON document is identified by
-`format: "urn:xgovernor:run-record:1"` and has a UTC `exported_at` timestamp.
-It includes the run summary, start request, usage, result, failure, and events
-in run sequence order, along with the selection, patch text, and cleanup receipt
-when present. Optional fields with no data are `null`. Active runs can be
-exported with their current status.
-
-The `omitted` array records the artifact ID, size in bytes, and reason for
-`workspace.tar` (`binary`) and a patch larger than `export_max_bytes`
-(`size_limit`). Execution recordings and the execution journal stay in the run
-directory. The export is created with mode `0600` and an existing path is
-preserved.
-
-Use [`xg-go view`](../cli/README.md#export-and-view-run-records) to browse the
-configured run directory in the loopback viewer or open an exported record.
+`RunManager::export_run` exports a committed snapshot using
+`urn:xgovernor:run-record:1`. It writes to a new path with mode `0600`.
+The `omitted` array records artifacts excluded by format or size limits.
+See the [viewer format](../viewer/README.md#run-record).
 
 ## Execution recordings
 

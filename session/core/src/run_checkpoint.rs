@@ -21,13 +21,14 @@ impl E2bCheckpointSource {
         instance: &ProviderInstance,
         snapshot: &ProviderSnapshot,
         owner: &str,
-        source_options: &serde_json::Value,
+        source_requires_private_options: bool,
     ) -> Option<Self> {
         if instance.backend_id.0 != "e2b"
             || snapshot.provider.0 != "e2b"
             || snapshot.source_instance_id.as_ref() != Some(&instance.instance_id)
             || instance.metadata["owner_ref"].as_str() != Some(owner)
-            || source_options.get("api_key").is_some()
+            || source_requires_private_options
+            || instance.metadata["provider_options"]["api_key_configured"].as_bool() == Some(true)
         {
             return None;
         }
@@ -38,10 +39,14 @@ impl E2bCheckpointSource {
         let host = value["envd_host"].as_str()?;
         let port = value["envd_port"].as_u64()?;
         let domain = host.strip_prefix(&format!("{port}-{}.", instance.instance_id.0))?;
-        let api_url = options["api_base"]
+        let api_base = options["api_base"]
             .as_str()
             .map(str::trim)
-            .filter(|url| !url.is_empty())
+            .filter(|url| !url.is_empty());
+        if api_base.is_some_and(|url| !crate::provider_options::safe_api_base(url)) {
+            return None;
+        }
+        let api_url = api_base
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://api.{domain}"));
         // Older provider records do not store the resolved API URL. The

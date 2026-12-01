@@ -71,7 +71,7 @@
 
 ### 会话列表
 
-`GET /api/v1/sessions`，无请求体，返回全部活跃会话。服务不返回租户配额。
+`GET /api/v1/sessions`，带服务 bearer，无请求体或查询参数。返回最多 100 条最近更新的活跃会话（`opening | idle | running | paused`），按 `updated_at_ms` 降序。结果不含 `failed`、`closed` 或历史记录。
 
 ```json
 {
@@ -85,6 +85,8 @@
   "has_more": false
 }
 ```
+
+`has_more` 为 true 时表示活跃会话超过 100 条。该接口无分页或按 ID 筛选参数。保留创建回执中的 `runtime_id` 以便对已知会话操作。需要排空活跃会话时，关闭已知会话并重新查询，直到返回空列表且 `has_more` 为 false。
 
 ### checkpoint 列表
 
@@ -109,31 +111,25 @@
 
 列表不会返回 provider snapshot ID、opaque runtime state 或 workspace 归档路径；这些字段只在服务端用于 load/delete。
 
-- `sessions` 只含**活跃**会话（`opening | idle | running | paused`），从不包含 `failed`/`closed`；按 `updated_at_ms` 降序排列。
-- v1 无真正分页：`sessions` 最多返回服务端固定上限（当前 100）条最近更新的记录；`has_more` 为 true 表示调用方真实活跃会话数超过了这个上限。
-- 不返回历史/已关闭会话或审计日志。
-
 ### open
 
 ```json
 {
-  "runtime_id": null,
   "conversation_id": "demo",
   "sender_id": "me",
-  "workspace": { "kind": "local_path", "path": "/work/repo" },
-  "deployment": { "profile": null, "options": null },
-  "requested_capabilities": { "sandbox": ["exec"], "runtime": [] },
-  "llm": { "provider": "openai", "model": "gpt-x", "api_key": "sk-..." },
-  "ext": { "runtime_mock": { "backend_id": "local" } },
-  "lease": { "client_id": "tui-1" }
+  "runtime_kind": "pi",
+  "template": "greeting",
+  "deployment": {"options":{"provider_options":{"timeout_secs":1800}}},
+  "requested_capabilities": {"sandbox":["exec"]},
+  "llm": {"profile":"solver"},
+  "ext": {"runtime_pi":{"backend_id":"e2b","tools_enabled":false}},
+  "lease": {"client_id":"tui-1"}
 }
 ```
 
-- `runtime_id` 省略/为 null 时由服务端签发；携带已存在的 id 为**幂等重附着**（attach + 返回现有会话投影）。
-- `workspace.kind`：`daemon_default`（默认）；本机后端支持 `local_path`，配置 E2B 或 Docker 时可使用 `git`。Docker 的 Git 工作区要求 HTTPS。
-- `requested_capabilities` 从严校验：请求未知能力名是 400；请求了归一化结果/runtime 宣告之外的能力是 422。
-- `llm` 由调用方逐 session 选择，不要求 daemon 启动时绑定某个 LLM。Pi 要求同时提供 `provider` 与 `model`；凭证可用 `api_key` 直接传入，或用 `api_key_env` 引用 daemon 环境变量。`api_base` 配合可选 `api` 选择协议，省略 `api` 时兼容原有 OpenAI Chat Completions 默认；详见下方模型协议配置。
-- Pi 会把生效配置保存在该 session 的隔离目录中，以便 daemon 重启、checkpoint/load 后恢复；响应只投影 provider/model/base 与凭证来源，不回显 key。
+- 省略 `runtime_id` 时由服务端签发。携带已有 ID 可幂等重附着。客户端提供的 ID 为 1–128 个 ASCII 字符，仅允许字母、数字、点、下划线和连字符，首字符不能为点。该规则也适用于 load 和 fork 的新会话 ID。
+- 工作区缺省使用部署模板或后端的默认位置。远端可提供 Git 源，Docker 的 Git 源要求 HTTPS。会话服务只注册部署启用的远端与容器后端。
+- 未知能力名返回 400，超出有效能力上限返回 422。模型与模板按部署名称选择，见[会话部署](#会话部署)。
 
 响应 `SessionOpenResponse`：
 
@@ -172,7 +168,6 @@
 {
   "parent_runtime_id": "runtime-…",
   "conversation_id": null, "sender_id": null,
-  "workspace": null, "deployment": null,
   "requested_capabilities": {}, "lease": {}
 }
 ```
@@ -186,7 +181,7 @@
 `POST /api/v1/sessions/load` 根据 `checkpoint_id` 创建一个新的 session；provider load 前检查 sandbox 配额，失败会回滚已预占的配额和已创建资源。
 
 ```json
-{ "checkpoint_id": "checkpoint-…", "conversation_id": null, "sender_id": null, "llm": null }
+{ "checkpoint_id": "checkpoint-…" }
 ```
 
 `POST /api/v1/sessions/checkpoint/delete` 由用户主动决定清理时机：
@@ -212,7 +207,6 @@
   "runtime_id": "runtime-…",
   "text": "hello",
   "entry": { "entry_kind": "tui", "instance_id": null, "message_id": null, "reply_to_message_id": null },
-  "llm": null,
   "reasoning_effort": null,
   "client_request_id": "req-7f3a",
   "ext": {},
@@ -220,7 +214,7 @@
 }
 ```
 
-- `llm` 需 ModelOverride 能力、`reasoning_effort` 需 ReasoningControl 能力，否则 422。
+- 单轮选择模型使用 `"llm":{"profile":"solver"}`。模型切换需 ModelOverride，`reasoning_effort` 需 ReasoningControl，超出有效能力时返回 422。
 - 响应 202：`{ "runtime_id", "turn_id", "accepted_kind": "turn" }`。`turn_id` **由服务端签发**，该 turn 的每条 SSE 事件携带同一值——这是回执与事件流之间唯一的相关性合同。
 - **单活跃 turn**：同一会话同一时刻最多一个活跃 turn。前一个 turn 未到终态时再次提交返回 409 `conflict`（消息中携带活跃 turn 的 id）；收到终态事件后即可重新提交。
 - **幂等重试**：`client_request_id` 为客户端自选的幂等键（会话内唯一）。网络超时后带同一键重试，服务端**重放原回执**（同一 `turn_id`）而不会启动第二个 turn；重放响应不产生新的事件流。省略该字段即每次提交都是新 turn。服务端只比对键本身，同键换正文属客户端错误。每会话保留最近 64 个键，daemon 重启后窗口清空。
@@ -263,7 +257,7 @@
 
 ## 6. 错误模型
 
-所有错误响应为单一形态：`SessionWireError`，以 `code` 打标：
+会话请求解码失败与 `/xg-go` 请求错误使用带 `code` 的 `SessionWireError`。重复键、非法类型、未知字段和部署专属字段均返回 400。已知字段可出现在错误中，名称使用固定模式名。
 
 
 | code                     | HTTP | 含义                                                                           |
@@ -300,179 +294,137 @@
 
 文件内容用 base64 保持二进制完整；exec 输出按 UTF-8 解码，非法序列用替代字符表示。需要精确二进制输出时写入文件后调用 files/read。相对路径按 provider workspace 解析；shell 语法应显式用 `command: ["bash", "-lc", "..."]`。exec 的 `timeout_ms` 默认 30000，允许 1–3600000；HTTP 超时为该值加 30 秒。open/load/checkpoint/fork 的 HTTP 超时为 900 秒，其他请求仍为 30 秒。请求体上限为 2 MiB；大文件可用 1 MiB 二进制分块（base64 后约 1.34 MiB）。
 
-创建会话时，`deployment.options.provider_options` 对象透传给选定 provider，并保存在 isolation 元数据中，供后续 checkpoint/load 复用。例如：
+## 会话部署
+
+会话模型清单与 `xg-go` 的 `config.json` 分开维护。前者供 xg-server 的会话 API 使用，后者的 `models` 供命令行及普通 HTTP MCP 运行使用。
+
+部署账户在 `server.env` 设置如下配置，服务启动时读取清单。凭据文件由部署账户持有，权限为 `0600`。按部署实际位置填写程序、扩展及连接。
+
+```sh
+XGOVERNOR_SESSION_MODELS=/srv/xg/private/session-models.json
+XGOVERNOR_PI_EXECUTABLE=/opt/xg/bin/pi
+XGOVERNOR_PI_WORKER=/opt/xg/bin/pi-worker
+XGOVERNOR_PI_EXTENSION_DIR=/opt/xg/pi-extension
+XGOVERNOR_E2B_TEMPLATES=greeting,solver-workspace
+E2B_API_URL=https://api.e2b.example.invalid
+E2B_DOMAIN=e2b.example.invalid
+```
+
+由部署方在服务环境配置 `XGOVERNOR_BEARER_TOKEN` 和 `E2B_API_KEY`。E2B 要求显式 HTTPS 控制面地址和模板列表。列表按逗号分隔，首项为默认模板。名称匹配 `[a-z0-9][a-z0-9_-]{0,63}`。Docker 会话通过模板配置镜像、网络和工作目录。部署方可通过 `XGOVERNOR_DOCKER_SOCKET` 及其他 `XGOVERNOR_DOCKER_*` 配置控制容器服务。xiaoO 使用部署方配置的 `XGOVERNOR_XIAOO_ACP`。
+
+以下是权限为 `0600`、由服务账户持有的模型清单。清单路径须为绝对路径。省略 `revision` 时使用 1。修改连接描述时提升修订号。
 
 ```json
 {
-  "runtime_kind": "pi",
-  "conversation_id": "example-task",
-  "sender_id": "example-client",
-  "ext": {"runtime_pi": {"backend_id": "e2b", "system_prompt": "Solve the task.", "max_turns": 30, "tools_enabled": true}},
-  "deployment": {"options": {"provider_options": {"template_id": "swepro-docker", "timeout_secs": 3600}}}
-}
-```
-
-`workspace_root` 始终取环境 normalizer 已验证的值，provider_options 不能覆盖它。`runtime_kind: "xiaoo"` 对应 `ext.xiaoo`，`runtime_kind: "pi"` 对应 `ext.runtime_pi`；两者都支持 `system_prompt`、正整数 `max_turns`、`tools_enabled`，可在 open 设置默认值，也可在 turns 的对应 ext 对象中覆盖，覆盖结果进入后续 checkpoint。`tools_enabled: false` 会禁用模型工具，适用于 selector；宿主调用的 exec/files 操作不受角色工具开关影响，仍由 sandbox capability/lease 控制。xiaoo 额外支持 `allow_interaction`（默认 true）；基准测试可设 false 禁止 ask_user_question。
-
-对 `local` backend，`provider_options.isolation` 控制“工具区内修改”与“任意权限”两种模式：
-
-| `isolation` | 行为 |
-| --- | --- |
-| 省略 或 `{"kind":"unrestricted"}` |任意权限读写。 |
-| `{"kind":"workspace"}` | 严格工具区模式：文件/搜索只允许 workspace；exec 在 macOS 用 seatbelt、Linux 用 bubblewrap；临时目录固定为 `<workspace>/.xgovernor/tmp`。Linux 缺少 `bwrap` 或平台不支持时 fail closed。 |
-| `{"kind":"macos_seatbelt", ...}` / `{"kind":"linux_bubblewrap", ...}` | 高级用法：手动指定平台和 `readable_roots` / `writable_roots`，行为与历史一致。 |
-
-`workspace` 的 `allow_network` 可省略（默认 true）。该配置随 `isolation.metadata.provider_options` 持久化，checkpoint/load/fork 会复用；`workspace_root` 仍由 normalizer 决定，不能通过 provider_options 改写。`workspace` 模式会忽略外部 `temp_root`，强制使用会话内的 `<workspace>/.xgovernor/tmp`。
-
-```json
-{"deployment":{"options":{"provider_options":{"isolation":{"kind":"workspace"}}}}}
-```
-
-Pi 用受信扩展替换真实 system prompt，限定沙箱工具集合，关闭个人扩展/skills/template/theme 发现。其 checkpoint 导出会冻结当时完整 JSONL 和角色配置；每次 load/fork 获得独立会话目录。正常 turn 持久化只保存本会话的实时状态，不重复复制历史。快照的模型环境凭证保留环境变量引用；inline key 放在权限为 0600 的独立私有文件中，opaque state/SQLite 只含引用，删除 checkpoint 时释放。关闭源 session 后 checkpoint 仍有效，必须显式调用 checkpoint/delete 清理。
-
-Pi 状态 schema 升级为 2；schema 1 的同会话重启仍支持，但旧式仅含实时会话目录的 state 不可直接作为新分支使用，需要在升级后的服务上重新 checkpoint。当前本地 provider 不提供环境快照；完整 MCTS 分支需使用具备 snapshot 能力的 provider（如 E2B）。
-
-
-### Pi 工具和资源发现策略
-
-`ext.runtime_pi.tool_policy` 支持 `allow`/`deny` 数组，仅接受
-`read/write/edit/bash/ls/find/grep`。allow 缺省为全部，空数组为无工具；deny
-优先，重复名称去重，未知名称报错。`tools_enabled: false` 禁用全部。
-逐轮覆盖按字段继承、数组整体替换，结果随 checkpoint 保存。
-
-`ext.runtime_pi.discovery` 支持 `extensions`、`skills`、`prompt_templates`、
-`themes`、`context_files` 布尔值。false 关闭对应发现，缺省或 true 保持 pi
-原生行为；桥接扩展始终显式加载。仅 open 可配置，turn 中传入会报错。
-恢复及 fork 继承原值，旧 session 默认行为不变。例如：
-
-```json
-{"ext":{"runtime_pi":{"backend_id":"local","tool_policy":{"allow":["read","ls","find","grep"]},"discovery":{"extensions":false,"skills":false,"prompt_templates":false,"themes":false,"context_files":false}}}}
-```
-
-只读工具列表不是文件系统隔离；宿主 exec/files 和后端 sandbox 权限仍独立执行。
-
-### 模型协议与基础能力（Pi）
-
-公共 `llm` 增加可选 `api` 和 `capabilities`：
-
-```json
-{
-  "llm": {
-    "provider": "my-gateway",
-    "model": "deployment-model-id",
-    "api_base": "https://gateway.example/v1",
-    "api": "openai-responses",
-    "api_key_env": "GATEWAY_API_KEY",
-    "capabilities": {
-      "reasoning": true,
-      "input": ["text", "image"],
-      "context_window": 128000,
-      "max_tokens": 16000
+  "schema": 1,
+  "models": {
+    "solver": {
+      "revision": 1,
+      "provider": "openai",
+      "model": "solver-model",
+      "api": "openai-completions",
+      "api_base": "https://models.example.invalid/v1",
+      "credential_ref": "file:/srv/xg/private/solver.key",
+      "capabilities": {"input":["text"],"context_window":128000,"max_tokens":16000}
     }
   }
 }
 ```
 
-- `api` 接受 `openai-completions`、`openai-responses`、`anthropic-messages`。
-  自定义 `api_base` 省略 api 时保持 Chat Completions 默认；没有 api_base 时
-  保留 pi 内置模型的协议，显式冲突会报错。模型名是精确 ID，不做别名猜测。
-- 地址遵循 pi SDK 的协议约定：OpenAI 兼容服务通常为 `https://host/v1`；
-  Anthropic Messages 通常为 `https://host`，SDK 自行追加 `/v1/messages`。
-- 能力声明逐项覆盖内置定义。无内置定义的自定义模型兼容默认是
-  `reasoning: false`、`input: ["text"]`、128000 上下文、32000 最大输出、
-  零价格；这些是默认假设，不是自动发现的真实能力。输入仅支持 text/image，
-  数组必须非空，token 上限必须为正，合并后最大输出不能超过上下文窗口。
-- 新字段进入不含凭证的描述信息，并随模型配置保存、恢复和 fork；描述信息在
-  启动、恢复和每轮终态时同步已确认的配置，失败的切换保留原值。逐轮 llm
-  仍是完整模型选择，不改变现有覆盖规则。不支持这些字段的 runtime 明确拒绝。
-- open 的预检先于 sandbox 创建，通过同一 pi executable 和模型解析代码执行
-  最小模型请求；资源发现和工具全部关闭，不写业务历史。请求超时为 10 秒，
-  整个子进程预检上限为 20 秒，完成后回收进程和临时目录。错误区分配置、模型、
-  认证、连接、超时和服务失败，不回传上游响应正文或凭证。
-- 每轮切换不额外进行网络预检，但必须通过配置校验和 `set_model` 确认后才提交
-  提示。首版不增加温度/推理预算等生成参数、自动别名映射或凭证刷新管理。
+`api` 取 `openai-completions`、`openai-responses` 或 `anthropic-messages`。`api_base` 使用绝对 HTTP 或 HTTPS URL，且不得包含用户信息、查询参数或片段。服务启动时会按条目名对非回环 HTTP 端点告警。`credential_ref` 支持 `env:NAME` 或 `file:/绝对路径`。缺少可用的清单时，会话接口返回 503。条目校验错误会指出名称和违反的规则，部署方修正文件后重启服务。
 
-### xiaoO 工具策略与模型配置
+| 请求 | 会话模型 | 公共 provider 配置 |
+| --- | --- | --- |
+| `open` | `llm.profile` | E2B 可选顶层 `template` 和 `deployment.options.provider_options.timeout_secs`，均可省略。Docker 必须指定顶层 `template`，由服务端解析部署配置。 |
+| 普通 `turn` | `llm.profile` 可选，`reasoning_effort` 按能力控制 | 沿用会话环境。 |
+| `/xg-go` | 与 turn 共用请求校验 | `ext.xg_go` 承载运行配置和预算确认，使用当前会话工作区快照。 |
+| `load`、`fork` | 继承来源的模型名称。若显式提供 `load.llm.profile`，名称须与绑定一致。 | 恢复使用归属校验后的 provider 快照和当前部署配置。 |
 
-xiaoO 支持相同结构的 `tool_policy`，放在 `ext.xiaoo` 下，使用原生工具名：
-`bash/file_read/file_write/file_edit/glob/grep/ask_user_question`。
-allow 缺省为全部、空数组为无工具；deny 优先，未知名称报错，重复项去重。
-`tools_enabled: false` 禁用全部；`allow_interaction: false` 额外禁止问答工具。
-open 默认值可逐轮覆盖，未提供字段继承，数组整体替换，合并结果进入 checkpoint。
-工具注册表不为被禁止的工具提供执行器。只读工具列表不构成文件系统隔离，
-后端权限及宿主 exec/files 仍独立执行。
+已配置的模型可用于 open 和普通 turn。`llm` 出现时必须为只含 `profile` 的对象。任意连接字段和 `ext.xiaoo.model_profiles` 属于部署设置。Pi 程序、扩展目录和资源发现由部署控制。E2B 的 `timeout_secs` 须为正整数，`timeout` 按同一字段处理。第二个等价字段、禁用字段的 `null`、Docker 的 `provider_options` 和自行提供的模板 ID 均返回 400。
+
+会话 greeting 示例使用部署方的 `greeting` E2B 模板。模板的会话工作区需预置示例仓库的 `repo/greeting.py` 和 `repo/check_greeting.py`，客户端用 `--model-profile solver --template greeting` 选名。普通 MCP 分支仍通过工作区清单与上传批准运行。
+
+### Docker 模板
+
+在 `server.env` 设置 `XGOVERNOR_DOCKER_TEMPLATES=/srv/xg/private/docker-templates.json`。该文件使用绝对路径，由服务账户持有，权限为 `0600`。例如：
 
 ```json
 {
-  "runtime_kind": "xiaoo",
-  "llm": {
-    "provider": "my-gateway",
-    "model": "deployment-model-id",
-    "api_base": "https://gateway.example/v1",
-    "api": "openai-responses",
-    "api_key_env": "GATEWAY_API_KEY",
-    "capabilities": {
-      "reasoning": true,
-      "input": ["text"],
-      "context_window": 128000,
-      "max_tokens": 16000
-    }
-  },
-  "ext": {
-    "xiaoo": {
-      "backend_id": "local",
-      "tool_policy": {"allow": ["file_read", "glob", "grep"]},
-      "discovery": {
-        "extensions": false,
-        "skills": false,
-        "prompt_templates": false,
-        "themes": false,
-        "context_files": false
-      }
+  "schema": 1,
+  "templates": {
+    "solver-isolated": {
+      "image": "registry.example.invalid/xg/tool:1",
+      "network_mode": "none",
+      "workspace_root": "/workspace/repo",
+      "bootstrap": true
     }
   }
 }
 ```
 
-- 嵌入式 xiaoO 原本不加载上述外部资源。discovery 缺省和 false 均保持关闭，
-  true 明确报错；仅 open 可声明，逐轮提供 discovery（即使 false）也报错。
-  保存、恢复及 fork 保留声明，旧状态缺字段时使用原有默认值。
-- 公共 `llm` 支持三种 api 和基础 capabilities，可覆盖旧 `ext.xiaoo` 的
-  provider/model/api_key_env/api_base。无需重复提供旧模型字段，凭证仍只接受
-  环境变量引用，拒绝 inline api_key。模型 ID 原样发送，不做别名替换。
-- 未显式指定 api 时保留 xiaoO 已有 provider 协议，包括旧 Anthropic 自定义
-  endpoint；未知自定义 provider 默认 Chat Completions。无 api_base 时显式
-  协议必须与内置 provider 一致；Responses 或跨协议接入需提供 api_base。
-  xiaoO 的 api_base 包含服务版本路径：三种协议通常均为 `https://host/v1`，
-  分别追加 `/chat/completions`、`/responses`、`/messages`。显式 Chat Completions
-  也接受完整 `/chat/completions` 地址；旧未指定 api 的配置保留 SDK 地址尝试规则。
-- capabilities 逐字段合并；context_window 使用声明值或 SDK 静态模型表，
-  未知模型回退到 128000；max_tokens 缺省为上下文的十分之一（至少 1）。这些
-  是兼容预算假设，不是在线能力发现。reasoning/input 未声明时保持未知及 SDK
-  原有行为；声明 reasoning:false 后拒绝非 off 的推理请求。token 上限必须为正，
-  最大输出不得超过上下文。Anthropic 的 SDK 推理模式要求输出预算至少 2048。
-  input 仅接受非空 text/image 列表，是模型能力元数据；当前公共 turn 为文本，
-  声明 image 不会增加图片上传接口。
-- 逐轮 llm 保留 model-only 覆盖兼容性：未提供字段继承；改变 model 清除上个
-  模型的能力覆盖，改变 provider 还清除旧 endpoint/api。配置校验及 provider
-  构建成功后才运行本轮，不会切换失败后继续向旧模型发提示。配置与历史一起由
-  worker 回传，描述信息、checkpoint、恢复、fork 和 load_state 使用同一配置。
-  网络调用失败不会自动回退到旧模型，也不增加每轮网络预检。
-- open 在创建 sandbox 前调用实际 provider 做最小预检，10 秒超时，完成或超时
-  即释放请求；三种协议与正式调用共用解析和 provider。预检不写业务历史、不
-  注册工具，返回分类后的安全错误，抑制 SDK 可能包含响应正文的预检 trace。
-  Responses 支持流式文本/推理摘要、function tools 和用量解析，并随 checkpoint
-  保存继续工具链所需的 encrypted reasoning 数据；不保存 API key。
+部署方预先在 Docker 中安装模板镜像。`network_mode` 取 `none` 或 `bridge`，`workspace_root` 是容器内规范化的绝对路径。`bootstrap` 由部署模板开关，启用时 Docker provider 只读挂载安装前缀中的初始化程序和工具辅助文件，并在容器内使用镜像提供的 Python 3.11 或更高版本运行初始化。模板清单随服务启动加载。
+
+客户端使用顶层 `template` 按名选择。以下请求由默认的 Pi 运行时打开 Docker 会话：
+
+```json
+{
+  "conversation_id": "demo-docker",
+  "sender_id": "me",
+  "template": "solver-isolated",
+  "llm": {"profile": "solver"},
+  "ext": {"runtime_pi": {"backend_id": "docker"}},
+  "lease": {"client_id": "tui-1"}
+}
+```
+
+清单缺失或校验失败时，Docker 会话不可用。清单可用时，缺少模板名、模板名不存在或提交公开 `provider_options` 均返回 400。
+
+### 既有数据库清查与轮换
+
+停止 xg-server 及共享此数据库的写入进程。实际库文件位于 `${XGOVERNOR_DATA_DIR}/xgovernor.db`，缺省为 `~/.xgovernor/xgovernor.db`。在服务账户的受限环境合并 WAL，确认结果的第一列为 `0` 后再清查或备份。第一列非零时先排查仍打开数据库的进程。
+
+```sh
+db="${XGOVERNOR_DATA_DIR:-$HOME/.xgovernor}/xgovernor.db"
+test -f "$db" && sqlite3 -bail "$db" 'PRAGMA wal_checkpoint(TRUNCATE);'
+```
+
+部署绑定缺失或与当前部署不符时，会话恢复返回 409。认证后可用 `GET /api/v1/provider-instances/quarantined` 只读列出受隔离的 provider 实例，包括已停用后端的旧实例。接口直接读取本地账本，模型清单不可用时仍可清查。返回字段为 `backend`、`runtime_id` 和 `instance_id`。
+
+以下查询检查会话、checkpoint 和 provider 账本中的 provider 选项，只输出表名、行标识和固定字段名。标记的自由格式对象需在受限环境复核。
+
+```sql
+WITH stored(source, row_id, document, root) AS (
+  SELECT 'sessions', runtime_id, isolation_json, '$.metadata.provider_options'
+  FROM sessions
+  UNION ALL
+  SELECT 'checkpoints', checkpoint_id, isolation_json, '$.metadata.provider_options'
+  FROM checkpoints
+  UNION ALL
+  SELECT 'provider_instances', runtime_id, metadata_json, '$.provider_options'
+  FROM provider_instances
+)
+SELECT DISTINCT stored.source, stored.row_id, field.key AS field_name
+FROM stored
+JOIN json_tree(CASE WHEN json_valid(stored.document) THEN stored.document ELSE '{}' END,
+               stored.root) AS field
+WHERE field.key IN ('api_key', 'apiKey', 'env_vars', 'envVars',
+                    'api_key_env', 'metadata', 'mcp', 'network',
+                    'volume_mounts', 'volumeMounts', 'bootstrap')
+   OR (field.key IN ('api_base', 'apiBase', 'api_url', 'apiUrl')
+       AND (instr(field.atom, '@') > 0 OR instr(field.atom, '?') > 0
+            OR instr(field.atom, '#') > 0))
+ORDER BY stored.source, stored.row_id, field_name;
+```
+
+检查旧库、WAL 副本、备份和留存的会话响应。轮换曾传入的 E2B 密钥与环境令牌，更新部署配置并验证恢复。按数据保留策略处理含秘密的旧记录与副本。
 
 ## Hosted xg-go
 
 [会话服务](../server/README.md#hosted-xg-go-entry)默认发现 CLI 安装。缺少运行配置或 worker 时，xg-go 请求返回 HTTP 503。
 
-- `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方允许的本机 Git 工作区。本机上传仍需确认 manifest。可选来源标签使用 `plugin:<name>:<id>`。
+- `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。本机上传仍需确认 manifest。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
 - `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。启动时使用 `"code_source": {"kind":"snapshot","state_id":"session_workspace"}`，由服务准备快照。无需传入 provider ID 或上传审批。
-- 两个端点都使用带 bearer 的 MCP Streamable HTTP。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `run_start`、`run_status`、`run_cancel`、`run_result` 和 `run_list`。用 `next_sequence` 增量读取事件。
+- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `run_start`、`run_status`、`run_cancel`、`run_result` 和 `run_list`。用 `next_sequence` 增量读取事件。
 - `run_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度，受理后返回运行 ID。不同请求不能复用同一启动键。准备确定失败时返回 `rejected` 和原因。
-- `POST /api/v1/sessions/turns` 的 `/xg-go <目标>` 使用 `client_request_id` 作为启动键。 `ext.mcts` 使用与 `run_start` 相同的 `config` 与 `approval`。缺少审批返回 HTTP 200 和 `budget_confirmation_required`，批准后返回 HTTP 202 及准备或受理回执。同键异参返回 409，确定拒绝返回 422。普通回合仍使用原回合回执和 SSE。
+- `POST /api/v1/sessions/turns` 的 `/xg-go <目标>` 使用 `client_request_id` 作为启动键。`ext.xg_go.config` 和 `ext.xg_go.approval` 与 `run_start` 的同名字段一致。缺少审批返回 HTTP 200 和 `budget_confirmation_required`，批准后返回 HTTP 202 及准备或受理回执。同键异参返回 409，确定拒绝返回 422。普通回合仍使用原回合回执和 SSE。
 - 运行终态由运行管理器记录。绑定端点的 `run_result` 带 `writeback` 字段。回写把短摘要及可用的选中补丁存到源工作区的 `.xg-go/runs/<run_id>/`，补丁上限为 256 KiB。工作区归档留在运行存储。摘要回合通过稳定请求 ID 提交，结果不明时报告待核对。若会话关闭、代际变化或失去写者租约，运行结果仍可从普通入口获取。
-
-三条旧运行 HTTP 路由已退役，返回 HTTP 404。用 MCP 或 `xg-go` CLI 发起和查询新运行。

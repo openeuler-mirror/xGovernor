@@ -20,7 +20,7 @@ pub(crate) async fn extract_hosted_goal(
 ) -> String {
     const MAX_HISTORY_BYTES: usize = 24 * 1024;
     const MAX_GOAL_BYTES: usize = 16 * 1024;
-    let Some(config) = LlmConfig::from_env() else {
+    let Ok(Some(config)) = LlmConfig::from_env() else {
         return goal.into();
     };
     let history = app
@@ -92,6 +92,10 @@ async fn run_extraction(config: &LlmConfig, context: &str) -> Result<String, Str
     parse_goal(&content)
 }
 
+pub fn validate_model_config() -> Result<(), &'static str> {
+    LlmConfig::from_env().map(|_| ())
+}
+
 struct LlmConfig {
     api_base: String,
     model: String,
@@ -99,22 +103,29 @@ struct LlmConfig {
 }
 
 impl LlmConfig {
-    fn from_env() -> Option<Self> {
-        let env = |name: &str| {
-            std::env::var(name)
-                .ok()
+    fn from_env() -> Result<Option<Self>, &'static str> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        let mut env = |name: &str| {
+            lookup(name)
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         };
-        let api_base = env("XGOVERNOR_LLM_API_BASE")?;
-        let model =
-            env("XGOVERNOR_LLM_MODEL").unwrap_or_else(|| "DeepSeek-V4.1-Flash-1017".to_string());
+        let Some(api_base) = env("XGOVERNOR_LLM_API_BASE") else {
+            return Ok(None);
+        };
+        let model = env("XGOVERNOR_LLM_MODEL")
+            .ok_or("XGOVERNOR_LLM_MODEL must be set when XGOVERNOR_LLM_API_BASE is set")?;
         let api_key = env("XGOVERNOR_LLM_KEY_ENV").and_then(|key_env| env(&key_env));
-        Some(Self {
+        Ok(Some(Self {
             api_base,
             model,
             api_key,
-        })
+        }))
     }
 
     fn endpoint(&self) -> String {
@@ -195,5 +206,21 @@ mod tests {
     #[test]
     fn rejects_missing_goal() {
         assert!(parse_goal("{}").is_err());
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn configured_endpoint_requires_an_explicit_model() {
+        let config = LlmConfig::from_lookup(|name| match name {
+            "XGOVERNOR_LLM_API_BASE" => Some("https://models.example.invalid/v1".into()),
+            "XGOVERNOR_LLM_MODEL" => Some(" ".into()),
+            _ => None,
+        });
+        assert!(matches!(config, Err(message) if message.contains("XGOVERNOR_LLM_MODEL")));
+        assert!(matches!(LlmConfig::from_lookup(|_| None), Ok(None)));
     }
 }
