@@ -9,11 +9,11 @@
 | `runs_dir` | 必填。运行记录与交付文件的存储目录。安装器写入安装目录下的 `runs`。 |
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
-| `swebench_python` | 默认空。指定主机官方评测所用 Python 环境的绝对路径。 |
+| `swebench_python` | 仅在运行 SWE-bench 评测时需要。填写评测所用 Python 的绝对路径。 |
 | `models` | 必填对象。以部署自选别名区分模型，后端默认引用 `solver`。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
-| `tasks` | 默认包含 SWE-bench 与 DeepSWE，`instances` 均为空。见下文。 |
+| `tasks` | 仅在运行 SWE-bench 或 DeepSWE 评测时需要，安装生成的配置不包含此项。未配置时使用下文“任务和镜像”中的默认设置。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
 | `job_timeout_ms` | 可选正整数。作业及交付调用的毫秒上限，缺省不限。 |
 | `export_max_bytes` | 可选字节上限，适用于工作区归档和 CLI 导出中的补丁，缺省不限。 |
@@ -136,7 +136,7 @@ xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent �
 
 ## 任务和镜像
 
-`tasks.<name>` 包含 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。
+运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
 
 | 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
 | --- | --- | --- | --- |
