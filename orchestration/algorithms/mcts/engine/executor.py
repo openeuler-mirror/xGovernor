@@ -420,6 +420,9 @@ class BenchmarkStrategy:
                     self._published_oracle = (revision, published, next_state)
                     executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
                     executor.extension("oracle", node_id="author", revision=revision)
+                    coordinator = getattr(executor, "coordinator", None)
+                    if coordinator is not None:
+                        coordinator.note_revision(revision)
             finally:
                 host.release(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{scope}:release")
 
@@ -626,6 +629,27 @@ class BenchmarkStrategy:
             offline=True,
             **options,
         )
+
+    def rescore_node(self, executor: "RunExecutor", node: Node, revision: int):
+        """Re-evaluate a completed node with the current oracle (P5 epoch)."""
+        host = executor.host
+        branch = self._fork_for_scoring(
+            executor, host, node.state_id,
+            f"{executor.context.run_id}:{node.node_id}:epoch-rescore-fork",
+        )
+        try:
+            snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
+            scoring_oracle = self.oracle_bytes if snapshot_oracle else self.oracle
+            result = task_ops.evaluate(
+                self.task, host, branch["branch_id"], scoring_oracle,
+                wait_job=executor.wait_job, scorer=self.scorer,
+            )
+            return float(result[0]), str(result[1]), getattr(result, "passed", None)
+        finally:
+            host.release(
+                branch["branch_id"], timeout_ms=executor.remaining_ms(),
+                idempotency_key=f"{executor.context.run_id}:{node.node_id}:epoch-rescore-release",
+            )
 
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
         executor.check()
@@ -1272,6 +1296,11 @@ class RunExecutor:
                 challenge_mode=self.challenge_mode,
                 observe=self.extension if self.managed_parameters is not None else None,
             )
+            if self.search_policy == "versioned":
+                self.coordinator.set_rescore_fn(
+                    lambda node, rev: self.strategy.rescore_node(self, node, rev)
+                )
+                self.coordinator.note_revision(getattr(self.strategy, "oracle_version", None))
             self.coordinator.run()
             self.check()
             while author_thread.is_alive():

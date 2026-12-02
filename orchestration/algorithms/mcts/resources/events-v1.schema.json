@@ -184,6 +184,7 @@
             "parent_choice",
             "retry",
             "evaluation",
+            "epoch",
             "official_evaluation",
             "expansion",
             "oracle",
@@ -298,6 +299,17 @@
               "score": {"type": "number"},
               "purpose": {"type": "string"},
               "state_ref": {"type": "string"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "epoch"}}},
+          "then": {"properties": {"data": {
+            "required": ["revision", "node_count", "rescore_ms"],
+            "properties": {
+              "revision": {"type": "integer"},
+              "node_count": {"type": "integer"},
+              "rescore_ms": {"type": "number"}
             }
           }}}
         },

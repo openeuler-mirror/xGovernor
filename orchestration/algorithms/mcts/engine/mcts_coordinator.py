@@ -2,6 +2,8 @@
 from __future__ import annotations
 import os
 import math
+import threading
+import time
 from collections import deque
 from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -81,6 +83,20 @@ class Node:
 def backprop(node: Node, reward: float) -> None:
     while node: node.update(reward); node = node.parent
 
+
+def recompute_values(root: Node) -> None:
+    """Recompute ``value`` from current scores, keeping ``visits`` untouched."""
+    def walk(node: Node) -> float:
+        if node.failed:
+            return 0.0
+        total = node.score
+        for child in node.children:
+            total += walk(child)
+        node.value = total
+        return node.value
+    walk(root)
+
+
 def iter_tree(node: Node):
     yield node
     for child in node.children: yield from iter_tree(child)
@@ -158,10 +174,17 @@ class Coordinator:
         self._progress = SimpleQueue()
         self._child_indices: dict[str, int] = {}
         self._path_counts: dict[str, int] = {}
+        self._epoch_lock = threading.Lock()
+        self.latest_revision: int | None = None
+        self._pending_epoch_revision: int | None = None
+        self.epoch_in_progress = False
+        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None]] | None = None
 
     def run(self) -> Node:
         self.root.state_id = self.root.state_id or self.run_context.root_state_id
-        if self.max_concurrent > 1 or self.should_fork is not None:
+        if (self.max_concurrent > 1
+                or self.should_fork is not None
+                or self.search_policy == "versioned"):
             return self._run_concurrent()
         return self._run_serial()
 
@@ -232,6 +255,7 @@ class Coordinator:
         )
         try:
             while True:
+                self._drain_epoch_if_ready(queue, futures)
                 if first_error is None and (self.run_context.cancelled or self.should_stop()):
                     queue.clear()
 
@@ -297,6 +321,59 @@ class Coordinator:
     def on_progress(self, child: Node, event: dict) -> None:
         if self.should_fork is not None:
             self._progress.put((child, event))
+
+    def set_rescore_fn(self, fn) -> None:
+        self.rescore_fn = fn
+
+    def note_revision(self, revision: int | None) -> None:
+        if revision is None:
+            return
+        with self._epoch_lock:
+            if self.latest_revision is None or revision > self.latest_revision:
+                self.latest_revision = revision
+            if self.search_policy == "versioned":
+                if (self._pending_epoch_revision is None
+                        or revision > self._pending_epoch_revision):
+                    self._pending_epoch_revision = revision
+
+    def _drain_epoch_if_ready(self, queue, futures) -> None:
+        with self._epoch_lock:
+            if self._pending_epoch_revision is None:
+                return
+            if futures or queue:
+                return
+            revision = self._pending_epoch_revision
+            self._pending_epoch_revision = None
+            self.epoch_in_progress = True
+        try:
+            self._rebuild_epoch(revision)
+        finally:
+            self.epoch_in_progress = False
+
+    def _rebuild_epoch(self, revision: int) -> None:
+        if self.rescore_fn is None:
+            return
+        nodes = [
+            node for node in iter_tree(self.root)
+            if node is not self.root and not node.failed and node.state_id
+        ]
+        if not nodes:
+            return
+        started = time.monotonic()
+        for node in nodes:
+            try:
+                score, feedback, passed = self.rescore_fn(node, revision)
+            except Exception:
+                continue
+            node.record_evaluation(revision, float(score), str(feedback), passed)
+        recompute_values(self.root)
+        if self.observe:
+            self.observe(
+                "epoch",
+                revision=revision,
+                node_count=len(nodes),
+                rescore_ms=round((time.monotonic() - started) * 1000, 1),
+            )
 
     def _new_child(self, parent: Node) -> Node:
         index = self._child_indices.get(parent.node_id, len(parent.children))
