@@ -33,20 +33,5 @@
     }
   ],
   "lease_ttl_ms": 30000,
-  "export_max_bytes": 16777216,
-  "tasks": {
-    "swe_bench": {
-      "image": "swebench/sweb.eval.x86_64.{reference}:latest",
-      "working_directory": "/testbed",
-      "default_network_policy": "offline",
-      "instances": {}
-    },
-    "deepswe": {
-      "image": "deepswe/{reference}:latest",
-      "working_directory": "/testbed",
-      "default_network_policy": "allow_internet",
-      "instances": {}
-    }
-  },
-  "swebench_python": null
+  "export_max_bytes": 16777216
 }
