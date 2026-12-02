@@ -18,7 +18,7 @@ from typing import Any, Callable, Protocol
 
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.fork_judge import LLMForkPolicy
-from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, dynamic_fork_enabled, token_hesitation_policy
+from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, resolve_fork_policy, token_hesitation_policy
 from xgovernor_mcts import limits
 from xgovernor_mcts.engine.mcts_coordinator import (
     Coordinator,
@@ -760,14 +760,24 @@ class RunExecutor:
             default_timeout_ms=self.remaining_ms if self.legacy_host_timeouts else None,
         )
         self.strategy = strategy
+        mp = self.managed_parameters or {}
+        self.search_policy = str(mp.get("search_policy", "default"))
+        self.fork_policy = resolve_fork_policy(self.managed_parameters)
+        self.challenge = bool(mp.get("challenge", False))
+        self.challenge_mode = str(mp.get("challenge_mode", "any_pass"))
+
         self.should_fork = should_fork
         self._fork_disabled_reason = None
-        if self.should_fork is None and dynamic_fork_enabled():
+        if self.should_fork is not None:
+            self.fork_policy = "dynamic"
+        if self.fork_policy == "dynamic":
             if "job_progress" in self.context.granted_capabilities:
-                threshold = float(os.environ.get("XIAOO_MCTS_FORK_SCORE_THRESHOLD", str(DEFAULT_FORK_THRESHOLD)))
-                self.should_fork = LLMForkPolicy(token_hesitation_policy(threshold), self._complete_fork_judge, self.emit)
+                if self.should_fork is None:
+                    threshold = float(os.environ.get("XIAOO_MCTS_FORK_SCORE_THRESHOLD", str(DEFAULT_FORK_THRESHOLD)))
+                    self.should_fork = LLMForkPolicy(token_hesitation_policy(threshold), self._complete_fork_judge, self.emit)
             else:
-                self._fork_disabled_reason = "host did not grant job_progress"
+                self._fork_disabled_reason = "fork_policy=dynamic but host did not grant job_progress"
+                self.fork_policy = "fixed"
         self.coordinator = None
         self.thread = threading.Thread(target=self.run, name=f"mcts-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
@@ -1256,6 +1266,10 @@ class RunExecutor:
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.remaining_ms(),
                 should_fork=self.should_fork,
+                search_policy=self.search_policy,
+                fork_policy=self.fork_policy,
+                challenge=self.challenge,
+                challenge_mode=self.challenge_mode,
                 observe=self.extension if self.managed_parameters is not None else None,
             )
             self.coordinator.run()

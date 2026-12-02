@@ -135,7 +135,9 @@ class Coordinator:
                  step: Callable[[Node, Node, HostCapabilities], Expansion], max_expansions: int,
                  branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
                  should_stop=None, max_concurrent: int = 1, run: RunContext | None = None,
-                 should_fork: ForkDecision | None = None, observe=None):
+                 should_fork: ForkDecision | None = None, search_policy: str = "default",
+                 fork_policy: str = "fixed", challenge: bool = False,
+                 challenge_mode: str = "any_pass", observe=None):
         run_context = run_context or run
         if run_context is None: raise ValueError("run_context is required")
         self.root, self.host, self.run_context, self.step = root, host, run_context, step
@@ -148,6 +150,10 @@ class Coordinator:
         self.should_stop = should_stop or (lambda: False)
         self.observe = observe
         self.should_fork = should_fork
+        self.search_policy = search_policy
+        self.fork_policy = fork_policy
+        self.challenge = challenge
+        self.challenge_mode = challenge_mode
         self.dynamic_fork_count = 0
         self._progress = SimpleQueue()
         self._child_indices: dict[str, int] = {}
