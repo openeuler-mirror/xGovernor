@@ -87,12 +87,12 @@ class RunExecutorConfigTests(unittest.TestCase):
     def test_managed_passthrough(self):
         ex = self._executor(managed={
             "search_policy": "versioned",
-            "fork_policy": "pre_write",
+            "fork_policy": "fixed",
             "challenge": True,
             "challenge_mode": "all_pass",
         })
         self.assertEqual(ex.search_policy, "versioned")
-        self.assertEqual(ex.fork_policy, "pre_write")
+        self.assertEqual(ex.fork_policy, "fixed")
         self.assertTrue(ex.challenge)
         self.assertEqual(ex.challenge_mode, "all_pass")
         self.assertIsNone(ex.should_fork)

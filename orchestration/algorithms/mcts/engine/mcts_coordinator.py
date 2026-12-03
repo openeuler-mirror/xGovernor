@@ -46,6 +46,7 @@ class Node:
     branch_id: str | None = None
     job_id: str | None = None
     oracle_version: int | None = None
+    batch_id: int | None = None
     score: float = 0.0
     pending_children: int = 0
     solver_input: SolverInput | None = None
@@ -179,12 +180,18 @@ class Coordinator:
         self._pending_epoch_revision: int | None = None
         self.epoch_in_progress = False
         self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None]] | None = None
+        self.on_challenge: Callable[[int], None] | None = None
+        self._next_batch_counter = 0
+        self.batch_scores: dict[int, list[tuple[str, float]]] = {}
+        self.challenged_batches: set[tuple[int, int | None]] = set()
+        self.challenge_satisfied = False
 
     def run(self) -> Node:
         self.root.state_id = self.root.state_id or self.run_context.root_state_id
         if (self.max_concurrent > 1
                 or self.should_fork is not None
-                or self.search_policy == "versioned"):
+                or self.search_policy == "versioned"
+                or self.challenge):
             return self._run_concurrent()
         return self._run_serial()
 
@@ -256,7 +263,7 @@ class Coordinator:
         try:
             while True:
                 self._drain_epoch_if_ready(queue, futures)
-                if first_error is None and (self.run_context.cancelled or self.should_stop()):
+                if first_error is None and self._stop_requested():
                     queue.clear()
 
                 if first_error is None:
@@ -302,7 +309,7 @@ class Coordinator:
         return best_node(self.root)
 
     def _reserve(self, queue: deque[_Job]) -> bool:
-        if self.run_context.cancelled or self.should_stop():
+        if self._stop_requested():
             return False
         if self.expansion_count >= self.max_expansions:
             return False
@@ -311,10 +318,13 @@ class Coordinator:
             return False
         # Dynamic mode replaces pre-expansion: start one path, then append on events.
         count = 1 if self.should_fork is not None else self.branching
+        batch_id = self._next_batch_id()
         parent.pending_children += count
         self._path_counts[parent.node_id] = self._path_counts.get(parent.node_id, 0) + count
         for _ in range(count):
-            queue.append(_Job(parent, self._new_child(parent)))
+            child = self._new_child(parent)
+            child.batch_id = batch_id
+            queue.append(_Job(parent, child))
         self.expansion_count += 1
         return True
 
@@ -399,7 +409,7 @@ class Coordinator:
                 continue
             limit = 4 if source.turn_id == 1 else 2
             if (self.should_fork is None or self._path_counts.get(parent.node_id, 0) >= limit
-                    or self.run_context.cancelled or self.should_stop()):
+                    or self._stop_requested()):
                 continue
             if not source.solver_running or source.solver_input is None:
                 continue
@@ -413,7 +423,7 @@ class Coordinator:
                 raise TypeError("fork decision must return bool")
             if not decision:
                 continue
-            if not source.solver_running or self.run_context.cancelled or self.should_stop():
+            if not source.solver_running or self._stop_requested():
                 continue
             child = self._new_child(parent)
             child.fork_source = source.node_id
@@ -464,6 +474,54 @@ class Coordinator:
         child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
         parent.children.append(child)
         backprop(child, exp.score)
+        self._record_batch_score(child)
+        if self._batch_saturated(child.batch_id):
+            self._maybe_challenge(child.batch_id)
+
+    def _next_batch_id(self) -> int:
+        self._next_batch_counter += 1
+        return self._next_batch_counter
+
+    def _record_batch_score(self, child: Node) -> None:
+        if child.batch_id is None:
+            return
+        self.batch_scores.setdefault(child.batch_id, []).append((child.node_id, child.score))
+
+    def _batch_saturated(self, batch_id: int | None) -> bool:
+        if not self.challenge or batch_id is None:
+            return False
+        items = self.batch_scores.get(batch_id, [])
+        return len(items) == self.branching and all(score >= 1.0 for _, score in items)
+
+    def _maybe_challenge(self, batch_id: int) -> None:
+        if batch_id is None:
+            return
+        key = (batch_id, self.latest_revision)
+        if key in self.challenged_batches:
+            return
+        self.challenged_batches.add(key)
+        if self.on_challenge is not None:
+            self.on_challenge(batch_id)
+
+    def set_challenge_fn(self, fn: Callable[[int], None]) -> None:
+        self.on_challenge = fn
+
+    def finish_challenge(self, success: bool) -> None:
+        if success:
+            self.challenge_satisfied = True
+
+    def _stop_requested(self) -> bool:
+        return (self.run_context.cancelled or self.should_stop() or self.challenge_satisfied)
+
+    def batch_nodes(self, batch_id: int):
+        parent: Node | None = None
+        children: list[Node] = []
+        for node in iter_tree(self.root):
+            if node.batch_id == batch_id:
+                children.append(node)
+                if parent is None:
+                    parent = node.parent
+        return parent, children
 
     def _eligible_leaves(self, node: Node):
         if node.failed or node.pending_children:

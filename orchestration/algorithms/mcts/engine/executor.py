@@ -651,6 +651,41 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:{node.node_id}:epoch-rescore-release",
             )
 
+    def run_challenge(self, executor: "RunExecutor", batch_id: int):
+        """Run a saturated-batch challenge: revise the oracle, rescore the batch, judge."""
+        coordinator = getattr(executor, "coordinator", None)
+        if coordinator is None:
+            return False, []
+        parent, children = coordinator.batch_nodes(batch_id)
+        if not children or parent is None:
+            return False, []
+        findings = [child.query for child in children if child.query and child.query.strip()]
+        if not findings:
+            return False, []
+        previous = self.oracle_version
+        executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
+        self._sync_author(executor, "\n".join(findings),
+                          [child.node_id for child in children])
+        new_revision = self.oracle_version
+        if new_revision == previous:
+            return False, []
+        passed_nodes = []
+        for child in children:
+            score, feedback, passed = self.rescore_node(executor, child, new_revision)
+            child.record_evaluation(new_revision, score, feedback, passed)
+            if score >= 1.0:
+                passed_nodes.append(child.node_id)
+        if executor.search_policy == "versioned":
+            coordinator.note_revision(new_revision)
+        if executor.challenge_mode == "any_pass":
+            success = bool(passed_nodes)
+        else:
+            success = len(passed_nodes) == len(children)
+        executor.extension("challenge_result", parent_id=parent.node_id, success=success,
+                           mode=executor.challenge_mode, passed_nodes=passed_nodes)
+        coordinator.finish_challenge(success)
+        return success, passed_nodes
+
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
         executor.check()
         coordinator = getattr(executor, "coordinator", None)
@@ -794,6 +829,10 @@ class RunExecutor:
         self._fork_disabled_reason = None
         if self.should_fork is not None:
             self.fork_policy = "dynamic"
+        if self.challenge and self.fork_policy != "fixed":
+            self.emit("plugin.progress", {
+                "summary": "challenge requires fork_policy=fixed; challenge disabled"})
+            self.challenge = False
         if self.fork_policy == "dynamic":
             if "job_progress" in self.context.granted_capabilities:
                 if self.should_fork is None:
@@ -950,6 +989,8 @@ class RunExecutor:
         return self._usage_blocks_turns() or self._token_exhausted() or self._time_exhausted()
 
     def _stop_reason(self) -> str:
+        if getattr(self.coordinator, "challenge_satisfied", False):
+            return "challenge_satisfied"
         if self._usage_blocks_turns():
             return "token_usage_incomplete"
         if self._token_exhausted():
@@ -1301,6 +1342,9 @@ class RunExecutor:
                     lambda node, rev: self.strategy.rescore_node(self, node, rev)
                 )
                 self.coordinator.note_revision(getattr(self.strategy, "oracle_version", None))
+            if self.challenge:
+                self.coordinator.set_challenge_fn(
+                    lambda batch_id: self.strategy.run_challenge(self, batch_id))
             self.coordinator.run()
             self.check()
             while author_thread.is_alive():

@@ -185,6 +185,8 @@
             "retry",
             "evaluation",
             "epoch",
+            "challenge_started",
+            "challenge_result",
             "official_evaluation",
             "expansion",
             "oracle",
@@ -314,6 +316,28 @@
           }}}
         },
         {
+          "if": {"properties": {"name": {"const": "challenge_started"}}},
+          "then": {"properties": {"data": {
+            "required": ["parent_id", "revision"],
+            "properties": {
+              "parent_id": {"type": "string"},
+              "revision": {"type": "integer"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "challenge_result"}}},
+          "then": {"properties": {"data": {
+            "required": ["parent_id", "success", "mode", "passed_nodes"],
+            "properties": {
+              "parent_id": {"type": "string"},
+              "success": {"type": "boolean"},
+              "mode": {"enum": ["all_pass", "any_pass"]},
+              "passed_nodes": {"type": "array", "items": {"type": "string"}}
+            }
+          }}}
+        },
+        {
           "if": {"properties": {"name": {"const": "official_evaluation"}}},
           "then": {"properties": {"data": {
             "required": ["node_id", "status"],
@@ -413,7 +437,8 @@
                       "token_budget",
                       "token_usage_incomplete",
                       "node_budget",
-                      "time_budget"
+                      "time_budget",
+                      "challenge_satisfied"
                     ]
                   },
                   "remaining_tokens": {
