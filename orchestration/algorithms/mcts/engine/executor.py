@@ -29,6 +29,7 @@ from xgovernor_mcts.engine.mcts_coordinator import (
     SolverInput,
     iter_tree,
     max_concurrent_from_env,
+    recompute_values,
 )
 from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.retest_gate import RetestGate, retest_gate_enabled
@@ -651,36 +652,83 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:{node.node_id}:epoch-rescore-release",
             )
 
+    def _challenge_evidence(self, executor: "RunExecutor", root: Node) -> str:
+        """Collect every completed leaf's diff so the author can hunt blind spots."""
+        host = executor.host
+        base = self.search_root_state_id or executor.context.root_state_id
+        leaves = [
+            node for node in iter_tree(root)
+            if node is not root and not node.children and node.state_id and not node.failed
+        ]
+        per_candidate = min(24000, 64000 // max(1, len(leaves)))
+        blocks = [
+            "CHALLENGE: all current leaves passed. Independently seek task-grounded "
+            "counterexamples and shared blind spots."
+        ]
+        for node in leaves:
+            branch = self._fork_for_scoring(
+                executor, host, node.state_id,
+                f"{executor.context.run_id}:{node.node_id}:challenge-evidence-fork",
+            )
+            try:
+                try:
+                    patch = host.diff(
+                        branch["branch_id"], base, timeout_ms=executor.remaining_ms(),
+                    )
+                except Exception:
+                    patch = ""
+            finally:
+                host.release(
+                    branch["branch_id"], timeout_ms=executor.remaining_ms(),
+                    idempotency_key=f"{executor.context.run_id}:{node.node_id}:challenge-evidence-release",
+                )
+            artifact = (patch or "").strip()[:per_candidate] or "(no product change)"
+            blocks.append(f"Candidate {node.node_id}, evaluation {node.feedback}\n{artifact}")
+        return "\n".join(blocks)
+
+    def _rescore_all(self, executor: "RunExecutor", root: Node, revision: int) -> list[str]:
+        """Re-score the whole tree with the current oracle; return passing node ids."""
+        nodes = [
+            node for node in iter_tree(root)
+            if node is not root and not node.failed and node.state_id
+        ]
+        passed_nodes: list[str] = []
+        for node in nodes:
+            try:
+                score, feedback, passed = self.rescore_node(executor, node, revision)
+            except Exception:
+                continue
+            node.record_evaluation(revision, float(score), str(feedback), passed)
+            if score >= 1.0:
+                passed_nodes.append(node.node_id)
+        recompute_values(root)
+        return passed_nodes
+
     def run_challenge(self, executor: "RunExecutor", batch_id: int):
-        """Run a saturated-batch challenge: revise the oracle, rescore the batch, judge."""
+        """Saturation challenge: force author revision, rescore the whole tree, judge."""
         coordinator = getattr(executor, "coordinator", None)
         if coordinator is None:
             return False, []
         parent, children = coordinator.batch_nodes(batch_id)
         if not children or parent is None:
             return False, []
-        findings = [child.query for child in children if child.query and child.query.strip()]
-        if not findings:
-            return False, []
         previous = self.oracle_version
         executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
-        self._sync_author(executor, "\n".join(findings),
-                          [child.node_id for child in children])
+        evidence = self._challenge_evidence(executor, coordinator.root)
+        self._sync_author(executor, evidence, [child.node_id for child in children])
         new_revision = self.oracle_version
         if new_revision == previous:
             return False, []
-        passed_nodes = []
-        for child in children:
-            score, feedback, passed = self.rescore_node(executor, child, new_revision)
-            child.record_evaluation(new_revision, score, feedback, passed)
-            if score >= 1.0:
-                passed_nodes.append(child.node_id)
-        if executor.search_policy == "versioned":
-            coordinator.note_revision(new_revision)
+        passed_nodes = self._rescore_all(executor, coordinator.root, new_revision)
+        coordinator.consume_revision(new_revision)
+        nodes = [
+            node for node in iter_tree(coordinator.root)
+            if node is not coordinator.root and not node.failed and node.state_id
+        ]
         if executor.challenge_mode == "any_pass":
             success = bool(passed_nodes)
         else:
-            success = len(passed_nodes) == len(children)
+            success = bool(nodes) and len(passed_nodes) == len(nodes)
         executor.extension("challenge_result", parent_id=parent.node_id, success=success,
                            mode=executor.challenge_mode, passed_nodes=passed_nodes)
         coordinator.finish_challenge(success)

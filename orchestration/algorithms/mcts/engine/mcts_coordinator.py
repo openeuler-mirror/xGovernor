@@ -368,6 +368,20 @@ class Coordinator:
                         or revision > self._pending_epoch_revision):
                     self._pending_epoch_revision = revision
 
+    def consume_revision(self, revision: int | None) -> None:
+        """Record an already-rescored revision without queuing another epoch.
+
+        Challenge forces a whole-tree rescore inline; it must not also leave a
+        pending epoch that would rescore the same revision again on the next
+        coordinator loop.
+        """
+        if revision is None:
+            return
+        with self._epoch_lock:
+            if self.latest_revision is None or revision > self.latest_revision:
+                self.latest_revision = revision
+            self._pending_epoch_revision = None
+
     def _drain_epoch_if_ready(self, queue, futures) -> None:
         with self._epoch_lock:
             if self._pending_epoch_revision is None:

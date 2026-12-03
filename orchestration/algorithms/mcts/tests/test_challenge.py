@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import jsonschema
 
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node
-from xgovernor_mcts.engine.executor import RunExecutor
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_sdk.rpc_transport import MockTransport
 
 from test_plugin_safety_gates import _params
@@ -146,6 +147,79 @@ class ChallengeRunExecutorTests(unittest.TestCase):
         ex = RunExecutor(_params(), MockTransport(), lambda *_: None,
                          managed_parameters={"challenge": True, "fork_policy": "pre_write"})
         self.assertTrue(ex.challenge)
+
+
+class RunChallengeTests(unittest.TestCase):
+    """run_challenge must force an author revision and rescore the whole tree,
+    even when no solver emitted a <query> finding."""
+
+    def _strategy(self):
+        task = SimpleNamespace(
+            spec=SimpleNamespace(id="generic", oracle_rel_path="verify.sh"),
+            oracle_host_path=None,
+            issue_text=lambda: "goal",
+            prompt_repo="/repo",
+        )
+        strategy = BenchmarkStrategy(task, scorer=lambda *args, **kwargs: (1.0, "ok"))
+        strategy._published_oracle = (0, b"verify", "state-author")
+        return strategy
+
+    def _executor(self, coordinator, strategy):
+        class Stub:
+            pass
+        executor = Stub()
+        executor.coordinator = coordinator
+        executor.strategy = strategy
+        executor.search_policy = "default"
+        executor.challenge_mode = "any_pass"
+        executor.events = []
+
+        def extension(name, **data):
+            executor.events.append((name, data))
+        executor.extension = extension
+        return executor
+
+    def test_forces_author_revision_and_full_rescore_without_findings(self):
+        coordinator, root = make_coord(challenge=True, branching=3)
+        c0 = Node("root/c0", parent=root, batch_id=7, score=1.0, state_id="s0")
+        c1 = Node("root/c1", parent=root, batch_id=7, score=1.0, state_id="s1")
+        c2 = Node("root/c2", parent=root, batch_id=7, score=1.0, state_id="s2")
+        root.children = [c0, c1, c2]
+
+        strategy = self._strategy()
+        strategy._challenge_evidence = lambda executor, root: "evidence"
+
+        def fake_sync_author(executor, query, triggers):
+            strategy._published_oracle = (1, b"verify-v2", "state-author")
+        strategy._sync_author = fake_sync_author
+        strategy._rescore_all = lambda executor, root, revision: ["root/c0", "root/c1"]
+
+        executor = self._executor(coordinator, strategy)
+        success, passed = strategy.run_challenge(executor, 7)
+
+        self.assertTrue(success)
+        self.assertEqual(passed, ["root/c0", "root/c1"])
+        names = [name for name, _ in executor.events]
+        self.assertIn("challenge_started", names)
+        self.assertIn("challenge_result", names)
+        self.assertTrue(coordinator.challenge_satisfied)
+
+    def test_no_revision_change_returns_false(self):
+        coordinator, root = make_coord(challenge=True, branching=3)
+        c0 = Node("root/c0", parent=root, batch_id=7, score=1.0, state_id="s0")
+        c1 = Node("root/c1", parent=root, batch_id=7, score=1.0, state_id="s1")
+        c2 = Node("root/c2", parent=root, batch_id=7, score=1.0, state_id="s2")
+        root.children = [c0, c1, c2]
+
+        strategy = self._strategy()
+        strategy._challenge_evidence = lambda executor, root: "evidence"
+        strategy._sync_author = lambda executor, query, triggers: None  # no revision
+        executor = self._executor(coordinator, strategy)
+
+        success, passed = strategy.run_challenge(executor, 7)
+        self.assertFalse(success)
+        self.assertEqual(passed, [])
+        self.assertFalse(coordinator.challenge_satisfied)
 
 
 if __name__ == "__main__":
