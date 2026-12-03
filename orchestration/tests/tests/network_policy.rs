@@ -5,7 +5,6 @@ use serde_json::json;
 
 fn recorded_config(policy: NetworkPolicy) -> RunConfig {
     serde_json::from_value(json!({
-        "budget": {"max_tokens": 1000, "max_time_ms": 30000},
         "network_policy": policy,
         "backend": {"selection": "explicit", "backend": "e2b"},
         "requirements": {

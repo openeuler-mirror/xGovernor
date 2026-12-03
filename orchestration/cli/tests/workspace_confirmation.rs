@@ -64,10 +64,10 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         "start_key":"workspace", "goal":"test local source", "content":"",
         "code_source":{"kind":"local_repository","path":repository},
         "config":{
-            "budget":{"max_tokens":1,"max_time_ms":1000},"network_policy":"offline",
+            "network_policy":"offline",
             "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false}
         },
-        "approval":{"budget":{"max_tokens":1,"max_time_ms":1000}}
+        "approval":{}
     });
     std::fs::write(root.join("request.json"), request.to_string()).unwrap();
     let run = |config: &Value, args: &[&str]| {
@@ -134,11 +134,11 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
         "start_key":"selection", "goal":"test selection", "content":"",
         "code_source":{"kind":"snapshot","state_id":"test"},
         "config":{
-            "budget":{"max_tokens":1,"max_time_ms":1000},"network_policy":"offline",
+            "network_policy":"offline",
             "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
             "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}
         },
-        "approval":{"budget":{"max_tokens":1,"max_time_ms":1000}}
+        "approval":{}
     });
     let run = |request: &Value| {
         std::fs::write(root.join("request.json"), request.to_string()).unwrap();
@@ -194,11 +194,10 @@ fn cli_and_stdio_normalize_the_same_start_requests() {
         r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
     )
     .unwrap();
-    let budget = json!({"max_tokens":1,"max_time_ms":1000});
     let request = json!({
         "start_key":"parity","goal":"repair","content":"",
         "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-        "config":{"budget":budget},"approval":{"budget":budget},
+        "config":{},"approval":{},
         "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
     });
     let command = || {
@@ -210,16 +209,14 @@ fn cli_and_stdio_normalize_the_same_start_requests() {
         (request.clone(), "backend_unavailable", false),
         (request.clone(), "invalid_request", false),
         (request.clone(), "invalid_request", true),
-        (request, "budget_approval_mismatch", false),
     ] {
         match code {
-            "invalid_request" if unknown => raw["config"]["budget"]["max_token"] = json!(2),
+            "invalid_request" if unknown => raw["config"]["budget"] = json!({"max_tokens":2}),
             "invalid_request" => {
                 raw["config"]["algorithm"] = json!({
                     "namespace":"mcts", "version":"1", "schema":"v1", "parameters":{"branching":2}
                 })
             }
-            "budget_approval_mismatch" => raw["approval"]["budget"]["max_tokens"] = json!(2),
             _ => {}
         }
         std::fs::write(root.join("request.json"), raw.to_string()).unwrap();
@@ -254,7 +251,7 @@ fn cli_and_stdio_normalize_the_same_start_requests() {
         assert_eq!(cli["code"], code);
         assert_eq!(cli, mcp);
         if unknown {
-            assert_eq!(cli["message"], "unknown field $.config.budget.max_token");
+            assert_eq!(cli["message"], "unknown field $.config.budget");
         }
     }
 }

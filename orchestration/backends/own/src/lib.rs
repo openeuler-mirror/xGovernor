@@ -1031,11 +1031,6 @@ impl ExecutionBackend for OwnBackend {
             independent_branches: true,
             can_reset_history: true,
         };
-        if execution::supports_turn_token_budget(self.0.runtime.as_ref()) {
-            declaration
-                .capabilities
-                .insert(Capability::AgentTurnTokenBudget);
-        }
         if self.supports_workspace_packages() {
             declaration
                 .capabilities
@@ -1458,14 +1453,6 @@ impl ExecutionBackend for OwnBackend {
     }
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
         self.check(&r.context.call, Some(Capability::AgentTurn))?;
-        if r.token_budget.is_some()
-            && !execution::supports_turn_token_budget(self.0.runtime.as_ref())
-        {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "runtime does not enforce a turn token budget",
-            ));
-        }
         if r.profile.is_some() {
             return Err(error(
                 ErrorCode::Unsupported,
@@ -1493,8 +1480,8 @@ impl ExecutionBackend for OwnBackend {
                 binding: b.agent_binding(b.0.llm.as_ref()),
                 reasoning_effort: None, ext: Default::default(),
             };
-            let mut events = match execution::submit_turn_with_budget(
-                &b.0.turns, b.0.runtime.as_ref(), input, request.token_budget,
+            let mut events = match execution::submit_turn(
+                &b.0.turns, b.0.runtime.as_ref(), input,
             ).await {
                 Ok(events) => events,
                 Err(reason) => {
@@ -1557,7 +1544,7 @@ impl ExecutionBackend for OwnBackend {
                                     ).ok()
                                 }).flatten();
                                 let state = failed_runtime_turn(
-                                    error, usage, request.token_budget.is_some(), expired,
+                                    error, usage, expired,
                                 );
                                 let state = match (observed, state) {
                                     (Some(outcome), JobState::Failed(failure))
@@ -1604,7 +1591,6 @@ fn completed_turn(
     let outcome = match outcome {
         RuntimeTurnOutcome::MaxTurns => Some(AgentTurnOutcome::MaxTurns),
         RuntimeTurnOutcome::ModelOutputLimit => Some(AgentTurnOutcome::ModelOutputLimit),
-        RuntimeTurnOutcome::BudgetExhausted => Some(AgentTurnOutcome::BudgetExhausted),
         _ => None,
     };
     JobState::Completed(JobCompleted {
@@ -1654,7 +1640,6 @@ fn command_partial(result: &Result<ExecResult, OperationError>) -> Option<String
 fn failed_runtime_turn(
     error: platform_contracts_agent::RuntimeFailure,
     usage: RuntimeUsage,
-    budgeted: bool,
     expired: bool,
 ) -> JobState {
     let observed = &error.details["observed_usage"];
@@ -1672,10 +1657,8 @@ fn failed_runtime_turn(
             counts.insert("observed_total_tokens".into(), total);
         }
         counts
-    } else if budgeted {
-        [("observed_total_tokens".into(), usage.total_tokens)].into()
     } else {
-        BTreeMap::new()
+        [("observed_total_tokens".into(), usage.total_tokens)].into()
     };
     if expired && error.code != "operation_result_unknown" {
         failed("deadline_exceeded", "Agent deadline expired", counts)
@@ -1717,7 +1700,6 @@ mod tests {
                 output_tokens: 0,
                 total_tokens: 7,
             },
-            false,
             true,
         );
         let JobState::Failed(receipt) = state else {

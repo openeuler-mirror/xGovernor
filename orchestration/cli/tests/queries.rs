@@ -9,10 +9,10 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     let db = rusqlite::Connection::open(runs.join("runs.sqlite")).unwrap();
     let record = json!({
         "request": {"start_key":"key","goal":"goal","content":"", "code_source":{"kind":"snapshot","state_id":"state"},
-            "config":{"budget":{"max_tokens":1,"max_time_ms":1000},"network_policy":"offline","backend":{"selection":"auto"},
+            "config":{"network_policy":"offline","backend":{"selection":"auto"},
                 "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":1,"max_time_ms":1000}}},
+            "approval":{}},
         "summary":{"run_id":"run","status":"completed","summary":"done","backend":"e2b","cleanup":"complete"},
         "owner":null,"accepted_ms":0,"started_ms":null,"usage":{"tokens":0,"cost_microunits":0},"result":null
     });

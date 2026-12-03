@@ -164,8 +164,7 @@ fn runtime_capability(
         platform_contracts_agent::RuntimeCapability::ReasoningControl => {
             session_contract::SessionRuntimeCapability::ReasoningControl
         }
-        platform_contracts_agent::RuntimeCapability::HardTurnTokenBudget
-        | platform_contracts_agent::RuntimeCapability::ModelDescription
+        platform_contracts_agent::RuntimeCapability::ModelDescription
         | platform_contracts_agent::RuntimeCapability::RecentTurnTexts
         | platform_contracts_agent::RuntimeCapability::Unknown => return None,
     })

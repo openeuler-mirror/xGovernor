@@ -18,7 +18,7 @@ class P1MockTests(unittest.TestCase):
     def test_lifecycle_idempotency_and_terminal_wait(self):
         registry = RunRegistry()
         registry.initialize(init_params())
-        params = {"plugin_id": "mcts", "run_id": "r1", "session_id": "s", "turn_id": "t", "root_state_id": "state-root", "goal": "fix", "content": "ctx", "budget": {"max_iters": 5, "branching": 3, "max_time_ms": 1, "max_tokens": 1}, "granted_capabilities": ["snapshot", "fork", "agent_turn"]}
+        params = {"plugin_id": "mcts", "run_id": "r1", "session_id": "s", "turn_id": "t", "root_state_id": "state-root", "goal": "fix", "content": "ctx", "search": {"max_iters": 5, "branching": 3}, "granted_capabilities": ["snapshot", "fork", "agent_turn"]}
         self.assertEqual(registry.start(params)["status"], "accepted")
         self.assertEqual(registry.start(dict(params))["run_id"], "r1")
         registry.emit("plugin.started", {"plugin_id": "mcts", "run_id": "r1", "sequence": 1, "summary": "running"})
@@ -143,7 +143,7 @@ class LifecycleServerMockTests(unittest.TestCase):
         transport = MockTransport()
         server = LifecycleServer(transport, executor_factory=StubExecutor)
         server.handle(request(1, 'plugin.initialize', {**init_params()}))
-        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','budget':{'max_iters':5,'branching':3,'max_time_ms':1,'max_tokens':1},'granted_capabilities':init_params()['available_capabilities']}
+        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','search':{'max_iters':5,'branching':3},'granted_capabilities':init_params()['available_capabilities']}
 
         self.assertIsNone(server.handle(request(2, 'plugin.start', start_params)))
 
@@ -181,7 +181,7 @@ class LifecycleServerMockTests(unittest.TestCase):
         caps = init_params()['available_capabilities']
         init = server.handle(request(1, 'plugin.initialize', {**init_params()}))
         self.assertEqual(init['result']['api_version'], 'mcts.rpc.v1')
-        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','budget':{'max_iters':5,'branching':3,'max_time_ms':1,'max_tokens':1},'granted_capabilities':caps}
+        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','search':{'max_iters':5,'branching':3},'granted_capabilities':caps}
         self.assertIsNone(server.handle(request(2,'plugin.start',start_params)))
         start_reply = None
         deadline = time.monotonic() + 2.0
@@ -217,7 +217,7 @@ class MockLifecycleExecutorTests(unittest.TestCase):
             'plugin_id': 'mcts',
             'run_id': 'mock-run-1',
             'root_state_id': 'state-root',
-            'budget': {'max_iters': 1, 'branching': 1, 'max_time_ms': 1000, 'max_tokens': 1000},
+            'search': {'max_iters': 1, 'branching': 1},
         }
         events: list[tuple[str, dict]] = []
         executor = MockRunExecutor(params, None, lambda method, payload: events.append((method, payload)))

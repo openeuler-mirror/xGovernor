@@ -36,7 +36,6 @@ pub enum RuntimeTurnOutcome {
     Complete,
     MaxTurns,
     ModelOutputLimit,
-    BudgetExhausted,
     Cancelled,
 }
 

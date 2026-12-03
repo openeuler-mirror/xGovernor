@@ -44,20 +44,8 @@ pub async fn command(
     Ok(response)
 }
 
-fn confirmation_text(preview: &Value) -> Result<String> {
-    let mut text = serde_json::to_string_pretty(preview)?;
-    if let Some(budget) = preview.get("budget") {
-        for (field, label) in [("max_tokens", "Token 上限"), ("max_time_ms", "时间上限")] {
-            if budget[field].is_null() {
-                text.push_str(&format!("\n{label} 不限"));
-            }
-        }
-    }
-    Ok(text)
-}
-
 fn confirm_workspace(preview: &Value) -> Result<()> {
-    eprintln!("{}", confirmation_text(preview)?);
+    eprintln!("{}", serde_json::to_string_pretty(preview)?);
     eprint!("Start this run? Type yes to confirm: ");
     io::stderr().flush()?;
     let mut reply = String::new();
@@ -75,7 +63,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn confirmation_shows_unlimited_and_explicit_limits() {
+    fn confirmation_redacts_secrets_and_omits_token() {
         let config = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
         }))
@@ -86,24 +74,9 @@ mod tests {
             .unwrap();
         let mut preview = confirmation(&request, None);
         preview["goal"] = json!("repair db_password=fictional-preview");
-        let text = confirmation_text(&confirmation_view(&preview, &config)).unwrap();
+        let text = serde_json::to_string_pretty(&confirmation_view(&preview, &config)).unwrap();
         assert!(!text.contains(preview["confirm_token"].as_str().unwrap()));
         assert!(!text.contains("fictional-preview"));
-        assert!(text.contains("Token 上限 不限"));
-        assert!(text.contains("时间上限 不限"));
-
-        let (request, _) = Command::parse(
-            "repair --task generic --ref fixture --max-tokens 1200 --max-minutes 2",
-            false,
-        )
-        .unwrap()
-        .request(&config, CommandSource::Local, None)
-        .unwrap();
-        let text = confirmation_text(&confirmation(&request, None)).unwrap();
-        assert!(
-            text.contains(r#""max_tokens": 1200"#) && text.contains(r#""max_time_ms": 120000"#)
-        );
-        assert!(!text.contains("不限"));
     }
 }
 

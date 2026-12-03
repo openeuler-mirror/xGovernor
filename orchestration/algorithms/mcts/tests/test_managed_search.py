@@ -31,7 +31,7 @@ class ManagedSearchTests(unittest.TestCase):
                 ({}, None),
                 ({"legacy_host_timeouts": True}, 1_800_000),
             ):
-                params = _params(100)
+                params = _params()
                 params["granted_capabilities"].append("inspect")
                 executor = RunExecutor(params, MockTransport(), lambda *_: None, **options)
                 with patch.object(executor.host.peer, "call", return_value=response) as call:
@@ -73,7 +73,7 @@ class ManagedSearchTests(unittest.TestCase):
                 task = SimpleNamespace(spec=SimpleNamespace(id="generic"), instance_id=task_id)
                 with chdir(run):
                     executor = RunExecutor(
-                        _params(100), None, lambda *_: None,
+                        _params(), None, lambda *_: None,
                         strategy=SimpleNamespace(task=task), managed_parameters={},
                     )
                 executor._write_output("artifact.txt", str(index))
@@ -100,7 +100,7 @@ class ManagedSearchTests(unittest.TestCase):
         transport = BlockingTransport()
         params = _params()
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
-        params["budget"]["branching"] = 1
+        params["search"]["branching"] = 1
         repo = SANDBOX_PATHS.repository
         answer_file = f"{repo}/answer.py"
         product = "answer = 42\n"
@@ -117,7 +117,7 @@ class ManagedSearchTests(unittest.TestCase):
                                "task": {"mode": "generic", "arguments": {"goal": "match token=old"}}},
             }}}}))
             transport.inject(request("initialize", "plugin.initialize", {
-                "plugin_id": "mcts", "supported_api_versions": ["mcts.rpc.v1", "mcts.rpc.v1.1"],
+                "plugin_id": "mcts", "supported_api_versions": ["mcts.rpc.v1"],
                 "host_version": "test", "available_capabilities": params["granted_capabilities"],
             }))
             transport.inject(request("start", "plugin.start", params))
@@ -133,7 +133,7 @@ class ManagedSearchTests(unittest.TestCase):
                         continue
                     if "method" not in message:
                         if message["id"] == "initialize":
-                            self.assertEqual(message["result"]["api_version"], "mcts.rpc.v1.1")
+                            self.assertEqual(message["result"]["api_version"])
                         continue
                     method = message["method"]
                     payload = message["params"]
@@ -240,8 +240,8 @@ class ManagedSearchTests(unittest.TestCase):
                            Evaluation(0.75, "retest failed", False),
                            Evaluation(0.75, "replacement checked", False)))
             strategy = BenchmarkStrategy(task, lambda *_args, **_kwargs: next(grades))
-            params = _params(100)
-            params["budget"].update(max_iters=1, branching=1)
+            params = _params()
+            params["search"].update(max_iters=1, branching=1)
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
                               managed_parameters={"max_concurrent": 1})
             run.host = host
@@ -308,8 +308,8 @@ class ManagedSearchTests(unittest.TestCase):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
                 events, finished = [], []
                 strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
-                params = _params(100)
-                params["budget"].update(max_iters=0, branching=2, max_time_ms=30_000)
+                params = _params()
+                params["search"].update(max_iters=0, branching=2)
                 run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
                                   managed_parameters={"max_concurrent": 2})
                 run.host = Host(profile)

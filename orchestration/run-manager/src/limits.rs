@@ -1,4 +1,4 @@
-use platform_deployment::limits::{min_limit, AgentLimits};
+use platform_deployment::limits::AgentLimits;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -149,21 +149,12 @@ impl Limits {
                 command.env(name, value.to_string());
             }
         }
-        if let Some(value) = std::env::var_os("XIAOO_MCTS_TOKEN_FUSE_LIMIT") {
-            command.env("XIAOO_MCTS_TOKEN_FUSE_LIMIT", value);
-        }
     }
 
-    pub fn operation_timeout_ms(
-        &self,
-        method: &str,
-        job_timeout_ms: Option<u64>,
-        remaining_ms: Option<u64>,
-    ) -> Option<u64> {
-        let limit = match method {
-            "host.agent_turn" | "host.exec" => job_timeout_ms,
+    pub fn operation_timeout_ms(&self, method: &str) -> Option<u64> {
+        match method {
+            "host.agent_turn" | "host.exec" => None,
             _ => self.host_operation_timeout_ms,
-        };
-        min_limit(limit, remaining_ms).map(|limit| limit.max(1))
+        }
     }
 }

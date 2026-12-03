@@ -59,14 +59,8 @@ impl XiaooStart {
             options.interactive,
             limits,
         )?;
-        let (probe_config, _) = model::launch_config(
-            &model,
-            &options.reasoning,
-            None,
-            false,
-            false,
-            limits,
-        )?;
+        let (probe_config, _) =
+            model::launch_config(&model, &options.reasoning, None, false, false, limits)?;
         if snapshot
             .as_ref()
             .is_some_and(|state| model::protected(&state.conversation, &credentials))

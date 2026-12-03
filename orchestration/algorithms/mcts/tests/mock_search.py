@@ -58,25 +58,21 @@ class MockExecutor:
         self.params = params
         self.host = host
         self.strategy = strategy
-        self.budget = params["budget"]
         self.context = RunContext(
             params["plugin_id"],
             params["run_id"],
             params["root_state_id"],
             set(params["granted_capabilities"]),
         )
-        self.deadline = time.monotonic() + self.budget["max_time_ms"] / 1000
         self.tokens = 0
         self.events: list[dict[str, Any]] = []
 
-    def operation_timeout_ms(self) -> int:
-        return max(1, int((self.deadline - time.monotonic()) * 1000))
+    def operation_timeout_ms(self) -> None:
+        return None
 
     def check(self) -> None:
         if self.context.cancelled:
             raise RuntimeError("mock run cancelled")
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError("run time budget exhausted")
 
     def emit(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         event = notification(
@@ -125,11 +121,9 @@ def mock_params(max_iters: int, branching: int) -> dict[str, Any]:
         "root_state_id": "state-root",
         "goal": "mock search",
         "content": "mock content",
-        "budget": {
+        "search": {
             "max_iters": max_iters,
             "branching": branching,
-            "max_time_ms": 60_000,
-            "max_tokens": 1_000_000,
         },
         "granted_capabilities": [
             "snapshot",

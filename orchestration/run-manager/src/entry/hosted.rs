@@ -373,11 +373,11 @@ mod tests {
             "start_key":"start", "goal":"goal", "content":"",
             "code_source":{"kind":"snapshot","state_id":"checkpoint"},
             "source_session":source,
-            "config":{"budget":{"max_tokens":1,"max_time_ms":90000},"network_policy":"offline",
+            "config":{"network_policy":"offline",
                 "backend":{"selection":"explicit","backend":"e2b"},
                 "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
                 "algorithm":{"namespace":"probe","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":1,"max_time_ms":90000}}
+            "approval":{}
         })).unwrap();
         let config: Configuration = serde_json::from_value(json!({
             "runs_dir":directory.path(), "algorithms_dir":directory.path(), "models":{},

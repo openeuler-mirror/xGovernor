@@ -6,7 +6,7 @@ import base64
 from typing import Any, Callable
 
 from xgovernor_sdk.protocol import (
-    AgentTurnBudgetExhausted, AgentTurnUsageIncomplete, ProtocolError, RpcErrorCode,
+    ProtocolError,
     require_capability, validate_result,
 )
 from xgovernor_sdk.job_registry import JobRegistry
@@ -46,10 +46,6 @@ class RpcHostCapabilities:
         if "error" in response:
             error = response["error"]
             message = f"host RPC {method} failed: {error['code']} {error['message']}"
-            if method == "host.agent_turn" and error["code"] == RpcErrorCode.BUDGET_EXHAUSTED:
-                if error.get("data", {}).get("code") == "token_usage_incomplete":
-                    raise AgentTurnUsageIncomplete(message)
-                raise AgentTurnBudgetExhausted(message)
             raise ProtocolError(message)
         validate_result(method, response["result"])
         return response["result"]

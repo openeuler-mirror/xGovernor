@@ -250,17 +250,13 @@ impl SessionRunApplication {
             token: None,
             start_key: turn.client_request_id.as_deref(),
         });
-        let approval = approval.unwrap_or_else(|| match config.get("budget") {
-            Some(budget) => json!({"budget":budget}),
-            None => json!({}),
-        });
         let raw = Self::slash_request(
             turn.client_request_id
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             goal,
             config,
-            approval,
+            approval.unwrap_or_else(|| json!({})),
             algorithm,
             algorithm_parameters,
         );
@@ -354,15 +350,8 @@ impl SessionRunApplication {
         let client_id = lease.client_id.as_deref().ok_or(EntryError::Unavailable)?;
         let job = self
             .store
-            .admit(job, client_id, |request| {
-                orchestration_run_manager::config::check_request_cost(&self.entry.config, request)
-            })
-            .map_err(|error| {
-                error
-                    .downcast_ref::<RunError>()
-                    .cloned()
-                    .map_or(EntryError::Unavailable, EntryError::Run)
-            })?
+            .admit(job, client_id)
+            .map_err(|_| EntryError::Unavailable)?
             .ok_or_else(|| {
                 RunError::new(
                     RunErrorCode::StartKeyConflict,
@@ -384,7 +373,6 @@ impl SessionRunApplication {
             return Ok(json!({
                 "run_id": current.run.run_id,
                 "status": current.run.status,
-                "budget": job.request.config.budget,
                 "algorithm": job.request.config.algorithm.namespace,
             }));
         }
@@ -393,7 +381,6 @@ impl SessionRunApplication {
         }
         Ok(json!({
             "status": "preparing", "start_key": key, "waiting": job.waiting,
-            "budget": job.request.config.budget,
         }))
     }
 
@@ -464,19 +451,6 @@ impl SessionRunApplication {
         let checkpoint = job.checkpoint_id();
         if let Some(receipt) = self.entry.resume(&job.runtime_id, &checkpoint, &job.id)? {
             job.receipt = Some(receipt);
-            return Ok(());
-        }
-        if let Err(error) =
-            orchestration_run_manager::config::check_request_cost(&self.entry.config, &job.request)
-        {
-            job.rejection = Some(
-                error
-                    .downcast_ref::<RunError>()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        RunError::new(RunErrorCode::Internal, "run admission could not check cost")
-                    }),
-            );
             return Ok(());
         }
         match self
@@ -907,11 +881,10 @@ mod tests {
 
     #[test]
     fn slash_forwards_algorithm_shorthand_and_conflicts() {
-        let budget = json!({"max_tokens":1,"max_time_ms":1000});
         let mut raw = json!({
             "start_key":"parity","goal":"repair","content":"",
             "code_source":{"kind":"snapshot","state_id":SESSION_WORKSPACE},
-            "config":{"budget":budget},"approval":{"budget":budget},
+            "config":{},"approval":{},
             "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
         });
         let slash = |text: &str, raw: &Value| {

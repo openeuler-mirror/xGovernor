@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use platform_contracts_operation::OperationBackend;
 use std::{
     any::Any,
-    num::NonZeroU64,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -137,7 +136,6 @@ pub trait TurnDeadlineView: Send + Sync {
 pub struct TurnPolicy {
     pub key: TurnKey,
     pub deadlines: Arc<dyn TurnDeadlineView>,
-    pub hard_token_budget: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +143,6 @@ pub enum NativeTurnEnd {
     Complete,
     MaxTurns,
     ModelOutputLimit,
-    BudgetDispatchDenied,
     Stopped,
     Failed(RuntimeFailure),
 }
@@ -159,7 +156,6 @@ pub enum CompletedTurnOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeTurnResult {
     Completed { outcome: CompletedTurnOutcome },
-    BudgetExhausted,
     ModelOutputLimit,
     TimedOut,
     Cancelled,

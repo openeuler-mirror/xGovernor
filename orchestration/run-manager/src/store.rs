@@ -70,10 +70,7 @@ struct Record {
     solver_agent: Option<SolverIdentity>,
     owner: Option<ProcessIdentity>,
     accepted_ms: u64,
-    started_ms: Option<u64>,
     usage: Usage,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pending_token_turns: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     accounted_jobs: BTreeSet<String>,
     result: Option<RunResult>,
@@ -121,13 +118,6 @@ impl Record {
             }
         }
         Ok(event)
-    }
-
-    fn projected_usage(&self) -> Usage {
-        // Pending usage is a lower bound even before a vanished owner is observed.
-        let mut usage = self.usage.clone();
-        usage.token_usage_incomplete |= !self.pending_token_turns.is_empty();
-        usage
     }
 }
 
@@ -389,7 +379,6 @@ impl RunManager {
                 return Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
-                    budget: record.request.config.budget,
                 });
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -416,9 +405,7 @@ impl RunManager {
             request,
             owner: None,
             accepted_ms: now_ms(),
-            started_ms: None,
             usage: Usage::default(),
-            pending_token_turns: BTreeSet::new(),
             accounted_jobs: BTreeSet::new(),
             result: None,
             failure: None,
@@ -444,7 +431,6 @@ impl RunManager {
         Ok(StartResponse {
             run_id: record.summary.run_id,
             status: RunStatus::Accepted,
-            budget: record.request.config.budget,
         })
     }
 
@@ -467,7 +453,6 @@ impl RunManager {
                 return Ok(None);
             }
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
-            record.started_ms = Some(now_ms());
             if record.summary.status != RunStatus::Cancelling {
                 record.summary.status = RunStatus::Running;
             }
@@ -771,7 +756,7 @@ impl RunManager {
                 "exported_at": utc_timestamp(tx)?,
                 "run": record.summary,
                 "request": self.public_request(record)?,
-                "usage": record.projected_usage(),
+                "usage": record.usage.clone(),
                 "result": self.result_payload(record)?,
                 "failure": record.failure,
                 "events": events,
@@ -899,50 +884,6 @@ impl RunManager {
         })
     }
 
-    /// Cumulative, monotonic accounting avoids double counting repeated job
-    /// notifications. In-flight tail usage remains recorded even beyond a limit.
-    /// False means do not admit more work; the algorithm may still select/export.
-    pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<bool> {
-        let available = |record: &Record| {
-            let budget = &record.request.config.budget;
-            record.summary.status == RunStatus::Running
-                && budget.max_tokens.is_none_or(|limit| {
-                    !record.usage.token_usage_incomplete && record.usage.tokens < limit
-                })
-                && budget.max_time_ms.is_none_or(|limit| {
-                    now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms)) < limit
-                })
-                && budget
-                    .max_cost_microunits
-                    .is_none_or(|limit| record.usage.cost_microunits < limit)
-        };
-        if let Some(allowed) = self.read(run_id, |_, record| {
-            require_owner(record)?;
-            Ok((record.usage == usage).then(|| available(record)))
-        })? {
-            return Ok(allowed);
-        }
-        self.update(run_id, |_, record| {
-            require_owner(record)?;
-            if usage.tokens < record.usage.tokens
-                || usage.cost_microunits < record.usage.cost_microunits
-                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
-            {
-                return Err("usage cannot decrease".into());
-            }
-            record.usage = usage;
-            Ok(available(record))
-        })
-    }
-
-    pub(crate) fn reserve_token_turn(&self, run_id: &str, key: &str) -> Result<()> {
-        self.update(run_id, |_, record| {
-            require_owner(record)?;
-            record.pending_token_turns.insert(key.into());
-            Ok(())
-        })
-    }
-
     pub(crate) fn interrupted_usage(&self, run_id: &str) -> Result<Usage> {
         self.update(run_id, |_, record| {
             if record.summary.status != RunStatus::Interrupted {
@@ -952,28 +893,10 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn confirm_rejected_turn(&self, run_id: &str, key: &str) -> Result<Usage> {
+    pub(crate) fn account_job_usage(&self, run_id: &str, job: &str, delta: Usage) -> Result<Usage> {
         self.update(run_id, |_, record| {
             require_accountant(record)?;
-            settle_token_turn(record, key);
-            Ok(record.usage.clone())
-        })
-    }
-
-    pub(crate) fn account_job_usage(
-        &self,
-        run_id: &str,
-        job: &str,
-        delta: Usage,
-        turn: Option<(&str, bool)>,
-    ) -> Result<Usage> {
-        self.update(run_id, |_, record| {
-            require_accountant(record)?;
-            // A missing pending key can also be a settled turn written by a
-            // worker predating per-job deduplication.
-            let already_settled =
-                turn.is_some_and(|(key, _)| !record.pending_token_turns.contains(key));
-            if record.accounted_jobs.insert(job.into()) && !already_settled {
+            if record.accounted_jobs.insert(job.into()) {
                 record.usage.token_usage_incomplete |= delta.token_usage_incomplete;
                 record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
                 record.usage.cost_microunits = record
@@ -981,14 +904,21 @@ impl RunManager {
                     .cost_microunits
                     .saturating_add(delta.cost_microunits);
             }
-            if let Some((key, known)) = turn {
-                if known {
-                    settle_token_turn(record, key);
-                } else if !already_settled {
-                    record.usage.token_usage_incomplete = true;
-                }
-            }
             Ok(record.usage.clone())
+        })
+    }
+
+    pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<()> {
+        self.update(run_id, |_, record| {
+            require_owner(record)?;
+            if usage.tokens < record.usage.tokens
+                || usage.cost_microunits < record.usage.cost_microunits
+                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
+            {
+                return Err("usage cannot decrease".into());
+            }
+            record.usage = usage;
+            Ok(())
         })
     }
 
@@ -1028,7 +958,6 @@ impl RunManager {
                 Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
-                    budget: record.request.config.budget,
                 })
             })
             .transpose()
@@ -1146,7 +1075,7 @@ impl RunManager {
             let request = self.public_request(&record)?;
             atomic_json(&config_path, &request)?;
         }
-        let usage = serde_json::to_value(record.projected_usage())?;
+        let usage = serde_json::to_value(&record.usage)?;
         let result = serde_json::to_value(&record.result)?;
         let failure = serde_json::to_value(&record.failure)?;
         for (key, file, value) in [
@@ -1191,7 +1120,7 @@ impl RunManager {
         let mut state = serde_json::to_value(&record.summary)?;
         state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
         state["record"] = serde_json::json!({
-            "usage": record.projected_usage(),
+            "usage": record.usage.clone(),
             "result": record.result,
             "failure": record.failure,
             "last_sequence": last_sequence,
@@ -1244,7 +1173,6 @@ fn mark_interrupted(record: &mut Record) {
     record.summary.status = RunStatus::Interrupted;
     record.summary.cleanup = CleanupStatus::Unknown;
     record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
-    record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
 }
 
 fn require_owner(record: &Record) -> Result<()> {
@@ -1259,15 +1187,6 @@ fn require_accountant(record: &Record) -> Result<()> {
         Ok(())
     } else {
         require_owner(record)
-    }
-}
-
-fn settle_token_turn(record: &mut Record, key: &str) {
-    if record.pending_token_turns.remove(key)
-        && record.pending_token_turns.is_empty()
-        && record.summary.status == RunStatus::Interrupted
-    {
-        record.usage.token_usage_incomplete = false;
     }
 }
 
@@ -1457,13 +1376,12 @@ mod tests {
     fn authorization_is_applied_before_the_page_boundary() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = RunManager::open(root.path(), vec![])?;
-        let budget = serde_json::json!({"max_tokens":100,"max_time_ms":1000});
         for id in ["a", "b", "c"] {
             let request = crate::entry::normalize_start_request(
                 serde_json::json!({
                     "start_key":id, "goal":"fix", "content":"",
                     "code_source":{"kind":"snapshot","state_id":"root"},
-                    "config":{"budget":budget}, "approval":{"budget":budget},
+                    "config":{}, "approval":{},
                 }),
                 None,
                 None,
@@ -1480,13 +1398,11 @@ mod tests {
                 },
                 request,
                 accepted_ms: 0,
-                started_ms: None,
                 owner: None,
                 result: None,
                 failure: None,
                 solver_agent: None,
                 usage: Usage::default(),
-                pending_token_turns: Default::default(),
                 accounted_jobs: Default::default(),
             };
             manager.connection()?.execute(

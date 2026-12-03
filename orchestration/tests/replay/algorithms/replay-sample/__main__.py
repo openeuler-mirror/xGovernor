@@ -43,9 +43,7 @@ def agent_terminal(job):
 
 
 def run_case(case):
-    assert case in {"normal", "no_candidate", "cancelled", "turn_failure", "budget"}
-    if case == "normal":
-        assert "max_tokens" not in run["budget"] and "max_time_ms" not in run["budget"]
+    assert case in {"normal", "no_candidate", "cancelled", "turn_failure"}
     if case == "no_candidate":
         notify("plugin.completed", result={"summary": "No candidate", "stop_reason": case})
         return
@@ -73,13 +71,6 @@ def run_case(case):
 
     assert terminal["method"] == "host.job.completed"
     assert terminal["params"]["output"].strip() == "READY"
-    if case == "budget":
-        usage = terminal["params"]["usage"]
-        assert usage["total_tokens"] >= run["budget"]["max_tokens"] == 1
-        denied = call_host("host.agent_turn", branch_id=branch, input=run["goal"],
-                           idempotency_key="extra-turn")
-        assert denied["error"]["code"] == -32010
-
     written = request("host.file_write", branch_id=branch, path="answer.txt", timeout_ms=30_000,
                       idempotency_key="solution-write", content_base64="NDIK")
     assert written["written_bytes"] == 3
@@ -87,7 +78,7 @@ def run_case(case):
     assert base64.b64decode(result["content_base64"]) == b"42\n"
     notify("plugin.completed", result={
         "summary": "Workspace updated",
-        "stop_reason": "budget_exhausted" if case == "budget" else "completed",
+        "stop_reason": "completed",
         "selected_candidate_id": "solution", "branch_id": branch,
     })
 

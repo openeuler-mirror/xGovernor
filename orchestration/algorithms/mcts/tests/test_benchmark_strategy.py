@@ -153,7 +153,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
                           if profile == "author-init" else task.poc_sandbox_path)
                 host.files[branch_id, target] = (b"def test_answer(): assert True\n"
                                                  if profile == "author-init" else product)
-                return {"output": "written", "outcome": "budget_exhausted"}
+                return {"output": "written"}
 
             executor.wait_job = complete
             strategy = BenchmarkStrategy(task, lambda *a, **kw: (1.0, "checked"), oracle=oracle)

@@ -61,13 +61,13 @@ class _Job:
         self.output = ""
 
 
-def _params(host_budget=1000):
+def _params():
     return {
         "plugin_id": "mcts",
         "run_id": "r1",
         "root_state_id": "state-root",
         "granted_capabilities": ["snapshot", "fork", "agent_turn", "exec", "file_read", "file_write", "release"],
-        "budget": {"max_iters": 5, "branching": 3, "max_time_ms": 1000, "max_tokens": host_budget},
+        "search": {"max_iters": 5, "branching": 3},
     }
 
 

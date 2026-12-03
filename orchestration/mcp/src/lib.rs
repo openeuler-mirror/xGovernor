@@ -267,22 +267,8 @@ impl<C: RunClient> McpServer<C> {
                         if action == RunAction::Status {
                             value.as_object_mut().unwrap().remove("display");
                         }
-                        let mut content = vec![json!({"type":"text","text":text})];
-                        if let Some(budget) = value.get("budget") {
-                            let unlimited: Vec<_> =
-                                [("max_tokens", "Token"), ("max_time_ms", "时间")]
-                                    .into_iter()
-                                    .filter_map(|(field, label)| {
-                                        budget[field].is_null().then_some(label)
-                                    })
-                                    .collect();
-                            if !unlimited.is_empty() {
-                                content.push(json!({"type":"text",
-                                    "text":format!("{}上限不限", unlimited.join("和"))}));
-                            }
-                        }
                         json!({
-                            "content": content, "structuredContent": {"result": value}, "isError": false
+                            "content": [{"type":"text","text":text}], "structuredContent": {"result": value}, "isError": false
                         })
                     }
                     Err(message) => json!({
@@ -582,8 +568,8 @@ mod tests {
         }
         for (raw, path) in [
             (
-                json!({"config":{"budget":{"max_token":1}}}),
-                "$.config.budget.max_token",
+                json!({"config":{"budget":{"max_tokens":1}}}),
+                "$.config.budget",
             ),
             (
                 json!({"config":{"backend":{"selection":"auto","extra":1}}}),

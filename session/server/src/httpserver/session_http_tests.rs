@@ -1265,7 +1265,7 @@ async fn failed_close_on_persistence_preserves_owner_streams_after_runtime_stop(
 }
 
 #[tokio::test]
-async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
+async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     use crate::run_entry::SessionRunApplication;
     use serde_json::{json, Value};
     use session_core::{SessionLeaseTable, SqliteSessionRepository};
@@ -1351,7 +1351,6 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     }
 
     let repo_config = json!({
-        "budget": {"max_tokens": 1000, "max_time_ms": 30000, "max_cost_microunits": null},
         "network_policy": "offline",
         "backend": {"selection":"explicit", "backend":"e2b"},
         "requirements": {"capabilities": [], "isolation": "sandbox",
@@ -1368,21 +1367,8 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let (status, preview) = send(first.clone(), turns, slash.clone()).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["status"], "confirmation_required");
-    assert_eq!(preview["budget"], repo_config["budget"]);
     assert_eq!(preview["goal"], goal);
     assert!(preview["confirm_token"].is_string());
-    let mut without_budget = slash.clone();
-    without_budget["ext"]["xg_go"]["config"]
-        .as_object_mut()
-        .unwrap()
-        .remove("budget");
-    let (status, unlimited) = send(first.clone(), turns, without_budget).await;
-    assert_eq!(status, StatusCode::OK, "{unlimited}");
-    assert_eq!(unlimited["status"], "confirmation_required");
-    assert_eq!(
-        unlimited["budget"],
-        json!({"max_tokens":null,"max_time_ms":null,"max_cost_microunits":null})
-    );
     let count = || {
         rusqlite::Connection::open(&database)
             .unwrap()
@@ -1392,7 +1378,7 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
             .unwrap()
     };
     assert_eq!(count(), 0);
-    slash["ext"]["xg_go"]["approval"] = json!({"budget":repo_config["budget"]});
+    slash["ext"]["xg_go"]["approval"] = json!({});
     let mut missing_key = slash.clone();
     missing_key
         .as_object_mut()
@@ -1406,15 +1392,6 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     missing_config["ext"]["xg_go"] = json!({"algorithm":"mcts"});
     let (_, rejected) = send(first.clone(), turns, missing_config).await;
     assert_eq!(rejected["code"], "invalid_request");
-    let mut costly = slash.clone();
-    costly["ext"]["xg_go"]["approval"]["budget"]["max_cost_microunits"] = json!(1);
-    costly["ext"]["xg_go"]["config"]["budget"]["max_cost_microunits"] = json!(1);
-    let (status, rejected) = send(first.clone(), turns, costly).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
-    assert!(
-        rejected.to_string().contains("monetary budget"),
-        "{rejected}"
-    );
     // No durable preparation means there is nothing for the snapshot worker to claim.
     assert_eq!(count(), 0);
     assert_eq!(
@@ -1430,7 +1407,6 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retired_preview["status"], "confirmation_required");
     assert_eq!(retired_preview["goal"], goal);
-    assert_eq!(retired_preview["budget"], unlimited["budget"]);
     let mut rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
         "params":{"name":"xg_go_command","arguments":{"command":command}}});
     let result = "/result/structuredContent/result";
@@ -1440,10 +1416,6 @@ async fn slash_and_bound_mcp_share_a_durable_budget_approved_preparation() {
     let task = format!("--task generic --ref fixture {command}");
     rpc["params"]["arguments"]["command"] = json!(task);
     let (_, mut http) = send(first.clone(), "/api/v1/mcp", rpc).await;
-    assert!(http["result"]["content"][1]["text"]
-        .as_str()
-        .unwrap()
-        .contains("不限"));
     let http = http.pointer_mut(result).unwrap();
     for field in ["start_key", "confirm_token"] {
         http[field] = retired_preview[field].clone();

@@ -294,12 +294,6 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
         .unwrap()
         .success());
     let mut tape: Tape = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
-    if scenario == "normal" {
-        // A capable backend still receives the recorded turn without a reservation.
-        tape.capabilities
-            .capabilities
-            .insert(Capability::AgentTurnTokenBudget);
-    }
     let scratch = tempfile::tempdir().unwrap();
     let repo = scratch.path().join("repo");
     let runs = scratch.path().join("runs");
@@ -350,18 +344,13 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
     }
     let configuration: Configuration = serde_json::from_value(json!({
         "runs_dir": runs, "algorithms_dir": algorithms, "models": {}, "python_executable": python,
-        "record_execution": scenario == "normal" && !changed, "job_timeout_ms": 200000,
+        "record_execution": scenario == "normal" && !changed,
         "limits":{"host_operation_timeout_ms":120000}, "export_max_bytes":268435456,
         "backends":[{"kind":"e2b","driver":"own","e2b":{"api_url":"https://invalid.invalid",
             "domain":"invalid.invalid","envd_scheme":"https","credential_ref":"env:unused","timeout_secs":600}}]
     })).unwrap();
     let mut request: StartRequest = serde_json::from_str(include_str!("scenario.json")).unwrap();
     request.content = scenario.into();
-    if scenario != "normal" {
-        request.config.budget.max_tokens = Some(if scenario == "budget" { 1 } else { 20_000 });
-        request.config.budget.max_time_ms = Some(360_000);
-        request.approval.budget = request.config.budget.clone();
-    }
     let package = configuration
         .prepare_local_workspace(&repo, BackendKind::E2b, request.config.network_policy)
         .unwrap();
@@ -391,9 +380,6 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
     )
     .unwrap();
     let receipt = manager.start_run(request).unwrap();
-    if scenario == "normal" {
-        assert_eq!(receipt.budget, Default::default());
-    }
     let id = receipt.run_id;
     let replay = Arc::new(Replay {
         tape,
@@ -419,7 +405,7 @@ async fn execute_sample(scenario: &str, changed: bool) -> (Arc<Replay>, ResultRe
         assert_eq!(response.run.status, replay.tape.status);
         assert_eq!(response.run.cleanup, CleanupStatus::Complete);
     }
-    if !changed && matches!(scenario, "normal" | "budget") {
+    if !changed && scenario == "normal" {
         assert!(replay.directory.join("workspace.tar").is_file());
         assert!(fs::read_to_string(replay.directory.join("selected.patch"))
             .unwrap()
@@ -523,15 +509,6 @@ async fn failed_agent_turn_is_reported_offline() {
         .unwrap()
         .message
         .contains("opencode_turn_failed"));
-}
-
-#[tokio::test]
-async fn exhausted_token_budget_still_delivers_selection() {
-    let (_, response) = execute_sample("budget", false).await;
-    assert_eq!(response.run.status, RunStatus::Completed);
-    let selection = response.result.unwrap();
-    assert_eq!(selection.stop_reason, "budget_exhausted");
-    assert_eq!(selection.selected_candidate_id.as_deref(), Some("solution"));
 }
 
 #[tokio::test]

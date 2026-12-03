@@ -727,7 +727,6 @@ async fn solver_result_can_be_snapshotted_while_cleanup_is_pending() {
             branch_id: request.branch_id.clone(),
             input: "Prepare the candidate".into(),
             profile: None,
-            token_budget: None,
         })
         .await
         .unwrap();
@@ -1060,12 +1059,11 @@ async fn admission_rejects_open_host_for_container_task() {
         }],
     )
     .unwrap();
-    let budget = json!({"max_tokens":1000, "max_time_ms":10000});
     let request: StartRequest = serde_json::from_value(json!({
         "start_key":"admission", "goal":"work on task", "content":"",
         "code_source":{"kind":"task","task":"swe_bench","reference":"fixture"},
         "config":{
-            "budget":budget, "network_policy":"allow_internet",
+            "network_policy":"allow_internet",
             "backend":{"selection":"explicit","backend":"worktree"},
             "requirements":{
                 "capabilities":["prepare_root","fork"], "isolation":"container",
@@ -1073,7 +1071,7 @@ async fn admission_rejects_open_host_for_container_task() {
             },
             "algorithm":{"namespace":"mcts","version":"1","schema":"urn:xgovernor:mcts:run-config:1","parameters":{}}
         },
-        "approval":{"budget":budget}
+        "approval":{}
     })).unwrap();
     assert_eq!(
         manager.start_run(request).unwrap_err().code,
@@ -1127,14 +1125,12 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
         }],
     )
     .unwrap();
-    let budget = json!({"max_tokens": 1000, "max_time_ms": 15_000});
     let request: StartRequest = serde_json::from_value(json!({
         "start_key": "live-worktree",
         "goal": "exercise the worker",
         "content": "",
         "code_source": {"kind": "task", "task": "swe_bench", "reference": "fixture"},
         "config": {
-            "budget": budget,
             "network_policy": "allow_internet",
             "backend": {"selection": "explicit", "backend": "worktree"},
             "requirements": {
@@ -1146,7 +1142,7 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
             },
             "algorithm": {"namespace": "fixture", "version": "1", "schema": "urn:fixture", "parameters": {}}
         },
-        "approval": {"budget": budget},
+        "approval":{},
     })).unwrap();
     let run_id = manager.start_run(request).unwrap().run_id;
     let directory = manager.run_directory(&run_id).unwrap();

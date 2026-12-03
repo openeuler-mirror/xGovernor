@@ -272,11 +272,9 @@ class AgentTurnExecTests(unittest.TestCase):
                             "file_write",
                             "release",
                         ],
-                        "budget": {
+                        "search": {
                             "max_iters": 1,
                             "branching": 2,
-                            "max_time_ms": 60_000,
-                            "max_tokens": 1000,
                         },
                     }
                     self.context = RunContext(

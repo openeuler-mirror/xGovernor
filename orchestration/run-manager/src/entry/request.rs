@@ -21,12 +21,6 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
     {
         return Err(invalid_start("unknown task name"));
     }
-    if request.config.budget != request.approval.budget {
-        return Err(RunError::new(
-            RunErrorCode::BudgetApprovalMismatch,
-            "budget approval does not match requested limits",
-        ));
-    }
     Ok(())
 }
 
@@ -59,25 +53,6 @@ pub fn normalize_start_request(
         })
         .transpose()?
         .or(parameters);
-    if let Some(defaults) = deployment
-        .and_then(|d| d.defaults.as_ref())
-        .and_then(|d| d.budget.as_ref())
-    {
-        let defaults = json!(defaults);
-        for section in ["config", "approval"] {
-            if let Some(fields) = value.get_mut(section).and_then(Value::as_object_mut) {
-                if let Some(budget) = fields
-                    .entry("budget")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                {
-                    for (key, default) in defaults.as_object().expect("budget object") {
-                        budget.entry(key).or_insert_with(|| default.clone());
-                    }
-                }
-            }
-        }
-    }
     let task = value["code_source"]["task"].as_str().unwrap_or("generic");
     let registration = task_registration(task).ok_or_else(|| invalid_start("unknown task name"))?;
     let network = deployment
@@ -179,11 +154,10 @@ mod tests {
 
     #[test]
     fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
-        let budget = json!({"max_tokens":100,"max_time_ms":1000});
         let raw = json!({
             "start_key":"key", "goal":"fix", "content":"",
             "code_source":{"kind":"task","task":"swe-bench","reference":"dataset__repo-1"},
-            "config":{"budget":budget}, "approval":{"budget":budget},
+            "config":{}, "approval":{},
         });
         let mut deployment: Configuration = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
@@ -192,11 +166,6 @@ mod tests {
         fn normalize(raw: Value, deployment: &Configuration) -> Result<StartRequest, RunError> {
             normalize_start_request(raw, None, None, Some(deployment))
         }
-        let mut unlimited = raw.clone();
-        unlimited["config"] = json!({"budget":{"max_tokens":null}});
-        unlimited["approval"] = json!({});
-        let unlimited = normalize(unlimited, &deployment).unwrap();
-        assert_eq!(unlimited.config.budget, Default::default());
         let request = normalize(raw.clone(), &deployment).unwrap();
         assert_eq!(request.config.backend, BackendSelection::Auto);
         assert_eq!(request.config.algorithm.namespace, "mcts");
@@ -248,37 +217,11 @@ mod tests {
                 RunErrorCode::InvalidRequest
             );
         }
-        deployment.defaults =
-            serde_json::from_value(json!({"budget":{"max_tokens":200,"max_time_ms":3000}}))
-                .unwrap();
-        let mut partial = raw.clone();
-        partial["config"] = json!({"budget":{"max_tokens":0}});
-        partial["approval"] = partial["config"].clone();
-        let effective = normalize(partial, &deployment).unwrap().config.budget;
-        assert_eq!(effective.max_tokens, Some(0));
-        assert_eq!(effective.max_time_ms, Some(3000));
-        let mut omitted = raw.clone();
-        omitted["config"] = json!({});
-        omitted["approval"] = json!({});
-        assert_eq!(
-            normalize(omitted, &deployment)
-                .unwrap()
-                .config
-                .budget
-                .max_tokens,
-            Some(200)
-        );
         let mut unknown = raw.clone();
         unknown["code_source"]["task"] = json!("unregistered");
         assert_eq!(
             normalize(unknown, &deployment).unwrap_err().code,
             RunErrorCode::InvalidRequest
-        );
-        let mut invalid = raw;
-        invalid["approval"]["budget"]["max_tokens"] = json!(99);
-        assert_eq!(
-            normalize(invalid, &deployment).unwrap_err().code,
-            RunErrorCode::BudgetApprovalMismatch
         );
     }
 }

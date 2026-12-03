@@ -36,10 +36,10 @@ fn detaching_from_the_terminal_keeps_observed_run_history() -> Result<()> {
     let run = manager.start_run(serde_json::from_value(json!({
         "start_key":"follow","goal":"observe the task","content":"",
         "code_source":{"kind":"snapshot","state_id":"root"},
-        "config":{"budget":{},"network_policy":"offline","backend":{"selection":"auto"},
+        "config":{"network_policy":"offline","backend":{"selection":"auto"},
             "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
             "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-        "approval":{"budget":{}},
+        "approval":{},
     }))?)?.run_id;
     manager.claim(&run)?;
     manager.record_event(

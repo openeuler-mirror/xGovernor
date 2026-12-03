@@ -22,13 +22,12 @@ PRIVATE = re.compile(
     r"xgovernor-checkpoint-[0-9a-f]+"
 )
 FINAL_STATUS = {
-    "normal": "completed", "budget": "completed", "no_candidate": "completed",
+    "normal": "completed", "no_candidate": "completed",
     "turn_failure": "failed", "cancelled": "cancelled",
 }
-DELIVERIES = {"normal", "budget"}
+DELIVERIES = {"normal"}
 ORDER = {
     "normal": "fork agent_turn wait_job file_write file_read diff export_workspace",
-    "budget": "fork agent_turn wait_job file_write file_read diff export_workspace",
     "no_candidate": "",
     "turn_failure": "fork agent_turn wait_job",
     "cancelled": "fork",
@@ -207,8 +206,6 @@ def check(tape):
             else:
                 require(job["status"] == "completed" and job["output"] == "READY",
                         "unexpected Agent result payload")
-                if scenario == "budget":
-                    require(job["usage"]["total_tokens"] >= 1, "budget was not reached")
         if method == "file_read":
             require(request["path"] == "answer.txt"
                     and base64.b64decode(response["Ok"]["content_base64"], validate=True) == b"42\n",

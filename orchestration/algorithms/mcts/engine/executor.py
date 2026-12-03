@@ -382,8 +382,6 @@ class BenchmarkStrategy:
     def _sync_author(self, executor: "RunExecutor", query: str, triggers=()) -> None:
         try:
             self._sync_author_once(executor, query, triggers)
-        except (AgentTurnBudgetExhausted, AgentTurnUsageIncomplete) as exc:
-            executor.note_turn_stop(exc)
         except (HostJobFailed, ExpansionStopped) as exc:
             executor.event("node", node_id="author", parents=["root"], role="author", status="failed")
             executor.extension("turn_failed", node_id="author", reason=str(exc), **_failure_output(exc))
@@ -594,7 +592,6 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve:materialize",
             )
             executor.emit("plugin.progress", {"summary": f"Materialized Solver-generated {target} from response text"})
-            raise ExpansionStopped("budget cutoff before Solver produced a deliverable")
         elif require_python and not generated:
             executor.emit(
                 "plugin.progress",
@@ -1271,8 +1268,8 @@ class RunExecutor:
             author_thread.start()
             self.coordinator = Coordinator(
                 root, host=self.host, run_context=self.context, step=self.step,
-                max_expansions=self.params["budget"]["max_iters"] + 1,
-                branching=self.params["budget"]["branching"],
+                max_expansions=self.params["search"]["max_iters"] + 1,
+                branching=self.params["search"]["branching"],
                 max_concurrent=(self.managed_parameters.get("max_concurrent", 3)
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.operation_timeout_ms(),
