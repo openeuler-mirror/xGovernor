@@ -219,10 +219,9 @@ def run_mcp(server, request, wait_seconds):
     preview = call("run_start", **request)
     if preview["status"] != "workspace_confirmation_required":
         raise RuntimeError(f"Expected an upload preview, received {preview['status']}.")
-    confirm("Approve this workspace upload and budget?", {
+    confirm("Approve this workspace upload?", {
         "manifest": preview["manifest"],
         "workspace_approval": preview["workspace_approval"],
-        "budget": preview["budget"],
     })
     request["approval"]["workspace"] = preview["workspace_approval"]
     receipt = call("run_start", **request)
@@ -287,10 +286,10 @@ def run_session(server, request, model_profile, template, wait_seconds, runtime=
             }
             preview = server.post("/sessions/turns", turn)
             if preview["status"] != "confirmation_required" or not preview.get("confirm_token"):
-                raise RuntimeError(f"Expected a budget preview, received {preview['status']}.")
-            confirm("Approve this run budget?", preview["budget"])
+                raise RuntimeError(f"Expected a run preview, received {preview['status']}.")
+            confirm("Approve this run?", {key: preview[key] for key in ("goal", "algorithm", "parameters")})
             heartbeat()
-            turn["ext"]["xg_go"]["approval"] = {"budget": preview["budget"]}
+            turn["ext"]["xg_go"]["approval"] = {}
             deadline = monotonic() + wait_seconds
             receipt = None
             cursor = 0
@@ -361,8 +360,7 @@ def main():
         parser.error("Use HTTP on loopback or HTTPS for XG_SERVER_URL.")
     request = json.loads(args.request.read_text())
     request["start_key"] = "greeting-" + uuid4().hex
-    max_time_ms = request["config"].get("budget", {}).get("max_time_ms")
-    wait_seconds = max_time_ms / 1000 + 300 if max_time_ms is not None else float("inf")
+    wait_seconds = float("inf")
     server = Server(url, token)
     if args.entry == "mcp":
         run_mcp(server, request, wait_seconds)

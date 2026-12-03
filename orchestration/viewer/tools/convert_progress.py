@@ -124,7 +124,7 @@ def request_from(start, terminal):
         "start_key": None, "goal": start.get("text"), "content": None,
         "code_source": {"kind": "task", "task": "swe_bench", "reference": instance} if instance else None,
         "config": {
-            "budget": None, "network_policy": None, "backend": None, "requirements": None,
+            "network_policy": None, "backend": None, "requirements": None,
             "algorithm": {"namespace": "mcts", "version": None, "schema": None,
                           "parameters": {key: start[key] for key in PARAMETERS if key in start}},
         },
@@ -204,7 +204,7 @@ def convert_progress(path):
                 "Output sequences are new; source seq determines order.",
                 "Common events carry node and candidate IDs. Conversation links, checkpoint "
                 "identities, oracle bodies, test output, rankings and retests stay in the source log.",
-                "Budget, usage, backend and cleanup receipt are unknown without explicit records.",
+                "Usage, backend and cleanup receipt are unknown without explicit records.",
             ],
         },
     }

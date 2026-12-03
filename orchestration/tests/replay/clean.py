@@ -137,10 +137,6 @@ def clean(payload, export, scenario):
             continue
         require(response != {"abandoned": True}, "sample has unresolved non-poll call")
         request = project(raw["request"])
-        if method in ("diff", "export_workspace"):
-            require(type(request["timeout_ms"]) is int and request["timeout_ms"] > 0,
-                    "invalid delivery timeout")
-            request["timeout_ms"] = 1
         if method == "renew_run_lease":
             if lease is not None:
                 require(request == lease and "Ok" in response, "lease renewal changed or failed")

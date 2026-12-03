@@ -12,8 +12,7 @@
   };
   const CLEANUP_TEXT = { pending: "进行中", complete: "已完成", unknown: "未确认", failed: "失败" };
   const STOP_TEXT = {
-    token_budget: "Token 预算用尽", time_budget: "时间预算用尽", node_budget: "节点数上限",
-    token_usage_incomplete: "用量不完整", budget_exhausted: "预算用尽",
+    node_budget: "节点数上限", no_candidates: "无候选",
   };
 
   function parseLines(text) {
@@ -268,7 +267,7 @@
         return true;
       }
       if (name === "search_stopped") {
-        state.stopped = { reason: data.reason || null, remainingTokens: data.remaining_tokens ?? null, sequence };
+        state.stopped = { reason: data.reason || null, sequence };
         return true;
       }
       if (typeof name === "string" && name.startsWith("plugin.")) {
@@ -509,7 +508,7 @@
             case "expansion": return { kind: "extension", label: "扩展", text: `${data.parent_id ?? "—"} → ${data.node_id ?? "—"}`, node };
             case "oracle": return { kind: "extension", label: "测试修订", text: `${data.node_id ?? "—"} · 第 ${data.revision ?? "—"} 版`, node };
             case "turn_failed": return { kind: "failure", label: "回合失败", text: `${data.node_id ?? "—"} · ${data.reason ?? ""}`, node };
-            case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}${data.remaining_tokens != null ? " · 剩余 " + data.remaining_tokens + " tokens" : ""}` };
+            case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}` };
             default:
               if (typeof data.summary === "string") return { kind: "extension", label: "进度", text: data.summary };
               if (payload.name === "plugin.completed") return { kind: "extension", label: "算法完成", text: data.result?.summary ?? "" };

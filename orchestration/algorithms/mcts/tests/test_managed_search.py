@@ -133,7 +133,7 @@ class ManagedSearchTests(unittest.TestCase):
                         continue
                     if "method" not in message:
                         if message["id"] == "initialize":
-                            self.assertEqual(message["result"]["api_version"])
+                            self.assertEqual(message["result"]["api_version"], "mcts.rpc.v1")
                         continue
                     method = message["method"]
                     payload = message["params"]

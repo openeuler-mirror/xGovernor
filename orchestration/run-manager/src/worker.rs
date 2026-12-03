@@ -1876,7 +1876,6 @@ mod tests {
         turn_recovery: Option<TurnRecovery>,
         lease: Option<LeaseRenewals>,
         large_payloads: bool,
-        queued_turns: Option<std::sync::atomic::AtomicBool>,
     }
 
     struct LeaseRenewals {
@@ -1905,13 +1904,7 @@ mod tests {
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
                 capabilities: if self.lease.is_some() {
-                    [Capability::RenewRunLease, Capability::Inspect].into()
-                } else if self.queued_turns.is_some() {
-                    [
-                        Capability::Fork,
-                        Capability::AgentTurn,
-                    ]
-                    .into()
+                    [Capability::RenewRunLease].into()
                 } else if self.large_payloads {
                     [
                         Capability::Fork,
@@ -1980,26 +1973,13 @@ mod tests {
         async fn snapshot(&self, _: SnapshotRequest) -> BackendResult<Snapshot> {
             unreachable!()
         }
-        async fn fork(&self, request: ForkRequest) -> BackendResult<Branch> {
-            if let Some(ready) = &self.queued_turns {
-                let key = request.context.idempotency_key;
-                if key == "barrier" {
-                    ready.store(true, std::sync::atomic::Ordering::Release);
-                }
-                return Ok(Branch { branch_id: key });
-            }
+        async fn fork(&self, _: ForkRequest) -> BackendResult<Branch> {
             assert!(self.large_payloads);
             Ok(Branch {
                 branch_id: "fork".into(),
             })
         }
         async fn agent_turn(&self, request: AgentTurnRequest) -> BackendResult<JobReceipt> {
-            if self.queued_turns.is_some() {
-                return Ok(JobReceipt {
-                    job_id: request.branch_id,
-                    status: Accepted::Accepted,
-                });
-            }
             if self.large_payloads {
                 assert_eq!(
                     request.input,
@@ -2023,11 +2003,8 @@ mod tests {
         async fn cancel_job(&self, _: CancelJobRequest) -> BackendResult<CancelJobResponse> {
             unreachable!()
         }
-        async fn inspect(&self, request: InspectRequest) -> BackendResult<Content> {
-            assert!(self.lease.is_some());
-            Ok(Content {
-                content: request.branch_id,
-            })
+        async fn inspect(&self, _: InspectRequest) -> BackendResult<Content> {
+            unreachable!()
         }
         async fn exec(&self, _: ExecRequest) -> BackendResult<JobReceipt> {
             unreachable!()
@@ -2057,19 +2034,6 @@ mod tests {
             unreachable!()
         }
         async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
-            if let Some(ready) = &self.queued_turns {
-                return Ok(if ready.load(std::sync::atomic::Ordering::Acquire) {
-                    JobState::Completed(JobCompleted {
-                        output: job.into(),
-                        usage: [("total_tokens".into(), 1)].into(),
-                        exit_code: None,
-                        truncated: false,
-                        outcome: None,
-                    })
-                } else {
-                    JobState::Accepted
-                });
-            }
             if self.large_payloads {
                 assert_eq!(job, "selector");
                 return Ok(JobState::Completed(JobCompleted {
@@ -2940,7 +2904,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn lease_renews_during_dispatch_accounting_and_stops_after_the_mutation() -> Result<()> {
+    async fn lease_renews_during_usage_accounting_and_stops_after_the_mutation() -> Result<()> {
         use std::{future::poll_fn, sync::atomic::Ordering, task::Poll};
 
         use orchestration_backend_own::OwnBackend;
@@ -3012,17 +2976,8 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             &run_id,
             directory.clone(),
         );
-        worker.resources.branches.insert("candidate".into());
-        worker.usage.tokens = 1;
+        let observed = [("total_tokens".into(), 1)].into();
         let context = worker.context();
-        let call = json!({
-            "method": "host.inspect",
-            "params": InspectRequest {
-                context: context.clone(),
-                branch_id: "candidate".into(),
-                view: InspectView::Summary,
-            },
-        });
 
         // An independent writer holds SQLite's write lock until both renewals have started.
         let (locked, ready) = oneshot::channel();
@@ -3039,11 +2994,11 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         });
         ready.await?;
 
-        // Dispatch must yield at accounting while the writer still holds the lock.
+        // Usage accounting must yield while the writer still holds the lock.
         let writes = worker.writes.clone();
-        let mut dispatch = std::pin::pin!(worker.dispatch(&call));
+        let mut account = std::pin::pin!(worker.account_job("candidate", &observed));
         poll_fn(|cx| {
-            assert!(dispatch.as_mut().poll(cx).is_pending());
+            assert!(account.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })
         .await;
@@ -3078,9 +3033,8 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             unlock.send(())?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         };
-        let (reply, ()) = tokio::try_join!(dispatch, confirm)?;
+        tokio::try_join!(account, confirm)?;
         holder.await??;
-        assert_eq!(reply["content"], "candidate");
         let usage: Usage = serde_json::from_slice(&std::fs::read(directory.join("usage.json"))?)?;
         assert_eq!(usage.tokens, 1);
         Ok(())
@@ -3276,25 +3230,16 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 input: "solve".into(),
                 profile: None,
             };
-            let expected_unknown = |error: Box<dyn std::error::Error + Send + Sync>| {
-                assert!(matches!(
-                    error.downcast_ref::<BackendError>(),
-                    Some(BackendError::OutcomeUnknown { .. })
-                ));
-            };
-            let mut intent = serde_json::to_value(request).unwrap();
-            worker.resources.branches.insert("branch".into());
-            for timeout in [CALL_MS, CALL_MS / 2] {
-                intent["timeout_ms"] = json!(timeout);
-                expected_unknown(
-                    worker
-                        .dispatch(&json!({
-                            "method":"host.agent_turn", "params":intent
-                        }))
-                        .await
-                        .unwrap_err(),
-                );
-            }
+            let context = request.context.clone();
+            let backend = worker.backend.clone();
+            let error = worker
+                .mutation_call("host.agent_turn", &context, backend.agent_turn(request))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<BackendError>(),
+                Some(BackendError::OutcomeUnknown { .. })
+            ));
             let run_directory = worker.directory.clone();
             assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
             let final_usage: Usage =

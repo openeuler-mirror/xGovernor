@@ -136,11 +136,6 @@ impl Replay {
             }
         }
         walk(&mut request, &self.run_id, &self.directory);
-        if matches!(method, "diff" | "export_workspace")
-            && request["timeout_ms"].as_u64().is_some_and(|n| n > 0)
-        {
-            request["timeout_ms"] = json!(1);
-        }
         if method == "prepare_root" && request["root"]["workspace"]["kind"] == "package" {
             let package = request["root"]["workspace"].as_object_mut().unwrap();
             let archive_digest = package

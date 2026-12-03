@@ -11,7 +11,7 @@ class GreetingSessionTest(unittest.TestCase):
         server.post.side_effect = [
             {"runtime_id": "runtime-greeting"},
             {"status": "confirmation_required", "confirm_token": "preview-token",
-             "budget": {"max_tokens": None, "max_time_ms": None}},
+             "goal": "Update the greeting.", "algorithm": "mcts", "parameters": {}},
             {"status": "accepted", "run_id": "run-greeting"},
             {"status": "closed"},
         ]
@@ -40,7 +40,7 @@ class GreetingSessionTest(unittest.TestCase):
             closed,
             call("/sessions/close", {"runtime_id": "runtime-greeting", "lease": {"client_id": "greeting-request"}}),
         )
-        confirm.assert_called_once_with("Approve this run budget?", {"max_tokens": None, "max_time_ms": None})
+        confirm.assert_called_once_with("Approve this run?", {"goal": "Update the greeting.", "algorithm": "mcts", "parameters": {}})
         self.assertGreaterEqual(heartbeat.call_count, 2)
         wait.assert_called_once()
 
@@ -63,7 +63,7 @@ class GreetingSessionTest(unittest.TestCase):
 
         server.post.side_effect = [
             {"runtime_id": "runtime-1"},
-            {"status": "confirmation_required", "confirm_token": "token", "budget": {}},
+            {"status": "confirmation_required", "confirm_token": "token", "goal": "Run a task.", "algorithm": "mcts", "parameters": {}},
             None,
             {"status": "closed"},
         ]

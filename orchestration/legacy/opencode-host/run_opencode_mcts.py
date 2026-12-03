@@ -651,17 +651,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(json.dumps({"plugin.start": accepted}, ensure_ascii=False, indent=2))
             view: dict[str, Any] = {"status": "accepted"}
             after_sequence = 0
-            # The executor owns the run deadline. An explicit CLI timeout can
-            # still cap the total wait for callers that need a separate limit.
-            wait_deadline = None
-            if args.plugin_timeout_s is not None:
-                wait_deadline = time.monotonic() + max(args.plugin_timeout_s, 30.0)
             while True:
                 # The protocol bounds each long poll to 30 seconds.
                 slice_ms = 30_000
-                if wait_deadline is not None:
-                    remaining_ms = max(1, int((wait_deadline - time.monotonic()) * 1000))
-                    slice_ms = min(slice_ms, remaining_ms)
                 view = driver.call(
                     "plugin.wait",
                     {
@@ -677,19 +669,6 @@ def cmd_run(args: argparse.Namespace) -> int:
                 status = str(view.get("status") or "")
                 after_sequence = int(view.get("sequence") or after_sequence)
                 if status in {"completed", "cancelled", "failed"}:
-                    break
-                if wait_deadline is not None and time.monotonic() >= wait_deadline:
-                    try:
-                        driver.call(
-                            "plugin.cancel",
-                            {
-                                "plugin_id": "mcts",
-                                "run_id": run_id,
-                                "reason": "host wait budget exhausted",
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[run_opencode_mcts] cancel after wait budget: {exc}", file=sys.stderr)
                     break
 
             delivery = None
@@ -778,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--plugin-timeout-s", type=float,
-        help="Override the RPC timeout and cap the total wait (minimum 30 seconds for the total wait)",
+        help="Override the timeout for an individual RPC",
     )
     run.add_argument(
         "test_command",
