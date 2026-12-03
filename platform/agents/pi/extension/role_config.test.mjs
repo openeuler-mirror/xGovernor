@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import extension from "./index.ts";
 
-test("role changes replace the prompt and tools and tighten the deployment turn limit", async () => {
+test("role changes replace the prompt and tools and set the role turn limit", async () => {
     const dir=mkdtempSync(join(tmpdir(),"xgov-role-"));
     const config=join(dir,"role.json");
-    const keys=["XGOVERNOR_BRIDGE_URL","XGOVERNOR_BRIDGE_TOKEN","XGOVERNOR_WORKSPACE_ROOT","XGOVERNOR_PI_ROLE_FILE","XGOVERNOR_PI_MAX_TURNS"];
+    const keys=["XGOVERNOR_BRIDGE_URL","XGOVERNOR_BRIDGE_TOKEN","XGOVERNOR_WORKSPACE_ROOT","XGOVERNOR_PI_ROLE_FILE"];
     const previous=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
-    Object.assign(process.env,{XGOVERNOR_BRIDGE_URL:"http://127.0.0.1:1",XGOVERNOR_BRIDGE_TOKEN:"test",XGOVERNOR_WORKSPACE_ROOT:dir,XGOVERNOR_PI_ROLE_FILE:config,XGOVERNOR_PI_MAX_TURNS:"3"});
+    Object.assign(process.env,{XGOVERNOR_BRIDGE_URL:"http://127.0.0.1:1",XGOVERNOR_BRIDGE_TOKEN:"test",XGOVERNOR_WORKSPACE_ROOT:dir,XGOVERNOR_PI_ROLE_FILE:config});
     writeFileSync(join(dir,"xgovernor-turn.json"),JSON.stringify({turn_id:"test-turn"}));
     try {
         const handlers=new Map();let active=[];let aborts=0;
@@ -24,7 +24,7 @@ test("role changes replace the prompt and tools and tighten the deployment turn 
         await handlers.get("turn_start")({},ctx);await handlers.get("turn_start")({},ctx);assert.equal(aborts,0);
         await handlers.get("turn_start")({},ctx);assert.equal(aborts,1);
         assert.deepEqual(notices,[{type:"xgovernor_max_turns",turn_id:"test-turn"}]);
-        writeFileSync(config,JSON.stringify({system_prompt:"solver-step",tools_enabled:true,max_turns:5}));
+        writeFileSync(config,JSON.stringify({system_prompt:"solver-step",tools_enabled:true,max_turns:3}));
         assert.deepEqual(await handlers.get("before_agent_start")(),{systemPrompt:"solver-step"});
         assert.deepEqual(active,["read","write","edit","bash","ls","find","grep"]);
         assert.equal(await handlers.get("tool_call")({toolName:"read"}),undefined);
@@ -33,7 +33,7 @@ test("role changes replace the prompt and tools and tighten the deployment turn 
         await handlers.get("turn_start")({},ctx);
         assert.equal(aborts,1);
         await handlers.get("turn_start")({},ctx);
-        assert.equal(aborts,2,"deployment limit takes precedence over the larger role limit");
+        assert.equal(aborts,2,"the current role turn limit applies");
         for (const [tool_policy, expected] of [
             [{allow:["read","read","grep"],deny:["grep"]},["read"]],
             [{allow:[]},[]],

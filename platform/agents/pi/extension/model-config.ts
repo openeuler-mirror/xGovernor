@@ -5,7 +5,6 @@ import { ModelRuntime, type ProviderConfig, type ExtensionAPI } from "@earendil-
 export function turnLimits() {
     const number = (name: string) => process.env[name] === undefined ? undefined : Number(process.env[name]);
     return {
-        stepLimit: number("XGOVERNOR_PI_MAX_TURNS"),
         commandTimeoutMs: number("XGOVERNOR_PI_COMMAND_TIMEOUT_MS"),
     };
 }

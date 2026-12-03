@@ -6,7 +6,6 @@ pub const INTERACTION_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_INTERACTION_TIMEOUT
 pub const HTTP_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_HTTP_TIMEOUT_SECS";
 pub const STARTUP_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_STARTUP_TIMEOUT_SECS";
 pub const FEEDBACK_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_FEEDBACK_TIMEOUT_SECS";
-const AGENT_STEPS_VAR: &str = "XGOVERNOR_SESSION_AGENT_TURN_REQUESTS";
 const AGENT_MODEL_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_AGENT_MODEL_TIMEOUT_SECS";
 const AGENT_COMMAND_TIMEOUT_VAR: &str = "XGOVERNOR_SESSION_AGENT_COMMAND_TIMEOUT_SECS";
 pub(crate) const HTTP_CONCURRENCY_VAR: &str = "XGOVERNOR_SESSION_HTTP_MAX_CONCURRENT_REQUESTS";
@@ -32,7 +31,6 @@ impl SessionLimits {
             positive_number::<u64>(&get, name).map(|seconds| seconds.map(Duration::from_secs))
         };
         let agent = AgentLimits {
-            steps: positive_number(&get, AGENT_STEPS_VAR)?,
             model_timeout_s: positive_number(&get, AGENT_MODEL_TIMEOUT_VAR)?,
             command_timeout_s: positive_number(&get, AGENT_COMMAND_TIMEOUT_VAR)?,
             transient_retries: parse_transient_retries(get(TRANSIENT_RETRIES_ENV))?,
@@ -133,7 +131,6 @@ mod tests {
     fn deployment_reads_shared_agent_limits_and_rejects_invalid_retries() {
         let limits = SessionLimits::from_environment(|name| {
             Some(OsString::from(match name {
-                AGENT_STEPS_VAR => "2",
                 TURN_TIMEOUT_VAR => "10",
                 AGENT_MODEL_TIMEOUT_VAR => "3",
                 AGENT_COMMAND_TIMEOUT_VAR => "4",
@@ -142,7 +139,6 @@ mod tests {
             }))
         })
         .unwrap();
-        assert_eq!(limits.agent.steps, Some(2));
         assert_eq!(limits.turn, Some(Duration::from_secs(10)));
         assert_eq!(limits.agent.model_timeout(), Some(Duration::from_secs(3)));
         assert_eq!(limits.agent.command_timeout_ms(None), Some(4000));

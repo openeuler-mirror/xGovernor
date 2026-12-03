@@ -688,9 +688,6 @@ mod tests {
             config.operation_timeout_ms("host.exec", Some(900_000)),
             Some(900_000)
         );
-        input["limits"] = serde_json::json!({"agent_turn_timeout_s": 1});
-        let config: Configuration = serde_json::from_value(input.clone()).unwrap();
-        assert_eq!(config.operation_timeout_ms("host.agent_turn", None), None);
         input["job_timeout_ms"] = serde_json::json!(2_400_000);
         let config: Configuration = serde_json::from_value(input).unwrap();
         assert_eq!(

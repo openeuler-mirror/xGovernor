@@ -119,16 +119,15 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         "---\nname: unwanted\ndescription: UNWANTED_SKILL_MARKER\n---\nUNWANTED_SKILL_MARKER",
     )
     .unwrap();
-    let runtime = real_pi_runtime().with_limits(platform_deployment::limits::AgentLimits {
-        steps: Some(1),
-        ..Default::default()
-    });
+    let runtime = real_pi_runtime();
     let binding = platform_deployment::model::deployment_binding(
         Some(&model(&base)),
         "local",
         None,
         &json!({}),
     );
+    let mut settings = ext();
+    settings.get_mut(platform_agent_pi::EXT_NAMESPACE).unwrap()["max_turns"] = json!(1);
     let start = RuntimeStartRequest {
         runtime_id: "real-model".into(),
         conversation_id: "real".into(),
@@ -137,7 +136,7 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         state: None,
         model: Some(model(&base)),
         binding: binding.clone(),
-        ext: ext(),
+        ext: settings,
     };
     assert!(matches!(
         probe(&runtime, &start).await,

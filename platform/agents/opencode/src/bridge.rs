@@ -70,7 +70,7 @@ pub(crate) struct Bridge {
     #[cfg(test)]
     pub rate_limit_backoff: Notify,
     limits: AgentLimits,
-    pub model_requests: AtomicU32,
+    pub model_request_sequence: AtomicU32,
     pub model_stop: AtomicU64,
     pub limit_notify: tokio::sync::Notify,
     pub model_base: String,
@@ -140,17 +140,12 @@ impl Bridge {
             #[cfg(test)]
             rate_limit_backoff: Notify::new(),
             limits,
-            model_requests: AtomicU32::new(0),
+            model_request_sequence: AtomicU32::new(0),
             model_stop: AtomicU64::new(0),
             limit_notify: tokio::sync::Notify::new(),
             model_base: base,
             client: model_http_client(),
         })
-    }
-    pub fn step_limit_exceeded(&self) -> bool {
-        self.limits
-            .steps
-            .is_some_and(|limit| self.model_requests.load(Ordering::Acquire) > limit)
     }
 
     async fn report_probe(&self, result: ModelProbeResult) {
@@ -181,7 +176,7 @@ impl Bridge {
         Ok((url, task))
     }
     pub fn model_output_limited(&self) -> bool {
-        let count = u64::from(self.model_requests.load(Ordering::Acquire));
+        let count = u64::from(self.model_request_sequence.load(Ordering::Acquire));
         self.model_stop.load(Ordering::Acquire) == (count << 1 | 1)
     }
 
@@ -581,10 +576,9 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
     if let Some(limit) = output_limit {
         payload.insert("max_tokens".into(), json!(limit));
     }
-    // Count logical requests, not rate-limit retries. The native final step may
-    // request continuations after truncated output; those must not extend a turn.
+    // Use request order to associate the final finish reason with the latest request.
     let count = if probe {
-        if b.model_requests
+        if b.model_request_sequence
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -592,16 +586,8 @@ pub(super) async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Byte
         }
         1
     } else {
-        b.model_requests.fetch_add(1, Ordering::AcqRel) + 1
+        b.model_request_sequence.fetch_add(1, Ordering::AcqRel) + 1
     };
-    if let Some(max) = b.limits.steps.filter(|max| count > *max) {
-        b.limit_notify.notify_one();
-        return (
-            StatusCode::CONFLICT,
-            format!("Turn step limit reached: steps={max}; attempted={count}"),
-        )
-            .into_response();
-    }
     if value["stream"] == true {
         value["stream_options"] = json!({"include_usage":true});
     }

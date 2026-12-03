@@ -625,59 +625,6 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
-async fn turn_step_limit_completes_with_usage() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
-    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
-    let mut start = request("bounded", None);
-    start
-        .ext
-        .insert("opencode".into(), json!({"steps":2,"output_tokens":2048}));
-    checked(
-        runtime
-            .start(
-                start,
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            )
-            .await,
-    )?;
-    let result = async {
-        let session = checked(runtime.session("bounded").await)?;
-        let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
-            runtime_id: "bounded".into(), turn_id: "bounded-turn".into(),
-            text: "Use shell to run `printf step` exactly once per model step. Repeat 100 times, making a separate tool call each time and waiting for its result. Start with the first shell call now. Do not read files or inspect the environment.".into(),
-            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
-        }).await)?;
-        let mut terminal = None;
-        let mut tools = 0;
-        while let Some(event) = rx.recv().await {
-            match event {
-                RuntimeEvent::Completed { outcome, usage } => terminal = Some((outcome, usage)),
-                RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
-                RuntimeEvent::ToolActivity { phase: platform_contracts_agent::RuntimeToolActivityPhase::Begin, .. } => tools += 1,
-                _ => {}
-            }
-        }
-        let (outcome, usage) = terminal.ok_or("missing terminal event")?;
-        assert_eq!(outcome, RuntimeTurnOutcome::MaxTurns);
-        assert_eq!(tools, 1, "only the first step may run tools");
-        assert_eq!(session.bridge.model_requests.load(Ordering::Acquire), 2);
-        assert!(usage.total_tokens > 0);
-        let state = checked(runtime.export_state("bounded").await)?;
-        let assistants: Vec<_> = state.state["export"]["messages"].as_array().unwrap().iter().filter(|m| m["type"] == "assistant").collect();
-        assert_eq!(assistants.len(), 2);
-        assert!(assistants.iter().all(|m| m["tokens"]["output"].as_u64().unwrap() + m["tokens"]["reasoning"].as_u64().unwrap() <= 2048));
-        println!("PASS steps=2 output_tokens=2048 tools={tools} model_requests=2 outcome={outcome:?} usage={usage:?}");
-        Ok(())
-    }.await;
-    checked(runtime.stop("bounded").await)?;
-    result
-}
-
-#[tokio::test]
 async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
     use axum::{routing::post, Router};
     use std::future::IntoFuture;
@@ -896,7 +843,7 @@ async fn complete_turn_with_model_output_limit(fail_cleanup: bool) -> TestResult
             let bridge = bridge.clone();
             move || async move {
                 bridge.usage_complete.store(false, Ordering::Release);
-                bridge.model_requests.store(1, Ordering::Release);
+                bridge.model_request_sequence.store(1, Ordering::Release);
                 bridge.model_stop.store(3, Ordering::Release);
                 axum::Json(json!({}))
             }
@@ -1037,7 +984,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         }
         let terminal = terminal.ok_or("missing terminal")?;
         let session = checked(runtime.session("timed").await)?;
-        println!("elapsed={:?} model_requests={} candidate_exists={} terminal={terminal:?}", started.elapsed(), session.bridge.model_requests.load(Ordering::Acquire), dir.path().join("candidate.txt").exists());
+        println!("elapsed={:?} model_request_sequence={} candidate_exists={} terminal={terminal:?}", started.elapsed(), session.bridge.model_request_sequence.load(Ordering::Acquire), dir.path().join("candidate.txt").exists());
         assert!(started.elapsed() >= Duration::from_secs(180));
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
@@ -1330,7 +1277,7 @@ async fn dropping_model_request_before_headers_fences_turn_balance() {
     assert!(!bridge.usage_complete.load(Ordering::Acquire));
     let next = crate::bridge::model(State(bridge.clone()), headers, body).await;
     assert_eq!(next.status(), axum::http::StatusCode::CONFLICT);
-    assert_eq!(bridge.model_requests.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.model_request_sequence.load(Ordering::Acquire), 1);
     assert_eq!(bridge.usage.lock().await.total_tokens, 0);
     server.abort();
 }
@@ -1390,7 +1337,6 @@ async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestRes
         (
             AgentLimits {
                 output_tokens: Some(128),
-                steps: Some(1),
                 ..Default::default()
             },
             None,
@@ -1429,11 +1375,6 @@ async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestRes
             let request = requests.recv().await.expect("provider request");
             assert_eq!(request["max_tokens"].as_u64(), expected);
             assert!(request.get("max_completion_tokens").is_none());
-        }
-        if limits.steps.is_some() {
-            assert!(!bridge.step_limit_exceeded());
-            assert_eq!(send().await?.status(), reqwest::StatusCode::CONFLICT);
-            assert!(bridge.step_limit_exceeded());
         }
         proxy.abort();
     }

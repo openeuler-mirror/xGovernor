@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    pub agent_turn_requests: Option<u32>,
-    pub agent_turn_timeout_s: Option<u32>,
     pub model_request_timeout_s: Option<u32>,
     pub command_timeout_s: Option<u32>,
     pub git_clone_timeout_ms: Option<u64>,
@@ -28,8 +26,6 @@ pub struct Limits {
 impl Limits {
     pub fn agent(&self) -> AgentLimits {
         AgentLimits {
-            steps: self.agent_turn_requests,
-            turn_timeout_s: self.agent_turn_timeout_s,
             model_timeout_s: self.model_request_timeout_s,
             command_timeout_s: self.command_timeout_s,
             transient_retries: self.transient_retries,

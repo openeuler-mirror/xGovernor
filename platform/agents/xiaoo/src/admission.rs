@@ -65,10 +65,7 @@ impl XiaooStart {
             None,
             false,
             false,
-            AgentLimits {
-                steps: None,
-                ..limits
-            },
+            limits,
         )?;
         if snapshot
             .as_ref()
@@ -391,7 +388,6 @@ mod tests {
             &request,
             None,
             AgentLimits {
-                steps: Some(5),
                 model_timeout_s: Some(10),
                 command_timeout_s: Some(20),
                 transient_retries: Some(0),
@@ -401,7 +397,7 @@ mod tests {
         .unwrap();
         let config: Value = toml::from_str(&prepared.config).unwrap();
         assert_eq!(config["models"]["active"]["max_tokens"], 4096);
-        assert_eq!(config["roles"]["session"]["max_turns"], 5);
+        assert_eq!(config["roles"]["session"]["max_turns"], 8);
         assert_eq!(prepared.options.role.unwrap().max_turns, Some(8));
         assert_eq!(
             config["limits"],
