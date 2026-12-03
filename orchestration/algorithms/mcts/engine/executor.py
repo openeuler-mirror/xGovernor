@@ -1426,10 +1426,16 @@ class RunExecutor:
             if nodes:
                 best_score = max(n.score for n in nodes)
                 tied = [n for n in nodes if n.score == best_score]
-                # Stable tie-break by node_id so local OpenCode runs are safe if
-                # the LLM selector is unavailable.
-                tied.sort(key=lambda n: n.node_id)
-                fallback = tied[0]
+                # Deterministic tie-break: prefer the deepest frontier candidate
+                # (depth, then leaves, then latest progress) before any LLM review.
+                fallback = max(
+                    tied,
+                    key=lambda n: (
+                        n.depth,
+                        1 if not n.children else 0,
+                        n.progress_sequence,
+                    ),
+                )
                 task = getattr(self.strategy, "task", None)
                 model_block = (
                     "model usage is incomplete" if self._usage_blocks_turns()
@@ -1438,12 +1444,19 @@ class RunExecutor:
                 selected = fallback
                 selection_reason = "highest score; stable tie-break"
                 if task is not None:
+                    selector_parent_state_id = (
+                        getattr(self.strategy, "author_state_id", None)
+                        or getattr(self.strategy, "search_root_state_id", None)
+                        or self.context.root_state_id
+                    )
                     selected = select_node(
                         root, task, fallback,
                         min_score=best_score,
                         host=self.host, wait_job=self.wait_job,
                         on_event=self.emit, on_exclusion=selection_notes.append,
                         allow_model=model_block is None,
+                        selector_parent_state_id=selector_parent_state_id,
+                        selector_inherit_history=True,
                     )
                     selection_reason = (
                         f"highest score; stable tie-break after {model_block}" if model_block
@@ -1534,3 +1547,4 @@ class RunExecutor:
                     stop_author_worker(self)
                 except Exception:
                     pass
+
