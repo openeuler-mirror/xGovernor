@@ -2,7 +2,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CString, OsStr},
-    fs::{self, File},
+    fs::File,
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -180,7 +180,15 @@ pub(crate) fn open_at(directory: &File, name: &OsStr, flags: i32) -> io::Result<
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub(crate) fn entries(directory: &File) -> io::Result<fs::ReadDir> {
-    // Open the already-validated directory handle, independent of its current name.
-    fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+pub(crate) fn entries(
+    directory: &File,
+) -> io::Result<impl Iterator<Item = io::Result<std::ffi::OsString>>> {
+    let entries = rustix::fs::Dir::read_from(directory)?;
+    Ok(entries.filter_map(|entry| match entry {
+        Ok(entry) => match entry.file_name().to_bytes() {
+            b"." | b".." => None,
+            name => Some(Ok(OsStr::from_bytes(name).to_owned())),
+        },
+        Err(error) => Some(Err(error.into())),
+    }))
 }

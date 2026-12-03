@@ -477,8 +477,8 @@ def main():
                 parser.error("Unsupported bundle")
             if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == Path.home():
                 parser.error("Installation prefix must be a dedicated directory separate from the bundle")
-            if distribution["machine"] != os.uname().machine or sys.platform != "linux":
-                parser.error("Bundle architecture does not match this host")
+            if distribution["machine"] != os.uname().machine or distribution.get("platform", "linux") != sys.platform:
+                parser.error("Bundle OS or architecture does not match this host")
             if name == "xg-go" and distribution["python"] != list(sys.version_info[:2]):
                 parser.error("Bundle requires the same Python major/minor version used to build its wheels")
             if distribution["files"] != inventory(source):

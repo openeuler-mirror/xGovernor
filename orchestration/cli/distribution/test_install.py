@@ -37,7 +37,7 @@ class InstallTest(unittest.TestCase):
 
             (bundle / 'distribution.json').write_text(json.dumps({
                 'name': 'xg-go', 'version': '0.1.0', 'commit': 'test-commit',
-                'python': list(sys.version_info[:2]), 'machine': os.uname().machine,
+                'python': list(sys.version_info[:2]), 'platform': sys.platform, 'machine': os.uname().machine,
                 'files': install.inventory(bundle),
             }))
             keys = []
@@ -144,7 +144,7 @@ class InstallTest(unittest.TestCase):
             config = root / 'settings/credentials'
             (bundle / install.DISTRIBUTION).write_text(json.dumps({
                 'name': 'xg-go', 'python': list(sys.version_info[:2]),
-                'machine': os.uname().machine, 'files': {},
+                'platform': sys.platform, 'machine': os.uname().machine, 'files': {},
             }))
             with (
                 patch.dict(os.environ, {'HOME': str(root)}),
@@ -168,7 +168,7 @@ class InstallTest(unittest.TestCase):
             for entry in ('bin/xg-server', 'install.py', install.DISTRIBUTION):
                 (source / entry).touch()
             distribution = {'name': 'xg-server', 'version': '0.1.0', 'commit': 'test'}
-            with patch.object(os, 'setxattr', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+            with patch.object(os, 'setxattr', create=True, side_effect=OSError(errno.ENOTSUP, 'unsupported')):
                 install.install(source, prefix, None, distribution, False, journal, retired, -1)
             user = prefix / 'share/user-file'
             user.write_text('user data')

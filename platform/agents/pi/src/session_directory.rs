@@ -140,7 +140,7 @@ pub(crate) mod checkpoint_credentials {
                 directory.as_raw_fd(),
                 name.as_ptr(),
                 flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode as libc::mode_t,
+                mode as libc::c_uint,
             )
         };
         if fd < 0 {

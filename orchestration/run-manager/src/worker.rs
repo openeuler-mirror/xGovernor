@@ -1185,6 +1185,9 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         let entry = self
             .config
             .algorithm_entry(&self.request.config.algorithm.namespace)?;
+        #[cfg(target_os = "macos")]
+        let runtime = tempfile::NamedTempFile::new_in(&self.directory)?;
+        #[cfg(not(target_os = "macos"))]
         let runtime = tempfile::tempfile_in(&self.directory)?;
         serde_json::to_writer(
             &runtime,
@@ -1206,6 +1209,23 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             .process_group(0);
         set_algorithm_environment(&mut command);
         self.config.limits.configure_algorithm(&mut command);
+        #[cfg(target_os = "macos")]
+        {
+            let reader = std::fs::File::open(runtime.path())?;
+            runtime.close()?;
+            command.env(
+                "XGOVERNOR_TASK_RUNTIME",
+                format!("/dev/fd/{}", reader.as_raw_fd()),
+            );
+            // Only the algorithm child inherits this read-only handle.
+            unsafe {
+                command.pre_exec(move || {
+                    rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::empty())
+                        .map_err(Into::into)
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         command.env(
             "XGOVERNOR_TASK_RUNTIME",
             format!("/proc/{}/fd/{}", std::process::id(), runtime.as_raw_fd()),
@@ -2752,7 +2772,10 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         std::fs::write(
             plugin.join("__main__.py"),
             r#"
+import json
+import os
 import sys
+from pathlib import Path
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.protocol import notification, result
 from xgovernor_sdk.stdio_transport import StdioTransport
@@ -2764,6 +2787,7 @@ transport.send(result(init["id"], {"api_version": "mcts.rpc.v1", "plugin_version
 start = transport.recv()
 params = start["params"]
 assert params["goal"] == "修" * 400_000
+assert json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())["request"]["goal"] == params["goal"]
 identity = {key: params[key] for key in ("plugin_id", "run_id")}
 transport.send(result(start["id"], {"run_id": params["run_id"], "status": "accepted"}, method="plugin.start"))
 host = RpcHostCapabilities(transport, **identity, granted=set(params["granted_capabilities"]))
@@ -2835,6 +2859,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         Ok(())
     }
 
+    #[cfg(target_os = "linux")] // Uses the Linux-only worktree backend.
     #[tokio::test]
     async fn stopped_adapter_turns_reach_search_and_require_a_scored_artifact() -> Result<()> {
         use platform_contracts_agent::*;
@@ -3305,7 +3330,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let service = crate::service::Service {
             manager: manager.clone(),
             configuration: root.path().join("config"),
-            executable: "/bin/false".into(),
+            executable: "false".into(),
         };
         service.supervise_worker(&run_id).await?;
         service.supervise_worker(&run_id).await?;

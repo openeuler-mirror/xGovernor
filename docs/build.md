@@ -4,13 +4,13 @@
 
 ## 准备
 
-在目标架构（x86_64 或 aarch64）的 Linux 主机上构建，需要：
+在目标系统和架构上原生构建。Linux 支持 x86_64 和 aarch64，macOS 支持 arm64 和 x86_64。需要：
 
-- C 工具链（`cc`、`as`、`ld`、`ar`、glibc 开发头文件）、Git、curl、GNU tar、`xz`。
+- macOS 使用 Xcode Command Line Tools（含 Clang 和系统 SDK）。Linux 使用 C 工具链（`cc`、`as`、`ld`、`ar`、glibc 开发头文件）、Git、curl、GNU tar、`xz`。
 - Rust 1.90 或更高、Node.js 22.19 或更高（含 npm）、Python 3.11–3.14（含 pip 和 venv）。
 - 能访问 Rust、Node.js、npm、Cargo 和 Python 的下载源，以及至少 15 GiB 磁盘空间。
 
-安装主机须与构建主机架构相同、glibc 兼容，且 Python 主次版本一致。
+安装主机须与构建主机操作系统、架构和 Python 主次版本一致。Linux 主机还需 glibc 兼容。macOS 请先确认 `python3 --version` 为所需版本，且已安装 Rust、Node.js 和 npm，然后直接跳到[构建安装包](#构建安装包)。以下工具下载命令适用于 Linux。
 
 已有的工具可用 `rustc --version`、`node --version`、`python3 -m venv --help` 检查。缺少时，可用下面的命令安装到用户目录。这些命令会按固定的 SHA-256 校验下载的文件。
 
@@ -134,6 +134,8 @@ python3 orchestration/cli/distribution/build.py --commit "$commit" --output-dir 
 ```
 
 输出目录中已有同名文件时要先移走。要复用编译缓存，把 `CARGO_TARGET_DIR` 设到源码之外的目录。
+
+在 macOS 上运行仓库测试时，先执行 `export TMPDIR="$(cd "$TMPDIR" && pwd -P)"`。系统默认的临时目录经过 `/var` 符号链接，部署和工作区测试要求路径中的目录都是真实目录。
 
 ## 准备 xiaoO 预览构建
 

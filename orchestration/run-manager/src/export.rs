@@ -1,10 +1,11 @@
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use orchestration_contract::run::{PatchView, RunResult};
+use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -74,7 +75,7 @@ fn patch_file(
     if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
         return (PatchView::Damaged, None);
     }
-    let Ok(Some((file, metadata))) = open_regular(&directory.join("selected.patch")) else {
+    let Ok(Some((file, metadata))) = open_regular_at(CWD, &directory.join("selected.patch")) else {
         return (PatchView::Damaged, None);
     };
     let bytes = metadata.len();
@@ -120,9 +121,8 @@ pub(crate) fn read_optional_json(path: &Path) -> Result<Option<Value>> {
     else {
         return Ok(None);
     };
-    let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
-        .join(path.file_name().ok_or("missing artifact name")?);
-    open_regular(&pinned)?
+    let name = path.file_name().ok_or("missing artifact name")?;
+    open_regular_at(parent, Path::new(name))?
         .map(|(file, _)| serde_json::from_reader(BufReader::new(file)).map_err(Into::into))
         .transpose()
 }
@@ -131,23 +131,18 @@ fn regular_metadata(path: &Path) -> io::Result<Option<Metadata>> {
     Ok(optional(fs::symlink_metadata(path))?.filter(|metadata| metadata.is_file()))
 }
 
-fn open_regular(path: &Path) -> io::Result<Option<(File, Metadata)>> {
-    if regular_metadata(path)?.is_none() {
+fn open_regular_at(parent: impl AsFd, path: &Path) -> io::Result<Option<(File, Metadata)>> {
+    let metadata =
+        optional(statat(&parent, path, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from))?;
+    if !metadata.is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+    {
         return Ok(None);
     }
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(parent, path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
     Ok(metadata.is_file().then_some((file, metadata)))

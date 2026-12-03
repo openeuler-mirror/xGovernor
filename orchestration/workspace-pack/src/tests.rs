@@ -269,6 +269,7 @@ fn rejects_replaced_allowed_root_even_if_the_repository_inode_is_unchanged() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")] // Exercises the Linux sandbox extractor.
 #[test]
 fn safe_extraction_rejects_dangers_and_publishes_atomically() -> Result<()> {
     let temp = fixture();

@@ -4,7 +4,7 @@
 
 ## 准备
 
-- x86_64 或 aarch64 的 Linux 主机，Python 3.11–3.14。
+- Linux（x86_64、aarch64）或 macOS（Apple Silicon、Intel）。安装时的 `python3` 需为 CPython 3.11–3.14，主次版本须与安装包构建时一致。
 - 一个可用的大模型服务，以及其端点地址、模型名和 API 密钥。
 - 一个 E2B 账户的 API 密钥。Agent 在 E2B 沙箱中运行。
 - OpenCode 2.3.0 或更高版本（xg-go 默认使用 OpenCode 解题），安装方法见[准备入口 Agent](#准备入口-agent)。
@@ -13,7 +13,9 @@
 
 ## 安装
 
-安装包在[发布页](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
+Linux v0.1.0 安装包在[发布页](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
+
+macOS 可按[从源码构建](build.md)生成本机安装包，然后使用下方离线安装命令。Apple Silicon 对应 `darwin-arm64`，Intel Mac 对应 `darwin-x86_64`。请使用同一批构建输出中的 `install.sh`、归档和校验文件。macOS 上的 CLI 可使用 E2B，worktree 后端的宿主进程监管仍要求 Linux。
 
 ### 在线安装
 
@@ -25,10 +27,10 @@
 
 ### 离线安装
 
-1. 从发布页下载以下文件，放在同一目录下，例如 `~/xg-release`：
+1. 将下载或构建得到的以下文件放在同一目录下，例如 `~/xg-release`：
    - `install.sh`
-   - 对应架构的 `xg-go-<版本>-linux-<架构>.tar.gz` 及其 `.sha256` 文件
-   - 如需同时安装 xg-server，还需 `xg-server-<版本>-linux-<架构>.tar.gz` 及其 `.sha256` 文件
+   - 对应架构的 `xg-go-<版本>-<平台>-<架构>.tar.gz` 及其 `.sha256` 文件
+   - 如需同时安装 xg-server，还需 `xg-server-<版本>-<平台>-<架构>.tar.gz` 及其 `.sha256` 文件
 2. 在该主机上执行：
 
 ```sh
@@ -195,11 +197,11 @@ xg-go install --target dsh
 
 ```sh
 mkdir ~/xg-upgrade && cd ~/xg-upgrade
-tar -xzf ~/xg-release/xg-go-<版本>-linux-<架构>.tar.gz
+tar -xzf ~/xg-release/xg-go-<版本>-<平台>-<架构>.tar.gz
 python3 xg-go/install.py --upgrade
 ```
 
-已安装 xg-server 时，再解包 `xg-server-<版本>-linux-<架构>.tar.gz` 并执行 `python3 xg-server/install.py --upgrade`。升级完成后可删除 `~/xg-upgrade`。配置、密钥和运行记录都会保留。不要对同一位置同时运行两次安装或升级。部署了 xg-server 时，升级前还要清查会话，见[部署与运维](deploy.md#清查旧会话和-checkpoint)。
+已安装 xg-server 时，再解包 `xg-server-<版本>-<平台>-<架构>.tar.gz` 并执行 `python3 xg-server/install.py --upgrade`。升级完成后可删除 `~/xg-upgrade`。配置、密钥和运行记录都会保留。不要对同一位置同时运行两次安装或升级。部署了 xg-server 时，升级前还要清查会话，见[部署与运维](deploy.md#清查旧会话和-checkpoint)。
 
 ### 卸载
 
