@@ -96,7 +96,7 @@ def opencode():
         print("opencode v" + settings["version"])
         return
     config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-    probe = config["agents"]["build"]["steps"] == 1
+    probe = config["agents"]["build"].get("steps") == 1
     bridge = os.environ["XG_OPERATION_URL"]
     tmp = Path(os.environ["TMPDIR"])
     if fail_start and not probe:

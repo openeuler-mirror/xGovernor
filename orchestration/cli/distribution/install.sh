@@ -88,6 +88,10 @@ case "$arch" in
 esac
 : "${HOME:?Set HOME to your home directory}"
 work=$(mktemp -d) || fail "cannot create a temporary directory"
+log=$(mktemp "${TMPDIR:-/tmp}/xg-install.XXXXXXXX.log") || {
+    rm -rf -- "$work"
+    fail "cannot create an installation log"
+}
 rollback=
 installed_plugins=
 cleanup() {
@@ -98,16 +102,20 @@ cleanup() {
             *" xg-go "*)
                 # Plugins registered by this run point at the xg-go being rolled back.
                 for target in $installed_plugins; do
-                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" --uninstall ||
+                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" --uninstall >>"$log" 2>&1 ||
                         printf '%s\n' "install.sh: could not remove the $target plugin" >&2
                 done
                 ;;
         esac
         for name in $rollback; do
-            python3 "$work/$name/install.py" --uninstall ||
+            if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
+                continue
+            fi
+            python3 "$work/$name/install.py" --uninstall >>"$log" 2>&1 ||
                 printf '%s\n' "install.sh: could not roll back $name; rerun this command to resume" >&2
         done
     fi
+    if [ "$status" -eq 0 ]; then rm -f -- "$log"; fi
     rm -rf -- "$work" || printf '%s\n' "install.sh: could not remove $work" >&2
     exit "$status"
 }
@@ -130,8 +138,25 @@ fetch() {
     fi
 }
 
-# Verify and extract every selected package before making any installation changes.
-for name in $packages; do
+show_failure() {
+    printf '  %s ... failed\n' "$1" >&2
+    tail -n 3 "$log" >&2
+    printf 'Installation log: %s\n' "$log" >&2
+    exit 1
+}
+
+step() {
+    label=$1
+    shift
+    if ("$@") >>"$log" 2>&1; then
+        printf '  %s ... done\n' "$label"
+    else
+        show_failure "$label"
+    fi
+}
+
+verify_package() {
+    name=$1
     archive="$name-$version-linux-$arch.tar.gz"
     fetch "$archive" || fail "could not obtain $archive"
     fetch "$archive.sha256" || fail "could not obtain $archive.sha256"
@@ -173,6 +198,12 @@ info = json.loads((root / name / "distribution.json").read_bytes())
 if (info["name"], info["version"], info["machine"]) != (name, version, arch):
     sys.exit("Archive identity does not match the release")
 PY
+}
+
+printf 'Installing xg-go %s (linux-%s)\n' "$version" "$arch"
+# Verify and extract every selected package before making any installation changes.
+for name in $packages; do
+    step "Verifying $name package" verify_package "$name"
 done
 
 deployment_state() {
@@ -191,18 +222,32 @@ PY
 
 prefix="$HOME/.local/share"
 for name in $packages; do
-    state=$(deployment_state "$name") || fail "could not inspect $name deployment"
+    state=$(deployment_state "$name" 2>>"$log") || show_failure "Inspecting $name deployment"
     if [ "$state" = new ]; then
         rollback="$name $rollback"
     fi
-    python3 "$work/$name/install.py" || fail "$name installation failed"
+    step "Installing $name" python3 "$work/$name/install.py"
 done
 for target in $plugins; do
-    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" ||
-        fail "$target plugin installation failed"
+    case "$target" in
+        opencode) agent_name=OpenCode ;;
+        xiaoo) agent_name=xiaoO ;;
+        dsh) agent_name=dsh ;;
+    esac
+    step "Registering $agent_name plugin" env PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target"
     installed_plugins="$installed_plugins $target"
 done
 rollback=
 
-printf '%s\n' 'Next, set PATH and edit the model settings and credentials:' \
-    'export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH" && vi "$HOME/.config/xg-go/config.json" "$HOME/.config/xg-go/credentials/solver.key" "$HOME/.config/xg-go/credentials/e2b.key"'
+printf '\n'
+for name in $packages; do
+    printf 'Installed %s in %s\n' "$name" "$prefix/$name"
+done
+config="$HOME/.config/xg-go/config.json"
+printf 'Configuration: %s\n' "$config"
+printf 'Before the first run, set your model in %s (see https://atomgit.com/openeuler/xGovernor/blob/dev/docs/install.md#配置).\n' "$config"
+printf '\n%s\n' 'Optional: to run xg-go by name, add this line to ~/.bashrc'
+case "$packages" in
+    *xg-server*) printf '%s\n' '  export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH"' ;;
+    *) printf '%s\n' '  export PATH="$HOME/.local/share/xg-go/bin:$PATH"' ;;
+esac
