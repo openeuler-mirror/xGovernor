@@ -81,6 +81,7 @@ class AppendRequestedSiblingTests(unittest.TestCase):
 
     def test_root_write_completes_batch(self):
         coordinator, root, source = self._setup()
+        source.batch_id = 7
         root.pending_children = 1
         future = StubFuture()
         job = _Job(root, source)
@@ -93,6 +94,7 @@ class AppendRequestedSiblingTests(unittest.TestCase):
         self.assertEqual(root.pending_children, 3)
         for entry in queue:
             self.assertIs(entry.child.solver_input, source.solver_input)
+            self.assertEqual(entry.child.batch_id, 7)
 
     def test_read_does_not_trigger(self):
         coordinator, root, source = self._setup()

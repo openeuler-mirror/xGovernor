@@ -316,6 +316,7 @@ class Coordinator:
                         for _ in range(to_add):
                             sibling = self._new_child(job.parent)
                             sibling.fork_source = job.child.node_id
+                            sibling.batch_id = job.child.batch_id
                             queue.append(_Job(job.parent, sibling))
                             job.parent.pending_children += 1
         finally:
@@ -445,6 +446,7 @@ class Coordinator:
                     child = self._new_child(parent)
                     child.fork_source = source.node_id
                     child.solver_input = source.solver_input
+                    child.batch_id = source.batch_id
                     parent.pending_children += 1
                     queue.append(_Job(parent, child))
                 continue

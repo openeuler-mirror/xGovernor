@@ -142,6 +142,11 @@ class ChallengeRunExecutorTests(unittest.TestCase):
                          managed_parameters={"challenge": True, "fork_policy": "fixed"})
         self.assertTrue(ex.challenge)
 
+    def test_kept_when_fork_policy_pre_write(self):
+        ex = RunExecutor(_params(), MockTransport(), lambda *_: None,
+                         managed_parameters={"challenge": True, "fork_policy": "pre_write"})
+        self.assertTrue(ex.challenge)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -836,9 +836,9 @@ class RunExecutor:
         self._fork_disabled_reason = None
         if self.should_fork is not None:
             self.fork_policy = "dynamic"
-        if self.challenge and self.fork_policy != "fixed":
+        if self.challenge and self.fork_policy not in ("fixed", "pre_write"):
             self.emit("plugin.progress", {
-                "summary": "challenge requires fork_policy=fixed; challenge disabled"})
+                "summary": "challenge requires fork_policy=fixed or pre_write; challenge disabled"})
             self.challenge = False
         if self.fork_policy == "dynamic":
             if "job_progress" in self.context.granted_capabilities:
