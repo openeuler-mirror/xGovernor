@@ -10,7 +10,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
 from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
-from .fork_policy import ForkContext, ForkDecision
+from .fork_policy import ForkContext, ForkDecision, is_write_event
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
@@ -185,11 +185,17 @@ class Coordinator:
         self.batch_scores: dict[int, list[tuple[str, float]]] = {}
         self.challenged_batches: set[tuple[int, int | None]] = set()
         self.challenge_satisfied = False
+        self._pre_write_done: set[str] = set()
+
+    @property
+    def _event_driven(self) -> bool:
+        return self.should_fork is not None or self.fork_policy == "pre_write"
 
     def run(self) -> Node:
         self.root.state_id = self.root.state_id or self.run_context.root_state_id
         if (self.max_concurrent > 1
                 or self.should_fork is not None
+                or self.fork_policy == "pre_write"
                 or self.search_policy == "versioned"
                 or self.challenge):
             return self._run_concurrent()
@@ -278,7 +284,7 @@ class Coordinator:
                         break
                     continue
 
-                done, _ = wait(tuple(futures), timeout=.02 if self.should_fork is not None else None, return_when=FIRST_COMPLETED)
+                done, _ = wait(tuple(futures), timeout=.02 if self._event_driven else None, return_when=FIRST_COMPLETED)
                 for future in done:
                     job = futures.pop(future)
                     try:
@@ -302,6 +308,16 @@ class Coordinator:
                     job.parent.pending_children = max(
                         0, job.parent.pending_children - 1
                     )
+                    if (self.fork_policy == "pre_write"
+                            and job.parent.parent is None
+                            and job.parent.node_id not in self._pre_write_done):
+                        self._pre_write_done.add(job.parent.node_id)
+                        to_add = max(0, self.branching - len(job.parent.children))
+                        for _ in range(to_add):
+                            sibling = self._new_child(job.parent)
+                            sibling.fork_source = job.child.node_id
+                            queue.append(_Job(job.parent, sibling))
+                            job.parent.pending_children += 1
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
         if first_error is not None:
@@ -317,7 +333,12 @@ class Coordinator:
         if parent is None or not parent.state_id:
             return False
         # Dynamic mode replaces pre-expansion: start one path, then append on events.
-        count = 1 if self.should_fork is not None else self.branching
+        if self.fork_policy == "pre_write" and parent.parent is None:
+            count = 1
+        elif self.should_fork is not None:
+            count = 1
+        else:
+            count = self.branching
         batch_id = self._next_batch_id()
         parent.pending_children += count
         self._path_counts[parent.node_id] = self._path_counts.get(parent.node_id, 0) + count
@@ -329,7 +350,7 @@ class Coordinator:
         return True
 
     def on_progress(self, child: Node, event: dict) -> None:
-        if self.should_fork is not None:
+        if self._event_driven:
             self._progress.put((child, event))
 
     def set_rescore_fn(self, fn) -> None:
@@ -406,6 +427,26 @@ class Coordinator:
                 continue
             parent = source.parent
             if parent is None:
+                continue
+            if self.fork_policy == "pre_write":
+                if parent.parent is not None:
+                    continue
+                if parent.node_id in self._pre_write_done:
+                    continue
+                if not is_write_event(event):
+                    continue
+                if not source.solver_running or source.solver_input is None:
+                    continue
+                if not any(job.child is source and not future.done() for future, job in futures.items()):
+                    continue
+                to_add = self.branching - (len(parent.children) + parent.pending_children)
+                self._pre_write_done.add(parent.node_id)
+                for _ in range(max(0, to_add)):
+                    child = self._new_child(parent)
+                    child.fork_source = source.node_id
+                    child.solver_input = source.solver_input
+                    parent.pending_children += 1
+                    queue.append(_Job(parent, child))
                 continue
             limit = 4 if source.turn_id == 1 else 2
             if (self.should_fork is None or self._path_counts.get(parent.node_id, 0) >= limit

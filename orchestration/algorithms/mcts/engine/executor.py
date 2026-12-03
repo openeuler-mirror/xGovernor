@@ -689,7 +689,14 @@ class BenchmarkStrategy:
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
         executor.check()
         coordinator = getattr(executor, "coordinator", None)
-        dynamic_fork = coordinator is not None and coordinator.should_fork is not None
+        pre_write_root = (
+            coordinator is not None
+            and coordinator.fork_policy == "pre_write"
+            and parent.parent is None
+        )
+        event_driven = coordinator is not None and (
+            coordinator.should_fork is not None or pre_write_root
+        )
         snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
         replay = child.solver_input
         if replay is None:
@@ -725,7 +732,7 @@ class BenchmarkStrategy:
                 else self.solver_profile
             )
             prompt = self._prompt(parent)
-            if dynamic_fork:
+            if event_driven:
                 head = host.snapshot(child.branch_id, timeout_ms=executor.remaining_ms(),
                                      idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")
                 child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version)
@@ -738,7 +745,7 @@ class BenchmarkStrategy:
             profile=solver_profile,
         )
         child.job_id = receipt["job_id"]
-        if dynamic_fork:
+        if event_driven:
             child.solver_running = True
             try:
                 job = executor.wait_job(receipt, on_progress=lambda event: coordinator.on_progress(child, event))
