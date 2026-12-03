@@ -336,7 +336,10 @@ impl Fixture {
                 model: "test-model".into(),
                 api: LlmApi::OpenaiCompletions,
                 api_base: model.endpoint.clone(),
-                capabilities: None,
+                capabilities: Some(LlmCapabilities {
+                    context_window: Some(8000),
+                    ..Default::default()
+                }),
                 credential: ModelCredential::new(KEY.as_bytes().to_vec()),
             }),
             binding: DeploymentBinding {
