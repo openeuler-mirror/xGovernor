@@ -290,7 +290,7 @@ class AgentTurnExecTests(unittest.TestCase):
                 def check(self) -> None:
                     return None
 
-                def remaining_ms(self) -> int:
+                def operation_timeout_ms(self) -> int:
                     return 30_000
 
                 def wait_job(self, receipt):

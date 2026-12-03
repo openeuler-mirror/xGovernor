@@ -69,7 +69,7 @@ class MockExecutor:
         self.tokens = 0
         self.events: list[dict[str, Any]] = []
 
-    def remaining_ms(self) -> int:
+    def operation_timeout_ms(self) -> int:
         return max(1, int((self.deadline - time.monotonic()) * 1000))
 
     def check(self) -> None:
@@ -275,6 +275,6 @@ def run_mock_search(
         if "branch-root" in host.branches:
             host.release(
                 "branch-root",
-                timeout_ms=executor.remaining_ms(),
+                timeout_ms=executor.operation_timeout_ms(),
                 idempotency_key=f"{params['run_id']}:root:release",
             )

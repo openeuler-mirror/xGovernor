@@ -223,7 +223,6 @@ def select_node(
     wait_job=None,
     on_event: Callable[[str, dict], None] | None = None,
     on_exclusion: Callable[[str], None] | None = None,
-    allow_model: bool = True,
     selector_parent_state_id: str | None = None,
     selector_inherit_history: bool | None = None,
 ) -> Any:
@@ -240,7 +239,7 @@ def select_node(
             on_exclusion(note)
     if not candidates:
         raise RuntimeError("No eligible candidate material could be read: " + "; ".join(notes))
-    if not allow_model or len(candidates) == 1:
+    if len(candidates) == 1:
         return fallback
     try:
         if on_event:

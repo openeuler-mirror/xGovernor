@@ -17,7 +17,7 @@ class ExpansionFailed(RuntimeError):
 
 
 class ExpansionStopped(RuntimeError):
-    """A path that could not finish because model work reached the budget cutoff."""
+    """A path that could not finish after an incomplete Agent turn."""
 
 
 @dataclass(frozen=True)

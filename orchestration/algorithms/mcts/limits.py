@@ -27,13 +27,3 @@ def selection_model_ms() -> int | None:
 
 def selection_material_chars() -> int | None:
     return _optional_positive("XGOVERNOR_SELECTION_MAX_CHARS")
-
-
-def token_fuse_limit_from_env() -> int:
-    raw = os.getenv("XIAOO_MCTS_TOKEN_FUSE_LIMIT")
-    if not raw:
-        return 0
-    try:
-        return int(raw)
-    except ValueError:
-        raise RuntimeError("XIAOO_MCTS_TOKEN_FUSE_LIMIT must be an integer token count") from None

@@ -76,7 +76,7 @@ class ExecutorStub:
         self.tokens = 0
         self.events = []
 
-    def remaining_ms(self): return max(1, int((self.deadline-time.monotonic())*1000))
+    def operation_timeout_ms(self): return max(1, int((self.deadline-time.monotonic())*1000))
     def check(self): pass
     def emit(self, method, params): self.events.append((method, params))
 
@@ -118,7 +118,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
             executor = object.__new__(RunExecutor)
             executor.host = host
             executor.context = ExecutorStub(host).context
-            executor.remaining_ms = lambda: 1000
+            executor.operation_timeout_ms = lambda: 1000
             executor.managed_parameters = {}
             executor.tokens = 0
             notifications = []

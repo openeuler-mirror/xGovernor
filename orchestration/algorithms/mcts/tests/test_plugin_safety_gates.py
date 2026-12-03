@@ -145,7 +145,6 @@ class TokenUsageDedupTests(unittest.TestCase):
         executor.host = type("Host", (), {
             "jobs": type("Jobs", (), {"get": lambda self, run_id, job_id: job})(),
         })()
-        executor.deadline = time.monotonic() + 10
 
         executor.wait_job({"job_id": "j1"})
         executor.wait_job({"job_id": "j1"})
@@ -158,7 +157,6 @@ class TokenUsageDedupTests(unittest.TestCase):
         executor.host = type("Host", (), {
             "jobs": type("Jobs", (), {"get": lambda self, run_id, job_id: job})(),
         })()
-        executor.deadline = time.monotonic() + 10
 
         with self.assertRaises(RuntimeError):
             executor.wait_job({"job_id": "j2"})
@@ -167,33 +165,15 @@ class TokenUsageDedupTests(unittest.TestCase):
         self.assertEqual(executor.tokens, 5)
 
 
-class TokenLimitTests(unittest.TestCase):
-    def test_host_budget_wins_over_env_fuse(self):
-        executor = RunExecutor(_params(host_budget=100), None, lambda *args: None)
-        with mock.patch.dict("os.environ", {"XIAOO_MCTS_TOKEN_FUSE_LIMIT": "50"}, clear=False):
-            self.assertEqual(executor.token_limit, 100)
-
-    def test_env_fuse_used_when_host_budget_is_zero_or_missing(self):
-        params = _params(host_budget=0)
-        with mock.patch.dict("os.environ", {"XIAOO_MCTS_TOKEN_FUSE_LIMIT": "200"}, clear=False):
-            executor = RunExecutor(params, None, lambda *args: None)
-            self.assertEqual(executor.token_limit, 200)
-            del params["budget"]["max_tokens"]
-            executor = RunExecutor(params, None, lambda *args: None)
-            self.assertEqual(executor.token_limit, 200)
-
-
-class RunDeadlineTests(unittest.TestCase):
-    def test_zero_time_budget_starts_without_a_deadline(self):
+class RunCancellationTests(unittest.TestCase):
+    def test_run_can_be_cancelled_during_preparation(self):
         params = _params()
-        params["budget"]["max_time_ms"] = 0
         strategy = mock.Mock()
         events = []
         executor = RunExecutor(params, None, lambda method, payload: events.append(method), strategy=strategy)
 
         def prepare(run):
             run.check()
-            self.assertIsNone(run.remaining_ms())
             run.cancel("test complete")
             run.check()
 
