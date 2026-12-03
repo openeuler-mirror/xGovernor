@@ -108,6 +108,9 @@ cleanup() {
                 ;;
         esac
         for name in $rollback; do
+            if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
+                continue
+            fi
             python3 "$work/$name/install.py" --uninstall >>"$log" 2>&1 ||
                 printf '%s\n' "install.sh: could not roll back $name; rerun this command to resume" >&2
         done
