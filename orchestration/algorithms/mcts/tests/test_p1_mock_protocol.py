@@ -122,6 +122,42 @@ class P1MockTests(unittest.TestCase):
 if __name__ == "__main__": unittest.main()
 
 class LifecycleServerMockTests(unittest.TestCase):
+    def test_plugin_start_reply_precedes_started_notification(self):
+        from xgovernor_mcts.bridge.server import LifecycleServer
+        from xgovernor_sdk.protocol import request
+
+        class StubExecutor:
+            """Lifecycle-only runner that eagerly emits plugin.started."""
+            def __init__(self, params, transport, emit, *, strategy=None):
+                import threading
+                self.emit = emit
+                self.thread = threading.Thread(
+                    target=lambda: emit("plugin.started", {"summary": "mock running"}),
+                    daemon=True,
+                )
+                self.host = type("Host", (), {"peer": None})()
+
+            def cancel(self, reason):
+                return None
+
+        transport = MockTransport()
+        server = LifecycleServer(transport, executor_factory=StubExecutor)
+        server.handle(request(1, 'plugin.initialize', {**init_params()}))
+        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','budget':{'max_iters':5,'branching':3,'max_time_ms':1,'max_tokens':1},'granted_capabilities':init_params()['available_capabilities']}
+
+        self.assertIsNone(server.handle(request(2, 'plugin.start', start_params)))
+
+        messages = []
+        deadline = time.monotonic() + 2.0
+        while len(messages) < 2 and time.monotonic() < deadline:
+            message = transport.take_sent(0.1)
+            if message is not None:
+                messages.append(message)
+
+        self.assertEqual([message.get('id') for message in messages], [2, None])
+        self.assertEqual(messages[0]['result']['status'], 'accepted')
+        self.assertEqual(messages[1]['method'], 'plugin.started')
+
     def test_stdio_lifecycle_dispatch(self):
         from xgovernor_mcts.bridge.server import LifecycleServer
         from xgovernor_sdk.protocol import request
@@ -146,7 +182,18 @@ class LifecycleServerMockTests(unittest.TestCase):
         init = server.handle(request(1, 'plugin.initialize', {**init_params()}))
         self.assertEqual(init['result']['api_version'], 'mcts.rpc.v1')
         start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','budget':{'max_iters':5,'branching':3,'max_time_ms':1,'max_tokens':1},'granted_capabilities':caps}
-        self.assertEqual(server.handle(request(2,'plugin.start',start_params))['result']['status'],'accepted')
+        self.assertIsNone(server.handle(request(2,'plugin.start',start_params)))
+        start_reply = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            message = transport.take_sent(0.1)
+            if message is None:
+                continue
+            if message.get('id') == 2:
+                start_reply = message
+                break
+        self.assertIsNotNone(start_reply)
+        self.assertEqual(start_reply['result']['status'],'accepted')
         self.assertIsNone(server.handle(request(3,'plugin.wait',{'plugin_id':'mcts','run_id':'r1','after_sequence':0,'timeout_ms':0})))
         wait = None
         deadline = time.monotonic() + 2.0
