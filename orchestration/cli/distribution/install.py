@@ -235,12 +235,6 @@ def configure_go(source, prefix, config, journal):
         with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(contents)
         files[str(path)] = staged.name
-    if not opencode:
-        print("Set the OpenCode executable path in the configuration if you use OpenCode.")
-    print("Fill the credential files you use with one API key per file (reviewer.key is optional):")
-    for path in keys:
-        if path != approval_key:
-            print(f"  {path}")
     paths = dict(config=str(config), credentials=str(credentials), runs=str(runs))
     return paths, [f"file:{path}" for path in keys], files
 
