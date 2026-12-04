@@ -53,16 +53,14 @@ enum Action {
         #[arg(long, requires = "request")]
         confirm_workspace: Option<String>,
     },
-    /// Print live run progress. Ctrl-C detaches the observer.
-    Follow {
+    /// Follow a run in the terminal, or return one snapshot for scripts.
+    Status {
         run_id: String,
-        #[arg(long, alias = "from")]
+        #[arg(long, aliases = ["after", "from"])]
         after_sequence: Option<u64>,
-        /// Emit one JSON progress view per update for plugin hosts.
         #[arg(long)]
-        frames: bool,
+        limit: Option<u32>,
     },
-    Status(Query),
     Cancel(Query),
     Result(Query),
     /// Write a portable JSON run record to a new file.
@@ -115,7 +113,7 @@ impl Arguments {
                 *detach |= take_flag(direct, "--detach");
                 direct
             }
-            Action::Status(query) | Action::Result(query) | Action::List(query) => &mut query.words,
+            Action::Result(query) | Action::List(query) => &mut query.words,
             _ => return,
         };
         self.json |= take_flag(words, "--json");
@@ -241,7 +239,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status(_) | Action::Result(_) | Action::List(_) | Action::Follow { .. }
+        Action::Status { .. } | Action::Result(_) | Action::List(_)
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -254,7 +252,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let query_verb = match &args.action {
-        Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
         Action::List(_) => "list",
@@ -300,16 +297,32 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             if human {
                 output::run(&value);
                 if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
-                    follow::run(&client, run, None, false).await?;
+                    follow::run(&client, run, None, None).await?;
                 }
                 return Ok(());
             }
             value
         }
-        Action::Status(query)
-        | Action::Cancel(query)
-        | Action::Result(query)
-        | Action::List(query) => {
+        Action::Status {
+            run_id,
+            after_sequence,
+            limit,
+        } => {
+            let client = start::McpEntry { service, config };
+            if human {
+                return follow::run(&client, &run_id, after_sequence, limit).await;
+            }
+            let mut words = vec!["status".to_owned()];
+            if let Some(after) = after_sequence {
+                words.extend(["--after-sequence".into(), after.to_string()]);
+            }
+            if let Some(limit) = limit {
+                words.extend(["--limit".into(), limit.to_string()]);
+            }
+            words.extend(["--".into(), run_id]);
+            Command::words(words, false)?.query(&client, None).await?
+        }
+        Action::Cancel(query) | Action::Result(query) | Action::List(query) => {
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
@@ -322,14 +335,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 (true, "list") => return output::list(&client, value).await,
                 _ => value,
             }
-        }
-        Action::Follow {
-            run_id,
-            after_sequence,
-            frames,
-        } => {
-            let client = start::McpEntry { service, config };
-            return follow::run(&client, &run_id, after_sequence, frames || args.json).await;
         }
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
@@ -361,14 +366,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             unreachable!()
         }
     };
-    match (human, query_verb) {
-        (true, "status") => {
-            if let Some(display) = value["display"].as_str() {
-                println!("{display}");
-            }
-        }
-        _ => println!("{}", serde_json::to_string(&value)?),
-    }
+    println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
 

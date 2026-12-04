@@ -15,7 +15,7 @@ use orchestration_contract::run::ResultRequest;
 use orchestration_mcp::{
     display::Settings,
     follow::{Follow, REFRESH},
-    RunClient,
+    RunClient, MAX_PAGE_SIZE,
 };
 use orchestration_run_manager::Result;
 
@@ -35,35 +35,37 @@ impl Drop for Screen {
     }
 }
 
-pub async fn run(client: &McpEntry, run: &str, after: Option<u64>, frames: bool) -> Result<()> {
-    let human = io::stdout().is_terminal() && !frames;
-    let screen = (human && io::stdin().is_terminal())
-        .then(Screen::open)
-        .transpose()?;
+pub async fn run(
+    client: &McpEntry,
+    run: &str,
+    after: Option<u64>,
+    limit: Option<u32>,
+) -> Result<()> {
+    let screen = io::stdin().is_terminal().then(Screen::open).transpose()?;
     let mut history = Vec::new();
-    let observation = observe(client, run, after, frames, screen.is_some(), &mut history);
-    let result = if human {
-        tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => signal.map(|()| None).map_err(Into::into),
-            result = observation => result,
-        }
-    } else {
-        observation.await
+    let observation = observe(
+        client,
+        run,
+        after,
+        limit.unwrap_or(MAX_PAGE_SIZE),
+        screen.is_some(),
+        &mut history,
+    );
+    let result = tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => signal.map(|()| None).map_err(Into::into),
+        result = observation => result,
     };
     drop(screen);
     if !history.is_empty() {
         println!("{}", history.join("\n"));
     }
-    let elapsed = result?;
-    if human {
-        match elapsed {
-            Some(elapsed) => {
-                let result = client.result(ResultRequest { run_id: run.into() }).await?;
-                output::result(client, result, Some(elapsed)).await?;
-            }
-            None => println!("Detached. Resume with: xg-go follow {run}"),
+    match result? {
+        Some(elapsed) => {
+            let result = client.result(ResultRequest { run_id: run.into() }).await?;
+            output::result(client, result, Some(elapsed)).await?;
         }
+        None => println!("Detached. Resume with: xg-go status {run}"),
     }
     Ok(())
 }
@@ -72,7 +74,7 @@ async fn observe(
     client: &impl RunClient,
     run: &str,
     mut after: Option<u64>,
-    frames: bool,
+    limit: u32,
     interactive: bool,
     history: &mut Vec<String>,
 ) -> Result<Option<String>> {
@@ -85,7 +87,7 @@ async fn observe(
         if interactive {
             tokio::task::yield_now().await;
         }
-        let page = follow.read(client, run, after).await?;
+        let page = follow.read_page(client, run, after, limit).await?;
         after = Some(page.next_sequence);
         let delay = if page.has_more {
             Duration::ZERO
@@ -93,9 +95,7 @@ async fn observe(
             REFRESH
         };
         if !interactive {
-            if frames {
-                println!("{}", serde_json::to_string(&page)?);
-            } else if !page.text.is_empty() {
+            if !page.text.is_empty() {
                 println!("{}", page.text);
             }
             if page.terminal {

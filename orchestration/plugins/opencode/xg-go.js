@@ -15,8 +15,27 @@ function connection() {
   return { type: "remote", url, oauth: false, headers };
 }
 
+function rpcResult({ result, error }) {
+  if (error || result?.isError) throw new Error(error?.message || result.content[0].text);
+  return result;
+}
+
+const initialize = { protocolVersion: "2025-11-25", capabilities: {},
+  clientInfo: { name: "xg-go-follow", version: "1" } };
+
+async function* runFrames(rpc, { run_id, after_sequence }) {
+  let cursor = after_sequence;
+  for (;;) {
+    const result = await rpc("tools/call", { name: "run_follow",
+      arguments: { run_id, after_sequence: cursor } });
+    const page = result.structuredContent.result;
+    yield page;
+    if (page.terminal) return;
+    cursor = page.next_sequence;
+  }
+}
+
 async function* remoteFrames(binding, args, signal) {
-  let cursor = args.after_sequence;
   const headers = { ...binding.headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
   let id = 0;
   async function rpc(method, params, notification = false) {
@@ -26,40 +45,44 @@ async function* remoteFrames(binding, args, signal) {
       method: "POST", redirect: "error", signal, headers, body: JSON.stringify(message),
     });
     if (!reply.ok) throw new Error(`Run follow returned HTTP ${reply.status}`);
-    if (notification) return;
-    const { result, error } = await reply.json();
-    if (error || result?.isError) throw new Error(error?.message || result.content[0].text);
-    return result;
+    if (!notification) return rpcResult(await reply.json());
   }
-  const server = await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {},
-    clientInfo: { name: "xg-go-follow", version: "1" } });
+  const server = await rpc("initialize", initialize);
   headers["MCP-Protocol-Version"] = server.protocolVersion;
   await rpc("notifications/initialized", {}, true);
-  for (;;) {
-    const result = await rpc("tools/call", { name: "run_follow",
-      arguments: { run_id: args.run_id, after_sequence: cursor } });
-    const page = result.structuredContent.result;
-    yield page;
-    if (page.terminal) return;
-    cursor = page.next_sequence;
-  }
+  yield* runFrames(rpc, args);
 }
 
-async function* localFrames({ run_id, after_sequence }, signal) {
-  const args = [...command.slice(1, -1), "follow", "--frames"];
-  if (after_sequence !== undefined) args.push("--after-sequence", String(after_sequence));
-  const child = spawn(command[0], [...args, "--", run_id], { stdio: ["ignore", "pipe", "pipe"] });
+async function* localFrames(args, signal) {
+  const child = spawn(command[0], command.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
   const closed = once(child, "close").then(([code]) => ({ code }), error => ({ error }));
   const lines = createInterface({ input: child.stdout });
+  const responses = lines[Symbol.asyncIterator]();
   const errors = [];
   child.stderr.setEncoding("utf8").on("data", chunk => errors.push(chunk));
+  child.stdin.on("error", () => {});
+  let id = 0;
+  async function rpc(method, params, notification = false) {
+    const message = { jsonrpc: "2.0", method, params };
+    if (!notification) message.id = ++id;
+    await new Promise((resolve, reject) => {
+      child.stdin.write(JSON.stringify(message) + "\n", error => error ? reject(error) : resolve());
+    });
+    if (notification) return;
+    const { value, done } = await responses.next();
+    if (done) {
+      const { error } = await closed;
+      throw error || new Error(errors.join("").trim() || "Follow process stopped");
+    }
+    return rpcResult(JSON.parse(value));
+  }
   const stop = () => child.kill();
   signal.addEventListener("abort", stop, { once: true });
   try {
-    for await (const line of lines) yield JSON.parse(line);
-    const { code, error } = await closed;
-    if (error) throw error;
-    if (code !== 0 && !signal.aborted) throw new Error(errors.join("").trim() || "Follow process stopped");
+    if (signal.aborted) return;
+    await rpc("initialize", initialize);
+    await rpc("notifications/initialized", {}, true);
+    yield* runFrames(rpc, args);
   } finally {
     signal.removeEventListener("abort", stop);
     lines.close();
