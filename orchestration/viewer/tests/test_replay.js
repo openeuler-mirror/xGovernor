@@ -180,3 +180,38 @@ test("business event advances through scoring, selection and termination", () =>
   assert.match(R.describe(R.project(run, 5).currentEvent).text, /—/);
   assert.deepEqual([1,2,3,4,5,6].map(seq => R.project(run, seq).currentEvent.sequence), [1,2,3,3,5,6]);
 });
+
+test("retests, challenges and epochs drive the current-revision best score and narration", () => {
+  sequence = 0;
+  const run = R.normalize({ events: [
+    mcts("author_round", { node_id: "author", round: 0, phase: "completed", revision: 0 }),
+    mcts("node_stage", { node_id: "c0", parent_id: "root", round: 1, stage: "forking" }),
+    mcts("node_stage", { node_id: "c1", parent_id: "root", round: 1, stage: "forking", fork_source: "c0" }),
+    ev("score", { node_id: "c0", metrics: { score: 1 }, evaluation_version: "generic:t:v1:oracle-v0" }),
+    mcts("challenge_started", { parent_id: "root", revision: 0 }),
+    mcts("author_round", { node_id: "author", round: 1, phase: "completed", revision: 1, base_revision: 0, trigger_nodes: ["c0", "c1"], reason: "Full-score challenge" }),
+    mcts("evaluation", { node_id: "c1", purpose: "challenge_retest", revision: 1, score: 0.8, checks: [{ result: "pass", line: "PASS a" }, { result: "fail", line: "FAIL b" }] }),
+    mcts("challenge_result", { parent_id: "root", success: false, mode: "all_pass", passed_nodes: [] }),
+    mcts("epoch", { revision: 1, node_count: 2, rescore_ms: 1500 }),
+    mcts("search_stopped", { reason: "challenge_satisfied" }),
+  ] });
+  const state = R.project(run);
+  assert.equal(state.unknown, 0);
+  assert.equal(state.nodes.get("c1").forkSource, "c0");
+  assert.equal(state.nodes.get("c1").evaluations[0].purpose, "challenge_retest");
+  const summary = R.summarize(run, state, true);
+  assert.deepEqual([summary.best.node, summary.best.value, summary.best.version], ["c1", 0.8, "oracle-v1"]);
+  assert.deepEqual(summary.challenge, { text: "挑战未通过", success: false });
+  assert.equal(summary.epochs, 1);
+  assert.equal(summary.stopText, "挑战达成");
+  assert.match(R.narrate(run.events[2], state), /c1 从 root 分叉（由 c0 触发补出）/);
+  assert.match(R.narrate(run.events[5], state), /由 c0、c1 触发/);
+  assert.match(R.describe(run.events[6]).text, /挑战复测 · v1 · 0\.80 · 1\/2 项通过/);
+  assert.match(R.describe(run.events[8]).text, /v1 · 2 个节点 · 1\.50 秒/);
+});
+
+test("narration shows the solution conclusion of a visible reply", () => {
+  sequence = 0;
+  const event = mcts("branch_message", { node_id: "c0", attempt: 0, summary: "Looking first.<solution>\nFixed greet.\nMore.</solution>" });
+  assert.equal(R.narrate(event, R.project(R.normalize({ events: [event] }))), "c0 回复：Fixed greet.");
+});
