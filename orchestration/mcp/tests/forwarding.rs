@@ -453,8 +453,16 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
                                 "summary":"Thinking.\n<solution>Done.\nSecond line.</solution>"}
                     }),
                 ),
+                event(
+                    5,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"plugin.progress",
+                        "data":{"summary":"submission selector candidates=2 min_score=1.0"}
+                    }),
+                ),
             ],
-            next_sequence: 4,
+            next_sequence: 5,
             has_more: false,
         })),
     };
@@ -469,7 +477,8 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     assert!(text.contains("#3") && text.contains("Best 0.75 left"));
     assert!(text.contains("Active none") && text.contains("17 bytes"));
     assert!(text.lines().any(|line| line == "#4 left replied: Done."));
-    assert_eq!(result["next_sequence"], 4);
+    assert!(!text.contains("candidates="));
+    assert_eq!(result["next_sequence"], 5);
     assert_eq!(result["terminal"], true);
     assert!(client
         .calls

@@ -70,7 +70,13 @@ fn extension(name: &str, data: &Value) -> Option<String> {
     let node = data["node_id"].as_str().unwrap_or("—");
     let parent = data["parent_id"].as_str().unwrap_or("—");
     Some(match name {
-        "plugin.progress" => first_line(data["summary"].as_str()?),
+        "plugin.progress"
+            if data["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("[REDACTED]")) =>
+        {
+            "Progress [REDACTED]".into()
+        }
         name if name.starts_with("plugin.") => return None,
         "expansion" => format!("{node} forked from {parent}"),
         "parent_choice" => format!("Round {}: expanding {node}", data["round"]),
