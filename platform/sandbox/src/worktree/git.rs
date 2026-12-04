@@ -1,4 +1,3 @@
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -58,15 +57,55 @@ pub(super) fn common_dir(source: &Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(directory).map_err(io)
 }
 
-fn worktree_paths(directory: &Path) -> Result<Vec<PathBuf>> {
-    Ok(checked(
-        command(directory),
-        &["worktree", "list", "--porcelain", "-z"],
-    )?
-    .split(|&byte| byte == 0)
-    .filter_map(|item| item.strip_prefix(b"worktree "))
-    .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
-    .collect())
+pub(super) fn checkout_root(source: &Path, common: &Path) -> Result<Option<PathBuf>> {
+    let flags = text(checked(
+        command(source),
+        &["rev-parse", "--is-bare-repository", "--is-inside-work-tree"],
+    )?)?;
+    match flags.as_str() {
+        "true\nfalse" => Ok(None),
+        "false\ntrue" => {
+            let root = text(checked(command(source), &["rev-parse", "--show-toplevel"])?)?;
+            std::fs::canonicalize(root).map(Some).map_err(io)
+        }
+        _ => {
+            let admin = text(checked(
+                command(source),
+                &["rev-parse", "--absolute-git-dir"],
+            )?)?;
+            let admin = Path::new(&admin);
+            let link = admin.join("gitdir");
+            match std::fs::read(&link) {
+                Ok(path) => {
+                    let checkout = admin.join(text(path)?);
+                    std::fs::canonicalize(
+                        checkout
+                            .parent()
+                            .ok_or_else(|| invalid("missing checkout root"))?,
+                    )
+                    .map(Some)
+                    .map_err(io)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let configured = output(
+                        command(source),
+                        &["config", "--path", "--get", "core.worktree"],
+                    )?;
+                    if configured.status.success() {
+                        return std::fs::canonicalize(admin.join(text(configured.stdout)?))
+                            .map(Some)
+                            .map_err(io);
+                    }
+                    Ok(common
+                        .file_name()
+                        .filter(|name| *name == ".git")
+                        .and_then(|_| common.parent())
+                        .map(Path::to_path_buf))
+                }
+                Err(error) => Err(io(error)),
+            }
+        }
+    }
 }
 
 pub(super) struct Repository {
@@ -146,15 +185,13 @@ impl Repository {
     }
 
     pub fn owns_worktree(&self, workspace: &Path) -> Result<bool> {
-        Ok(worktree_paths(&self.directory)?
-            .iter()
-            .any(|path| path == workspace))
+        Ok(self.worktree_registration(workspace)?.is_some())
     }
 
     pub fn remove_worktree(&self, workspace: &Path) -> Result<()> {
-        if self.owns_worktree(workspace)? {
+        if let Some(registration) = self.worktree_registration(workspace)? {
             if super::is_directory(workspace)? {
-                self.restore_git_link(workspace)?;
+                Self::restore_git_link(workspace, &registration)?;
             }
             checked(
                 command(&self.directory),
@@ -171,47 +208,56 @@ impl Repository {
         super::remove_directory(workspace)
     }
 
-    fn restore_git_link(&self, workspace: &Path) -> Result<()> {
-        use std::io::Write;
+    fn worktree_registration(&self, workspace: &Path) -> Result<Option<PathBuf>> {
         let link = workspace.join(".git");
         let expected = path_string(&link)?.as_bytes();
-        for entry in std::fs::read_dir(self.directory.join("worktrees")).map_err(io)? {
+        let entries = match std::fs::read_dir(self.directory.join("worktrees")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io(error)),
+        };
+        for entry in entries {
             let entry = entry.map_err(io)?;
             if !entry.file_type().map_err(io)?.is_dir() {
                 continue;
             }
             let directory = entry.path();
-            let file = match std::fs::read(directory.join("gitdir")) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(io(error)),
-            };
-            if file.strip_suffix(b"\n").unwrap_or(&file) != expected {
-                continue;
-            }
-            let contents = format!("gitdir: {}\n", path_string(&directory)?);
-            match std::fs::symlink_metadata(&link) {
-                Ok(metadata)
-                    if metadata.is_file()
-                        && std::fs::read(&link).map_err(io)? == contents.as_bytes() => {}
-                Ok(_) => {
-                    return Err(conflict(
-                        "worktree Git link differs from the private repository",
-                    ))
+            match std::fs::read(directory.join("gitdir")) {
+                Ok(file) if file.strip_suffix(b"\n").unwrap_or(&file) == expected => {
+                    return Ok(Some(directory));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let mut file = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&link)
-                        .map_err(io)?;
-                    file.write_all(contents.as_bytes()).map_err(io)?;
-                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io(error)),
             }
-            return Ok(());
         }
-        Err(conflict("worktree Git identity is missing"))
+        Ok(None)
+    }
+
+    fn restore_git_link(workspace: &Path, registration: &Path) -> Result<()> {
+        use std::io::Write;
+        let link = workspace.join(".git");
+        let contents = format!("gitdir: {}\n", path_string(registration)?);
+        match std::fs::symlink_metadata(&link) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && std::fs::read(&link).map_err(io)? == contents.as_bytes() =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(conflict(
+                "worktree Git link differs from the private repository",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&link)
+                    .map_err(io)?;
+                file.write_all(contents.as_bytes()).map_err(io)
+            }
+            Err(error) => Err(io(error)),
+        }
     }
 
     pub fn commit(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {

@@ -263,7 +263,19 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     continue;
                 }
             }
-            match OwnBackend::reap_local_run(&path, id, OWN_BACKEND_OWNER).await {
+            let local_solver = recorded
+                .as_ref()
+                .and_then(|(_, identity)| identity.as_ref())
+                .cloned()
+                .unwrap_or_else(|| solver::legacy_opencode(Path::new("opencode")));
+            match OwnBackend::reap_local_run(
+                &path,
+                id,
+                OWN_BACKEND_OWNER,
+                solver::runtime(&local_solver, Some(&path), &config.limits),
+            )
+            .await
+            {
                 Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
                 Ok(None) => {}
                 Err(error) => results.push(json!({"run_id": id, "error": error.to_string()})),
@@ -528,6 +540,7 @@ mod tests {
             .contains("ledger is missing"));
         assert!(workspace.join(".git").is_file());
 
+        SqliteProviderInstanceLedger::open(&run.join("platform.sqlite")).unwrap();
         let store = rusqlite::Connection::open(run.join("backend.sqlite")).unwrap();
         store.execute_batch(
             "CREATE TABLE own_objects (kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(kind,id));",
@@ -538,6 +551,7 @@ mod tests {
                 [json!({
                     "run": id.to_string(), "plugin": "fixture", "owner": OWN_BACKEND_OWNER,
                     "grants": [], "network_policy": "allow_internet", "environment": "worktree",
+                    "execution_version": 1, "worktree": {"repository": "https://example.invalid/fixture.git"},
                 })
                 .to_string()],
             )

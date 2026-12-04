@@ -39,19 +39,16 @@ pub struct LocalOperationBackend {
 
 impl LocalOperationBackend {
     #[cfg(unix)]
-    pub(crate) fn worktree_helper(
+    pub(crate) fn prepare_command(
         &self,
-        args: Vec<String>,
-        cwd: BackendPath,
+        request: &platform_contracts_operation::capability::exec::ExecRequest,
     ) -> Result<tokio::process::Command, OperationError> {
-        self.exec.prepare(
-            &platform_contracts_operation::capability::exec::ExecRequest {
-                command: "python3".into(),
-                args,
-                cwd: Some(cwd),
-                ..Default::default()
-            },
-        )
+        self.exec.prepare(request)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn search_operations(&self) -> &LocalSearch {
+        &self.search
     }
 
     pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {
@@ -78,11 +75,7 @@ impl LocalBackendState {
         &self,
         path: &BackendPath,
     ) -> Result<PathBuf, OperationError> {
-        let path = Path::new(&path.0);
-        if self.policy.is_worktree() && path.is_relative() {
-            return normalize_absolute_host_path(&self.workspace_root_host.join(path));
-        }
-        normalize_absolute_host_path(path)
+        normalize_absolute_host_path(Path::new(path.0.as_str()))
     }
 
     pub(crate) fn host_path_to_backend(&self, path: &Path) -> Result<BackendPath, OperationError> {

@@ -14,7 +14,6 @@ pub(crate) enum LocalIsolationConfig {
     None,
     MacosSeatbelt(PathIsolationConfig),
     LinuxBubblewrap(PathIsolationConfig),
-    Worktree([PathBuf; 2]),
 }
 
 #[derive(Debug, Clone)]
@@ -90,37 +89,6 @@ impl LocalBackendPolicy {
             workspace_scoped: false,
             grants: Arc::new(Mutex::new(GrantStore::default())),
         }
-    }
-
-    pub(crate) fn worktree(workspace: PathBuf, temp: PathBuf) -> Self {
-        Self {
-            isolation: LocalIsolationConfig::Worktree([workspace, temp]),
-            ..Self::unrestricted()
-        }
-    }
-
-    pub(crate) fn is_worktree(&self) -> bool {
-        matches!(self.isolation, LocalIsolationConfig::Worktree(_))
-    }
-
-    fn check_worktree_path(path: &Path, roots: &[PathBuf]) -> Result<(), OperationError> {
-        let denied = || OperationError::PermissionDenied {
-            path: path.display().to_string(),
-        };
-        let root = roots
-            .iter()
-            .find(|root| path.starts_with(root))
-            .ok_or_else(denied)?;
-        for ancestor in path.ancestors() {
-            match std::fs::canonicalize(ancestor) {
-                Ok(resolved) if resolved.starts_with(root) => return Ok(()),
-                Ok(_) => return Err(denied()),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound && !ancestor.is_symlink() => {}
-                Err(error) => return Err(super::backend::io_error_for_path(ancestor, error)),
-            }
-        }
-        Err(denied())
     }
 
     pub(crate) fn is_workspace_scoped(&self) -> bool {
@@ -200,9 +168,6 @@ impl LocalBackendPolicy {
     }
 
     pub(crate) fn check_read(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
-        if let LocalIsolationConfig::Worktree(roots) = &self.isolation {
-            return Self::check_worktree_path(path, roots);
-        }
         let Some((isolation_name, config)) = self.active_path_isolation() else {
             return Ok(());
         };
@@ -224,9 +189,6 @@ impl LocalBackendPolicy {
     }
 
     pub(crate) fn check_write(&self, path: &Path, operation: &str) -> Result<(), OperationError> {
-        if let LocalIsolationConfig::Worktree(roots) = &self.isolation {
-            return Self::check_worktree_path(path, roots);
-        }
         let Some((isolation_name, config)) = self.active_path_isolation() else {
             return Ok(());
         };
@@ -248,9 +210,6 @@ impl LocalBackendPolicy {
     }
 
     pub(crate) fn check_exec_cwd(&self, path: &Path) -> Result<(), OperationError> {
-        if let LocalIsolationConfig::Worktree(roots) = &self.isolation {
-            return Self::check_worktree_path(path, &roots[..1]);
-        }
         let Some((isolation_name, config)) = self.active_path_isolation() else {
             return Ok(());
         };
@@ -305,7 +264,7 @@ impl LocalBackendPolicy {
 
     pub(crate) fn seatbelt_profile(&self) -> Option<MacosSeatbeltProfile> {
         match &self.isolation {
-            LocalIsolationConfig::None | LocalIsolationConfig::Worktree(_) => None,
+            LocalIsolationConfig::None => None,
             LocalIsolationConfig::MacosSeatbelt(config) => {
                 let grants = self.active_grants();
                 if grants
@@ -332,9 +291,7 @@ impl LocalBackendPolicy {
                 }
                 Some(LinuxBubblewrapProfile::from_config_and_grants(config, grants).to_args(cwd))
             }
-            LocalIsolationConfig::None
-            | LocalIsolationConfig::MacosSeatbelt(_)
-            | LocalIsolationConfig::Worktree(_) => None,
+            LocalIsolationConfig::None | LocalIsolationConfig::MacosSeatbelt(_) => None,
         }
     }
 
@@ -408,7 +365,7 @@ impl LocalBackendPolicy {
 
     fn active_path_isolation(&self) -> Option<(&'static str, &PathIsolationConfig)> {
         match &self.isolation {
-            LocalIsolationConfig::None | LocalIsolationConfig::Worktree(_) => None,
+            LocalIsolationConfig::None => None,
             LocalIsolationConfig::MacosSeatbelt(config) => Some(("macos_seatbelt", config)),
             LocalIsolationConfig::LinuxBubblewrap(config) => Some(("linux_bubblewrap", config)),
         }

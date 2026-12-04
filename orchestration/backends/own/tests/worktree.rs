@@ -685,6 +685,61 @@ fn diff_mutation(call: &CallContext, key: &str) -> MutationContext {
 }
 
 #[tokio::test]
+async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let directory = provider.run_directory().to_path_buf();
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let lease = directory
+        .join("worktree/scratch")
+        .join(&instance.instance_id.0)
+        .join("execution.lock");
+    let lease = fs::File::open(lease).unwrap();
+    use std::os::fd::AsRawFd;
+    assert_eq!(
+        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(backend);
+
+    let db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
+    db.execute(
+        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
+        [],
+    ).unwrap();
+    let reap = || {
+        OwnBackend::reap_local_run(
+            &directory,
+            &request.context.run_id,
+            "fixture",
+            Arc::new(TestAgent::default()),
+        )
+    };
+    let receipt = reap().await.unwrap().unwrap();
+    assert_eq!(receipt.status, ReclaimStatus::Unknown);
+    assert!(receipt
+        .remaining
+        .iter()
+        .any(|item| item.kind == "branch" && item.id == request.branch_id));
+    drop(lease);
+
+    let receipt = reap().await.unwrap().unwrap();
+    assert_eq!(receipt.status, ReclaimStatus::Complete, "{receipt:?}");
+    assert!(receipt.remaining.is_empty());
+    let snapshot_count: u32 = db
+        .query_row(
+            "SELECT count(*) FROM own_objects WHERE kind = 'state'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(snapshot_count, 0);
+    assert!(provider.list_instances().await.unwrap().is_empty());
+    assert!(!directory.join("worktree/repository").exists());
+}
+
+#[tokio::test]
 async fn solver_result_can_be_snapshotted_while_cleanup_is_pending() {
     let root = TestDirectory::new();
     let agent = Arc::new(TestAgent {
@@ -1163,7 +1218,13 @@ async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
         [],
     ).unwrap(), 1);
 
-    let reaped = OwnBackend::reap_local_run(&directory, &run_id, "fixture").await;
+    let reaped = OwnBackend::reap_local_run(
+        &directory,
+        &run_id,
+        "fixture",
+        Arc::new(TestAgent::default()),
+    )
+    .await;
     let preserved = workspace.is_dir();
     gate.resume.notify_one();
 

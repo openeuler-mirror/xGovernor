@@ -20,8 +20,8 @@ accessible source repository. The run directory must be outside the source
 checkout and its Git directory. Commands start in the branch checkout with
 the host user's permissions, network and home directory, and a private
 temporary directory. Worktree rejects offline requests. File operations
-resolve relative paths against the checkout and are limited to the checkout
-and its private temporary files. Worktree provides no per-branch resource limits.
+resolve relative paths against the checkout and are limited to the checkout.
+Worktree provides no per-branch resource limits.
 
 A branch must be idle to take a snapshot. The worktree snapshot only
 contains content Git can record. Untracked files that Git ignores, such as
@@ -39,6 +39,6 @@ A missing run ledger, unreadable lease or mismatched Git reference can
 prevent automatic cleanup. Check the result of `xg-go reap` and keep the
 original run directory while investigating. Once the worker has stopped,
 compare the affected directory with the private Git repository using
-`git --git-dir "$RUN_DIRECTORY/worktree/repository" worktree list --porcelain`.
+the `gitdir` registration under `$RUN_DIRECTORY/worktree/repository/worktrees`.
 An administrator should remove only verified run-owned registrations and
 files. Preserve anything whose owner or active lease is uncertain.

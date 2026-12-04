@@ -218,6 +218,32 @@ async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independ
             .await,
         Err(OperationError::PermissionDenied { .. })
     ));
+    use platform_contracts_operation::capability::search::GlobRequest;
+    let files = backend
+        .search()
+        .glob(GlobRequest {
+            pattern: "*".into(),
+            base_dir: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(files.iter().any(|path| path.0.ends_with("/tracked.txt")));
+    assert!(!files.iter().any(|path| path.0.ends_with("/outside")));
+    let temporary = provider
+        .temporary_directory(&left.instance_id)
+        .unwrap()
+        .join("hidden");
+    fs::write(&temporary, b"temporary").unwrap();
+    assert!(matches!(
+        backend
+            .files()
+            .read_bytes(ReadBytesRequest {
+                path: BackendPath(temporary.to_string_lossy().into_owned()),
+            })
+            .await,
+        Err(OperationError::PermissionDenied { .. })
+    ));
     let result = backend
         .exec()
         .exec(ExecRequest {
@@ -395,7 +421,9 @@ else:
 #[test]
 fn state_directory_cannot_overlap_source_checkout() {
     let mut fixture = Fixture::new();
-    fixture.config.state_dir = fixture.config.source_repository.clone();
+    fixture.config.state_dir = fixture.config.source_repository.join("runs/id");
+    fs::create_dir_all(&fixture.config.state_dir).unwrap();
+    fixture.config.source_repository = fixture.config.source_repository.join(".git");
     assert!(matches!(
         WorktreeProvider::open(fixture.config),
         Err(ProviderControlError::InvalidRequest { message }) if message.contains("must be separate")

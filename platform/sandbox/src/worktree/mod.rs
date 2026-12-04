@@ -18,10 +18,7 @@ use serde_json::{json, Value};
 
 use self::git::Repository;
 use self::ledger::{Ledger, Phase, Record, Resource};
-use crate::{
-    local::{build_worktree_backend, LocalOperationBackend},
-    OperationAttach,
-};
+use crate::OperationAttach;
 
 type Result<T> = std::result::Result<T, ProviderControlError>;
 type Id = uuid::Uuid;
@@ -68,15 +65,16 @@ impl WorktreeProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(io(error)),
         };
-        let git_dir = source_exists
-            .then(|| git::common_dir(&config.source_repository))
-            .transpose()?;
-        if overlaps(&config.state_dir, &config.source_repository)
-            || git_dir
-                .as_ref()
-                .is_some_and(|git_dir| overlaps(&config.state_dir, git_dir))
-        {
-            return Err(invalid("state directory and Git source must be separate"));
+        if source_exists {
+            let git_dir = git::common_dir(&config.source_repository)?;
+            let checkout = git::checkout_root(&config.source_repository, &git_dir)?;
+            if overlaps(&config.state_dir, &git_dir)
+                || checkout
+                    .as_ref()
+                    .is_some_and(|root| overlaps(&config.state_dir, root))
+            {
+                return Err(invalid("state directory and Git source must be separate"));
+            }
         }
         config.state_dir = config.state_dir.join("worktree");
         ensure_private_directory(&config.state_dir)?;
@@ -85,15 +83,50 @@ impl WorktreeProvider {
         for part in ["repository", "worktrees", "scratch"] {
             ensure_directory(&config.state_dir.join(part))?;
         }
-        let provider = Self {
-            kind: ProviderKind(KIND.into()),
-            config: Arc::new(config),
-            operations: Default::default(),
-        };
+        let provider = Self::from_config(config);
         provider
             .repository()
             .initialize(&provider.config.source_repository)?;
         Ok(provider)
+    }
+
+    fn from_config(config: WorktreeConfig) -> Self {
+        Self {
+            kind: ProviderKind(KIND.into()),
+            config: Arc::new(config),
+            operations: Default::default(),
+        }
+    }
+
+    /// Open the existing journal for run recovery without consulting the source repository.
+    pub fn open_for_recovery(run_dir: &Path, owner: &str) -> Result<Self> {
+        let root = run_dir.join("worktree");
+        validate_private_directory(&root)?;
+        let root = std::fs::canonicalize(root).map_err(io)?;
+        let ledger = Ledger::open_existing(&root)?
+            .ok_or_else(|| conflict("worktree resource ledger is missing"))?;
+        if ledger
+            .list()?
+            .iter()
+            .any(|record| record.owner != owner || record.backend.0 != KIND)
+        {
+            return Err(conflict(
+                "worktree resource belongs to a different run owner",
+            ));
+        }
+        Ok(Self::from_config(WorktreeConfig {
+            state_dir: root,
+            source_repository: ledger.source()?,
+        }))
+    }
+
+    pub fn has_repository(&self) -> Result<bool> {
+        is_directory(&self.repository().directory)
+    }
+
+    pub fn temporary_directory(&self, instance: &ProviderInstanceId) -> Result<PathBuf> {
+        let id = Id::parse_str(&instance.0).map_err(|_| invalid("invalid worktree instance ID"))?;
+        Ok(self.scratch(id).join("tmp"))
     }
 
     /// Directory shared by the run owner and the out-of-process reaper.
@@ -165,10 +198,6 @@ impl WorktreeProvider {
             return Err(unsupported("per-worktree resource limits"));
         }
         Ok(options)
-    }
-
-    fn local(&self, id: Id) -> Result<Arc<LocalOperationBackend>> {
-        build_worktree_backend(self.workspace(id), self.scratch(id).join("tmp")).map_err(failure)
     }
 
     fn instance(&self, record: &Record) -> ProviderInstance {
@@ -270,7 +299,7 @@ impl WorktreeProvider {
             ensure_directory(&self.scratch(record.id))?;
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
             let _lease = operations::branch_lease(&self.scratch(record.id))?;
-            self.local(record.id)?;
+
             record.phase = Phase::Ready;
             ledger.put(&record)?;
             Ok(self.instance(&record))
@@ -560,9 +589,9 @@ impl OperationAttach for WorktreeProvider {
             let scratch = provider.scratch(record.id);
             ensure_directory(&scratch.join("tmp"))?;
             let operation = Arc::new(operations::WorktreeOperations::new(
-                provider.local(record.id)?,
+                provider.workspace(record.id),
                 scratch,
-            ));
+            )?);
             operations.insert(record.id, Arc::downgrade(&operation));
             Ok(operation as Arc<dyn OperationBackend>)
         })

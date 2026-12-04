@@ -54,6 +54,12 @@ struct Admission {
     network_policy: NetworkPolicy,
     execution_version: Option<u32>,
     environment: Option<String>,
+    worktree: Option<WorktreeAdmission>,
+}
+
+#[derive(Deserialize)]
+struct WorktreeAdmission {
+    repository: String,
 }
 
 impl OwnBackend {
@@ -62,11 +68,12 @@ impl OwnBackend {
         directory: &Path,
         run_id: &str,
         owner: &str,
+        runtime: Arc<dyn AgentRuntime>,
     ) -> BackendResult<Option<RunReclaimed>> {
         if !directory.join("worktree").try_exists().map_err(internal)? {
             return Ok(None);
         }
-        let Some(_lock) = lock_run(directory).map_err(internal)? else {
+        let Some(lock) = lock_run(directory).map_err(internal)? else {
             return Ok(None);
         };
         let path = directory.join("backend.sqlite");
@@ -86,6 +93,7 @@ impl OwnBackend {
             .filter(|admission| {
                 admission.run == run_id
                     && admission.owner == owner
+                    && admission.execution_version == Some(1)
                     && admission.environment.as_deref() == Some("worktree")
             })
             .ok_or_else(|| internal("worktree run ownership could not be verified"))?;
@@ -96,14 +104,55 @@ impl OwnBackend {
         if !lease.reclaiming && expiry > chrono::Utc::now() {
             return Ok(None);
         }
-        let cleaned = WorktreeProvider::cleanup_run(directory, &admission.owner)
+        let repository = admission
+            .worktree
+            .ok_or_else(|| internal("worktree repository identity is missing"))?
+            .repository;
+        let provider =
+            Arc::new(WorktreeProvider::open_for_recovery(directory, owner).map_err(internal)?);
+        let ledger_path = directory.join("platform.sqlite");
+        if !ledger_path.symlink_metadata().map_err(internal)?.is_file() {
+            return Err(internal("provider ledger must be a regular file"));
+        }
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            Arc::new(SqliteProviderInstanceLedger::open(&ledger_path).map_err(internal)?),
+            ProviderKind("worktree".into()),
+            InstanceManagerConfig::new(1),
+        ));
+        let backend = Self::open_for_environment(
+            &path,
+            runtime,
+            manager,
+            serde_json::json!({}),
+            owner.into(),
+            CallContext {
+                plugin_id: admission.plugin,
+                run_id: admission.run,
+                timeout_ms: None,
+            },
+            admission.grants,
+            admission.network_policy,
+            None,
+            Default::default(),
+            Environment::Worktree,
+            None,
+            Some(WorktreeSource {
+                provider: provider.clone(),
+                repository,
+                _execution_lock: lock,
+            }),
+        )?;
+        if !provider.has_repository().map_err(internal)?
+            && backend.remaining_resources().await?.is_empty()
+        {
+            return Ok(None);
+        }
+        backend
+            .reclaim_resources(Duration::ZERO, true, &[])
             .await
-            .map_err(internal)?;
-        Ok(cleaned.then_some(RunReclaimed {
-            status: ReclaimStatus::Complete,
-            remaining: Vec::new(),
-            message: String::new(),
-        }))
+            .map(Some)
     }
 
     /// Keep trusted connection settings and the credential reference available

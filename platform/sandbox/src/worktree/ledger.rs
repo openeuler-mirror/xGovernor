@@ -132,6 +132,15 @@ impl Ledger {
         }
     }
 
+    pub fn source(&self) -> Result<std::path::PathBuf> {
+        self.db
+            .query_row("SELECT path FROM source WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map(Into::into)
+            .map_err(io)
+    }
+
     pub fn get(&self, id: Id) -> Result<Option<Record>> {
         let raw: Option<String> = self
             .db

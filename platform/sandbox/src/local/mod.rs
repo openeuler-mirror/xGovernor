@@ -15,4 +15,7 @@ pub use error::LocalBuildError;
 pub use factory::{local_backend, local_backend_with_isolation};
 pub use provider::{local_provider, LocalProvider};
 #[cfg(unix)]
-pub(crate) use {backend::LocalOperationBackend, factory::build_worktree_backend};
+pub(crate) use {
+    backend::{io_error_for_path, normalize_absolute_host_path, LocalOperationBackend},
+    factory::build_local_backend,
+};

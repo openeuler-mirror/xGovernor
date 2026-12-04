@@ -30,7 +30,6 @@ impl OperationPathResolver for LocalPathResolver {
         &self,
         request: ResolvePathRequest,
     ) -> Result<BackendPath, OperationError> {
-        let explicit;
         let base =
             match request.base {
                 ResolveBase::WorkspaceRoot => self._state.workspace_root_host.as_path(),
@@ -40,14 +39,18 @@ impl OperationPathResolver for LocalPathResolver {
                     }
                 })?,
                 ResolveBase::Explicit(path) => {
-                    explicit = self._state.backend_path_to_host(&path)?;
-                    &explicit
+                    let explicit = self._state.backend_path_to_host(&path)?;
+                    return self._state.host_path_to_backend(
+                        self._state
+                            .resolve_host_path(request.raw_path.as_str(), explicit.as_path())?
+                            .as_path(),
+                    );
                 }
             };
-        let resolved = self._state.resolve_host_path(&request.raw_path, base)?;
-        if self._state.policy.is_worktree() {
-            self._state.policy.check_read(&resolved, "resolve_path")?;
-        }
-        self._state.host_path_to_backend(&resolved)
+
+        let resolved = self
+            ._state
+            .resolve_host_path(request.raw_path.as_str(), base)?;
+        self._state.host_path_to_backend(resolved.as_path())
     }
 }

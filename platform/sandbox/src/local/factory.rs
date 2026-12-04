@@ -128,33 +128,6 @@ pub(crate) fn build_local_backend(
     ))))
 }
 
-#[cfg(unix)]
-pub(crate) fn build_worktree_backend(
-    workspace: PathBuf,
-    temp: PathBuf,
-) -> Result<Arc<LocalOperationBackend>, LocalBuildError> {
-    let workspace =
-        std::fs::canonicalize(workspace).map_err(|error| LocalBuildError::InvalidConfig {
-            message: format!("worktree workspace: {error}"),
-        })?;
-    let home = std::env::home_dir();
-    Ok(Arc::new(LocalOperationBackend::new(Arc::new(
-        LocalBackendState {
-            backend_id: "worktree".into(),
-            workspace_root: backend_path_from_host_path(&workspace)?,
-            workspace_root_host: workspace.clone(),
-            home_dir: home
-                .as_deref()
-                .map(backend_path_from_host_path)
-                .transpose()?,
-            home_dir_host: home,
-            temp_root_host: temp.clone(),
-            default_shell: Some("/bin/bash".into()),
-            policy: LocalBackendPolicy::worktree(workspace, temp),
-        },
-    ))))
-}
-
 /// Creates `path` (and missing parents) without following symlinks. Existing
 /// entries must be real directories; otherwise the strict workspace temp
 /// root could be redirected outside the workspace by a planted symlink.
