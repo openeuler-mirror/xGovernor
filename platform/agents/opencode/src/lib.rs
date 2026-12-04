@@ -581,7 +581,6 @@ impl OpenCodeRuntime {
             ..
         } = prepared;
         if probe_deadline.is_some() {
-            limits.steps = Some(1);
             limits.output_tokens = Some(16);
             limits.model_timeout_s = None;
         }
@@ -620,7 +619,7 @@ impl OpenCodeRuntime {
             context_window,
         );
         if probe_deadline.is_some() {
-            config["agents"]["build"]["steps"] = json!(limits.steps);
+            config["agents"]["build"]["steps"] = json!(1);
             config["providers"]["xgovernor"]["models"][&model]["capabilities"]["tools"] =
                 json!(false);
             config["permissions"]
@@ -1384,7 +1383,6 @@ impl AgentRuntime for OpenCodeRuntime {
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
         BTreeSet::from([
             RuntimeCapability::StateExport,
-            RuntimeCapability::HardTurnTokenBudget,
         ])
     }
     async fn start(
@@ -1451,16 +1449,6 @@ impl AgentRuntime for OpenCodeRuntime {
                 "Model and reasoning overrides are not supported during a turn",
             ));
         }
-        let token_budget = request
-            .ext
-            .get("xgovernor.turn_token_budget")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| invalid("Turn token budget must be positive"))
-            })
-            .transpose()?;
         let s = self.session(&request.runtime_id).await?;
         let gate = s.gate.clone().try_lock_owned().map_err(|_| busy())?;
         if s.poisoned.load(Ordering::Acquire) {
@@ -1474,10 +1462,8 @@ impl AgentRuntime for OpenCodeRuntime {
             .await
             .map_err(|_| failure("Sandbox turn could not begin"))?;
         *s.bridge.usage.lock().await = RuntimeUsage::default();
-        *s.bridge.token_budget.lock().await = token_budget;
-        s.bridge.token_cutoff.store(false, Ordering::Release);
         s.bridge.usage_complete.store(true, Ordering::Release);
-        s.bridge.model_requests.store(0, Ordering::Release);
+        s.bridge.model_request_sequence.store(0, Ordering::Release);
         s.bridge.model_stop.store(0, Ordering::Release);
         *s.bridge.turn.write().await = Some(request.turn_id.clone().into());
         s.cancel.send_replace(false);
@@ -1689,7 +1675,6 @@ async fn drive_turn(
         .post(&format!("/api/session/{id}/prompt"), json!({"text":r.text}))
         .await?;
     let mut cancelled = s.cancel.subscribe();
-    let mut limit_interrupted = false;
     if *cancelled.borrow() {
         return Ok(RuntimeTurnOutcome::Cancelled);
     }
@@ -1701,14 +1686,6 @@ async fn drive_turn(
     let outcome = 'events: loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
-            _ = s.bridge.limit_notify.notified(), if !limit_interrupted => {
-                if s.bridge.token_cutoff.load(Ordering::Acquire)
-                    || s.bridge.step_limit_exceeded() {
-                    limit_interrupted = true;
-                    s.api.post(&format!("/api/session/{id}/interrupt"), json!({})).await?;
-                }
-                continue;
-            }
             _ = cancelled.changed() => {
                 if *cancelled.borrow() { break 'events RuntimeTurnOutcome::Cancelled; }
                 continue;
@@ -1797,12 +1774,6 @@ async fn drive_turn(
                     }
                     "session.execution.succeeded" => break 'events RuntimeTurnOutcome::Complete,
                     "session.execution.interrupted" => break 'events RuntimeTurnOutcome::Cancelled,
-                    "session.execution.failed" if s.bridge.token_cutoff.load(Ordering::Acquire) => {
-                        break 'events RuntimeTurnOutcome::BudgetExhausted;
-                    }
-                    "session.execution.failed" if s.bridge.step_limit_exceeded() => {
-                        break 'events RuntimeTurnOutcome::MaxTurns;
-                    }
                     "session.execution.failed" => {
                         let mut error = data["error"].clone();
                         if s.bridge.model_output_limited() {
@@ -1833,13 +1804,7 @@ async fn drive_turn(
     if *cancelled.borrow() {
         return Ok(RuntimeTurnOutcome::Cancelled);
     }
-    if s.bridge.token_cutoff.load(Ordering::Acquire) {
-        s.check_logs(offsets).await?;
-        return Ok(RuntimeTurnOutcome::BudgetExhausted);
-    }
-    let outcome = if s.bridge.step_limit_exceeded() {
-        RuntimeTurnOutcome::MaxTurns
-    } else if outcome == RuntimeTurnOutcome::Complete && s.bridge.model_output_limited() {
+    let outcome = if outcome == RuntimeTurnOutcome::Complete && s.bridge.model_output_limited() {
         RuntimeTurnOutcome::ModelOutputLimit
     } else {
         outcome

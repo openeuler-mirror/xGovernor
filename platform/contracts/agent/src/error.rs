@@ -63,7 +63,6 @@ pub enum ExecutionFailureKind {
     Internal,
     DeadlineExceeded,
     Cancelled,
-    BudgetExhausted,
     ModelOutputLimit,
     ResultUnknown,
 }

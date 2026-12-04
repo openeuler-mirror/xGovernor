@@ -31,17 +31,16 @@ fn run_rejects_an_empty_model_credential_before_acceptance() -> orchestration_ru
             }}]
         }).to_string(),
     )?;
-    let budget = json!({"max_tokens": 1000, "max_time_ms": 30000});
     let request = root.path().join("request.json");
     fs::write(
         &request,
         json!({
             "start_key": "credential", "goal": "example", "content": "",
             "code_source": {"kind": "snapshot", "state_id": "example"},
-            "config": {"budget": budget, "network_policy": "offline", "requirements": {
+            "config": {"network_policy": "offline", "requirements": {
                 "capabilities": [], "isolation": "none", "joint_snapshots": false, "independent_branches": false
             }},
-            "approval": {"budget": budget}
+            "approval":{}
         }).to_string(),
     )?;
     let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))

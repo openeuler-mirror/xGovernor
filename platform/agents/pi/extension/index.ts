@@ -524,7 +524,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         system_prompt?: string; max_turns?: number; tools_enabled?: boolean;
         tool_policy?: { allow?: string[] | null; deny?: string[] | null };
     };
-    const { stepLimit, commandTimeoutMs } = turnLimits();
+    const { commandTimeoutMs } = turnLimits();
     let role: RoleConfig = {};
     let turns = 0;
     const sandboxTools = ["read", "write", "edit", "bash", "ls", "find", "grep"];
@@ -547,7 +547,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     });
     pi.on("turn_start", async (_event, ctx) => {
         turns += 1;
-        const limit = Math.min(role.max_turns ?? Infinity, stepLimit ?? Infinity);
+        const limit = role.max_turns ?? Infinity;
         if (turns > limit) {
             ctx.ui.notify(JSON.stringify({ type: "xgovernor_max_turns", turn_id: client.turn }));
             await ctx.abort();

@@ -108,10 +108,6 @@ stream name. Backend cancellation distinguishes cancelling, stopped, completed
 and failed; the wire maps stopped to failed (confirmed cancellation), preserves
 completed for a job that already finished, and never sends `stopped`.
 
-`WireBudget` contains positive `max_iters` and `branching` from algorithm
-parameters. The manager sends `max_time_ms` and `max_tokens` only when the
-approved public budget sets them. Public budget fields use `null` for an
-unset limit.
 Algorithm lifecycle response types retain their existing status vocabulary;
 `AlgorithmRunStatus` excludes the manager-only interrupted state. Wait results
 preserve optional reason, findings and required_input.
@@ -124,57 +120,14 @@ cleanup. It sends no ordinary RPC error that could encourage a new-key retry.
 
 Run admission rejects with `run::RunError` (`code`, `message`) and no run ID.
 CLI emits that JSON; MCP and session adapters carry the same JSON rejection.
-Backend selection, capability mismatch, budget/workspace approval mismatch and
+Backend selection, capability mismatch, workspace approval mismatch and
 start-key conflicts have stable codes. Isolation satisfaction is ordered none,
 workspace, container, sandbox: bare worktrees have no security isolation, Docker
 shares the host kernel (container), E2B supplies the sandbox boundary. Declarations
 must reflect deployment guarantees. Requirements include `can_reset_history`;
 false-history scoring must be rejected at admission if the backend lacks it.
 
-## Agent turn token budgets
-
-`AgentTurnTokenBudget` advertises per-turn model token admission. It is a
-host-only capability. The worker supplies an optional positive `token_budget`
-in the backend request, charged against total input and output tokens.
-Algorithm RPC requests cannot set it. Backends without the capability reject
-a supplied budget as unsupported. Run management records the soft limit mode
-when a token limit is set and the backend omits the capability.
-
-With a token limit and a capable backend, reserve from the run's remaining
-tokens before dispatch, excluding other
-in-flight reservations. Reuse the original reservation on an idempotent retry.
-A confirmed rejection releases it. An unknown outcome retains it until
-reconciliation. Settle known usage once per accepted job. The worker can
-queue a concurrent request while the balance is reserved. That wait counts
-against its deadline. When any budgeted job's usage is unknown, retain the
-outstanding reservation and disallow new Agent turns. The run's recorded
-token total is then a measured lower bound, marked by
-`token_usage_incomplete`. Project that flag while a reservation is in flight,
-including if the worker dies. During cleanup, reconcile an unknown turn
-using its original operation identity and account for its job only once.
-Cleanup can confirm reclamation while the usage record retains unresolved turns.
-An interrupted run can reconcile its durable operation identities and job usage
-independently of resource recovery. Job totals are deduplicated in the same
-transaction that settles the corresponding reservation.
-
-The adapter admits each provider request using a conservative estimate of its
-complete input plus a positive output limit. It clamps the provider's output
-limit to the amount left after estimated input. The estimate cannot guarantee
-exact provider tokenization. A capable adapter preserves reported usage,
-prevents concurrent requests from spending the same reservation, and fences
-further provider requests when usage is unavailable or the estimate and minimum
-output no longer fit. The output bound relies on the provider enforcing the
-requested limit. Any excess with an enforcing provider comes from input
-estimation error.
-
-A confirmed budget cutoff is `JobCompleted` with
-`outcome: "budget_exhausted"`, preserved output and actual usage. The
-host offers `mcts.rpc.v1.1` alongside `mcts.rpc.v1` at initialization when the
-backend supports token admission. A plugin should use this signal to stop exploration even when the measured
-total is below the limit. Run management prevents new model work and allows selection,
-export and resource reclamation. User cancellation, failure to confirm cleanup,
-and unknown usage retain their distinct terminal and accounting semantics.
-Both RPC versions carry optional `outcome` on completed jobs. A missing
+Completed jobs carry optional `outcome`. A missing
 outcome means natural completion. `max_turns` means that the adapter denied
 another model step. `model_output_limit` means the final response reached the
 model output limit and carries `truncated: true`. Both preserve `output` and
@@ -183,16 +136,8 @@ that passes independent scoring. Final selection records the stop reason.
 A failed job keeps the failure and usage and may include `partial_output`
 with text received before failure.
 
-An Agent turn refused because usage is incomplete carries
-`data.code: "token_usage_incomplete"` in the budget RPC error. A search stopped
-for this reason must not report an exact remaining balance.
-Version 1.1 job terminals also carry `token_usage_incomplete: true` when the
-host cannot settle the turn's token usage, including when there is no observed
-token total.
-
 Host requests can omit `timeout_ms` when no workload deadline is required.
-An explicit value is a positive number of milliseconds. The manager can
-supply or shorten it when the run has a time budget. Timeout and uncertain
+An explicit value is a positive number of milliseconds. Timeout and uncertain
 mutation handling do not replace explicit cancellation confirmation.
 `ExportWorkspaceRequest.max_bytes` is optional. A configured limit rejects
 oversized archives without publishing partial output.

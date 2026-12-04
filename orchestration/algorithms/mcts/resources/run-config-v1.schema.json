@@ -7,7 +7,6 @@
     "max_iters": {"type": "integer", "minimum": 1},
     "branching": {"type": "integer", "minimum": 1},
     "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},
-    "finish_reserve_ratio": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.1},
     "search_policy": {"type": "string", "enum": ["default", "versioned"], "default": "default"},
     "fork_policy": {"type": "string", "enum": ["fixed", "dynamic", "pre_write"], "default": "fixed"},
     "challenge": {"type": "boolean", "default": false},

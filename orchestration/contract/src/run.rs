@@ -8,15 +8,6 @@ use crate::execution::{
     Capability, Failure, ForkRequest, Isolation, MutationContext, NetworkPolicy,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-/// Optional approved limits. An explicit zero is a zero allowance.
-pub struct BudgetLimits {
-    pub max_tokens: Option<u64>,
-    pub max_time_ms: Option<u64>,
-    pub max_cost_microunits: Option<u64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -62,8 +53,6 @@ pub struct AlgorithmConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RunConfig {
-    #[serde(default)]
-    pub budget: BudgetLimits,
     /// Effective task default or explicit override, persisted with the run.
     /// SWE-bench defaults offline; DeepSWE defaults allow internet.
     pub network_policy: NetworkPolicy,
@@ -125,9 +114,6 @@ pub struct WorkspaceApproval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StartApproval {
-    /// Must exactly match the requested limits, checked by the start endpoint.
-    #[serde(default)]
-    pub budget: BudgetLimits,
     /// Required for package upload, bound to digest, manifest and selected target.
     pub workspace: Option<WorkspaceApproval>,
 }
@@ -141,7 +127,7 @@ pub struct SourceSession {
 
 /// Persist before returning Accepted; packaging/provisioning runs in background.
 /// Same start_key and same request returns the same run; changed request conflicts.
-/// Validate budget approval and any workspace approval in the endpoint itself.
+/// Validate workspace approval in the endpoint itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StartRequest {
@@ -181,8 +167,6 @@ pub enum CleanupStatus {
 pub struct StartResponse {
     pub run_id: String,
     pub status: RunStatus,
-    #[serde(default)]
-    pub budget: BudgetLimits,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,7 +292,6 @@ pub enum RunErrorCode {
     InvalidRequest,
     CapabilityMismatch,
     BackendUnavailable,
-    BudgetApprovalMismatch,
     WorkspaceApprovalMismatch,
     WorkspaceUnsupported,
     StartKeyConflict,

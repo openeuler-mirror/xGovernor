@@ -129,7 +129,7 @@ class ChallengeSchemaTests(unittest.TestCase):
     def test_challenge_satisfied_stop_reason_is_valid(self):
         jsonschema.validate(self._extension(
             "search_stopped",
-            {"reason": "challenge_satisfied", "remaining_tokens": None}), SCHEMA)
+            {"reason": "challenge_satisfied"}), SCHEMA)
 
 
 class ChallengeRunExecutorTests(unittest.TestCase):

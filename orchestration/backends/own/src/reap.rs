@@ -318,13 +318,12 @@ mod tests {
                     "start_key": scenario, "goal": "repair", "content": "",
                     "code_source": {"kind": "task", "task": "swe_bench", "reference": "example"},
                     "config": {
-                        "budget": {"max_tokens": 1, "max_time_ms": 180000},
                         "network_policy": "offline", "backend": {"selection": "auto"},
                         "requirements": {"capabilities": [], "isolation": "none",
                             "joint_snapshots": false, "independent_branches": false},
                         "algorithm": {"namespace": "test", "version": "1", "schema": "v1", "parameters": {}},
                     },
-                    "approval": {"budget": {"max_tokens": 1, "max_time_ms": 180000}},
+                    "approval":{},
                 })).unwrap())
                 .unwrap()
                 .run_id;

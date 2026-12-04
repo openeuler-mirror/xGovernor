@@ -1,7 +1,7 @@
 # Run management
 
 `RunManager` implements the five typed `RunClient` actions used by the MCP
-adapter. It provides durable admission, start-key deduplication, budget approval,
+adapter. It provides durable admission, start-key deduplication, workspace approval,
 capability admission, cancellation requests, event cursors and terminal records.
 `service::Service` durably accepts a run and launches a detached worker using
 the assembled executable. `worker::execute` claims it and runs the configured
@@ -54,13 +54,6 @@ start request already contains the required effective policy and a supplied
 value is an explicit override. Persist it before creating any branch. Execution
 callers must load that record and use the contract's RPC fork mapping.
 
-Budget approval must match the exact requested limits. Omission and `null`
-both mean unlimited. Zero is zero allowance.
-`account_usage` accepts cumulative monotonic token and cost usage, records tail
-usage and returns whether new work may be admitted. Replayed job usage must be
-deduplicated by the worker before computing cumulative totals. Budget exhaustion
-does not fabricate a successful execution or an evaluation score.
-
 Configuration is loaded by `Configuration::load`. See the
 [configuration reference](../../docs/configuration.md). Backend configuration
 and model credentials are resolved on the host.
@@ -81,21 +74,13 @@ Algorithms run as `python3 -u <algorithms_dir>/<namespace>/__main__.py` with a
 cleared environment and bounded newline JSON frames. The worker negotiates
 `mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
 publishes job terminal notifications after receipts, and deduplicates job usage.
-Host workload deadlines are optional. `job_timeout_ms` sets a ceiling for
-Agent turns, exec jobs and delivery. `limits.host_operation_timeout_ms` can
-bound other Host operations. The remaining run time can tighten either.
-Run reclamation has a separate bounded deadline so an exhausted search budget
-does not prevent cleanup.
 Internal lease, reconciliation and cleanup control calls retain bounded deadlines. Mutation intents are journaled before
 dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
 operations stay journaled through cleanup. The algorithm process group is
 stopped before recording a terminal. Linux parent-death signaling also stops
 the algorithm leader when its worker is killed.
 
-An approved time budget starts at worker claim. Time/cost limits stop new execution admission
-and request algorithm cancellation; the worker allows a bounded two-second stop
-window and records budget exhaustion without inventing scores. The token limit
-rejects new model turns while allowing selection and export operations. Completed job
+Completed job
 usage is summed once; empty usage is unavailable rather than evidence of zero
 model use. In-flight tail usage is retained when reported before cleanup.
 
@@ -106,10 +91,8 @@ network policy for diff/export. `workspace.tar`, `workspace-summary.json`,
 reclamation. Files are never applied to a caller workspace. Artifact IDs are
 relative names scoped to the returned run ID, not arbitrary host paths.
 
-Selected-result diff, snapshot restoration and workspace export each use
-the optional `job_timeout_ms`, clamped to the remaining run time.
-Lease renewal continues while these delivery calls wait. They do not extend the
-approved run budget. If delivery fails or times out, the
+Lease renewal continues during selected-result diff, snapshot restoration and
+workspace export. If delivery fails, the
 run is failed with a delivery limitation, while its result retains the selected
 candidate, algorithm stop reason, already published artifacts and `selection.json`
 reference. That file preserves the original algorithm result, including official
@@ -120,18 +103,6 @@ checkout and checks its contents and target against the approval before root
 preparation. Snapshot sources retain the backend's snapshot identity.
 See the [upload flow](../../docs/usage.md#本机工作区上传).
 
-For MCTS finishing, token exhaustion alone does not cancel the algorithm.
-After recording all reported usage, the worker rejects new `agent_turn` calls
-at the hard token limit; commands, files, forks, snapshots and export remain
-available for selection and evaluation. Time/cost exhaustion and user
-cancellation retain the bounded cancellation window. MCTS reserves a configured
-fraction of each configured limit before stopping expansion, using the same terminal
-job usage notifications as the manager. The time limit includes root preparation and startup. The worker passes only
-the remaining time in `plugin.start` when there is a limit. MCTS stops expansion when remaining time
-reaches its finishing reserve (the same configurable ratio as the token reserve,
-default 10% of the starting remaining time). The manager's hard time deadline
-still cancels the algorithm, with the existing two-second stop window; finishing
-must fit inside the approved time, and already admitted work may spend the reserve.
 The worker runs the algorithm in its
 private run directory, which contains the persisted startup configuration.
 

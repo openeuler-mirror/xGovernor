@@ -17,7 +17,7 @@ class ExpansionFailed(RuntimeError):
 
 
 class ExpansionStopped(RuntimeError):
-    """A path that could not finish because model work reached the budget cutoff."""
+    """A path that could not finish after an incomplete Agent turn."""
 
 
 @dataclass(frozen=True)
@@ -151,7 +151,7 @@ class Coordinator:
     def __init__(self, root: Node, *, host: HostCapabilities, run_context: RunContext | None = None,
                  step: Callable[[Node, Node, HostCapabilities], Expansion], max_expansions: int,
                  branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
-                 should_stop=None, max_concurrent: int = 1, run: RunContext | None = None,
+                 max_concurrent: int = 1, run: RunContext | None = None,
                  should_fork: ForkDecision | None = None, search_policy: str = "default",
                  fork_policy: str = "fixed", challenge: bool = False,
                  challenge_mode: str = "any_pass", observe=None):
@@ -164,7 +164,6 @@ class Coordinator:
             raise ValueError("max_concurrent must be positive")
         self.max_concurrent = max_concurrent
         self.expansion_count = 0
-        self.should_stop = should_stop or (lambda: False)
         self.observe = observe
         self.should_fork = should_fork
         self.search_policy = search_policy
@@ -232,11 +231,11 @@ class Coordinator:
 
     def _run_serial(self) -> Node:
         for _ in range(self.max_expansions):
-            if self.run_context.cancelled or self.should_stop(): break
+            if self.run_context.cancelled: break
             parent = self._choose_parent()
             if parent is None or not parent.state_id: break
             for i in range(self.branching):
-                if self.run_context.cancelled or self.should_stop(): break
+                if self.run_context.cancelled: break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
                 branch = self._fork_child(child, parent.state_id)
                 child.branch_id = branch['branch_id']
@@ -568,7 +567,7 @@ class Coordinator:
             self.challenge_satisfied = True
 
     def _stop_requested(self) -> bool:
-        return (self.run_context.cancelled or self.should_stop() or self.challenge_satisfied)
+        return self.run_context.cancelled or self.challenge_satisfied
 
     def batch_nodes(self, batch_id: int):
         parent: Node | None = None

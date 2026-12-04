@@ -4,7 +4,7 @@ For installation and operation, see the [installation guide](../docs/install.md)
 [command and MCP reference](../docs/usage.md), and
 [configuration reference](../docs/configuration.md).
 
-- [Run manager](run-manager/README.md) owns admission, budget, durable run state
+- [Run manager](run-manager/README.md) owns admission, durable run state
   and worker lifecycle.
 - [CLI](cli/README.md) and [MCP](mcp/README.md) adapt requests to the same
   application entry. Platform plugins register the MCP application and Skill.

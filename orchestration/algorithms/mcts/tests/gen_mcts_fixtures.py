@@ -35,7 +35,7 @@ def build_messages() -> list[tuple[str, dict[str, Any]]]:
         "status": "completed",
         "summary": "搜索得到一个推荐修复方案，仍有两项测试未通过。",
         "answer": "推荐修改 parser 的状态切换和空输入处理。候选通过 18/20 项测试，剩余两项失败及修改差异见证据。",
-        "stop_reason": "budget_exhausted",
+        "stop_reason": "node_budget",
         "selected_candidate_id": "node-7",
         "candidates": [
             {
@@ -94,11 +94,9 @@ def build_messages() -> list[tuple[str, dict[str, Any]]]:
                     "root_state_id": "state-001",
                     "goal": "解决当前错误并给出可应用的修改",
                     "content": "当前会话上下文：用户要求修复 parser；已复现空输入导致的异常；修改范围限于 parser 模块。",
-                    "budget": {
+                    "search": {
                         "max_iters": 5,
                         "branching": 3,
-                        "max_time_ms": 1_800_000,
-                        "max_tokens": 3_000_000,
                     },
                     "granted_capabilities": CAPABILITIES,
                 },

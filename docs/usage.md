@@ -23,7 +23,7 @@ xg-go algorithms                    # 列出已安装的算法
 ## 发起运行
 
 ```sh
-xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]... [--max-tokens N] [--max-minutes M]
+xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 ```
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
@@ -34,11 +34,10 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]... [--
   - `--param fork_policy=pre_write`：第一层从“首次写之前”的状态分叉；`fixed` 固定分 `branching` 个，`dynamic` 由 fork judge 决定是否继续分叉（需 host `job_progress`，否则回退 `fixed`）。
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
-- **预算**默认不限。MCTS 的花费主要取决于搜索轮次 `max_iters` 和分支数 `branching`。需要限制时可单独或同时指定 `--max-tokens N` 和 `--max-minutes M`。省略的选项仍会使用配置中已有的 `defaults.budget`。MCTS 默认预留已配置时间或 token 额度的 10% 用于收尾。触及预留时，停止原因包含 `finish_reserve_ratio` 和实际用量。
 
-命令先显示确认信息：目标、算法、参数、预算和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。运行受理后在后台进行，关闭终端不影响运行。重复执行同一条命令会发起新的运行。
+命令先显示确认信息：目标、算法、参数和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。运行受理后在后台进行，关闭终端不影响运行。重复执行同一条命令会发起新的运行。
 
-需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。JSON 请求用 `config.budget` 指定上限，用 `approval.budget` 批准相同的额度，缺省或 `null` 的上限表示不限。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
+需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
 
 generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、显式 `config.algorithm.parameters.task.arguments.goal`、顶层 `content`。其中非空且互不重复的段落用空行连接，保留段落原文。
 
@@ -56,7 +55,7 @@ xg-go follow RUN_ID --from 0 | less  # 在完整记录中翻页、搜索
 
 终端顶部显示阶段、轮次、活跃节点、当前出题版本的最高分、用时和已报告的 token。方向键和 PgUp/PgDn 翻看详情，End 回到最新事件，q、Esc 或 Ctrl-C 脱离观察，并将本次已观察的历史写回终端。`xg-go status RUN_ID` 显示同一画面的快照。`XG_FOLLOW_HEIGHT` 和 `XG_FOLLOW_WIDTH` 分别控制详情区行数（默认 8）与折行宽度（默认 100 列）。只传运行 ID 查询状态可取得当前快照；指定 `after_sequence` 或 `limit` 时，状态返回对应事件及续读游标。Markdown 与文本长内容可按事件序号从 `run_status` 或导出记录读取，查看器可离线打开导出的记录。跟随断开后用最后显示的 `next_sequence` 续接。运行结束后，`xg-go result RUN_ID` 显示候选、资源清理状态和补丁信息。本地运行可在运行目录读取 `selected.patch`。远程查看器通过受控制品接口按需读取已登记的补丁正文。托管会话在源工作区生成可应用的完整补丁，结果会给出补丁路径。
 
-Agent 达到回合步数或模型输出额度时分别记录 `max_turns`、`model_output_limit`。失败前收到的文本保存在 `partial_output`。步数或输出额度触顶的候选须有实际产品差异（不含 Author 的评分制品）且通过独立评估，才能参加终选。终选记录会标明入选候选的停止原因。
+Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到的文本保存在 `partial_output`。输出额度触顶的候选须有实际产品差异（不含 Author 的评分制品）且通过独立评估，才能参加终选。终选记录会标明入选候选的停止原因。
 
 
 ## 本机工作区上传
@@ -134,7 +133,7 @@ SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docke
 
 | 工具 | 参数 |
 | --- | --- |
-| `xg_go_command` | `{"command":"…"}`，命令与 CLI 相同，如 `"<目标> --max-tokens 100000"`、`"status RUN_ID"` |
+| `xg_go_command` | `{"command":"…"}`，命令与 CLI 相同，如 `"<目标>"`、`"status RUN_ID"` |
 | `run_start` | JSON 请求（`start_key`、`goal`、`content`、`code_source`、`config`、`approval`），可选 `algorithm` 和 `algorithm_parameters` |
 | `run_follow` | 首次传 `run_id`、`after_sequence: 0`，重连可省略游标取当前快照，续读传返回的 `next_sequence` |
 | `run_status` | `run_id`。指定 `after_sequence` 或 `limit`（1–1000）读取事件页并取得续读游标 |

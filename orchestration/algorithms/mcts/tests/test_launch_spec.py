@@ -9,7 +9,7 @@ from xgovernor_mcts.bridge import launch_spec
 
 
 class LaunchCommandTest(unittest.TestCase):
-    def test_install_requires_sdk_with_turn_budget_errors(self) -> None:
+    def test_install_pins_sdk_and_task_versions(self) -> None:
         mcts = Path(__file__).resolve().parents[1]
         orchestration = mcts.parents[1]
         plugin = tomllib.loads((mcts / "pyproject.toml").read_text())["project"]

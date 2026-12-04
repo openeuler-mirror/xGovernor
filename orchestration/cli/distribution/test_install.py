@@ -58,7 +58,6 @@ class InstallTest(unittest.TestCase):
                 for helper in bootstrap.iterdir():
                     self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())
                 settings = json.loads(config.read_text())
-                self.assertNotIn("budget", settings.get("defaults", {}))
                 key = Path(settings['workspace_approval_key_ref'].removeprefix('file:'))
                 self.assertEqual(key.parent, config.parent / 'credentials')
                 self.assertEqual(stat.S_IMODE(key.parent.stat().st_mode), 0o700)

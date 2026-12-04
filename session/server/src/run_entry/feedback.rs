@@ -388,18 +388,17 @@ mod tests {
     async fn unavailable_summary_submission_remains_scheduled_for_retry() {
         let directory = tempfile::tempdir().unwrap();
         let store = PreparationStore::open(&directory.path().join("sessions.sqlite")).unwrap();
-        let budget = json!({"max_tokens": 1000, "max_time_ms": 30000});
         let request = serde_json::from_value(json!({
             "start_key": "review", "goal": "check feedback", "content": "",
             "code_source": {"kind": "snapshot", "state_id": "session_workspace"},
             "config": {
-                "budget": budget, "network_policy": "offline",
+                "network_policy": "offline",
                 "backend": {"selection": "auto"},
                 "requirements": {"capabilities": [], "isolation": "sandbox",
                                  "joint_snapshots": true, "independent_branches": true},
                 "algorithm": {"namespace": "mcts", "version": "1", "schema": "1", "parameters": {}}
             },
-            "approval": {"budget": budget}
+            "approval":{}
         }))
         .unwrap();
         let mut job = store
@@ -411,7 +410,6 @@ mod tests {
                     request,
                     goal: None,
                     receipt: Some(StartResponse {
-                        budget: serde_json::from_value(budget.clone()).unwrap(),
                         run_id: "run".into(),
                         status: RunStatus::Accepted,
                     }),
@@ -421,7 +419,6 @@ mod tests {
                     waiting: None,
                 },
                 "writer",
-                |_| Ok(()),
             )
             .unwrap()
             .unwrap();

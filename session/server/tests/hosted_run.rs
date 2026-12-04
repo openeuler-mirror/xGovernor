@@ -248,11 +248,11 @@ os.execv({binary}, [{binary}, *sys.argv[1:]])
     let request: StartRequest = serde_json::from_value(json!({
         "start_key":key, "goal":"check restored workspace isolation", "content":format!("{runtime_id}\n{marker}\n{workspace}\n{address}"),
         "code_source":{"kind":"snapshot","state_id":checkpoint},
-        "config":{"budget":{"max_tokens":1,"max_time_ms":300000},"network_policy":"offline",
+        "config":{"network_policy":"offline",
             "backend":{"selection":"explicit","backend":"e2b"},
             "requirements":{"capabilities":["fork","exec"],"isolation":"sandbox","joint_snapshots":true,"independent_branches":true,"can_reset_history":true},
             "algorithm":{"namespace":"probe","version":"1","schema":"v1","parameters":{"max_iters":1,"branching":1}}},
-        "approval":{"budget":{"max_tokens":1,"max_time_ms":300000}}
+        "approval":{}
     })).unwrap();
     let deletion = SessionCheckpointDeleteRequest {
         checkpoint_id: checkpoint.clone(),

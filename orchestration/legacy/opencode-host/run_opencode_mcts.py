@@ -67,8 +67,6 @@ HOST_VERSION = "opencode-mcts-adapter-scaffold"
 DEFAULT_MAX_ITERS = 1  # executor expands max_iters + 1 → two rounds
 DEFAULT_BRANCHING = 2
 DEFAULT_MAX_CONCURRENT = 2
-DEFAULT_MAX_TIME_MS = 1_800_000
-DEFAULT_MAX_TOKENS = 3_000_000
 DEFAULT_PLUGIN_RPC_TIMEOUT_S = 30.0
 
 
@@ -174,8 +172,6 @@ def build_start_params(
     test_command: list[str],
     max_iters: int,
     branching: int,
-    max_time_ms: int,
-    max_tokens: int,
     grant_job_progress: bool = False,
     opencode_version: str = EXPECTED_OPENCODE_VERSION,
 ) -> dict[str, Any]:
@@ -194,11 +190,9 @@ def build_start_params(
         "root_state_id": root_state_id,
         "goal": goal,
         "content": "\n".join(content_lines),
-        "budget": {
+        "search": {
             "max_iters": max_iters,
             "branching": branching,
-            "max_time_ms": max_time_ms,
-            "max_tokens": max_tokens,
         },
         "granted_capabilities": list(ALL_CAPABILITIES)
         + (["job_progress"] if grant_job_progress else []),
@@ -566,8 +560,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             test_command=test_command,
             max_iters=args.max_iters,
             branching=args.branching,
-            max_time_ms=args.max_time_ms,
-            max_tokens=args.max_tokens,
             grant_job_progress=stream_ok,
             opencode_version=status.version or args.expect_version,
         )
@@ -582,7 +574,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "output_dir": str(output_dir),
             "model": args.model,
             "test_command": test_command,
-            "budget": start_params["budget"],
+            "search": start_params["search"],
             "plugin_start": start_params,
             "towers": ["author", "solver"],
             "mode": spec.id,
@@ -659,17 +651,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(json.dumps({"plugin.start": accepted}, ensure_ascii=False, indent=2))
             view: dict[str, Any] = {"status": "accepted"}
             after_sequence = 0
-            # The executor owns the run deadline. An explicit CLI timeout can
-            # still cap the total wait for callers that need a separate limit.
-            wait_deadline = None
-            if args.plugin_timeout_s is not None:
-                wait_deadline = time.monotonic() + max(args.plugin_timeout_s, 30.0)
             while True:
                 # The protocol bounds each long poll to 30 seconds.
                 slice_ms = 30_000
-                if wait_deadline is not None:
-                    remaining_ms = max(1, int((wait_deadline - time.monotonic()) * 1000))
-                    slice_ms = min(slice_ms, remaining_ms)
                 view = driver.call(
                     "plugin.wait",
                     {
@@ -685,19 +669,6 @@ def cmd_run(args: argparse.Namespace) -> int:
                 status = str(view.get("status") or "")
                 after_sequence = int(view.get("sequence") or after_sequence)
                 if status in {"completed", "cancelled", "failed"}:
-                    break
-                if wait_deadline is not None and time.monotonic() >= wait_deadline:
-                    try:
-                        driver.call(
-                            "plugin.cancel",
-                            {
-                                "plugin_id": "mcts",
-                                "run_id": run_id,
-                                "reason": "host wait budget exhausted",
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[run_opencode_mcts] cancel after wait budget: {exc}", file=sys.stderr)
                     break
 
             delivery = None
@@ -767,14 +738,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--branching", type=int, default=DEFAULT_BRANCHING)
     run.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT)
     run.add_argument(
-        "--max-time-ms", type=int, default=DEFAULT_MAX_TIME_MS,
-        help="Run time budget in milliseconds (0 omits the run deadline)",
-    )
-    run.add_argument(
-        "--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
-        help="Run token budget (0 uses XIAOO_MCTS_TOKEN_FUSE_LIMIT)",
-    )
-    run.add_argument(
         "--dry-run",
         action="store_true",
         help="check OpenCode readiness and write scaffold_plan.json without spawning the plugin",
@@ -794,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--plugin-timeout-s", type=float,
-        help="Override the RPC timeout and cap the total wait (minimum 30 seconds for the total wait)",
+        help="Override the timeout for an individual RPC",
     )
     run.add_argument(
         "test_command",

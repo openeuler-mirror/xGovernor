@@ -426,9 +426,6 @@ async fn configure_pi_launch(
                 .unwrap(),
         )
         .await?;
-        if let Some(steps) = limits.steps {
-            command.env("XGOVERNOR_PI_MAX_TURNS", steps.to_string());
-        }
         if let Some(ms) = limits.command_timeout_ms(None) {
             command.env("XGOVERNOR_PI_COMMAND_TIMEOUT_MS", ms.to_string());
         }

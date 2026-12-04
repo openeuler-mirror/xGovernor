@@ -17,5 +17,5 @@ must contain all three unsigned counters. Null and partial objects are rejected.
 
 Rust consumers must match Known/Unknown explicitly. Older numeric decoders reject
 unknown reports; clients must fail the affected metering-dependent operation
-instead of substituting zero or continuing a budget with incomplete totals.
-This representation supplies no metering source or budget enforcement.
+instead of substituting zero.
+This representation supplies no metering source.

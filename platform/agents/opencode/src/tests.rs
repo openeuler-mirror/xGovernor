@@ -625,59 +625,6 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
-async fn turn_step_limit_completes_with_usage() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
-    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
-    let mut start = request("bounded", None);
-    start
-        .ext
-        .insert("opencode".into(), json!({"steps":2,"output_tokens":2048}));
-    checked(
-        runtime
-            .start(
-                start,
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            )
-            .await,
-    )?;
-    let result = async {
-        let session = checked(runtime.session("bounded").await)?;
-        let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
-            runtime_id: "bounded".into(), turn_id: "bounded-turn".into(),
-            text: "Use shell to run `printf step` exactly once per model step. Repeat 100 times, making a separate tool call each time and waiting for its result. Start with the first shell call now. Do not read files or inspect the environment.".into(),
-            entry: Default::default(), model: None, binding: Default::default(), reasoning_effort: None, ext: Default::default(),
-        }).await)?;
-        let mut terminal = None;
-        let mut tools = 0;
-        while let Some(event) = rx.recv().await {
-            match event {
-                RuntimeEvent::Completed { outcome, usage } => terminal = Some((outcome, usage)),
-                RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
-                RuntimeEvent::ToolActivity { phase: platform_contracts_agent::RuntimeToolActivityPhase::Begin, .. } => tools += 1,
-                _ => {}
-            }
-        }
-        let (outcome, usage) = terminal.ok_or("missing terminal event")?;
-        assert_eq!(outcome, RuntimeTurnOutcome::MaxTurns);
-        assert_eq!(tools, 1, "only the first step may run tools");
-        assert_eq!(session.bridge.model_requests.load(Ordering::Acquire), 2);
-        assert!(usage.total_tokens > 0);
-        let state = checked(runtime.export_state("bounded").await)?;
-        let assistants: Vec<_> = state.state["export"]["messages"].as_array().unwrap().iter().filter(|m| m["type"] == "assistant").collect();
-        assert_eq!(assistants.len(), 2);
-        assert!(assistants.iter().all(|m| m["tokens"]["output"].as_u64().unwrap() + m["tokens"]["reasoning"].as_u64().unwrap() <= 2048));
-        println!("PASS steps=2 output_tokens=2048 tools={tools} model_requests=2 outcome={outcome:?} usage={usage:?}");
-        Ok(())
-    }.await;
-    checked(runtime.stop("bounded").await)?;
-    result
-}
-
-#[tokio::test]
 async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
     use axum::{routing::post, Router};
     use std::future::IntoFuture;
@@ -716,7 +663,7 @@ async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
 }
 
 #[tokio::test]
-async fn unbudgeted_turn_timeout_reports_deadline_failure() -> TestResult {
+async fn turn_timeout_reports_deadline_failure() -> TestResult {
     use axum::{routing::get, routing::post, Router};
 
     let root = checked(private_runtime_directory(None).await)?;
@@ -896,7 +843,7 @@ async fn complete_turn_with_model_output_limit(fail_cleanup: bool) -> TestResult
             let bridge = bridge.clone();
             move || async move {
                 bridge.usage_complete.store(false, Ordering::Release);
-                bridge.model_requests.store(1, Ordering::Release);
+                bridge.model_request_sequence.store(1, Ordering::Release);
                 bridge.model_stop.store(3, Ordering::Release);
                 axum::Json(json!({}))
             }
@@ -1006,7 +953,7 @@ async fn complete_turn_with_model_output_limit(fail_cleanup: bool) -> TestResult
 
 #[tokio::test]
 #[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for three minutes"]
-async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
+async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
     let dir = tempfile::tempdir()?;
     let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
     let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
@@ -1037,7 +984,7 @@ async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
         }
         let terminal = terminal.ok_or("missing terminal")?;
         let session = checked(runtime.session("timed").await)?;
-        println!("elapsed={:?} model_requests={} candidate_exists={} terminal={terminal:?}", started.elapsed(), session.bridge.model_requests.load(Ordering::Acquire), dir.path().join("candidate.txt").exists());
+        println!("elapsed={:?} model_request_sequence={} candidate_exists={} terminal={terminal:?}", started.elapsed(), session.bridge.model_request_sequence.load(Ordering::Acquire), dir.path().join("candidate.txt").exists());
         assert!(started.elapsed() >= Duration::from_secs(180));
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
@@ -1116,59 +1063,6 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     }.await;
     checked(runtime.stop("restored").await)?;
     result
-}
-
-#[tokio::test]
-async fn model_token_allowance_blocks_the_next_provider_request() {
-    use axum::{routing::post, Json, Router};
-    use std::sync::atomic::AtomicUsize;
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let token_limit = 1024;
-    let first = json!({"messages":[{"role":"user","content":"ready"}],"max_tokens":4096});
-    let expected_output = token_limit - serde_json::to_vec(&first).unwrap().len() as u64 - 256;
-    let provider = Router::new().route(
-        "/chat/completions",
-        post(move |Json(value): Json<Value>| {
-            let count = count.clone();
-            async move {
-                count.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(value["max_tokens"], expected_output);
-                Json(json!({"usage":{"prompt_tokens":250,"completion_tokens":50,"total_tokens":300}}))
-            }
-        }),
-    );
-    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", upstream.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(upstream, provider).await });
-    let directory = tempfile::tempdir().unwrap();
-    let backend =
-        platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
-    let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
-    *bridge.turn.write().await = Some("active".into());
-    *bridge.token_budget.lock().await = Some(token_limit);
-    let (url, proxy) = bridge.listen().await.unwrap();
-    let client = reqwest::Client::new();
-    let send = |body: Value| {
-        client
-            .post(format!("{url}/model/chat/completions"))
-            .bearer_auth(&bridge.token)
-            .json(&body)
-            .send()
-    };
-    let response = send(first).await.unwrap();
-    assert!(response.status().is_success());
-    response.bytes().await.unwrap();
-    let response = send(json!({"messages":[{"role":"user","content":"x".repeat(500)}]}))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-    assert!(bridge.token_cutoff.load(Ordering::Acquire));
-    assert_eq!(bridge.usage.lock().await.total_tokens, 300);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    proxy.abort();
-    server.abort();
 }
 
 #[tokio::test]
@@ -1283,7 +1177,7 @@ async fn model_post_is_not_replayed_when_an_idle_connection_closes() -> TestResu
 }
 
 #[tokio::test]
-async fn dropping_model_request_before_headers_fences_turn_balance() {
+async fn dropping_model_request_before_headers_marks_usage_incomplete() {
     use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post, Router};
     use tokio::sync::Notify;
 
@@ -1309,7 +1203,6 @@ async fn dropping_model_request_before_headers_fences_turn_balance() {
         platform_sandbox::local::local_backend(directory.path().into(), None, None, None).unwrap();
     let bridge = Bridge::new(backend, "test-key".into(), base, "test-password".into());
     *bridge.turn.write().await = Some("active".into());
-    *bridge.token_budget.lock().await = Some(1024);
     let mut headers = HeaderMap::new();
     headers.insert(
         "authorization",
@@ -1328,9 +1221,7 @@ async fn dropping_model_request_before_headers_fences_turn_balance() {
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert!(!bridge.usage_complete.load(Ordering::Acquire));
-    let next = crate::bridge::model(State(bridge.clone()), headers, body).await;
-    assert_eq!(next.status(), axum::http::StatusCode::CONFLICT);
-    assert_eq!(bridge.model_requests.load(Ordering::Acquire), 1);
+    assert_eq!(bridge.model_request_sequence.load(Ordering::Acquire), 1);
     assert_eq!(bridge.usage.lock().await.total_tokens, 0);
     server.abort();
 }
@@ -1363,7 +1254,7 @@ fn native_context_window_follows_the_model_profile() {
 }
 
 #[tokio::test]
-async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestResult {
+async fn model_output_limit_is_optional() -> TestResult {
     use axum::{routing::post, Json, Router};
     let (received, mut requests) = mpsc::unbounded_channel();
     let provider = Router::new().route(
@@ -1384,29 +1275,11 @@ async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestRes
         platform_sandbox::local::local_backend(directory.path().into(), None, None, None)?;
     let client = reqwest::Client::new();
     let input = json!({"max_tokens": 2048, "max_completion_tokens": 4096});
-    let small_budget = 256 + serde_json::to_vec(&input)?.len() as u64 + 32;
-    for (limits, budget, calls, expected) in [
-        (AgentLimits::default(), None, 105, None),
-        (
-            AgentLimits {
-                output_tokens: Some(128),
-                steps: Some(1),
-                ..Default::default()
-            },
-            None,
-            1,
-            Some(128),
-        ),
-        (
-            AgentLimits {
-                output_tokens: Some(128),
-                ..Default::default()
-            },
-            Some(small_budget),
-            1,
-            Some(32),
-        ),
-    ] {
+    for output_tokens in [None, Some(128)] {
+        let limits = AgentLimits {
+            output_tokens,
+            ..Default::default()
+        };
         let bridge = Bridge::with_limits(
             Some(backend.clone()),
             "test-key".into(),
@@ -1415,7 +1288,6 @@ async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestRes
             limits,
         );
         *bridge.turn.write().await = Some("active".into());
-        *bridge.token_budget.lock().await = budget;
         let (url, proxy) = bridge.listen().await?;
         let send = || {
             client
@@ -1424,16 +1296,11 @@ async fn model_limits_are_optional_and_budget_still_tightens_output() -> TestRes
                 .json(&input)
                 .send()
         };
-        for _ in 0..calls {
+        for _ in 0..2 {
             send().await?.error_for_status()?.bytes().await?;
             let request = requests.recv().await.expect("provider request");
-            assert_eq!(request["max_tokens"].as_u64(), expected);
+            assert_eq!(request["max_tokens"].as_u64(), output_tokens.map(u64::from));
             assert!(request.get("max_completion_tokens").is_none());
-        }
-        if limits.steps.is_some() {
-            assert!(!bridge.step_limit_exceeded());
-            assert_eq!(send().await?.status(), reqwest::StatusCode::CONFLICT);
-            assert!(bridge.step_limit_exceeded());
         }
         proxy.abort();
     }

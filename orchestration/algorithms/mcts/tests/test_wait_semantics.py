@@ -39,7 +39,7 @@ def start_params(run_id="r1"):
         "root_state_id": "state-root",
         "goal": "fix",
         "content": "ctx",
-        "budget": {"max_iters": 5, "branching": 3, "max_time_ms": 1, "max_tokens": 1},
+        "search": {"max_iters": 5, "branching": 3},
         "granted_capabilities": ["snapshot", "fork", "agent_turn"],
     }
 
@@ -108,7 +108,7 @@ class WaitSemanticsTests(unittest.TestCase):
         result = ResultBuilder(root_state_id="state-root").build(
             answer="ok",
             summary="completed",
-            stop_reason="budget_exhausted",
+            stop_reason="node_budget",
         )
         self.registry.emit(
             "plugin.completed",

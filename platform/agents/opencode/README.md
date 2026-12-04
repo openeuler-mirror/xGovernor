@@ -6,12 +6,11 @@ Each runtime session owns a loopback HTTP server, private configuration and data
 
 The model key stays in the Rust adapter. The trusted plugin holds a temporary credential for a local model proxy and adds it only to proxy HTTP headers. Provider configuration contains a non-secret placeholder. Child processes start with a private HOME/XDG tree and a cleared environment. Sandbox operations receive no adapter credentials. OpenCode stdout/stderr are bounded, checked for credentials, and discarded after extracting the listen announcement. Startup checks the actual plugin inventory, authentication, listener and private paths; unknown active plugins fail startup. The bridge handshake occurs inside plugin setup, before OpenCode publishes its active inventory; startup waits for both signals, including after state import. Failed activation or process exit fails startup immediately; incomplete activation has a 30-second deadline and the server is terminated before returning an error. Runtime errors retain the HTTP method, API path, status or timeout/connection category without credential-bearing transport details.
 
-By default, the runtime sets no turn deadline, request count, or model output
+By default, the runtime sets no turn deadline or model output
 limit. Deployment limits and the direct-start `ext.opencode` settings
-`steps`, `output_tokens` and `turn_timeout_s` can each tighten those limits.
+`output_tokens` and `turn_timeout_s` can each tighten those limits.
 Provider reasoning tokens count toward model output where the provider bills
-them as output. A turn token budget can impose a smaller output limit.
-An explicit step limit reports `Completed` with `MaxTurns` and actual usage.
+them as output.
 An explicit turn timeout interrupts and drains the turn and reports
 `deadline_exceeded`. Usage metering and cancellation retain their separate
 cleanup bounds.
@@ -20,6 +19,6 @@ A turn streams text and tool activity through the native HTTP event stream. It f
 
 `continuation(runtime_id)` returns the selected live server URL, OpenCode session ID and its HTTP password. This is a privileged control-plane handle: retain the runtime and its sandbox until the caller releases the selected branch, and never serialize or log the handle. A later process resumes from the immutable exported state and newly supplied model credentials.
 
-The two ignored `controlled_*` tests check the actual active plugins, model request tool names, authenticated listener, private paths and credential-free logs on the pinned executable. The ignored `e2b_tools_credentials_and_parallel_restore` test requires `OPENCODE_EXECUTABLE`, `E2B_API_KEY`, `MODEL_API_KEY`, `XGOVERNOR_LLM_API_BASE` and `DEEPSEEK_LLM_MODEL`. It provisions bounded-lived E2B resources and deletes them after the run. The ordinary binding test requires no external services. The ignored `restored_session_waits_for_plugin_activation_before_turn` test delays setup after the handshake, restores a snapshot into a fresh server, and checks a redirected tool turn and subsequent export. The ignored `turn_time_budget_keeps_candidate_state_and_usage` test uses a 180-second override to check a completed time budget, preserved sandbox edits, state export and actual usage. The ignored `turn_step_limit_completes_with_usage` test uses the pinned executable and real model with a two-step override to check bounded tool execution, the terminal reason and metering.
+The two ignored `controlled_*` tests check the actual active plugins, model request tool names, authenticated listener, private paths and credential-free logs on the pinned executable. The ignored `e2b_tools_credentials_and_parallel_restore` test requires `OPENCODE_EXECUTABLE`, `E2B_API_KEY`, `MODEL_API_KEY`, `XGOVERNOR_LLM_API_BASE` and `DEEPSEEK_LLM_MODEL`. It provisions bounded-lived E2B resources and deletes them after the run. The ordinary binding test requires no external services. The ignored `restored_session_waits_for_plugin_activation_before_turn` test delays setup after the handshake, restores a snapshot into a fresh server, and checks a redirected tool turn and subsequent export.
 
 Known limitation: OpenCode 2.3.0 cannot disable its PTY capability. PTY is unreachable from the model and sandbox because only the six redirected tools are visible, other execution plugins are disabled and checked, and the HTTP control plane listens only on loopback with a fresh per-session password. The adapter never calls PTY APIs. Temporary files and data live under the private session directory. A privileged continuation handle grants control-plane access and must remain outside model and sandbox input.

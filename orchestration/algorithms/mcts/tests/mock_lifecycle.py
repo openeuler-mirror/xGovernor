@@ -25,9 +25,9 @@ class MockRunExecutor:
     def run(self) -> None:
         self.emit("plugin.started", {"summary": "MCTS mock search started"})
         try:
-            budget = self.params.get("budget", {}) or {}
-            max_iters = max(1, int(budget.get("max_iters", 2) or 2))
-            branching = max(1, int(budget.get("branching", 3) or 3))
+            search = self.params.get("search", {}) or {}
+            max_iters = max(1, int(search.get("max_iters", 2) or 2))
+            branching = max(1, int(search.get("branching", 3) or 3))
             result, _host, _events = run_mock_search(
                 max_iters=max_iters,
                 branching=branching,

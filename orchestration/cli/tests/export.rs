@@ -27,19 +27,18 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
             }))?,
         }],
     )?;
-    let budget = json!({"max_tokens": 40, "max_time_ms": 60000});
     let request = json!({
         "start_key": "export-test", "goal": "repair", "content": "",
         "code_source": {"kind": "snapshot", "state_id": "root"},
         "config": {
-            "budget": budget, "backend": {"selection": "auto"}, "network_policy": "offline",
+            "backend": {"selection": "auto"}, "network_policy": "offline",
             "requirements": {
                 "capabilities": [], "isolation": "none", "joint_snapshots": false,
                 "independent_branches": false,
             },
             "algorithm": {"namespace": "test", "version": "1", "schema": "v1", "parameters": {}},
         },
-        "approval": {"budget": budget},
+        "approval":{},
     });
     let run_id = manager.start_run(serde_json::from_value(request)?)?.run_id;
     manager.claim(&run_id)?;
@@ -81,12 +80,6 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
     };
     let active = read_export("active.json")?;
     assert_eq!(active["run"]["status"], "running");
-    assert_eq!(active["request"]["config"]["budget"]["max_tokens"], 40);
-    assert_eq!(active["request"]["config"]["budget"]["max_time_ms"], 60000);
-    assert_eq!(
-        active["request"]["approval"]["budget"],
-        active["request"]["config"]["budget"]
-    );
     for field in ["result", "selection", "patch", "cleanup"] {
         assert_eq!(active[field], Value::Null);
     }

@@ -175,7 +175,7 @@ XG_SERVER_URL=http://127.0.0.1:8787
 
 ### 3. 通过 HTTP MCP 运行问候示例
 
-示例脚本不在安装包内，需在源码仓库根目录运行。脚本展示文件清单和示例请求中的预算，输入 `yes` 后开始运行，完成时输出结果，`completed` 时退出码为 0：
+示例脚本不在安装包内，需在源码仓库根目录运行。脚本展示文件清单，输入 `yes` 后开始运行，完成时输出结果，`completed` 时退出码为 0：
 
 ```sh
 XG_SERVER_URL="$XG_SERVER_URL" XGOVERNOR_BEARER_TOKEN="$(
@@ -183,11 +183,9 @@ XG_SERVER_URL="$XG_SERVER_URL" XGOVERNOR_BEARER_TOKEN="$(
 )" python3 session/server/examples/run_greeting.py mcp --request "$HOME/greeting-request.json"
 ```
 
-HTTP MCP 与会话均可分别省略 token 或时间上限。回执的 `budget` 中，`null` 表示不限。
-
 ### 4. 在 Pi 会话中运行 /xg-go
 
-脚本在默认 E2B 模板中打开 Pi 会话，发送 `/xg-go`，确认预算后等运行完成、结果写回会话，最后关闭会话：
+脚本在默认 E2B 模板中打开 Pi 会话，发送 `/xg-go`，确认后等运行完成、结果写回会话，最后关闭会话：
 
 ```sh
 (

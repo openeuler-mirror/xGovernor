@@ -22,7 +22,6 @@ except ImportError as exc:  # pragma: no cover - exercised by installation check
 
 JSONRPC_VERSION = "2.0"
 PROTOCOL_VERSION = "mcts.rpc.v1"
-BUDGET_OUTCOME_PROTOCOL_VERSION = "mcts.rpc.v1.1"
 
 _SCHEMA_PATH = Path(__file__).resolve().parent / "resources" / "mcts-rpc-v1.schema.json"
 try:
@@ -78,14 +77,6 @@ _COMPLETION_VALIDATOR = jsonschema.Draft202012Validator(
 
 class ProtocolError(ValueError):
     """Raised when a JSON-RPC v1 message violates the wire contract."""
-
-
-class AgentTurnBudgetExhausted(ProtocolError):
-    """The host refused to dispatch another model turn within the run budget."""
-
-
-class AgentTurnUsageIncomplete(ProtocolError):
-    """The host fenced further model turns because their balance is unknown."""
 
 
 class RpcErrorCode:

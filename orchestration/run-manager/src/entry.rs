@@ -15,7 +15,7 @@ pub use request::normalize_start_request;
 pub(crate) use request::validate_start_request;
 
 use crate::{
-    config::{configured_backend, validate_cost_budget, BackendRegistration, Configuration},
+    config::{configured_backend, BackendRegistration, Configuration},
     service::Service,
     Result, RunManager, Usage,
 };
@@ -66,21 +66,7 @@ pub async fn admitted_service(
     config.zsoft_directory_for(request)?;
     config.swebench_identity(request)?;
     let descriptor = configured_backend(config, &request.config.backend)?;
-    validate_cost_budget(request, descriptor.kind)?;
     let identity = solver::admit(descriptor).await?;
-    if identity.kind == crate::config::SolverAgentKind::Xiaoo
-        && request
-            .config
-            .requirements
-            .capabilities
-            .contains(&orchestration_contract::execution::Capability::AgentTurnTokenBudget)
-    {
-        return Err(RunError::new(
-            RunErrorCode::CapabilityMismatch,
-            "xiaoO does not enforce a hard token budget within an Agent turn",
-        )
-        .into());
-    }
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(
         descriptor,
@@ -347,7 +333,6 @@ async fn open_run_backend(
 mod tests {
     use super::*;
     use crate::config::SolverAgentKind;
-    use orchestration_contract::execution::Capability;
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -394,14 +379,14 @@ assert not sys.stdin.readline()
             configuration: path.join("config.json"),
             executable: path.join("xg-go"),
         };
-        let mut request: StartRequest = serde_json::from_value(json!({
+        let request: StartRequest = serde_json::from_value(json!({
             "start_key":"selected-solver","goal":"repair","content":"",
             "code_source":{"kind":"snapshot","state_id":"root"},
-            "config":{"budget":{"max_tokens":100,"max_time_ms":30000},"network_policy":"offline",
+            "config":{"network_policy":"offline",
                 "backend":{"selection":"auto"},"requirements":{"capabilities":[],
                     "isolation":"none","joint_snapshots":false,"independent_branches":false},
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":100,"max_time_ms":30000}}
+            "approval":{}
         }))?;
         let rejected = admitted_service(&service, &config, &request)
             .await
@@ -411,17 +396,6 @@ assert not sys.stdin.readline()
         assert!(service.manager.find_start(&request.start_key)?.is_none());
 
         fs::write(&executable, ACP_PROBE.replace("COMMIT", build))?;
-        request
-            .config
-            .requirements
-            .capabilities
-            .insert(Capability::AgentTurnTokenBudget);
-        let rejected = admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
-        assert!(rejected.to_string().contains("hard token budget"));
-        request.config.requirements.capabilities.clear();
         let rejected = admitted_service(&service, &config, &request)
             .await
             .err()
@@ -452,7 +426,7 @@ assert not sys.stdin.readline()
         assert_eq!(retry["run_id"], run_id);
         assert_eq!(retry["status"], "accepted");
         // Recovery can inspect and reap without starting the recorded executable.
-        let backend = open_run_backend(
+        open_run_backend(
             &admitted.manager,
             &config,
             &run_id,
@@ -462,10 +436,6 @@ assert not sys.stdin.readline()
             None,
         )
         .await?;
-        assert!(!backend
-            .capabilities()
-            .capabilities
-            .contains(&Capability::AgentTurnTokenBudget));
         run_worker(&admitted.manager, &config, &run_id).await?;
         let response = admitted.manager.result_run(ResultRequest {
             run_id: run_id.clone(),

@@ -120,7 +120,7 @@ xg-go algorithms
        --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-   终端列出目标、预算和要上传的文件。新安装的 token 和时间上限默认显示“不限”。输入 `yes` 后，运行回执包含 `run_id`。
+   终端列出目标和要上传的文件。输入 `yes` 后，运行回执包含 `run_id`。
 
 4. 查询状态，直到输出中 `run.status` 为 `completed`：
 
@@ -161,7 +161,7 @@ xg-go install --target xiaoo
 xg-go install --target dsh
 ```
 
-安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。Agent 先展示目标、预算和上传文件，经用户确认后才开始运行；受理后会在当前对话中跟随进度。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
+安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。Agent 先展示目标和上传文件，经用户确认后才开始运行；受理后会在当前对话中跟随进度。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
 
 **示例：在 OpenCode 中运行问候示例**
 
@@ -179,7 +179,7 @@ xg-go install --target dsh
    /xg-go Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. For the verification script verify.sh, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure. --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-3. OpenCode 展示目标、预算和要上传的文件，核对后回复确认。OpenCode 发起运行并返回 `run_id`。
+3. OpenCode 展示目标和要上传的文件，核对后回复确认。OpenCode 发起运行并返回 `run_id`。
 
 4. 输入 `/xg-go status RUN_ID`（将 RUN_ID 替换为上一步返回的 run_id）查询进度，直到运行状态为 `completed`。
 

@@ -23,14 +23,3 @@ need the platform's real environment/Agent integration evidence.
 `cargo test -p orchestration-compat` runs the cases on a test-only in-memory
 backend. It executes no commands and invokes no Agent, and is only a smoke test
 of the reusable assertions, not proof of any production backend capability.
-
-A backend advertising `AgentTurnTokenBudget` must enforce the host allowance
-at the provider boundary. A compatibility scenario should require a next
-model request that cannot fit, confirm the provider did not see that request,
-and assert a completed job with the budget-exhausted outcome and measured
-usage. Selection and delivery must still work on an owned branch. A backend
-without the capability rejects an explicit allowance as unsupported. Idempotent
-retry and unknown-outcome handling retain their usual meaning for the allowance.
-On the algorithm wire, the optional job completion outcome is sent only after
-`plugin.initialize` selects `mcts.rpc.v1.1`. Clients selecting `mcts.rpc.v1`
-receive the original job completion shape even when the backend reports a cutoff.

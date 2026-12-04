@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn direct_flags_build_the_same_request_as_json() {
         let flags = concat!(
-            "--goal repair --repo repo --max-tokens 1 --max-time-ms 1000 ",
+            "--goal repair --repo repo ",
             "-a mcts --param branching=1 --param label=fast",
         );
         let text = flags.strip_prefix("--goal ").unwrap();
@@ -334,7 +334,6 @@ mod tests {
         };
         let config = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
-            "defaults":{"budget":{"max_tokens":5,"max_time_ms":3000}},
         }))
         .unwrap();
         let direct = Command::words(direct, true)
@@ -348,11 +347,10 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(direct, parsed);
-        let budget = json!({"max_tokens":1,"max_time_ms":1000});
         let wire = json!({
             "start_key":direct.start_key, "goal":"repair", "content":"",
             "code_source":{"kind":"local_repository","path":std::path::absolute("repo").unwrap()},
-            "config":{"budget":budget},"approval":{"budget":budget},
+            "config":{},"approval":{},
             "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
         });
         assert_eq!(direct.config.algorithm.parameters["branching"], 1);
@@ -367,27 +365,5 @@ mod tests {
                 .chain(flags.split_whitespace())
         )
         .is_err());
-        let args = Arguments::try_parse_from([
-            "xg-go",
-            "run",
-            "repair",
-            "--repo",
-            "repo",
-            "--max-minutes",
-            "2",
-        ])
-        .unwrap();
-        let Action::Run { direct, .. } = args.action else {
-            unreachable!()
-        };
-        let request = Command::words(direct, true)
-            .unwrap()
-            .request(&config, CommandSource::Local, None)
-            .unwrap()
-            .0;
-        let raw = serde_json::to_value(request).unwrap();
-        assert_eq!(raw["config"]["budget"], raw["approval"]["budget"]);
-        assert_eq!(raw["config"]["budget"]["max_tokens"], 5);
-        assert_eq!(raw["config"]["budget"]["max_time_ms"], 120_000);
     }
 }

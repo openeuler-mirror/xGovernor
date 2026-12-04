@@ -673,9 +673,6 @@ impl AgentRuntime for XiaooRuntime {
         &self,
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        if request.ext.contains_key("xgovernor.turn_token_budget") {
-            return Err(unsupported("turn_token_budget"));
-        }
         let session = self.session(&request.runtime_id).await?;
         let gate = session.claim()?;
         verify_binding(Some(&session.binding), &request.binding)

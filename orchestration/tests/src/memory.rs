@@ -321,12 +321,6 @@ impl ExecutionBackend for MemoryBackend {
     }
 
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
-        if r.token_budget.is_some() {
-            return Err(BackendError::Rejected {
-                code: ErrorCode::Unsupported,
-                message: "model budgets are unavailable on the memory backend".into(),
-            });
-        }
         self.0
             .lock()
             .unwrap()

@@ -6,7 +6,6 @@ pub const DEFAULT_TRANSIENT_RETRIES: u32 = 3;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentLimits {
-    pub steps: Option<u32>,
     pub output_tokens: Option<u32>,
     pub turn_timeout_s: Option<u32>,
     pub model_timeout_s: Option<u32>,
@@ -21,7 +20,6 @@ pub struct AgentLimits {
 impl AgentLimits {
     pub fn tightened_by(self, requested: Self) -> Self {
         Self {
-            steps: min_limit(self.steps, requested.steps),
             output_tokens: min_limit(self.output_tokens, requested.output_tokens),
             turn_timeout_s: min_limit(self.turn_timeout_s, requested.turn_timeout_s),
             model_timeout_s: min_limit(self.model_timeout_s, requested.model_timeout_s),
@@ -39,7 +37,6 @@ impl AgentLimits {
 
     pub fn validate(self) -> Result<Self, &'static str> {
         if [
-            self.steps,
             self.output_tokens,
             self.turn_timeout_s,
             self.model_timeout_s,

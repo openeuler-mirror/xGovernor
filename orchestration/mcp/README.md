@@ -14,7 +14,7 @@ forwarding. Pass `after_sequence` or `limit` for a status event page. Use the re
 `next_sequence` as the cursor for the next query. The MCP result includes JSON
 text and `structuredContent.result`; application failures set `isError: true`.
 
-The application must enforce budget confirmations and admission, deduplicate
+The application must enforce workspace confirmations and admission, deduplicate
 start keys, persist acceptance before returning the run ID, own background
 execution, confirm cancellation, and return summaries with controlled artifact
 references. Closing MCP input only stops this adapter. It does not cancel runs.

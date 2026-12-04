@@ -7,7 +7,7 @@ python3 -m xgovernor_opencode_host.run_opencode_mcts run \
   --repo /path/to/repository --goal-file /path/to/goal.md \
   --output-dir /path/to/run --model provider/model \
   --opencode-url http://127.0.0.1:4096 --expect-version 2.3.0 \
-  --max-iters 1 --branching 1 --max-tokens 100000 --max-time-ms 600000
+  --max-iters 1 --branching 1
 ```
 
 The OpenCode service owns model configuration and credentials. The host does not provide sandbox isolation: use it only with a trusted repository and a suitable outer execution boundary. Result delivery writes the selected workspace, patch and session continuation information to the run directory. To release every retained session and worktree after inspecting the result:

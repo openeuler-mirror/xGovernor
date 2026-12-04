@@ -53,8 +53,6 @@ pub enum Capability {
     Snapshot,
     Fork,
     AgentTurn,
-    /// The backend enforces a host-assigned model token allowance per turn.
-    AgentTurnTokenBudget,
     CancelJob,
     Inspect,
     Exec,
@@ -244,9 +242,6 @@ pub struct AgentTurnRequest {
     pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Host reservation for total model tokens, if supported by this backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_budget: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,8 +358,6 @@ pub struct Failure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTurnOutcome {
-    /// The turn's token budget stopped the Agent.
-    BudgetExhausted,
     /// The Agent stopped after its configured step limit.
     MaxTurns,
     /// The model stopped because its output limit was reached.
@@ -469,7 +462,6 @@ pub enum ErrorCode {
     BudgetExhausted,
     Internal,
     ExportTooLarge,
-    TokenUsageIncomplete,
 }
 
 /// Typed cached mutation result, also used when an unknown operation resolves.

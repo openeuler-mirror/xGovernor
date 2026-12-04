@@ -26,7 +26,7 @@ results, and lease settings still have to match.
 To regenerate the normal fixture, use `scenario.json` and the algorithm under
 `algorithms/` with recording enabled. Initialize a Git repository containing
 a staged `answer.txt` with the bytes `0\n`, and point the request at that
-workspace. Set `job_timeout_ms` to 200000, `limits.host_operation_timeout_ms` to 120000, and `export_max_bytes` to 268435456. After the recorded run completes, pass the sealed recording and
+workspace. Set `limits.host_operation_timeout_ms` to 120000 and `export_max_bytes` to 268435456. After the recorded run completes, pass the sealed recording and
 its workspace archive to the cleaner:
 
 ```bash
@@ -48,7 +48,6 @@ archive only for the cases that export one.
 | Scenario | Recording input |
 | --- | --- |
 | `turn_failure` | Refuse the Agent's model request at the local provider boundary. The run must receive a failed job. |
-| `budget` | Approve a one-token budget. A real turn accounts for usage, the next turn is refused, and the selected workspace is exported. |
 | `no_candidate` | Allow the algorithm to complete without choosing a branch. |
 | `cancelled` | Cancel the running request after the algorithm reports `Waiting for cancellation`. |
 

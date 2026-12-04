@@ -15,7 +15,6 @@
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 仅在运行 SWE-bench 或 DeepSWE 评测时需要，安装生成的配置不包含此项。未配置时使用下文“任务和镜像”中的默认设置。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
-| `job_timeout_ms` | 可选正整数。作业及交付调用的毫秒上限，缺省不限。 |
 | `export_max_bytes` | 可选字节上限，适用于工作区归档和 CLI 导出中的补丁，缺省不限。 |
 | `limits` | 可选。与作业、宿主、评测和产物相关的限制。见[限制与上限](#限制与上限)。 |
 | `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
@@ -72,8 +71,6 @@
 }
 ```
 
-xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用量不完整时结果标记 `token_usage_incomplete`。
-
 **Docker 后端**（实验功能，见[实验后端](deploy.md#实验后端)）：
 
 ```json
@@ -97,12 +94,11 @@ xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用�
 
 | 范围 | 配置与默认值 |
 | --- | --- |
-| 运行总预算 | `config.budget.max_tokens`、`max_time_ms` 和 `max_cost_microunits` 可分别省略。命令行与 MCP 发起运行均逐项读取 `defaults.budget`；新安装省略该项。零预算表示零额度。批准值须与请求一致，自有后端拒绝正金额上限。 |
 | 每次模型输出 | OpenCode、Pi 和 xiaoO 读取 `models.<name>.capabilities.max_tokens`。提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。xiaoO 在 Anthropic Messages 路径缺省发送 16,384。xiaoO 后台摘要使用 ACP 的独立上限 `limits.summary_llm_max_tokens`。 |
 | 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
-| Agent 回合 | xg-go 用 `limits.agent_turn_requests` 限制每回合请求数，用 `limits.agent_turn_timeout_s` 限制 Agent 的工作时间。直接启动 OpenCode 的 `ext.opencode.steps`、`turn_timeout_s`、`output_tokens` 可进一步收紧。xg-server 配置见下表。 |
+| Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`、`output_tokens`。 |
 | 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 设 OpenCode 上游模型请求和 shell 工具的秒数。xiaoO 解题使用同一配置，每次非流式模型尝试使用模型请求时限。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
-| 作业与其他 Host 操作 | `job_timeout_ms` 限制 Agent、exec 和交付作业，`limits.host_operation_timeout_ms` 限制其他 Host 操作，均为毫秒。Agent 作业截止取 `job_timeout_ms` 和剩余运行时间的较小值。OpenCode bridge 仍按剩余 token 预算收紧模型请求。 |
+| Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
 | 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
 | 评测 | `limits.evaluation_timeout_s` 统一覆盖。Generic 和 ZSoft 缺省 180 秒，SWE-bench pytest 和官方评测缺省 1,800 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
 | 暂态重试 | `limits.transient_retries`，缺省重试 3 次。xg-server 可用 `XGOVERNOR_TRANSIENT_RETRIES`。 |
@@ -111,14 +107,11 @@ xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用�
 | 交付工作区和补丁 | `export_max_bytes`。 |
 | E2B bootstrap 输入 | `limits.e2b_bootstrap` 的 `max_entries`、`max_file_bytes`、`max_total_bytes`。独立会话服务可用 `XGOVERNOR_E2B_BOOTSTRAP_MAX_ENTRIES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_FILE_BYTES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_TOTAL_BYTES`。E2B 沙箱租期按提供方配置执行，受监督命令运行期间按活跃节流续租。命令断流后按原 tag 重新观察；无法确认退出时保留已收到的输出并报告清理未定。运行管理对账回收原分支实例；会话仍可关闭并回收原实例。 |
 | 候选材料与终选 | `limits.candidate_file_max_bytes`、`limits.candidate_file_max_chars`、`limits.candidate_max_chars`、`limits.selection_max_chars`、`limits.selection_model_timeout_ms`。候选材料省略二进制和无法解码的文件。 |
-| MCTS token 熔断 | `XIAOO_MCTS_TOKEN_FUSE_LIMIT`，缺省关闭。显式零继续关闭。 |
 
-xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent 限制。会话中显式配置的 `ext.runtime_pi.max_turns` 或 `ext.xiaoo.max_turns` 可进一步收紧次数。
+xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent 限制。会话中显式配置的 `ext.runtime_pi.max_turns` 或 `ext.xiaoo.max_turns` 可设置回合步数上限。
 
 | xg-go `limits` 字段 | xg-server 环境变量 |
 | --- | --- |
-| `agent_turn_requests` | `XGOVERNOR_SESSION_AGENT_TURN_REQUESTS` |
-| `agent_turn_timeout_s` | `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS` |
 | `model_request_timeout_s` | `XGOVERNOR_SESSION_AGENT_MODEL_TIMEOUT_SECS` |
 | `command_timeout_s` | `XGOVERNOR_SESSION_AGENT_COMMAND_TIMEOUT_SECS` |
 | `transient_retries` | `XGOVERNOR_TRANSIENT_RETRIES` |
