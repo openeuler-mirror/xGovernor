@@ -718,7 +718,7 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
                     })];
                     if index == 1 {
                         messages.extend([
-                            json!({"type":"assistant","id":"current","tokens":{"input":4,"output":2}}),
+                            json!({"type":"assistant","id":"current","tokens":{"input":4,"output":2,"reasoning":3}}),
                             json!({"type":"assistant","id":"incomplete"}),
                         ]);
                     }
@@ -804,7 +804,7 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
             usage: RuntimeUsage {
                 input_tokens: 4,
                 output_tokens: 2,
-                total_tokens: 6
+                total_tokens: 9
             }
         })
     ));

@@ -371,7 +371,11 @@ pub(super) fn admit(
     });
     if let WorkspaceConsent::Prompt(prompt) = consent {
         drop(package);
-        prompt(&super::confirmation_view(&response, config))?;
+        prompt(&super::confirmation_view(
+            &response,
+            config,
+            &request.config.backend,
+        ))?;
         return admit(
             config,
             request,

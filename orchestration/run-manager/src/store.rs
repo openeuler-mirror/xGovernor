@@ -138,7 +138,18 @@ pub struct RunManager {
 
 impl RunManager {
     pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
-        self.with_secrets(crate::worker::configured_secrets(config))
+        self.with_secrets(crate::worker::configured_secrets(config, false))
+    }
+
+    pub fn with_run_configuration(
+        &self,
+        config: &crate::config::Configuration,
+        run_id: &str,
+    ) -> Result<Self> {
+        let with_model = self
+            .solver_identity(run_id)?
+            .is_some_and(|solver| solver.kind == crate::config::SolverAgentKind::Xiaoo);
+        Ok(self.with_secrets(crate::worker::configured_secrets(config, with_model)))
     }
 
     pub(crate) fn with_secrets(&self, secrets: Vec<String>) -> Self {
@@ -537,7 +548,7 @@ impl RunManager {
         request: CancelRequest,
         config: &crate::config::Configuration,
     ) -> Result<CancelResponse> {
-        self.with_secrets(crate::worker::configured_secrets(config))
+        self.with_run_configuration(config, &request.run_id)?
             .cancel_run(request)
     }
 

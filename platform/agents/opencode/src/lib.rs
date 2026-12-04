@@ -1457,8 +1457,11 @@ fn turn_usage(before: &[Value], after: &[Value]) -> (RuntimeUsage, bool) {
         complete = Some(complete.unwrap_or(true) && input.is_some() && output.is_some());
         usage.input_tokens = add(usage.input_tokens, input);
         usage.output_tokens = add(usage.output_tokens, output);
+        usage.total_tokens = add(usage.total_tokens, tokens["reasoning"].as_u64());
     }
-    usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+    usage.total_tokens = usage
+        .total_tokens
+        .saturating_add(usage.input_tokens.saturating_add(usage.output_tokens));
     (usage, complete == Some(true))
 }
 

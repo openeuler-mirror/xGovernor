@@ -34,6 +34,7 @@ pub struct Configuration {
     /// Private signing key for local workspace approvals (file:/absolute/path).
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
+    #[serde(default)]
     pub models: BTreeMap<String, ModelDescriptor>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]

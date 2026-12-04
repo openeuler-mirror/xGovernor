@@ -38,18 +38,19 @@ pub(super) async fn assemble(
             if e2b.timeout_secs == 0 {
                 return Err("E2B timeout must be positive".into());
             }
-            &e2b.model
+            e2b.model.as_str()
         }
-        (BackendKind::Docker, None, Some(docker)) => &docker.model,
+        (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
         _ => return Err("own backend requires matching E2B or Docker configuration".into()),
     };
-    let llm = config.resolve_model(model_name).map_err(|error| {
+    let llm = (identity.kind == SolverAgentKind::Xiaoo).then(|| config.resolve_model(model_name));
+    let llm = llm.transpose().map_err(|error| {
         RunError::new(
             RunErrorCode::BackendUnavailable,
             format!("selected backend model is unavailable: {error}"),
         )
     })?;
-    let llm = resolve_files.then_some(llm);
+    let llm = llm.filter(|_| resolve_files);
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
         &deployment_db(),

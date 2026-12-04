@@ -67,7 +67,7 @@ export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH
 
 ## 配置
 
-安装完成后，需要填写以下三项：
+OpenCode 解题使用你在 OpenCode 中设置的默认模型和登录凭据。用 `/connect` 登录模型服务，用 `/models` 设置默认模型。xg-go 默认使用 OpenCode 解题，只需配置下面第 3 项的 E2B 密钥。改用 xiaoO 解题时再配置第 1、2 项。
 
 1. `~/.config/xg-go/config.json`：在 `models.solver` 中把 `api_base` 改为模型服务的端点，把 `model` 改为模型名。其他字段保持不变。
 

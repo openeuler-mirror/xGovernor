@@ -405,7 +405,7 @@ async fn probe_keys_are_stable_and_credential_sensitive() {
     let server = ModelServer::new(ModelCase::Stop).await;
     let original = "fixture-original-credential";
     let replacement = "fixture-replacement-credential";
-    for adapter in ADAPTERS {
+    for adapter in PROBED_ADAPTERS {
         let fixture = Fixture::new(adapter, false);
         let driver = fixture.runtime.agent_driver().unwrap();
         let mut start = fixture.request("probe-key", &server);
