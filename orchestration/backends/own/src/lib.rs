@@ -29,10 +29,7 @@ use platform_contracts_operation::{
 use platform_execution::{
     self as execution, OperationExecutionExt, SnapshotAccess, SnapshotManifest, TurnGate,
 };
-use platform_sandbox::{
-    quota::InstanceManager,
-    worktree::{WorktreeDeployment, WorktreeProvider},
-};
+use platform_sandbox::{quota::InstanceManager, worktree::WorktreeProvider};
 use runtime::{CaptureIntent, ProvisionIntent};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -135,7 +132,7 @@ pub struct OwnBackend(
 enum Environment {
     E2b,
     Docker,
-    Worktree(WorktreeDeployment),
+    Worktree,
 }
 
 impl Environment {
@@ -143,7 +140,7 @@ impl Environment {
         match self {
             Self::E2b => "e2b",
             Self::Docker => "docker",
-            Self::Worktree(_) => "worktree",
+            Self::Worktree => "worktree",
         }
     }
 
@@ -156,7 +153,7 @@ impl Environment {
                 serde_json::json!({"network_mode":"none"})
             }
             Self::Docker => serde_json::json!({"network_mode":"bridge","isolate_peers":true}),
-            Self::Worktree(_) => serde_json::json!({"offline": policy == NetworkPolicy::Offline}),
+            Self::Worktree => serde_json::json!({"offline": policy == NetworkPolicy::Offline}),
         }
     }
 }
@@ -286,7 +283,7 @@ impl OwnBackend {
         Ok(backend)
     }
 
-    /// Register the run's trusted local Git source and enclosing deployment.
+    /// Register the run's trusted local Git source.
     #[allow(clippy::too_many_arguments)]
     pub fn open_worktree(
         path: &Path,
@@ -301,11 +298,10 @@ impl OwnBackend {
         provider: Arc<WorktreeProvider>,
         repository: String,
     ) -> BackendResult<Self> {
-        let deployment = provider.deployment();
-        if deployment.network_isolated != (policy == NetworkPolicy::Offline) {
+        if policy == NetworkPolicy::Offline {
             return Err(error(
                 ErrorCode::CapabilityDenied,
-                "worktree deployment does not supply the requested network policy",
+                "worktree does not support offline execution",
             ));
         }
         if repository.is_empty() {
@@ -333,7 +329,7 @@ impl OwnBackend {
             policy,
             llm,
             bootstrap,
-            Environment::Worktree(deployment),
+            Environment::Worktree,
             Some(ttl),
             Some(WorktreeSource {
                 provider,
@@ -380,11 +376,8 @@ impl OwnBackend {
             admission["environment"] = serde_json::json!(environment.backend_id());
         }
         if let Some(source) = &worktree {
-            let deployment = source.provider.deployment();
             admission["worktree"] = serde_json::json!({
                 "repository": source.repository,
-                "container_isolated": deployment.container_isolated,
-                "network_isolated": deployment.network_isolated,
             });
         }
         if let Some(old) = store.get::<serde_json::Value>("admission", "run")? {
@@ -1017,15 +1010,12 @@ impl ExecutionBackend for OwnBackend {
             .into(),
             network_policies: match self.0.environment {
                 Environment::E2b => [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
-                Environment::Docker | Environment::Worktree(_) => [self.0.policy].into(),
+                Environment::Docker | Environment::Worktree => [self.0.policy].into(),
             },
             isolation: match self.0.environment {
                 Environment::E2b => Isolation::Sandbox,
                 Environment::Docker => Isolation::Container,
-                Environment::Worktree(deployment) if deployment.container_isolated => {
-                    Isolation::Container
-                }
-                Environment::Worktree(_) => Isolation::Workspace,
+                Environment::Worktree => Isolation::Workspace,
             },
             joint_snapshots: true,
             independent_branches: true,

@@ -485,8 +485,6 @@ mod tests {
             source_repository: source.clone(),
             instance_ttl: Duration::from_secs(60),
             snapshot_ttl: Duration::from_secs(60),
-            deployment: Default::default(),
-            path_isolation: None,
         })
         .unwrap();
         let instance = provider

@@ -26,7 +26,7 @@ use platform_contracts_sandbox::{
 };
 use platform_sandbox::{
     quota::{InstanceManager, InstanceManagerConfig},
-    worktree::{WorktreeConfig, WorktreeDeployment, WorktreeProvider},
+    worktree::{WorktreeConfig, WorktreeProvider},
     SqliteProviderInstanceLedger,
 };
 
@@ -197,30 +197,7 @@ fn git(at: &Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execution_interface_on_worktree() {
-    check_worktree_interface(WorktreeDeployment::default(), None).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an offline container that supports unprivileged bind mounts"]
-async fn export_workspace_inside_container() {
-    let deployment = WorktreeDeployment {
-        container_isolated: true,
-        network_isolated: true,
-    };
-    check_worktree_interface(deployment, Some("export_workspace")).await;
-}
-
-async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Option<&str>) {
-    let network_policy = if deployment.network_isolated {
-        NetworkPolicy::Offline
-    } else {
-        NetworkPolicy::AllowInternet
-    };
-    let isolation = if deployment.container_isolated {
-        Isolation::Container
-    } else {
-        Isolation::Workspace
-    };
+    let network_policy = NetworkPolicy::AllowInternet;
     let root = TestDirectory::new();
     let source = root.0.join("source");
     fs::create_dir(&source).unwrap();
@@ -247,9 +224,6 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
         "missing_fork_source",
         "empty_patch",
     ] {
-        if selected.is_some_and(|selected| selected != case) {
-            continue;
-        }
         println!("worktree compatibility: {case}");
         let state_dir = root.0.join(case);
         fs::create_dir(&state_dir).unwrap();
@@ -267,13 +241,12 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
             &state_dir,
             source.clone(),
             repository,
-            deployment,
             network_policy,
             context.clone(),
             agent.clone(),
             None,
         );
-        assert_eq!(backend.capabilities().isolation, isolation);
+        assert_eq!(backend.capabilities().isolation, Isolation::Workspace);
         let mutation = |key: &str| MutationContext {
             call: context.clone(),
             idempotency_key: key.into(),
@@ -295,7 +268,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                         repository: repository.into(),
                         commit: baseline.clone(),
                     },
-                    working_directory: "/testbed".into(),
+                    working_directory: ".".into(),
                     network_policy,
                 },
             })
@@ -313,7 +286,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                 "printf compat-exec; exit 7".into(),
             ],
             cancellable_argv: vec!["sh".into(), "-c".into(), "sleep 120 & wait".into()],
-            cwd: "/testbed".into(),
+            cwd: ".".into(),
             turn_input: "ready".into(),
             lease_ttl_ms: ttl,
             reclaim_wait_ms: 0,
@@ -442,7 +415,7 @@ async fn check_worktree_interface(deployment: WorktreeDeployment, selected: Opti
                     .file_write(FileWriteRequest {
                         context: fixture.mutation("empty-file"),
                         branch_id: first.branch_id.clone(),
-                        path: format!("/testbed/{path}"),
+                        path: path.into(),
                         content_base64: String::new(),
                     })
                     .await
@@ -566,7 +539,6 @@ fn assemble(
     state_dir: &Path,
     source: PathBuf,
     repository: &str,
-    deployment: WorktreeDeployment,
     network: NetworkPolicy,
     context: CallContext,
     agent: Arc<dyn AgentRuntime>,
@@ -578,8 +550,6 @@ fn assemble(
             source_repository: source,
             instance_ttl: Duration::from_secs(1800),
             snapshot_ttl: Duration::from_secs(1800),
-            deployment,
-            path_isolation: None,
         })
         .unwrap(),
     );
@@ -658,7 +628,6 @@ async fn diff_fixture(
         &state_dir,
         source,
         repository,
-        Default::default(),
         network_policy,
         call.clone(),
         agent,
@@ -680,7 +649,7 @@ async fn diff_fixture(
                     repository: repository.into(),
                     commit,
                 },
-                working_directory: "/testbed".into(),
+                working_directory: ".".into(),
                 network_policy,
             },
         })
@@ -764,7 +733,7 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
         .file_write(FileWriteRequest {
             context: diff_mutation(&request.context, "write"),
             branch_id: request.branch_id.clone(),
-            path: "/testbed/added.txt".into(),
+            path: "added.txt".into(),
             content_base64: "Y2hhbmdlCg==".into(),
         })
         .await
@@ -920,7 +889,7 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         .file_write(FileWriteRequest {
             context: diff_mutation(&request.context, "write"),
             branch_id: request.branch_id.clone(),
-            path: "/testbed/added.txt".into(),
+            path: "added.txt".into(),
             content_base64: "Y2hhbmdlCg==".into(),
         })
         .await
@@ -1045,7 +1014,6 @@ async fn admission_rejects_open_host_for_container_task() {
         &state,
         source,
         "https://example.invalid/fixture.git",
-        Default::default(),
         NetworkPolicy::AllowInternet,
         context,
         Arc::new(TestAgent::default()),
@@ -1104,7 +1072,7 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
         "lease_ttl_ms": 60_000,
         "tasks": {"swe_bench": {
             "image": "fixture",
-            "working_directory": "/testbed",
+            "working_directory": ".",
             "default_network_policy": "allow_internet",
             "instances": {"fixture": {"repository": repository, "commit": baseline}}
         }}
@@ -1155,7 +1123,6 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
         &directory,
         source,
         repository,
-        Default::default(),
         NetworkPolicy::AllowInternet,
         CallContext {
             run_id: run_id.clone(),
@@ -1220,107 +1187,6 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
         .unwrap()
         .unwrap()
         .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an isolated SWE task image, OpenCode and an authorized model proxy"]
-async fn swe_search_on_worktree() {
-    use orchestration_contract::run::{
-        BackendKind, CleanupStatus, ResultRequest, RunStatus, StartRequest,
-    };
-    use orchestration_run_manager::{
-        config::{BackendRegistration, Configuration},
-        worker, RunManager,
-    };
-    use platform_agent_opencode::OpenCodeRuntime;
-
-    let input = |name| PathBuf::from(std::env::var_os(name).unwrap());
-    let config = Configuration::load(&input("WORKTREE_SWE_CONFIG")).unwrap();
-    let request: StartRequest =
-        serde_json::from_slice(&fs::read(input("WORKTREE_SWE_REQUEST")).unwrap()).unwrap();
-    let repository = match config.root_description(&request).unwrap().workspace {
-        WorkspaceSource::Git { repository, .. } => repository,
-        _ => panic!("SWE requires a pinned Git source"),
-    };
-    let model = &config.models["solver"];
-    let agent = Arc::new(OpenCodeRuntime::new(input("OPENCODE_EXECUTABLE")));
-    let llm = ResolvedModel {
-        profile: "solver".into(),
-        revision: 1,
-        provider: model.provider.clone(),
-        model: model.model.clone(),
-        api_base: model.api_base.clone(),
-        api: LlmApi::OpenaiCompletions,
-        capabilities: None,
-        credential: ModelCredential::new(
-            std::env::var(model.credential_ref.strip_prefix("env:").unwrap())
-                .unwrap()
-                .into_bytes(),
-        ),
-    };
-    let deployment = WorktreeDeployment {
-        container_isolated: true,
-        network_isolated: true,
-    };
-    let context = |run_id: String| CallContext {
-        plugin_id: request.config.algorithm.namespace.clone(),
-        run_id,
-        timeout_ms: Some(30_000),
-    };
-    let network = request.config.network_policy;
-    let source = input("WORKTREE_SWE_SOURCE");
-    let admission = TestDirectory::new();
-    let (backend, _) = assemble(
-        &admission.0,
-        source.clone(),
-        &repository,
-        deployment,
-        network,
-        context("admission".into()),
-        agent.clone(),
-        Some(llm.clone()),
-    );
-    let manager = RunManager::open(
-        &config.runs_dir,
-        vec![BackendRegistration {
-            kind: BackendKind::Worktree,
-            capabilities: backend.capabilities(),
-        }],
-    )
-    .unwrap();
-    let started = manager.start_run(request.clone()).unwrap();
-    let state = manager.run_directory(&started.run_id).unwrap();
-    let (backend, provider) = assemble(
-        &state,
-        source,
-        &repository,
-        deployment,
-        network,
-        context(started.run_id.clone()),
-        agent,
-        Some(llm),
-    );
-    worker::execute(&manager, &config, Arc::new(backend), &started.run_id)
-        .await
-        .unwrap();
-    let result = manager
-        .result_run(ResultRequest {
-            run_id: started.run_id,
-        })
-        .unwrap();
-    println!("{}", serde_json::to_string_pretty(&result).unwrap());
-    assert_eq!(result.run.cleanup, CleanupStatus::Complete);
-    assert!(provider.list_instances().await.unwrap().is_empty());
-    assert_eq!(result.run.status, RunStatus::Completed);
-    assert!(result
-        .result
-        .as_ref()
-        .is_some_and(|result| result.selected_candidate_id.is_some()
-            && result
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.kind == "patch")));
-    assert!(state.join("selected.patch").metadata().unwrap().len() > 0);
 }
 
 #[path = "workspace_package/transport.rs"]

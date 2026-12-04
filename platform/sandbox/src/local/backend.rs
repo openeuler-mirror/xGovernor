@@ -78,7 +78,11 @@ impl LocalBackendState {
         &self,
         path: &BackendPath,
     ) -> Result<PathBuf, OperationError> {
-        normalize_absolute_host_path(Path::new(path.0.as_str()))
+        let path = Path::new(&path.0);
+        if self.policy.is_worktree() && path.is_relative() {
+            return normalize_absolute_host_path(&self.workspace_root_host.join(path));
+        }
+        normalize_absolute_host_path(path)
     }
 
     pub(crate) fn host_path_to_backend(&self, path: &Path) -> Result<BackendPath, OperationError> {

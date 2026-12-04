@@ -193,7 +193,7 @@ impl OwnBackend {
             match (self.0.environment, key.as_str()) {
                 (Environment::E2b, "template_id")
                 | (Environment::Docker, "image" | "bootstrap")
-                | (Environment::Worktree(_), "commit") => {
+                | (Environment::Worktree, "commit") => {
                     options[key] = value.clone();
                 }
                 _ => {
@@ -204,7 +204,9 @@ impl OwnBackend {
                 }
             }
         }
-        options["workspace_root"] = json!(root);
+        if self.0.environment != Environment::Worktree {
+            options["workspace_root"] = json!(root);
+        }
         let network = self.0.environment.network_options(self.0.policy);
         for (key, value) in network
             .as_object()
@@ -511,7 +513,7 @@ impl OwnBackend {
             Environment::Docker => {
                 (ttl_start + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
             }
-            Environment::Worktree(_) => provider_expiry
+            Environment::Worktree => provider_expiry
                 .ok_or_else(|| internal("worktree checkpoint expiry missing"))?
                 .to_rfc3339(),
         };
@@ -813,7 +815,7 @@ impl OwnBackend {
                         Environment::E2b => {
                             &instance.metadata["platform_metadata"]["xgovernor_owner_ref"]
                         }
-                        Environment::Docker | Environment::Worktree(_) => {
+                        Environment::Docker | Environment::Worktree => {
                             &instance.metadata["owner_ref"]
                         }
                     };
@@ -832,7 +834,7 @@ impl OwnBackend {
                         .reclaim_unrecorded(self.backend_id(), instance.instance_id)
                         .await
                         .map_err(internal)?;
-                } else if !matches!(self.0.environment, Environment::Worktree(_))
+                } else if !matches!(self.0.environment, Environment::Worktree)
                     && !absence_confirmed(absence_start, &mut intent.absent_since_ms)
                 {
                     // Worktree inventory and provisioning hold the same

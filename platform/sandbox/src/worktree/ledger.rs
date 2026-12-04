@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use platform_contracts_sandbox::BackendId;
 use platform_storage::{configure_connection, ConnectionMode};
@@ -40,19 +40,11 @@ pub(super) struct Record {
     pub resource: Resource,
     pub phase: Phase,
     pub commit: Option<String>,
-    #[serde(default)]
-    pub home_commit: Option<String>,
-    #[serde(default)]
-    pub logical_root: Option<PathBuf>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
 }
 
 impl Record {
-    pub fn home_ref(&self) -> String {
-        format!("refs/xgovernor/homes/{}", self.id)
-    }
-
     pub fn git_ref(&self) -> String {
         format!("refs/xgovernor/{}/{}", self.resource.category(), self.id)
     }

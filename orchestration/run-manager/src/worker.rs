@@ -2285,7 +2285,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
             quota::{InstanceManager, InstanceManagerConfig},
-            worktree::{WorktreeConfig, WorktreeDeployment, WorktreeProvider},
+            worktree::{WorktreeConfig, WorktreeProvider},
             SqliteProviderInstanceLedger,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2455,11 +2455,6 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             source_repository: source.clone(),
             instance_ttl: Duration::from_secs(90),
             snapshot_ttl: Duration::from_secs(90),
-            deployment: WorktreeDeployment {
-                network_isolated: true,
-                ..Default::default()
-            },
-            path_isolation: None,
         })?);
         let instances = Arc::new(InstanceManager::new(
             provider.clone(),
@@ -2490,7 +2485,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 capabilities: BackendCapabilities {
                     capabilities: grants.clone(),
                     isolation: Isolation::Workspace,
-                    network_policies: [NetworkPolicy::Offline].into(),
+                    network_policies: [NetworkPolicy::AllowInternet].into(),
                     joint_snapshots: true,
                     independent_branches: true,
                     can_reset_history: true,
@@ -2498,7 +2493,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             }],
         )?;
         let mut request = test_request("fixture");
-        request.config.network_policy = NetworkPolicy::Offline;
+        request.config.network_policy = NetworkPolicy::AllowInternet;
         request.config.algorithm.parameters.extend([
             ("max_iters".into(), json!(1)),
             ("branching".into(), json!(2)),
@@ -2516,7 +2511,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 timeout_ms: None,
             },
             grants,
-            NetworkPolicy::Offline,
+            NetworkPolicy::AllowInternet,
             None,
             Default::default(),
             provider,
@@ -2533,8 +2528,8 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 repository: repository.into(),
                 commit: git(&["rev-parse", "HEAD"])?,
             },
-            working_directory: "/testbed".into(),
-            network_policy: NetworkPolicy::Offline,
+            working_directory: ".".into(),
+            network_policy: NetworkPolicy::AllowInternet,
         };
         execute_claimed(&manager, &config, Arc::new(own), &id, request, Some(root)).await?;
         let result = manager.result_run(ResultRequest { run_id: id.clone() })?;

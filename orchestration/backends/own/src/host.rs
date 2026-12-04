@@ -226,7 +226,7 @@ impl OwnBackend {
                             // The provider resolves the image from host configuration.
                             options["bootstrap"] = json!(true);
                         }
-                        Environment::Worktree(_) => {
+                        Environment::Worktree => {
                             options["commit"] = json!(commit);
                         }
                     }

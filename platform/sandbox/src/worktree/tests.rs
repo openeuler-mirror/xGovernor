@@ -64,8 +64,6 @@ impl Fixture {
                 state_dir,
                 instance_ttl: Duration::from_secs(30 * 60),
                 snapshot_ttl: Duration::from_secs(15 * 60),
-                deployment: WorktreeDeployment::default(),
-                path_isolation: None,
             },
             commit,
         }
@@ -153,9 +151,6 @@ async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independ
     fs::write(worktree.join("new.txt"), "untracked").unwrap();
     fs::write(worktree.join("ignored.txt"), "excluded").unwrap();
     fs::write(worktree.join("empty.txt"), "").unwrap();
-    let root_ops = provider.attach(&root).await.unwrap();
-    let home = Path::new(&root_ops.paths().home_dir().unwrap().0);
-    fs::write(home.join("runner"), "private runner").unwrap();
     assert!(!worktree.join(".git").exists());
     let repo = provider.config.state_dir.join("repository");
     let future_object = Command::new("git")
@@ -198,20 +193,41 @@ async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independ
         assert!(!worktree.join("ignored.txt").exists());
         assert_eq!(fs::read(worktree.join("empty.txt")).unwrap(), b"");
         assert!(!worktree.join(".git").exists());
-        let operation = provider.attach(instance).await.unwrap();
-        let home = Path::new(&operation.paths().home_dir().unwrap().0);
-        assert_eq!(
-            fs::read_to_string(home.join("runner")).unwrap(),
-            "private runner"
-        );
     }
 
     let backend = provider.attach(&left).await.unwrap();
+    use platform_contracts_operation::{
+        capability::filesystem::ReadBytesRequest, BackendPath, OperationError,
+    };
+    assert_eq!(
+        backend
+            .files()
+            .read_bytes(ReadBytesRequest {
+                path: BackendPath("tracked.txt".into()),
+            })
+            .await
+            .unwrap(),
+        b"branch edit"
+    );
+    let outside = workspace(&left).join("outside");
+    std::os::unix::fs::symlink(source.join("tracked.txt"), outside).unwrap();
+    assert!(matches!(
+        backend
+            .files()
+            .read_bytes(ReadBytesRequest {
+                path: BackendPath("outside".into()),
+            })
+            .await,
+        Err(OperationError::PermissionDenied { .. })
+    ));
     let result = backend
         .exec()
         .exec(ExecRequest {
             command: "sh".into(),
-            args: vec!["-c".into(), "printf changed > tracked.txt".into()],
+            args: vec![
+                "-c".into(),
+                r#"printf '%s\n' "$HOME" "$TMPDIR"; printf changed > tracked.txt"#.into(),
+            ],
             cwd: Some(backend.paths().workspace_root().clone()),
             timeout_ms: Some(5_000),
             ..Default::default()
@@ -219,6 +235,17 @@ async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independ
         .await
         .unwrap();
     assert_eq!(result.exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        format!(
+            "{}\n{}\n",
+            std::env::home_dir().unwrap().display(),
+            provider
+                .scratch(Id::parse_str(&left.instance_id.0).unwrap())
+                .join("tmp")
+                .display(),
+        )
+    );
     assert_eq!(
         fs::read_to_string(workspace(&left).join("tracked.txt")).unwrap(),
         "changed"
@@ -385,16 +412,11 @@ else:
 }
 
 #[test]
-fn container_deployment_rejects_a_source_resolved_under_system_mounts() {
+fn state_directory_cannot_overlap_source_checkout() {
     let mut fixture = Fixture::new();
-    let alias = fixture._root.path().join("system-source");
-    std::os::unix::fs::symlink("/usr", &alias).unwrap();
-    fixture.config.source_repository = alias;
-    fixture.config.deployment.container_isolated = true;
-
-    let result = WorktreeProvider::open(fixture.config);
+    fixture.config.state_dir = fixture.config.source_repository.clone();
     assert!(matches!(
-        result,
-        Err(ProviderControlError::InvalidRequest { message }) if message.contains("system mount /usr")
+        WorktreeProvider::open(fixture.config),
+        Err(ProviderControlError::InvalidRequest { message }) if message.contains("must be separate")
     ));
 }

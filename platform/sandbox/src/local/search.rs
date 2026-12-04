@@ -170,7 +170,7 @@ fn collect_paths(
         if pattern.matches(relative) || pattern.matches_path(path.as_path()) {
             entries.push(path.clone());
         }
-        if path.is_dir() {
+        if (!state.policy.is_worktree() || !path.is_symlink()) && path.is_dir() {
             collect_paths(state, root, path.as_path(), pattern, entries)?;
         }
     }
@@ -187,7 +187,7 @@ fn collect_files(
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         let path = entry.path();
         state.policy.check_read(path.as_path(), "grep")?;
-        if path.is_dir() {
+        if (!state.policy.is_worktree() || !path.is_symlink()) && path.is_dir() {
             collect_files(state, path.as_path(), entries)?;
         } else if path.is_file() {
             entries.push(path);

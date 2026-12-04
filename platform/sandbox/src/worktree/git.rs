@@ -58,71 +58,15 @@ pub(super) fn common_dir(source: &Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(directory).map_err(io)
 }
 
-pub(super) fn worktree_paths(directory: &Path) -> Result<Vec<PathBuf>> {
-    let result = output(
+fn worktree_paths(directory: &Path) -> Result<Vec<PathBuf>> {
+    Ok(checked(
         command(directory),
         &["worktree", "list", "--porcelain", "-z"],
-    )?;
-    let raw = if result.status.success() {
-        return Ok(result
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter_map(|item| item.strip_prefix(b"worktree "))
-            .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
-            .collect());
-    } else {
-        // Git versions shipped in older task images lack the NUL form.
-        checked(command(directory), &["worktree", "list", "--porcelain"])?
-    };
-    raw.split(|&byte| byte == b'\n')
-        .filter_map(|entry| entry.strip_prefix(b"worktree "))
-        .map(unquote_worktree_path)
-        .collect()
-}
-
-fn unquote_worktree_path(raw: &[u8]) -> Result<PathBuf> {
-    use std::ffi::{OsStr, OsString};
-    use std::os::unix::ffi::OsStringExt;
-
-    if !raw.starts_with(b"\"") {
-        return Ok(PathBuf::from(OsStr::from_bytes(raw)));
-    }
-    let raw = raw
-        .strip_prefix(b"\"")
-        .and_then(|path| path.strip_suffix(b"\""))
-        .ok_or_else(|| invalid("unterminated Git worktree path"))?;
-    let mut decoded = Vec::new();
-    let mut bytes = raw.iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            decoded.push(byte);
-            continue;
-        }
-        let byte = match bytes.next() {
-            Some(byte @ (b'\\' | b'"')) => byte,
-            Some(b'a') => 7,
-            Some(b'b') => 8,
-            Some(b't') => b'\t',
-            Some(b'n') => b'\n',
-            Some(b'v') => 11,
-            Some(b'f') => 12,
-            Some(b'r') => b'\r',
-            Some(a @ b'0'..=b'3') => {
-                let mut value = a - b'0';
-                for _ in 0..2 {
-                    let digit = bytes
-                        .next()
-                        .filter(|b| (b'0'..=b'7').contains(b))
-                        .ok_or_else(|| invalid("invalid Git worktree path octal escape"))?;
-                    value = value * 8 + (digit - b'0');
-                }
-                value
-            }
-            _ => return Err(invalid("invalid Git worktree path escape")),
-        };
-        decoded.push(byte);
-    }
-    Ok(OsString::from_vec(decoded).into())
+    )?
+    .split(|&byte| byte == 0)
+    .filter_map(|item| item.strip_prefix(b"worktree "))
+    .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    .collect())
 }
 
 pub(super) struct Repository {
@@ -270,7 +214,7 @@ impl Repository {
         Err(conflict("worktree Git identity is missing"))
     }
 
-    pub fn commit(&self, workspace: &Path, index: &Path, parent: Option<&str>) -> Result<String> {
+    pub fn commit(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {
         let command_for_index = || {
             let mut command = command(workspace);
             command
@@ -285,10 +229,7 @@ impl Repository {
                 .env("GIT_COMMITTER_EMAIL", "worktree@xgovernor.local");
             command
         };
-        checked(
-            command_for_index(),
-            &["read-tree", parent.unwrap_or("--empty")],
-        )?;
+        checked(command_for_index(), &["read-tree", parent])?;
         checked(command_for_index(), &["add", "--all"])?;
         let entries = checked(command_for_index(), &["ls-files", "--stage", "-z"])?;
         if entries
@@ -300,26 +241,17 @@ impl Repository {
             ));
         }
         let tree = text(checked(command_for_index(), &["write-tree"])?)?;
-        let mut args = vec!["commit-tree", &tree, "-m", "Worktree snapshot"];
-        if let Some(parent) = parent {
-            args.extend(["-p", parent]);
-        }
-        text(checked(command_for_index(), &args)?)
-    }
-
-    pub fn restore_home(&self, home: &Path, index: &Path, commit: &str) -> Result<()> {
-        let git = || {
-            let mut git = command(home);
-            git.arg("--git-dir")
-                .arg(&self.directory)
-                .arg("--work-tree")
-                .arg(home)
-                .env("GIT_INDEX_FILE", index);
-            git
-        };
-        checked(git(), &["read-tree", commit])?;
-        checked(git(), &["checkout-index", "--all"])?;
-        Ok(())
+        text(checked(
+            command_for_index(),
+            &[
+                "commit-tree",
+                &tree,
+                "-m",
+                "Worktree snapshot",
+                "-p",
+                parent,
+            ],
+        )?)
     }
 
     pub fn publish(&self, name: &str, commit: &str) -> Result<()> {
