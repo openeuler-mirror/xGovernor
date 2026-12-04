@@ -57,13 +57,12 @@ struct Admission {
 }
 
 impl OwnBackend {
-    /// Sweep a worktree journal only when no worker holds the run and its
-    /// recorded lease no longer protects it.
-    pub async fn reap_expired_worktree(
+    /// Recover the private resources of an interrupted or reclaiming local run.
+    pub async fn reap_local_run(
         directory: &Path,
         run_id: &str,
         owner: &str,
-    ) -> BackendResult<Option<usize>> {
+    ) -> BackendResult<Option<RunReclaimed>> {
         if !directory.join("worktree").try_exists().map_err(internal)? {
             return Ok(None);
         }
@@ -94,12 +93,17 @@ impl OwnBackend {
             .get::<LeaseRecord>("lease", "run")?
             .ok_or_else(|| internal("worktree run lease could not be verified"))?;
         let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
-        if expiry > chrono::Utc::now() {
+        if !lease.reclaiming && expiry > chrono::Utc::now() {
             return Ok(None);
         }
-        WorktreeProvider::reap_expired_in(directory, &admission.owner)
+        let cleaned = WorktreeProvider::cleanup_run(directory, &admission.owner)
             .await
-            .map_err(internal)
+            .map_err(internal)?;
+        Ok(cleaned.then_some(RunReclaimed {
+            status: ReclaimStatus::Complete,
+            remaining: Vec::new(),
+            message: String::new(),
+        }))
     }
 
     /// Keep trusted connection settings and the credential reference available

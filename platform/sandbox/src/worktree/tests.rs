@@ -62,8 +62,6 @@ impl Fixture {
             config: WorktreeConfig {
                 source_repository: source,
                 state_dir,
-                instance_ttl: Duration::from_secs(30 * 60),
-                snapshot_ttl: Duration::from_secs(15 * 60),
             },
             commit,
         }
@@ -262,7 +260,7 @@ async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independ
 }
 
 #[tokio::test]
-async fn ttl_reclaims_only_its_own_ledger_resources_after_restart() {
+async fn run_cleanup_retires_branches_and_snapshots_without_the_source() {
     let fixture = Fixture::new();
     let provider = fixture.provider();
     let root = provider.create(fixture.create_request()).await.unwrap();
@@ -276,32 +274,15 @@ async fn ttl_reclaims_only_its_own_ledger_resources_after_restart() {
     let moved = fixture._root.path().join("source-moved");
     fs::rename(&fixture.config.source_repository, moved).unwrap();
     drop(provider);
-    let provider = fixture.provider();
-    let snapshot_expiry = snapshot.metadata["expires_at_ms"].as_u64().unwrap();
-    let instance_expiry = root.metadata["expires_at_ms"].as_u64().unwrap();
-    assert_eq!(
-        provider
-            .with_ledger(move |p, l| reap(&p.config.state_dir, l, "run-owner", snapshot_expiry))
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(matches!(
-        provider.load(load_request(&snapshot, "expired")).await,
-        Err(ProviderControlError::NotFound { .. })
-    ));
-    assert!(workspace(&root).exists());
-    assert_eq!(
-        provider
-            .with_ledger(move |p, l| reap(&p.config.state_dir, l, "run-owner", instance_expiry))
-            .await
-            .unwrap(),
-        1
-    );
+    let run_dir = &fixture.config.state_dir;
+    assert!(WorktreeProvider::cleanup_run(run_dir, "run-owner")
+        .await
+        .unwrap());
     assert!(!workspace(&root).exists());
-    assert!(provider.list_instances().await.unwrap().is_empty());
-    let repository = provider.config.state_dir.join("repository");
-    assert!(git_at(&repository, &["for-each-ref", "refs/xgovernor"]).is_empty());
+    assert!(!run_dir.join("worktree/repository").exists());
+    assert!(!WorktreeProvider::cleanup_run(run_dir, "run-owner")
+        .await
+        .unwrap());
 }
 
 #[tokio::test]

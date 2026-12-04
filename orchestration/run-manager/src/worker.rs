@@ -2453,8 +2453,6 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         let provider = Arc::new(WorktreeProvider::open(WorktreeConfig {
             state_dir: state.clone(),
             source_repository: source.clone(),
-            instance_ttl: Duration::from_secs(90),
-            snapshot_ttl: Duration::from_secs(90),
         })?);
         let instances = Arc::new(InstanceManager::new(
             provider.clone(),

@@ -497,25 +497,14 @@ impl OwnBackend {
         };
         intent.snapshot = Some(snapshot.snapshot_id.clone());
         self.0.store.put("capture", &state_id, &intent)?;
-        let provider_expiry = snapshot.metadata["expires_at_ms"]
-            .as_i64()
-            .and_then(chrono::DateTime::from_timestamp_millis);
         let manifest =
             SnapshotManifest::new(self.backend_id(), snapshot.snapshot_id, workspace, state)
                 .map_err(runtime_failure)?;
-        let ttl_start = if self.0.environment == Environment::Docker {
-            started
-        } else {
-            chrono::Utc::now()
-        };
         let expires_at = match self.0.environment {
-            Environment::E2b => self.run_lease_expiry()?,
+            Environment::E2b | Environment::Worktree => self.run_lease_expiry()?,
             Environment::Docker => {
-                (ttl_start + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
+                (started + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
             }
-            Environment::Worktree => provider_expiry
-                .ok_or_else(|| internal("worktree checkpoint expiry missing"))?
-                .to_rfc3339(),
         };
         self.0.store.insert(
             "state",
@@ -1035,7 +1024,7 @@ impl OwnBackend {
     }
 
     pub(super) async fn expire_snapshots(&self, blocked: &[String]) -> BackendResult<()> {
-        if self.0.environment == Environment::E2b {
+        if self.0.environment != Environment::Docker {
             return Ok(());
         }
         let mut first = None;

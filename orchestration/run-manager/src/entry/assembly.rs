@@ -246,17 +246,6 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 continue;
             }
             let path = directory.path();
-            match OwnBackend::reap_expired_worktree(&path, id, OWN_BACKEND_OWNER).await {
-                Ok(Some(reaped)) if reaped > 0 => {
-                    results.push(json!({"run_id": id, "backend": "worktree", "reaped": reaped}));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    results.push(
-                        json!({"run_id": id, "backend": "worktree", "error": error.to_string()}),
-                    );
-                }
-            }
             let recorded = match manager
                 .as_ref()
                 .map(|manager| manager.recorded_solver(id))
@@ -273,6 +262,11 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     results.push(json!({"run_id": id, "error": error.to_string()}));
                     continue;
                 }
+            }
+            match OwnBackend::reap_local_run(&path, id, OWN_BACKEND_OWNER).await {
+                Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                Ok(None) => {}
+                Err(error) => results.push(json!({"run_id": id, "error": error.to_string()})),
             }
             if let Some((Some(BackendKind::E2b), identity)) = &recorded {
                 if identity
@@ -450,7 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reap_removes_expired_worktree_left_with_its_git_link() {
+    async fn reap_retries_worktree_cleanup_left_with_its_git_link() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -483,8 +477,6 @@ mod tests {
         let provider = WorktreeProvider::open(WorktreeConfig {
             state_dir: run.clone(),
             source_repository: source.clone(),
-            instance_ttl: Duration::from_secs(60),
-            snapshot_ttl: Duration::from_secs(60),
         })
         .unwrap();
         let instance = provider
@@ -515,7 +507,6 @@ mod tests {
             .unwrap();
         let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
         record["phase"] = json!("Creating");
-        record["expires_at_ms"] = json!(0);
         db.execute("UPDATE resources SET body = ?1", [record.to_string()])
             .unwrap();
         drop(db);
@@ -562,7 +553,7 @@ mod tests {
         store
             .execute(
                 "UPDATE own_objects SET body=?1 WHERE kind='lease'",
-                [json!({"expires_at": "2000-01-01T00:00:00Z", "reclaiming": false}).to_string()],
+                [json!({"expires_at": "2099-01-01T00:00:00Z", "reclaiming": true}).to_string()],
             )
             .unwrap();
 
@@ -582,15 +573,17 @@ mod tests {
             .execute("UPDATE resources SET body=?1", [record.to_string()])
             .unwrap();
 
+        fs::write(run.join("selected.patch"), b"result").unwrap();
         assert_eq!(
             reap(&config).await.unwrap(),
             json!({"runs": [{
-                "run_id": id, "backend": "worktree", "reaped": 1,
+                "run_id": id, "cleanup": {"status": "complete", "remaining": [], "message": ""},
             }]})
         );
         assert!(!workspace.exists());
         assert!(!gitdir.exists());
-        assert!(git(&private_git, &["for-each-ref", "refs/xgovernor"]).is_empty());
+        assert!(!private_git.exists());
+        assert_eq!(fs::read(run.join("selected.patch")).unwrap(), b"result");
         assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
     }
 }

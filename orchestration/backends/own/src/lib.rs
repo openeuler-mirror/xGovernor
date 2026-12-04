@@ -310,7 +310,6 @@ impl OwnBackend {
                 "worktree repository identity is required",
             ));
         }
-        let ttl = chrono::Duration::from_std(provider.snapshot_ttl()).map_err(internal)?;
         let directory = provider.run_directory().to_path_buf();
         let execution_lock = lock_run(&directory).map_err(internal)?.ok_or_else(|| {
             error(
@@ -330,7 +329,7 @@ impl OwnBackend {
             llm,
             bootstrap,
             Environment::Worktree,
-            Some(ttl),
+            None,
             Some(WorktreeSource {
                 provider,
                 repository,
@@ -495,7 +494,7 @@ impl OwnBackend {
             .store
             .get::<StateRecord>("state", state)?
             .ok_or_else(|| error(ErrorCode::StateExpired, "snapshot not found"))?;
-        if self.0.environment != Environment::E2b
+        if self.0.environment == Environment::Docker
             && chrono::DateTime::parse_from_rfc3339(&s.expires_at).map_err(internal)?
                 <= chrono::Utc::now()
         {
@@ -649,7 +648,7 @@ impl OwnBackend {
         }
     }
     fn snapshot_receipt(&self, mut snapshot: Snapshot) -> BackendResult<Snapshot> {
-        if self.0.environment == Environment::E2b {
+        if self.0.environment != Environment::Docker {
             snapshot.expires_at = self.run_lease_expiry()?;
         }
         Ok(snapshot)
@@ -838,6 +837,13 @@ impl OwnBackend {
         if !blocked.is_empty() {
             failure
                 .get_or_insert_with(|| internal("managed recovery retained quarantined runtimes"));
+        }
+        if failure.is_none() {
+            if let Some(source) = &self.0.worktree {
+                WorktreeProvider::cleanup_run(source.provider.run_directory(), &self.0.owner)
+                    .await
+                    .map_err(internal)?;
+            }
         }
         failure.map_or(Ok(()), Err)
     }

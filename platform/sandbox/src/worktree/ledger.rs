@@ -41,7 +41,6 @@ pub(super) struct Record {
     pub phase: Phase,
     pub commit: Option<String>,
     pub created_at_ms: u64,
-    pub expires_at_ms: u64,
 }
 
 impl Record {

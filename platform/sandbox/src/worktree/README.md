@@ -9,18 +9,19 @@ to use the experimental backends.
 - Create branches in a run-private Git repository from a fixed source commit.
 - Save an idle branch's files and Agent state, then restore them into a new
   worktree. Each restored branch has its own writable files.
-- Run `xg-go reap` to inspect expired worktrees from the configured run
-  directory. The sweep checks ownership, private Git records and active
-  leases before removing resources.
+- Run cleanup removes the private Git repository, branch checkouts and
+  temporary files. Use `xg-go reap` to retry cleanup after an interruption.
 
 ## Requirements and limits
 
 Worktree is available through host integrations. The distributed xg-go
 does not wire up this backend. Use a Linux host with Git and a locally
 accessible source repository. The run directory must be outside the source
-checkout and its Git directory. Commands run on the host. Give untrusted
-tasks an outer sandbox that enforces their filesystem and network
-restrictions. Worktree provides no per-branch CPU, memory or disk limits.
+checkout and its Git directory. Commands start in the branch checkout with
+the host user's permissions, network and home directory, and a private
+temporary directory. Worktree rejects offline requests. File operations
+resolve relative paths against the checkout and are limited to the checkout
+and its private temporary files. Worktree provides no per-branch resource limits.
 
 A branch must be idle to take a snapshot. The worktree snapshot only
 contains content Git can record. Untracked files that Git ignores, such as

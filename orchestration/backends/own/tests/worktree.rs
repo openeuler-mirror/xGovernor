@@ -548,8 +548,6 @@ fn assemble(
         WorktreeProvider::open(WorktreeConfig {
             state_dir: state_dir.into(),
             source_repository: source,
-            instance_ttl: Duration::from_secs(1800),
-            snapshot_ttl: Duration::from_secs(1800),
         })
         .unwrap(),
     );
@@ -1049,7 +1047,7 @@ async fn admission_rejects_open_host_for_container_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
+async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
     use orchestration_contract::run::{BackendKind, ResultRequest, RunStatus, StartRequest};
     use orchestration_run_manager::{
         config::{BackendRegistration, Configuration},
@@ -1155,30 +1153,18 @@ async fn reap_preserves_expired_worktree_while_the_worker_owns_the_run() {
     let instance = instances.pop().unwrap();
     let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
 
-    let provider_db = rusqlite::Connection::open(directory.join("worktree/ledger.sqlite")).unwrap();
-    let instance_id = &instance.instance_id.0;
-    assert_eq!(
-        provider_db
-            .execute(
-                "UPDATE resources SET body = json_set(body, '$.expires_at_ms', 0) WHERE id = ?1",
-                [instance_id],
-            )
-            .unwrap(),
-        1
-    );
     let lease_db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
     assert_eq!(lease_db.execute(
         "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
         [],
     ).unwrap(), 1);
 
-    let reaped = OwnBackend::reap_expired_worktree(&directory, &run_id, "fixture").await;
+    let reaped = OwnBackend::reap_local_run(&directory, &run_id, "fixture").await;
     let preserved = workspace.is_dir();
     gate.resume.notify_one();
 
-    assert_eq!(
-        reaped.unwrap(),
-        None,
+    assert!(
+        reaped.unwrap().is_none(),
         "external reap must skip a live worker"
     );
     assert!(preserved);
