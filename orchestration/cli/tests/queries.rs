@@ -36,6 +36,7 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
             .arg("--config")
             .arg(&config)
             .args(args)
+            .arg("--json")
             .output()
             .unwrap();
         assert!(

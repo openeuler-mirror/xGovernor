@@ -19,6 +19,7 @@ pub async fn command(
     command: Command,
     hint: Option<&str>,
     prompt: bool,
+    concise: bool,
 ) -> Result<Value> {
     if !command.verb.is_empty() {
         return command.query(entry, None).await;
@@ -32,11 +33,12 @@ pub async fn command(
     )
     .await?;
     if prompt && io::stdin().is_terminal() && response["status"] == "confirmation_required" {
-        confirm_workspace(&confirmation_view(
-            &response,
-            &entry.config,
-            &request.config.backend,
-        ))?;
+        let preview = confirmation_view(&response, &entry.config, &request.config.backend);
+        if concise {
+            confirm(&crate::output::preview(&preview))?;
+        } else {
+            confirm_workspace(&preview)?;
+        }
         return start_command(
             &entry.service,
             &entry.config,
@@ -49,7 +51,11 @@ pub async fn command(
 }
 
 fn confirm_workspace(preview: &Value) -> Result<()> {
-    eprintln!("{}", serde_json::to_string_pretty(preview)?);
+    confirm(&serde_json::to_string_pretty(preview)?)
+}
+
+fn confirm(text: &str) -> Result<()> {
+    eprintln!("{text}");
     eprint!("Start this run? Type yes to confirm: ");
     io::stderr().flush()?;
     let mut reply = String::new();
@@ -94,7 +100,32 @@ pub async fn run(
     config: &Configuration,
     request: StartRequest,
     confirmation: Option<String>,
+    concise: bool,
 ) -> Result<Value> {
+    if concise
+        && confirmation.is_none()
+        && io::stdin().is_terminal()
+        && matches!(request.code_source, CodeSource::LocalRepository { .. })
+    {
+        let mut preview =
+            start(service, config, request.clone(), WorkspaceConsent::Preview).await?;
+        if let Some(binding) = preview["workspace_approval"]["manifest_ref"].as_str() {
+            let binding = binding.to_owned();
+            preview["goal"] = request.goal.clone().into();
+            preview["algorithm"] = request.config.algorithm.namespace.clone().into();
+            preview["parameters"] = serde_json::to_value(&request.config.algorithm.parameters)?;
+            let view = confirmation_view(&preview, config, &request.config.backend);
+            confirm(&crate::output::preview(&view))?;
+            return start(
+                service,
+                config,
+                request,
+                WorkspaceConsent::Binding(&binding),
+            )
+            .await;
+        }
+        return Ok(preview);
+    }
     let consent = if let Some(binding) = confirmation.as_deref() {
         WorkspaceConsent::Binding(binding)
     } else if io::stdin().is_terminal() {
@@ -142,6 +173,7 @@ impl RunClient for McpEntry {
             self,
             Command::parse(text, false).map_err(public_error)?,
             None,
+            false,
             false,
         )
         .await

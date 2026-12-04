@@ -24,8 +24,6 @@ pub struct Follow {
     active: BTreeMap<String, String>,
     scores: BTreeMap<String, (String, f64)>,
     revision: Option<i64>,
-    #[serde(skip)]
-    latest: Option<(u64, String)>,
     selected: Vec<String>,
 }
 
@@ -45,29 +43,69 @@ pub struct Update {
     pub terminal: bool,
 }
 
-fn field(value: &Value) -> String {
-    match value {
-        Value::Null => "—".into(),
-        Value::String(s) => s.clone(),
-        _ => value.to_string(),
+pub fn solution(text: &str) -> &str {
+    text.split_once("<solution>")
+        .and_then(|(_, body)| body.split_once("</solution>"))
+        .map_or(text, |(body, _)| body)
+        .trim()
+}
+
+pub fn first_line(text: &str) -> String {
+    let mut chars = text
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control());
+    let mut line: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        line.push('…');
     }
+    line
 }
 
 fn extension(name: &str, data: &Value) -> Option<String> {
-    let node = data["node_id"].as_str().unwrap_or("");
-    if name == "plugin.progress" {
-        return data["summary"].as_str().map(str::to_owned);
-    }
-    if name.starts_with("plugin.") {
-        return None;
-    }
-    let mut parts = vec![name.to_owned(), node.to_owned()];
-    for (key, value) in data.as_object()? {
-        if key != "node_id" && key != "tokens" {
-            parts.push(format!("{key}={}", field(value)));
+    let node = data["node_id"].as_str().unwrap_or("—");
+    let parent = data["parent_id"].as_str().unwrap_or("—");
+    Some(match name {
+        "plugin.progress" => first_line(data["summary"].as_str()?),
+        name if name.starts_with("plugin.") => return None,
+        "expansion" => format!("{node} forked from {parent}"),
+        "parent_choice" => format!("Round {}: expanding {node}", data["round"]),
+        "author_round" => format!("Author round {}", data["phase"].as_str().unwrap_or("—")),
+        "node_stage" => match data["stage"].as_str()? {
+            "forking" => format!("{node} forking from {parent}"),
+            "fork_failed" => format!("{node} could not fork from {parent}"),
+            stage => format!("{node} {stage}"),
+        },
+        "oracle" if node == "author" => format!("author published oracle v{}", data["revision"]),
+        "oracle" => format!("{node} used oracle v{}", data["revision"]),
+        "branch_message" => {
+            let reply = first_line(solution(data["summary"].as_str().unwrap_or("")));
+            if reply.is_empty() {
+                format!("{node} replied")
+            } else {
+                format!("{node} replied: {reply}")
+            }
         }
-    }
-    Some(parts.join(" "))
+        "challenge_result" => {
+            let passed = data["passed_nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if data["success"] == true {
+                format!("challenge passed: {passed}")
+            } else {
+                "challenge failed".into()
+            }
+        }
+        _ => name.into(),
+    })
 }
 
 impl Follow {
@@ -77,13 +115,12 @@ impl Follow {
             self.first.get_or_insert(time.timestamp_millis());
             self.last = Some(time.timestamp_millis());
         }
-        let business = !matches!(&row.event, EventPayload::Extension { name, .. } if name.starts_with("plugin."));
         let text = match row.event {
             EventPayload::Lifecycle {
                 status, summary, ..
             } => {
                 self.phase = Some(status);
-                format!("{status:?} {summary}")
+                format!("{status:?}: {}", first_line(&summary))
             }
             EventPayload::Node {
                 node_id,
@@ -107,19 +144,21 @@ impl Follow {
                     if let Some(score) = metrics.get("score").or_else(|| metrics.values().next()) {
                         self.scores
                             .insert(node_id.clone(), (evaluation_version.clone(), *score));
-                        score.to_string()
+                        format!("{score:?}")
                     } else {
                         self.scores.remove(&node_id);
                         "—".into()
                     };
-                format!("{node_id} score={display} ({evaluation_version})")
+                let version = evaluation_version
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or(&evaluation_version);
+                let version = version.strip_prefix("oracle-").unwrap_or(version);
+                format!("{node_id} scored {display} ({version})")
             }
-            EventPayload::Selection {
-                candidate_ids,
-                reason,
-            } => {
+            EventPayload::Selection { candidate_ids, .. } => {
                 self.selected = candidate_ids;
-                format!("选中 {} · {reason}", self.selected.join(", "))
+                format!("Selected {}", self.selected.join(", "))
             }
             EventPayload::Extension {
                 namespace,
@@ -138,7 +177,7 @@ impl Follow {
                     self.revision = data["revision"].as_i64();
                 } else if name == "author_round" {
                     if data["phase"] == "started" {
-                        self.active.insert(node.into(), "出题".into());
+                        self.active.insert(node.into(), "writing oracle".into());
                     } else {
                         self.active.remove(node);
                         if let Some(revision) = data["revision"].as_i64() {
@@ -161,21 +200,16 @@ impl Follow {
                 }
                 extension(&name, &data)?
             }
+            EventPayload::Artifact { .. } | EventPayload::Execution { .. } => return None,
+            EventPayload::Extension { name, .. } if !name.starts_with("plugin.") => name,
             _ => return None,
         };
-        let line = printable(&text);
-        if business {
-            self.latest = Some((row.sequence, line.clone()));
-        }
+        let line = first_line(&text);
         Some(format!("#{} {line}", row.sequence))
     }
 
     fn current(&self, page: &StatusResponse, terminal: bool) -> String {
-        let active = self
-            .active
-            .iter()
-            .map(|(id, stage)| format!("{id}({stage})"))
-            .collect::<Vec<_>>();
+        let active = self.active.keys().map(String::as_str).collect::<Vec<_>>();
         let suffix = self.revision.map(|v| format!("oracle-v{v}"));
         let best = self
             .scores
@@ -190,33 +224,19 @@ impl Follow {
             .max_by(|(left_id, (_, left)), (right_id, (_, right))| {
                 left.total_cmp(right).then_with(|| right_id.cmp(left_id))
             })
-            .map(|(id, (version, score))| format!("{score} {id} ({version})"))
+            .map(|(id, (_, score))| format!("{score} {id}"))
             .unwrap_or_else(|| "—".into());
         let phase = self
             .phase
             .or_else(|| (!page.has_more).then_some(page.run.status))
             .map(|phase| format!("{phase:?}"))
             .unwrap_or_else(|| "—".into());
-        let elapsed = self
-            .first
-            .zip(if page.has_more || terminal {
-                self.last
-            } else {
-                Some(Utc::now().timestamp_millis())
-            })
-            .map(|(start, end)| {
-                format!(
-                    "{}s",
-                    std::time::Duration::from_millis(end.saturating_sub(start).max(0) as u64)
-                        .as_secs()
-                )
-            })
-            .unwrap_or_else(|| "—".into());
+        let elapsed = self.elapsed(page.has_more || terminal);
         format!(
-            "当前 · 阶段 {phase} · 轮次 {} · 活跃 {} · 出题版本 {} · 最高分 {best} · 用时 {elapsed} · token {}",
+            "Phase {phase} · Round {} · Active {} · Oracle {} · Best {best} · Elapsed {elapsed} · Tokens {}",
             self.round.map(|r| r.to_string()).unwrap_or_else(|| "—".into()),
             if terminal || active.is_empty() {
-                "无".into()
+                "none".into()
             } else {
                 active.join(", ")
             },
@@ -225,6 +245,17 @@ impl Follow {
                 .unwrap_or_else(|| "—".into()),
             self.tokens.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
         )
+    }
+
+    pub fn elapsed(&self, settled: bool) -> String {
+        self.first
+            .zip(if settled {
+                self.last
+            } else {
+                Some(Utc::now().timestamp_millis())
+            })
+            .map(|(start, end)| format!("{}s", end.saturating_sub(start).max(0) / 1000))
+            .unwrap_or_else(|| "—".into())
     }
 
     fn project(
@@ -269,14 +300,14 @@ impl Follow {
         let state = printable(&self.current(page, terminal)).replace('\n', " ");
         let finished = terminal.then(|| printable(&finish(page, &self.selected)));
         let frame = settings.frame(&state, &self.tail);
-        let mut lines = details.clone();
-        if after.is_none() {
-            if let Some((seq, line)) = &self.latest {
-                lines.push(format!("历史 #{seq} {line}"));
-            }
-        }
-        if after.is_none() || !lines.is_empty() || terminal {
+        let mut lines = Vec::new();
+        if after.is_none() || !details.is_empty() || terminal {
             lines.push(state.clone());
+        }
+        if after.is_none() {
+            lines.extend(self.tail.iter().cloned());
+        } else {
+            lines.extend(details.iter().cloned());
         }
         lines.extend(finished.iter().cloned());
         Update {
@@ -305,9 +336,6 @@ impl Follow {
     pub fn prepend_history(&mut self, row: RunEvent, settings: &Settings) -> bool {
         let mut event = Self::default();
         if let Some(line) = event.consume(row) {
-            if self.latest.is_none() {
-                self.latest = event.latest;
-            }
             for physical in settings.rows(&line).into_iter().rev() {
                 self.tail.push_front(physical);
                 if self.tail.len() == settings.height {
@@ -386,7 +414,8 @@ pub async fn snapshot(
     client: &impl RunClient,
     mut request: StatusRequest,
 ) -> Result<Value, String> {
-    let settings = Settings::from_env()?;
+    let mut settings = Settings::from_env()?;
+    settings.width = usize::MAX;
     let mut follow = Follow::default();
     follow
         .resume(client, &request.run_id, u64::MAX, &settings)
@@ -399,12 +428,7 @@ pub async fn snapshot(
         if attached || !page.has_more {
             let update = follow.render(&page, None, Vec::new(), &settings);
             let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
-            value["display"] = update
-                .finished
-                .map_or(update.frame.clone(), |end| {
-                    format!("{}\n{end}", update.frame)
-                })
-                .into();
+            value["display"] = update.text.into();
             return Ok(value);
         }
         request.after_sequence = page.next_sequence;
@@ -442,7 +466,7 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
         &update.text
     };
     value["display"] = format!(
-        "next_sequence={} has_more={}\n{text}",
+        "{text}\nnext_sequence={} has_more={}",
         page.next_sequence, page.has_more
     )
     .into();
@@ -457,16 +481,16 @@ fn printable(text: &str) -> String {
 
 fn finish(page: &StatusResponse, selected: &[String]) -> String {
     let patch = match page.patch_view {
-        PatchView::Delivered { bytes: 0 } => "无可应用改动。".into(),
-        PatchView::Delivered { bytes } => format!("补丁 {bytes} 字节。查看后是否应用？"),
-        PatchView::Omitted { .. } => "补丁超出展示范围，请查看运行制品。".into(),
-        PatchView::Unregistered => "无已交付补丁。".into(),
-        PatchView::Damaged => "补丁损坏。".into(),
+        PatchView::Delivered { bytes: 0 } => "No changes".into(),
+        PatchView::Delivered { bytes } | PatchView::Omitted { bytes } => {
+            format!("Patch saved ({bytes} bytes)")
+        }
+        PatchView::Unregistered => "No patch".into(),
+        PatchView::Damaged => "Patch damaged".into(),
     };
     format!(
-        "结束 · {:?} · {} · 选中 {} · 清理 {:?} · {patch}",
+        "Finished · {:?} · Selected {} · Cleanup {:?} · {patch}",
         page.run.status,
-        page.run.summary,
         if selected.is_empty() {
             "—".into()
         } else {

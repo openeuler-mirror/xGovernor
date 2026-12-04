@@ -1,4 +1,5 @@
 mod follow;
+mod output;
 mod start;
 use std::io::IsTerminal;
 
@@ -23,6 +24,9 @@ struct Arguments {
     /// Explicit unified configuration; no legacy environment fallback.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Emit structured JSON for scripts.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     action: Action,
 }
@@ -103,19 +107,43 @@ struct Query {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(error) = run().await {
+    let mut args = Arguments::parse();
+    let words = match &mut args.action {
+        Action::Run { direct, .. } => Some(direct),
+        Action::Status(query) | Action::Result(query) | Action::List(query) => {
+            Some(&mut query.words)
+        }
+        _ => None,
+    };
+    if let Some(words) = words {
+        let mut options = true;
+        words.retain(|word| {
+            options &= word != "--";
+            let flag = options && word == "--json";
+            args.json |= flag;
+            !flag
+        });
+    }
+    let human = !args.json && std::io::stdout().is_terminal();
+    if let Err(error) = run(args, human).await {
         eprintln!(
             "{}",
-            error
-                .downcast_ref::<RunError>()
-                .map_or_else(|| error.to_string(), RunError::json)
+            error.downcast_ref::<RunError>().map_or_else(
+                || error.to_string(),
+                |error| {
+                    if human {
+                        output::first_line(&error.message)
+                    } else {
+                        error.json()
+                    }
+                }
+            )
         );
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let args = Arguments::parse();
+async fn run(args: Arguments, human: bool) -> Result<()> {
     let path = match args.config {
         Some(path) => path,
         None => {
@@ -212,11 +240,14 @@ async fn run() -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let query_verb = match &args.action {
+        Action::Run { .. } => "run",
         Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
-        _ => "list",
+        Action::List(_) => "list",
+        _ => "",
     };
+    let runs_dir = config.runs_dir.clone();
     let value = match args.action {
         Action::Run {
             request,
@@ -234,13 +265,14 @@ async fn run() -> Result<()> {
                     None,
                     Some(&config),
                 )?;
-                start::run(&service, &config, request, confirm_workspace).await?
+                start::run(&service, &config, request, confirm_workspace, !args.json).await?
             } else {
                 start::command(
                     &start::McpEntry { service, config },
                     Command::words(direct, true)?,
                     algorithm.as_deref(),
                     true,
+                    !args.json,
                 )
                 .await?
             }
@@ -252,9 +284,12 @@ async fn run() -> Result<()> {
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
-            Command::words(words, false)?
-                .query(&start::McpEntry { service, config }, None)
-                .await?
+            let client = start::McpEntry { service, config };
+            let value = Command::words(words, false)?.query(&client, None).await?;
+            if human && query_verb == "result" {
+                return output::result(&client, &runs_dir, value).await;
+            }
+            value
         }
         Action::Follow {
             run_id,
@@ -262,7 +297,7 @@ async fn run() -> Result<()> {
             frames,
         } => {
             let client = start::McpEntry { service, config };
-            return follow::run(&client, &run_id, after_sequence, frames).await;
+            return follow::run(&client, &run_id, after_sequence, frames || args.json).await;
         }
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
@@ -294,13 +329,16 @@ async fn run() -> Result<()> {
             unreachable!()
         }
     };
-    if std::io::stdout().is_terminal() && query_verb == "status" {
-        if let Some(display) = value["display"].as_str() {
-            println!("{display}");
-            return Ok(());
+    match (human, query_verb) {
+        (true, "run") => output::run(&value),
+        (true, "status") => {
+            if let Some(display) = value["display"].as_str() {
+                println!("{display}");
+            }
         }
+        (true, "list") => output::list(value)?,
+        _ => println!("{}", serde_json::to_string(&value)?),
     }
-    println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
 

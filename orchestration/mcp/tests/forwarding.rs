@@ -224,7 +224,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         assert!(response["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("阶段 Running"));
+            .contains("Phase Running"));
     }
     assert_eq!(*client.calls.lock().unwrap(), expected_calls);
 
@@ -444,8 +444,17 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
                     "selection",
                     json!({"candidate_ids":["left"],"reason":"highest score"}),
                 ),
+                event(
+                    4,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"branch_message",
+                        "data":{"node_id":"left","job_id":"internal","query":"private prompt",
+                                "summary":"Thinking.\n<solution>Done.\nSecond line.</solution>"}
+                    }),
+                ),
             ],
-            next_sequence: 3,
+            next_sequence: 4,
             has_more: false,
         })),
     };
@@ -457,9 +466,10 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     let result = &page["result"]["structuredContent"]["result"];
     let text = result["text"].as_str().unwrap();
     assert!(!text.contains("#1") && !text.contains("#2"));
-    assert!(text.contains("#3") && text.contains("最高分 0.75 left"));
-    assert!(text.contains("活跃 无") && text.contains("17 字节"));
-    assert_eq!(result["next_sequence"], 3);
+    assert!(text.contains("#3") && text.contains("Best 0.75 left"));
+    assert!(text.contains("Active none") && text.contains("17 bytes"));
+    assert!(text.lines().any(|line| line == "#4 left replied: Done."));
+    assert_eq!(result["next_sequence"], 4);
     assert_eq!(result["terminal"], true);
     assert!(client
         .calls
@@ -517,12 +527,12 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     assert!(next.text.contains("#3") && !next.text.contains("#1"));
     assert_eq!(next.next_sequence, 4);
     let end = page(next.next_sequence).await;
-    assert!(end.terminal && end.text.contains("#5 a score=—") && end.text.contains("无可应用改动"));
+    assert!(end.terminal && end.text.contains("#5 a scored —") && end.text.contains("No changes"));
     let latest = orchestration_mcp::follow::Follow::default()
         .read(&&client, "run", None)
         .await
         .unwrap();
-    assert!(latest.text.starts_with("历史 #6 Failed"));
+    assert!(latest.text.starts_with("Phase Failed") && latest.text.contains("#6 Failed"));
 }
 
 #[tokio::test]
@@ -581,7 +591,7 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         let page = response().await;
         let text = page["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("next_sequence=8 terminal=true\n"));
-        assert!(text.contains("结束"));
+        assert!(text.contains("Finished"));
         caller_output.shutdown().await.unwrap();
     },);
     served.unwrap();

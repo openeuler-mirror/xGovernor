@@ -131,7 +131,7 @@ async fn observe(
                 write!(output, "{line}")?;
             }
             queue!(output, MoveTo(0, height.saturating_sub(1)))?;
-            write!(output, "↑↓ / PgUp PgDn · End 跟随 · q 脱离")?;
+            write!(output, "↑↓ / PgUp PgDn · End latest · q quit")?;
             output.flush()?;
             drop(output);
             if page.terminal {
