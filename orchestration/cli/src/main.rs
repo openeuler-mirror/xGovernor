@@ -37,6 +37,9 @@ enum Action {
     Run {
         #[arg(long, conflicts_with = "direct")]
         request: Option<PathBuf>,
+        /// Print the receipt and leave the run in the background.
+        #[arg(long)]
+        detach: bool,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -105,25 +108,36 @@ struct Query {
     words: Vec<String>,
 }
 
+impl Arguments {
+    fn normalize_output_flags(&mut self) {
+        let words = match &mut self.action {
+            Action::Run { direct, detach, .. } => {
+                *detach |= take_flag(direct, "--detach");
+                direct
+            }
+            Action::Status(query) | Action::Result(query) | Action::List(query) => &mut query.words,
+            _ => return,
+        };
+        self.json |= take_flag(words, "--json");
+    }
+}
+
+fn take_flag(words: &mut Vec<String>, flag: &str) -> bool {
+    let mut options = true;
+    let mut found = false;
+    words.retain(|word| {
+        options &= word != "--";
+        let matched = options && word == flag;
+        found |= matched;
+        !matched
+    });
+    found
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut args = Arguments::parse();
-    let words = match &mut args.action {
-        Action::Run { direct, .. } => Some(direct),
-        Action::Status(query) | Action::Result(query) | Action::List(query) => {
-            Some(&mut query.words)
-        }
-        _ => None,
-    };
-    if let Some(words) = words {
-        let mut options = true;
-        words.retain(|word| {
-            options &= word != "--";
-            let flag = options && word == "--json";
-            args.json |= flag;
-            !flag
-        });
-    }
+    args.normalize_output_flags();
     let human = !args.json && std::io::stdout().is_terminal();
     if let Err(error) = run(args, human).await {
         eprintln!(
@@ -240,22 +254,22 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let query_verb = match &args.action {
-        Action::Run { .. } => "run",
         Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
         Action::List(_) => "list",
         _ => "",
     };
-    let runs_dir = config.runs_dir.clone();
     let value = match args.action {
         Action::Run {
             request,
+            detach,
             direct,
             algorithm,
             confirm_workspace,
         } => {
-            if let Some(path) = request {
+            let client = start::McpEntry { service, config };
+            let value = if let Some(path) = request {
                 let wire =
                     serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?
                         .0;
@@ -263,19 +277,34 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                     wire,
                     algorithm.as_deref(),
                     None,
-                    Some(&config),
+                    Some(&client.config),
                 )?;
-                start::run(&service, &config, request, confirm_workspace, !args.json).await?
+                start::run(
+                    &client.service,
+                    &client.config,
+                    request,
+                    confirm_workspace,
+                    !args.json,
+                )
+                .await?
             } else {
                 start::command(
-                    &start::McpEntry { service, config },
+                    &client,
                     Command::words(direct, true)?,
                     algorithm.as_deref(),
                     true,
                     !args.json,
                 )
                 .await?
+            };
+            if human {
+                output::run(&value);
+                if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
+                    follow::run(&client, run, None, false).await?;
+                }
+                return Ok(());
             }
+            value
         }
         Action::Status(query)
         | Action::Cancel(query)
@@ -287,7 +316,9 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             let client = start::McpEntry { service, config };
             let value = Command::words(words, false)?.query(&client, None).await?;
             match (human, query_verb) {
-                (true, "result") => return output::result(&client, &runs_dir, value).await,
+                (true, "result") => {
+                    return output::result(&client, serde_json::from_value(value)?, None).await
+                }
                 (true, "list") => return output::list(&client, value).await,
                 _ => value,
             }
@@ -331,7 +362,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         }
     };
     match (human, query_verb) {
-        (true, "run") => output::run(&value),
         (true, "status") => {
             if let Some(display) = value["display"].as_str() {
                 println!("{display}");
@@ -347,6 +377,20 @@ mod tests {
     use super::*;
     use orchestration_run_manager::entry::{command::CommandSource, normalize_start_request};
     use serde_json::json;
+
+    #[test]
+    fn run_output_flags_leave_positional_arguments_after_the_separator() {
+        let mut args = Arguments::try_parse_from([
+            "xg-go", "run", "repair", "--detach", "--json", "--", "--detach",
+        ])
+        .unwrap();
+        args.normalize_output_flags();
+        let Action::Run { detach, direct, .. } = args.action else {
+            unreachable!();
+        };
+        assert!(args.json && detach);
+        assert_eq!(direct, ["repair", "--", "--detach"]);
+    }
 
     #[test]
     fn direct_flags_build_the_same_request_as_json() {

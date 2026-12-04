@@ -18,7 +18,7 @@ orchestration-mcp = { path = "../mcp" }
 crossterm = "0.28"
 clap.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "io-std", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-std", "net", "signal", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

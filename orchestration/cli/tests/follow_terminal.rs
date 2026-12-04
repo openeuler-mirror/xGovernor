@@ -62,12 +62,18 @@ fn detaching_from_the_terminal_keeps_observed_run_history() -> Result<()> {
             env!("CARGO_BIN_EXE_xg-go"),
         ])
         .arg(config)
-        .arg(run)
+        .arg(&run)
         .output()?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let response = manager.status_run(StatusRequest {
+        run_id: run,
+        after_sequence: 0,
+        limit: 10,
+    })?;
+    assert_eq!(response.run.status, RunStatus::Running);
     Ok(())
 }

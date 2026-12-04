@@ -4,12 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{output, start::McpEntry};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyModifiers},
     execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use orchestration_contract::run::ResultRequest;
 use orchestration_mcp::{
     display::Settings,
     follow::{Follow, REFRESH},
@@ -33,22 +35,37 @@ impl Drop for Screen {
     }
 }
 
-pub async fn run(
-    client: &impl RunClient,
-    run: &str,
-    after: Option<u64>,
-    frames: bool,
-) -> Result<()> {
-    let screen = (io::stdout().is_terminal() && io::stdin().is_terminal() && !frames)
+pub async fn run(client: &McpEntry, run: &str, after: Option<u64>, frames: bool) -> Result<()> {
+    let human = io::stdout().is_terminal() && !frames;
+    let screen = (human && io::stdin().is_terminal())
         .then(Screen::open)
         .transpose()?;
     let mut history = Vec::new();
-    let result = observe(client, run, after, frames, screen.is_some(), &mut history).await;
+    let observation = observe(client, run, after, frames, screen.is_some(), &mut history);
+    let result = if human {
+        tokio::select! {
+            biased;
+            signal = tokio::signal::ctrl_c() => signal.map(|()| None).map_err(Into::into),
+            result = observation => result,
+        }
+    } else {
+        observation.await
+    };
     drop(screen);
     if !history.is_empty() {
         println!("{}", history.join("\n"));
     }
-    result
+    let elapsed = result?;
+    if human {
+        match elapsed {
+            Some(elapsed) => {
+                let result = client.result(ResultRequest { run_id: run.into() }).await?;
+                output::result(client, result, Some(elapsed)).await?;
+            }
+            None => println!("Detached. Resume with: xg-go follow {run}"),
+        }
+    }
+    Ok(())
 }
 
 async fn observe(
@@ -58,13 +75,16 @@ async fn observe(
     frames: bool,
     interactive: bool,
     history: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let mut physical = VecDeque::new();
     let mut wrapped = 0;
     let mut last_width = None;
     let mut scroll = 0usize;
     let mut follow = Follow::default();
     loop {
+        if interactive {
+            tokio::task::yield_now().await;
+        }
         let page = follow.read(client, run, after).await?;
         after = Some(page.next_sequence);
         let delay = if page.has_more {
@@ -79,7 +99,7 @@ async fn observe(
                 println!("{}", page.text);
             }
             if page.terminal {
-                return Ok(());
+                return Ok(Some(follow.elapsed(true)));
             }
             tokio::time::sleep(delay).await;
             continue;
@@ -136,16 +156,16 @@ async fn observe(
             drop(output);
             if page.terminal {
                 history.extend(page.finished);
-                return Ok(());
+                return Ok(Some(follow.elapsed(true)));
             }
             if !event::poll(until.saturating_duration_since(Instant::now()))? {
                 break;
             }
             if let Event::Key(key) = event::read()? {
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(())
+                        return Ok(None);
                     }
                     KeyCode::Up => scroll = scroll.saturating_add(1),
                     KeyCode::Down => scroll = scroll.saturating_sub(1),

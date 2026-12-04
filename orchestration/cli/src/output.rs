@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use orchestration_contract::run::{ListResponse, PatchView, ResultResponse, RunSummary};
 use orchestration_mcp::follow::{failure_reason, solution, Follow};
 use orchestration_run_manager::{Result, Usage};
@@ -85,8 +83,11 @@ pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> R
     Ok(())
 }
 
-pub async fn result(client: &crate::start::McpEntry, runs_dir: &Path, value: Value) -> Result<()> {
-    let response: ResultResponse = serde_json::from_value(value)?;
+pub async fn result(
+    client: &crate::start::McpEntry,
+    response: ResultResponse,
+    elapsed: Option<String>,
+) -> Result<()> {
     let run = &response.run;
     let Some(result) = response.result.filter(|_| response.failure.is_none()) else {
         let detail = response
@@ -110,10 +111,16 @@ pub async fn result(client: &crate::start::McpEntry, runs_dir: &Path, value: Val
         let label = if index == 0 { "Solution: " } else { "  " };
         println!("{label}{}", first_line(line));
     }
-    let mut follow = Follow::default();
-    let page = follow.read(client, &run.run_id, None).await?;
-    println!("Elapsed: {}", follow.elapsed(page.terminal));
-    let directory = runs_dir.join(&run.run_id);
+    let elapsed = match elapsed {
+        Some(elapsed) => elapsed,
+        None => {
+            let mut follow = Follow::default();
+            let page = follow.read(client, &run.run_id, None).await?;
+            follow.elapsed(page.terminal)
+        }
+    };
+    println!("Elapsed: {elapsed}");
+    let directory = client.config.runs_dir.join(&run.run_id);
     let tokens = std::fs::read(directory.join("usage.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Usage>(&bytes).ok());

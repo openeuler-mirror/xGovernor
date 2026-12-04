@@ -33,7 +33,10 @@ for key in (b"q", b"\x1b", b"\x03"):
                 output += os.read(terminal, 65536)
             except OSError:
                 break
-        assert leave_screen in output and observed in output.split(leave_screen, 1)[1], output
+        assert leave_screen in output, output
+        tail = output.split(leave_screen, 1)[1]
+        assert observed in tail, output
+        assert f"Detached. Resume with: xg-go follow {run}".encode() in tail, output
     finally:
         if child.poll() is None:
             child.kill()
