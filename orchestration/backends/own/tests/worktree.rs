@@ -274,7 +274,7 @@ async fn execution_interface_on_worktree() {
             })
             .await
             .unwrap();
-        let fixture = compat::Fixture {
+        let mut fixture = compat::Fixture {
             backend: &backend,
             context: context.clone(),
             root_state_id: state.state_id.clone(),
@@ -292,7 +292,10 @@ async fn execution_interface_on_worktree() {
             reclaim_wait_ms: 0,
         };
         match case {
-            "prepare_root" => compat::prepare_root(&fixture).await,
+            "prepare_root" => {
+                fixture.cwd = "/testbed".into();
+                compat::prepare_root(&fixture).await;
+            }
             "renew_run_lease" => {
                 cleanup_joins_expired_lease_reclamation(
                     &fixture,
