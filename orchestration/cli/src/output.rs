@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use orchestration_contract::run::{ListResponse, PatchView, ResultResponse, RunSummary};
-use orchestration_mcp::follow::{solution, Follow};
+use orchestration_mcp::follow::{failure_reason, solution, Follow};
 use orchestration_run_manager::{Result, Usage};
 use serde_json::Value;
 
@@ -70,10 +70,14 @@ fn summary(run: &RunSummary, detail: &str) -> String {
     format!("{} · {:?} · {}", run.run_id, run.status, first_line(detail))
 }
 
-pub fn list(value: Value) -> Result<()> {
+pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> Result<()> {
     let page: ListResponse = serde_json::from_value(value)?;
     for run in page.runs {
-        println!("{}", summary(&run, &run.summary));
+        let reason = failure_reason(client, &run).await;
+        println!(
+            "{}",
+            summary(&run, reason.as_deref().unwrap_or(&run.summary))
+        );
     }
     if let Some(cursor) = page.next_cursor {
         println!("Next page: --cursor {cursor}");

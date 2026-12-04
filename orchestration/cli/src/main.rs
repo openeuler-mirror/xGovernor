@@ -286,10 +286,11 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .collect();
             let client = start::McpEntry { service, config };
             let value = Command::words(words, false)?.query(&client, None).await?;
-            if human && query_verb == "result" {
-                return output::result(&client, &runs_dir, value).await;
+            match (human, query_verb) {
+                (true, "result") => return output::result(&client, &runs_dir, value).await,
+                (true, "list") => return output::list(&client, value).await,
+                _ => value,
             }
-            value
         }
         Action::Follow {
             run_id,
@@ -336,7 +337,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 println!("{display}");
             }
         }
-        (true, "list") => output::list(value)?,
         _ => println!("{}", serde_json::to_string(&value)?),
     }
     Ok(())

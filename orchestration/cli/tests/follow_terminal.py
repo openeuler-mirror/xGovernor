@@ -10,7 +10,7 @@ import time
 import fcntl
 
 cli, config, run = sys.argv[1:]
-observed = b"#3 solver candidate running"
+observed = b"#3 candidate running"
 leave_screen = b"\x1b[?1049l"
 
 for key in (b"q", b"\x1b", b"\x03"):

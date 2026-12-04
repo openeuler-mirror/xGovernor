@@ -5,7 +5,7 @@ use crate::{RunClient, MAX_PAGE_SIZE};
 use chrono::{DateTime, Utc};
 use orchestration_contract::{
     event::{EventPayload, RunEvent},
-    run::{PatchView, RunStatus, StatusRequest, StatusResponse},
+    run::{PatchView, ResultRequest, RunStatus, RunSummary, StatusRequest, StatusResponse},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -20,11 +20,43 @@ pub struct Follow {
     first: Option<i64>,
     last: Option<i64>,
     #[serde(skip)]
-    tail: VecDeque<String>,
+    tail: VecDeque<EventLine>,
     active: BTreeMap<String, String>,
     scores: BTreeMap<String, (String, f64)>,
     revision: Option<i64>,
     selected: Vec<String>,
+}
+
+#[derive(Clone)]
+struct EventLine {
+    sequence: u64,
+    text: String,
+    failed: bool,
+}
+
+impl EventLine {
+    fn render(&self, reason: Option<&str>) -> String {
+        match reason.filter(|_| self.failed) {
+            Some(reason) => format!("#{} Failed: {reason}", self.sequence),
+            None => format!("#{} {}", self.sequence, self.text),
+        }
+    }
+}
+
+pub async fn failure_reason(client: &impl RunClient, run: &RunSummary) -> Option<String> {
+    if run.status != RunStatus::Failed {
+        return None;
+    }
+    let result = client
+        .result(ResultRequest {
+            run_id: run.run_id.clone(),
+        })
+        .await;
+    let reason = result.ok().and_then(|result| result.failure).map_or_else(
+        || first_line(&run.summary),
+        |failure| first_line(&failure.message),
+    );
+    (!reason.is_empty() && !reason.eq_ignore_ascii_case("failed")).then_some(reason)
 }
 
 #[derive(Serialize)]
@@ -80,7 +112,13 @@ fn extension(name: &str, data: &Value) -> Option<String> {
         name if name.starts_with("plugin.") => return None,
         "expansion" => format!("{node} forked from {parent}"),
         "parent_choice" => format!("Round {}: expanding {node}", data["round"]),
-        "author_round" => format!("Author round {}", data["phase"].as_str().unwrap_or("—")),
+        "author_round" => {
+            let phase = data["phase"].as_str().unwrap_or("—");
+            let round = data["round"]
+                .as_u64()
+                .map_or_else(String::new, |round| format!(" {round}"));
+            format!("Author round{round} {phase}")
+        }
         "node_stage" => match data["stage"].as_str()? {
             "forking" => format!("{node} forking from {parent}"),
             "fork_failed" => format!("{node} could not fork from {parent}"),
@@ -96,6 +134,39 @@ fn extension(name: &str, data: &Value) -> Option<String> {
                 format!("{node} replied: {reply}")
             }
         }
+        "evaluation" => {
+            let score = data["score"]
+                .as_f64()
+                .map_or_else(|| "—".into(), |score| format!("{score:?}"));
+            let version = data["revision"]
+                .as_i64()
+                .map_or_else(String::new, |rev| format!(" (v{rev})"));
+            let purpose = match data["purpose"].as_str() {
+                None | Some("solver") => String::new(),
+                Some(purpose) => format!(" · {}", purpose.replace('_', " ")),
+            };
+            format!("{node} evaluated {score}{version}{purpose}")
+        }
+        "search_stopped" => {
+            let reason = match data["reason"].as_str().unwrap_or("unknown reason") {
+                "node_budget" => "node limit".into(),
+                "challenge_satisfied" => "challenge passed".into(),
+                "no_candidates" => "no candidates".into(),
+                reason => reason.replace('_', " "),
+            };
+            format!("Search stopped: {reason}")
+        }
+        "epoch" => format!(
+            "Oracle v{}: rescored {} nodes",
+            data["revision"], data["node_count"]
+        ),
+        "challenge_started" => format!("Challenge started for {parent} (v{})", data["revision"]),
+        "retry" => format!("{node} retrying (attempt {})", data["attempt"]),
+        "turn_failed" => format!("{node} turn failed"),
+        "official_evaluation" => format!(
+            "Official evaluation for {node}: {}",
+            data["status"].as_str().unwrap_or("—")
+        ),
         "challenge_result" => {
             let passed = data["passed_nodes"]
                 .as_array()
@@ -116,11 +187,22 @@ fn extension(name: &str, data: &Value) -> Option<String> {
 
 impl Follow {
     pub fn consume(&mut self, row: RunEvent) -> Option<String> {
+        self.event_line(row).map(|line| line.render(None))
+    }
+
+    fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
         self.cursor = row.sequence;
         if let Ok(time) = row.timestamp.parse::<DateTime<Utc>>() {
             self.first.get_or_insert(time.timestamp_millis());
             self.last = Some(time.timestamp_millis());
         }
+        let failed = matches!(
+            &row.event,
+            EventPayload::Lifecycle {
+                status: RunStatus::Failed,
+                ..
+            }
+        );
         let text = match row.event {
             EventPayload::Lifecycle {
                 status, summary, ..
@@ -129,17 +211,14 @@ impl Follow {
                 format!("{status:?}: {}", first_line(&summary))
             }
             EventPayload::Node {
-                node_id,
-                status,
-                role,
-                ..
+                node_id, status, ..
             } => {
                 if matches!(status.as_str(), "running" | "pending" | "retrying") {
                     self.active.insert(node_id.clone(), status.clone());
                 } else {
                     self.active.remove(&node_id);
                 }
-                format!("{role} {node_id} {status}")
+                format!("{node_id} {status}")
             }
             EventPayload::Score {
                 node_id,
@@ -210,8 +289,11 @@ impl Follow {
             EventPayload::Extension { name, .. } if !name.starts_with("plugin.") => name,
             _ => return None,
         };
-        let line = first_line(&text);
-        Some(format!("#{} {line}", row.sequence))
+        Some(EventLine {
+            sequence: row.sequence,
+            text: first_line(&text),
+            failed,
+        })
     }
 
     fn current(&self, page: &StatusResponse, terminal: bool) -> String {
@@ -269,30 +351,29 @@ impl Follow {
         page: &StatusResponse,
         after: Option<u64>,
         settings: &Settings,
-    ) -> Vec<String> {
+    ) -> Vec<EventLine> {
         let mut lines = Vec::new();
         for row in &page.events {
             let fresh = after.is_some_and(|cursor| row.sequence > cursor);
-            if let Some(line) = self.consume(row.clone()) {
-                for physical in settings.rows(&line) {
-                    self.tail.push_back(physical);
-                    if self.tail.len() > settings.height {
-                        self.tail.pop_front();
-                    }
-                }
+            if let Some(line) = self.event_line(row.clone()) {
                 if fresh {
-                    lines.push(line);
+                    lines.push(line.clone());
+                }
+                self.tail.push_back(line);
+                if self.tail.len() > settings.height {
+                    self.tail.pop_front();
                 }
             }
         }
         lines
     }
 
-    fn render(
+    async fn render(
         &self,
+        client: &impl RunClient,
         page: &StatusResponse,
         after: Option<u64>,
-        details: Vec<String>,
+        details: Vec<EventLine>,
         settings: &Settings,
     ) -> Update {
         let terminal = !page.has_more
@@ -303,15 +384,28 @@ impl Follow {
                     | RunStatus::Interrupted
                     | RunStatus::Failed
             );
+        let reason = if terminal || details.iter().any(|line| line.failed) {
+            failure_reason(client, &page.run).await
+        } else {
+            None
+        };
+        let reason = reason.as_deref();
+        let details: Vec<_> = details.iter().map(|line| line.render(reason)).collect();
+        let mut tail: VecDeque<_> = self
+            .tail
+            .iter()
+            .flat_map(|line| settings.rows(&line.render(reason)))
+            .collect();
+        tail.drain(..tail.len().saturating_sub(settings.height));
         let state = printable(&self.current(page, terminal)).replace('\n', " ");
-        let finished = terminal.then(|| printable(&finish(page, &self.selected)));
-        let frame = settings.frame(&state, &self.tail);
+        let finished = terminal.then(|| printable(&finish(page, &self.selected, reason)));
+        let frame = settings.frame(&state, &tail);
         let mut lines = Vec::new();
         if after.is_none() || !details.is_empty() || terminal {
             lines.push(state.clone());
         }
         if after.is_none() {
-            lines.extend(self.tail.iter().cloned());
+            lines.extend(tail.iter().cloned());
         } else {
             lines.extend(details.iter().cloned());
         }
@@ -321,7 +415,7 @@ impl Follow {
             frame,
             state,
             rows: if after.is_none() {
-                self.tail.iter().cloned().collect()
+                tail.into_iter().collect()
             } else {
                 details
                     .iter()
@@ -341,15 +435,10 @@ impl Follow {
     /// Rebuild only the visible rows in the reader's own layout.
     pub fn prepend_history(&mut self, row: RunEvent, settings: &Settings) -> bool {
         let mut event = Self::default();
-        if let Some(line) = event.consume(row) {
-            for physical in settings.rows(&line).into_iter().rev() {
-                self.tail.push_front(physical);
-                if self.tail.len() == settings.height {
-                    return true;
-                }
-            }
+        if let Some(line) = event.event_line(row) {
+            self.tail.push_front(line);
         }
-        false
+        self.tail.len() >= settings.height
     }
 
     async fn resume(
@@ -410,7 +499,7 @@ impl Follow {
                 if after.is_some_and(|cursor| cursor > self.cursor) {
                     return Err("follow cursor is beyond the recorded run".into());
                 }
-                return Ok(self.render(&page, after, details, &settings));
+                return Ok(self.render(client, &page, after, details, &settings).await);
             }
         }
     }
@@ -432,7 +521,9 @@ pub async fn snapshot(
         let page = client.status(request.clone()).await?;
         follow.project(&page, None, &settings);
         if attached || !page.has_more {
-            let update = follow.render(&page, None, Vec::new(), &settings);
+            let update = follow
+                .render(client, &page, None, Vec::new(), &settings)
+                .await;
             let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
             value["display"] = update.text.into();
             return Ok(value);
@@ -464,7 +555,9 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
         }
     }
     let details = follow.project(&page, Some(after), &settings);
-    let update = follow.render(&page, Some(after), details, &settings);
+    let update = follow
+        .render(client, &page, Some(after), details, &settings)
+        .await;
     let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
     let text = if update.text.is_empty() {
         &update.state
@@ -485,7 +578,13 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-fn finish(page: &StatusResponse, selected: &[String]) -> String {
+fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> String {
+    if let Some(reason) = reason {
+        return format!(
+            "Finished · Failed · {reason} · Cleanup {:?}",
+            page.run.cleanup
+        );
+    }
     let patch = match page.patch_view {
         PatchView::Delivered { bytes: 0 } => "No changes".into(),
         PatchView::Delivered { bytes } | PatchView::Omitted { bytes } => {

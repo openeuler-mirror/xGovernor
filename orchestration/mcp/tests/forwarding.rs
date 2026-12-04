@@ -21,6 +21,7 @@ enum Reply {
     Start(StartResponse),
     Status(StatusResponse),
     StatusAfterPolls(StatusResponse),
+    FailedStatus(StatusResponse),
     Cancel(CancelResponse),
     Result(ResultResponse),
     List(ListResponse),
@@ -77,7 +78,9 @@ impl RunClient for &LocalClient {
                     .map_or(request.after_sequence, |event| event.sequence);
                 Ok(response)
             }
-            Reply::Status(mut response) | Reply::StatusAfterPolls(mut response) => {
+            Reply::Status(mut response)
+            | Reply::StatusAfterPolls(mut response)
+            | Reply::FailedStatus(mut response) => {
                 if !response.events.is_empty() {
                     response
                         .events
@@ -111,6 +114,15 @@ impl RunClient for &LocalClient {
             .push((RunAction::Result, json!(request)));
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
+            Reply::FailedStatus(response) => Ok(ResultResponse {
+                run: response.run,
+                patch_view: response.patch_view,
+                result: None,
+                failure: Some(orchestration_contract::execution::Failure {
+                    code: "execution_failed".into(),
+                    message: "OpenCode has no default model configured".into(),
+                }),
+            }),
             _ => panic!("unexpected action"),
         }
     }
@@ -296,9 +308,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
                     .collect(),
                 },
             },
-            approval: StartApproval {
-                workspace: None,
-            },
+            approval: StartApproval { workspace: None },
             source_session: None,
         },
         Reply::Start(StartResponse {
@@ -461,8 +471,24 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
                         "data":{"summary":"submission selector candidates=2 min_score=1.0"}
                     }),
                 ),
+                event(
+                    6,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"evaluation",
+                        "data":{"node_id":"left","score":0.75,"revision":1,"purpose":"challenge_retest"}
+                    }),
+                ),
+                event(
+                    7,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"search_stopped",
+                        "data":{"reason":"node_budget"}
+                    }),
+                ),
             ],
-            next_sequence: 5,
+            next_sequence: 7,
             has_more: false,
         })),
     };
@@ -478,7 +504,9 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     assert!(text.contains("Active none") && text.contains("17 bytes"));
     assert!(text.lines().any(|line| line == "#4 left replied: Done."));
     assert!(!text.contains("candidates="));
-    assert_eq!(result["next_sequence"], 5);
+    assert!(text.contains("#6 left evaluated 0.75 (v1) · challenge retest"));
+    assert!(text.contains("#7 Search stopped: node limit"));
+    assert_eq!(result["next_sequence"], 7);
     assert_eq!(result["terminal"], true);
     assert!(client
         .calls
@@ -495,8 +523,11 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     let client = LocalClient {
         calls: Mutex::new(Vec::new()),
         request_fixture: None,
-        response: Ok(Reply::Status(StatusResponse {
-            run: summary(RunStatus::Failed),
+        response: Ok(Reply::FailedStatus(StatusResponse {
+            run: RunSummary {
+                cleanup: CleanupStatus::Complete,
+                ..summary(RunStatus::Failed)
+            },
             events,
             next_sequence: 5,
             has_more: false,
@@ -536,12 +567,18 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     assert!(next.text.contains("#3") && !next.text.contains("#1"));
     assert_eq!(next.next_sequence, 4);
     let end = page(next.next_sequence).await;
-    assert!(end.terminal && end.text.contains("#5 a scored —") && end.text.contains("No changes"));
+    let reason = "OpenCode has no default model configured";
+    assert!(end.terminal && end.text.contains("#5 a scored —"));
+    assert!(end.text.contains(&format!("#6 Failed: {reason}")));
+    let finished = format!("Finished · Failed · {reason} · Cleanup Complete");
+    assert!(end.text.ends_with(&finished));
     let latest = orchestration_mcp::follow::Follow::default()
         .read(&&client, "run", None)
         .await
         .unwrap();
-    assert!(latest.text.starts_with("Phase Failed") && latest.text.contains("#6 Failed"));
+    assert!(latest.text.starts_with("Phase Failed"));
+    assert!(latest.text.contains(&format!("#6 Failed: {reason}")));
+    assert!(latest.text.ends_with(&finished));
 }
 
 #[tokio::test]
