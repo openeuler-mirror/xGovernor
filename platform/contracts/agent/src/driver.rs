@@ -39,6 +39,7 @@ pub struct AdmissionRequest<'a> {
 pub enum ModelProbeTarget {
     Configured,
     Unconfigured,
+    AgentManaged,
 }
 
 pub trait PreparedAgentStart: Any + Send + Sync {}

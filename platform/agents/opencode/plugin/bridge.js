@@ -29,10 +29,6 @@ export default {
         throw new Error("Only text prompts are supported");
       }
     });
-    await ctx.session.hook("http.request", (event) => {
-      if (!event.request.url.startsWith(`${url}/model/`)) throw new Error("Model endpoint is disabled");
-      event.request.headers.set("authorization", `Bearer ${token}`);
-    });
     await ctx.session.hook("title", (event) => { event.result = "Workspace session"; });
     await ctx.session.hook("context", (event) => {
       for (const id of Object.keys(event.tools)) {
