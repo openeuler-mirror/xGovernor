@@ -37,7 +37,12 @@ class GenericPrompts:
 
     def step_solver(self, prior: dict[str, Any] | None = None) -> str:
         prior = prior or {}
-        output = str(prior.get("pytest_output") or prior.get("feedback") or "")
+        feedback = str(prior.get("feedback", ""))
+        pytest_output = str(
+            prior.get("pytest_output")
+            or prior.get("feedback")
+            or "(no verification output)"
+        )
         goal = self.task.issue_text()
         return "\n\n".join(
             [
@@ -45,7 +50,8 @@ class GenericPrompts:
                 "The latest verification finished with the result below. Analyze it and "
                 "continue fixing/implementing the product code.",
                 "Verification result:",
-                output or "(no output)",
+                f"score={feedback}",
+                pytest_output,
                 "Original task:",
                 goal,
                 "Only change product code needed to satisfy the task; if the verification "
@@ -84,8 +90,21 @@ class DeepSWEPrompts(GenericPrompts):
         return self.task.goal
 
     def step_solver(self, prior=None) -> str:
-        # The benchmark hook receives the same raw task text on every turn.
-        return self.task.goal
+        prior = prior or {}
+        feedback = str(prior.get("feedback", ""))
+        pytest_output = str(
+            prior.get("pytest_output")
+            or prior.get("feedback")
+            or "(no verification output)"
+        )
+        return "\n\n".join(
+            [
+                self.task.goal,
+                "Parent verification result:",
+                f"score={feedback}",
+                pytest_output,
+            ]
+        )
 
 
 def _constraints_block(*lines: str) -> str:

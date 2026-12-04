@@ -18,7 +18,7 @@ from typing import Any, Callable, Protocol
 
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.fork_judge import LLMForkPolicy
-from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, dynamic_fork_enabled, token_hesitation_policy
+from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, resolve_fork_policy, token_hesitation_policy
 from xgovernor_mcts import limits
 from xgovernor_mcts.engine.mcts_coordinator import (
     Coordinator,
@@ -29,6 +29,7 @@ from xgovernor_mcts.engine.mcts_coordinator import (
     SolverInput,
     iter_tree,
     max_concurrent_from_env,
+    recompute_values,
 )
 from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.retest_gate import RetestGate, retest_gate_enabled
@@ -420,6 +421,9 @@ class BenchmarkStrategy:
                     self._published_oracle = (revision, published, next_state)
                     executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
                     executor.extension("oracle", node_id="author", revision=revision)
+                    coordinator = getattr(executor, "coordinator", None)
+                    if coordinator is not None:
+                        coordinator.note_revision(revision)
             finally:
                 host.release(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{scope}:release")
 
@@ -627,10 +631,120 @@ class BenchmarkStrategy:
             **options,
         )
 
+    def rescore_node(self, executor: "RunExecutor", node: Node, revision: int):
+        """Re-evaluate a completed node with the current oracle (P5 epoch)."""
+        host = executor.host
+        branch = self._fork_for_scoring(
+            executor, host, node.state_id,
+            f"{executor.context.run_id}:{node.node_id}:epoch-rescore-fork",
+        )
+        try:
+            snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
+            scoring_oracle = self.oracle_bytes if snapshot_oracle else self.oracle
+            result = task_ops.evaluate(
+                self.task, host, branch["branch_id"], scoring_oracle,
+                wait_job=executor.wait_job, scorer=self.scorer,
+            )
+            return float(result[0]), str(result[1]), getattr(result, "passed", None)
+        finally:
+            host.release(
+                branch["branch_id"], timeout_ms=executor.remaining_ms(),
+                idempotency_key=f"{executor.context.run_id}:{node.node_id}:epoch-rescore-release",
+            )
+
+    def _challenge_evidence(self, executor: "RunExecutor", root: Node) -> str:
+        """Collect every completed leaf's diff so the author can hunt blind spots."""
+        host = executor.host
+        base = self.search_root_state_id or executor.context.root_state_id
+        leaves = [
+            node for node in iter_tree(root)
+            if node is not root and not node.children and node.state_id and not node.failed
+        ]
+        per_candidate = min(24000, 64000 // max(1, len(leaves)))
+        blocks = [
+            "CHALLENGE: all current leaves passed. Independently seek task-grounded "
+            "counterexamples and shared blind spots."
+        ]
+        for node in leaves:
+            branch = self._fork_for_scoring(
+                executor, host, node.state_id,
+                f"{executor.context.run_id}:{node.node_id}:challenge-evidence-fork",
+            )
+            try:
+                try:
+                    patch = host.diff(
+                        branch["branch_id"], base, timeout_ms=executor.remaining_ms(),
+                    )
+                except Exception:
+                    patch = ""
+            finally:
+                host.release(
+                    branch["branch_id"], timeout_ms=executor.remaining_ms(),
+                    idempotency_key=f"{executor.context.run_id}:{node.node_id}:challenge-evidence-release",
+                )
+            artifact = (patch or "").strip()[:per_candidate] or "(no product change)"
+            blocks.append(f"Candidate {node.node_id}, evaluation {node.feedback}\n{artifact}")
+        return "\n".join(blocks)
+
+    def _rescore_all(self, executor: "RunExecutor", root: Node, revision: int) -> list[str]:
+        """Re-score the whole tree with the current oracle; return passing node ids."""
+        nodes = [
+            node for node in iter_tree(root)
+            if node is not root and not node.failed and node.state_id
+        ]
+        passed_nodes: list[str] = []
+        for node in nodes:
+            try:
+                score, feedback, passed = self.rescore_node(executor, node, revision)
+            except Exception:
+                continue
+            node.record_evaluation(revision, float(score), str(feedback), passed)
+            if score >= 1.0:
+                passed_nodes.append(node.node_id)
+        recompute_values(root)
+        return passed_nodes
+
+    def run_challenge(self, executor: "RunExecutor", batch_id: int):
+        """Saturation challenge: force author revision, rescore the whole tree, judge."""
+        coordinator = getattr(executor, "coordinator", None)
+        if coordinator is None:
+            return False, []
+        parent, children = coordinator.batch_nodes(batch_id)
+        if not children or parent is None:
+            return False, []
+        previous = self.oracle_version
+        executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
+        evidence = self._challenge_evidence(executor, coordinator.root)
+        self._sync_author(executor, evidence, [child.node_id for child in children])
+        new_revision = self.oracle_version
+        if new_revision == previous:
+            return False, []
+        passed_nodes = self._rescore_all(executor, coordinator.root, new_revision)
+        coordinator.consume_revision(new_revision)
+        nodes = [
+            node for node in iter_tree(coordinator.root)
+            if node is not coordinator.root and not node.failed and node.state_id
+        ]
+        if executor.challenge_mode == "any_pass":
+            success = bool(passed_nodes)
+        else:
+            success = bool(nodes) and len(passed_nodes) == len(nodes)
+        executor.extension("challenge_result", parent_id=parent.node_id, success=success,
+                           mode=executor.challenge_mode, passed_nodes=passed_nodes)
+        coordinator.finish_challenge(success)
+        return success, passed_nodes
+
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
         executor.check()
         coordinator = getattr(executor, "coordinator", None)
-        dynamic_fork = coordinator is not None and coordinator.should_fork is not None
+        pre_write_root = (
+            coordinator is not None
+            and coordinator.fork_policy == "pre_write"
+            and parent.parent is None
+        )
+        event_driven = coordinator is not None and (
+            coordinator.should_fork is not None or pre_write_root
+        )
         snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
         replay = child.solver_input
         if replay is None:
@@ -666,7 +780,7 @@ class BenchmarkStrategy:
                 else self.solver_profile
             )
             prompt = self._prompt(parent)
-            if dynamic_fork:
+            if event_driven:
                 head = host.snapshot(child.branch_id, timeout_ms=executor.remaining_ms(),
                                      idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")
                 child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version)
@@ -679,7 +793,7 @@ class BenchmarkStrategy:
             profile=solver_profile,
         )
         child.job_id = receipt["job_id"]
-        if dynamic_fork:
+        if event_driven:
             child.solver_running = True
             try:
                 job = executor.wait_job(receipt, on_progress=lambda event: coordinator.on_progress(child, event))
@@ -760,14 +874,28 @@ class RunExecutor:
             default_timeout_ms=self.remaining_ms if self.legacy_host_timeouts else None,
         )
         self.strategy = strategy
+        mp = self.managed_parameters or {}
+        self.search_policy = str(mp.get("search_policy", "default"))
+        self.fork_policy = resolve_fork_policy(self.managed_parameters)
+        self.challenge = bool(mp.get("challenge", False))
+        self.challenge_mode = str(mp.get("challenge_mode", "any_pass"))
+
         self.should_fork = should_fork
         self._fork_disabled_reason = None
-        if self.should_fork is None and dynamic_fork_enabled():
+        if self.should_fork is not None:
+            self.fork_policy = "dynamic"
+        if self.challenge and self.fork_policy not in ("fixed", "pre_write"):
+            self.emit("plugin.progress", {
+                "summary": "challenge requires fork_policy=fixed or pre_write; challenge disabled"})
+            self.challenge = False
+        if self.fork_policy == "dynamic":
             if "job_progress" in self.context.granted_capabilities:
-                threshold = float(os.environ.get("XIAOO_MCTS_FORK_SCORE_THRESHOLD", str(DEFAULT_FORK_THRESHOLD)))
-                self.should_fork = LLMForkPolicy(token_hesitation_policy(threshold), self._complete_fork_judge, self.emit)
+                if self.should_fork is None:
+                    threshold = float(os.environ.get("XIAOO_MCTS_FORK_SCORE_THRESHOLD", str(DEFAULT_FORK_THRESHOLD)))
+                    self.should_fork = LLMForkPolicy(token_hesitation_policy(threshold), self._complete_fork_judge, self.emit)
             else:
-                self._fork_disabled_reason = "host did not grant job_progress"
+                self._fork_disabled_reason = "fork_policy=dynamic but host did not grant job_progress"
+                self.fork_policy = "fixed"
         self.coordinator = None
         self.thread = threading.Thread(target=self.run, name=f"mcts-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
@@ -916,6 +1044,8 @@ class RunExecutor:
         return self._usage_blocks_turns() or self._token_exhausted() or self._time_exhausted()
 
     def _stop_reason(self) -> str:
+        if getattr(self.coordinator, "challenge_satisfied", False):
+            return "challenge_satisfied"
         if self._usage_blocks_turns():
             return "token_usage_incomplete"
         if self._token_exhausted():
@@ -1256,8 +1386,20 @@ class RunExecutor:
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.remaining_ms(),
                 should_fork=self.should_fork,
+                search_policy=self.search_policy,
+                fork_policy=self.fork_policy,
+                challenge=self.challenge,
+                challenge_mode=self.challenge_mode,
                 observe=self.extension if self.managed_parameters is not None else None,
             )
+            if self.search_policy == "versioned":
+                self.coordinator.set_rescore_fn(
+                    lambda node, rev: self.strategy.rescore_node(self, node, rev)
+                )
+                self.coordinator.note_revision(getattr(self.strategy, "oracle_version", None))
+            if self.challenge:
+                self.coordinator.set_challenge_fn(
+                    lambda batch_id: self.strategy.run_challenge(self, batch_id))
             self.coordinator.run()
             self.check()
             while author_thread.is_alive():
@@ -1284,10 +1426,16 @@ class RunExecutor:
             if nodes:
                 best_score = max(n.score for n in nodes)
                 tied = [n for n in nodes if n.score == best_score]
-                # Stable tie-break by node_id so local OpenCode runs are safe if
-                # the LLM selector is unavailable.
-                tied.sort(key=lambda n: n.node_id)
-                fallback = tied[0]
+                # Deterministic tie-break: prefer the deepest frontier candidate
+                # (depth, then leaves, then latest progress) before any LLM review.
+                fallback = max(
+                    tied,
+                    key=lambda n: (
+                        n.depth,
+                        1 if not n.children else 0,
+                        n.progress_sequence,
+                    ),
+                )
                 task = getattr(self.strategy, "task", None)
                 model_block = (
                     "model usage is incomplete" if self._usage_blocks_turns()
@@ -1296,12 +1444,19 @@ class RunExecutor:
                 selected = fallback
                 selection_reason = "highest score; stable tie-break"
                 if task is not None:
+                    selector_parent_state_id = (
+                        getattr(self.strategy, "author_state_id", None)
+                        or getattr(self.strategy, "search_root_state_id", None)
+                        or self.context.root_state_id
+                    )
                     selected = select_node(
                         root, task, fallback,
                         min_score=best_score,
                         host=self.host, wait_job=self.wait_job,
                         on_event=self.emit, on_exclusion=selection_notes.append,
                         allow_model=model_block is None,
+                        selector_parent_state_id=selector_parent_state_id,
+                        selector_inherit_history=True,
                     )
                     selection_reason = (
                         f"highest score; stable tie-break after {model_block}" if model_block
@@ -1392,3 +1547,4 @@ class RunExecutor:
                     stop_author_worker(self)
                 except Exception:
                     pass
+

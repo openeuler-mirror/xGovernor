@@ -32,6 +32,30 @@ Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
 The parameter schema is [run-config-v1.schema.json](resources/run-config-v1.schema.json).
 Task arguments go to the task loader. The generic task uses the run goal.
 
+## MCTS run parameters
+
+Search behavior is controlled by run parameters; the authoritative schema is
+[run-config-v1.schema.json](resources/run-config-v1.schema.json), which rejects
+unknown fields. Beyond the `task` object, the search-related parameters are:
+
+| Parameter | Type / default | Values | Meaning |
+| --- | --- | --- | --- |
+| `max_iters` | int, required | `>= 1` | Search iteration budget. Expansion stops when `expansion_count` reaches `max_iters + 1`. |
+| `branching` | int, required | `>= 1` | Number of children frozen per expansion batch. |
+| `max_concurrent` | int, default `3` | `>= 1` | Maximum concurrently running solver jobs. |
+| `finish_reserve_ratio` | number, default `0.1` | `0..1` | Fraction of budget reserved for finishing (selection/export/evaluation). |
+| `search_policy` | string, default `default` | `default`, `versioned` | `versioned` rescores the whole tree with the newest oracle after each Author/oracle revision and rebuilds UCT; `default` keeps the legacy per-node evaluation without a global rebuild. |
+| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` forks `branching` siblings statically. `dynamic` lets the fork judge decide whether to keep exploring; it requires the host `job_progress` capability, otherwise it falls back to `fixed`. `pre_write` forks first-depth siblings from the state captured just before the first write (read-prefix fork). |
+| `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
+| `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
+
+Combination rules:
+
+- `challenge=true` is honored only with `fork_policy=fixed` or
+  `fork_policy=pre_write`; otherwise it is disabled with a progress note.
+- `fork_policy=dynamic` downgrades to `fixed` when the host does not grant
+  `job_progress`.
+
 Run management owns the public limits. When a token limit is set, remaining tokens equal the
 `plugin.start` budget minus usage from distinct `host.job.completed/failed`
 notifications, the same source used by the manager. Each managed job has one

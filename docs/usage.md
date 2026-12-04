@@ -29,6 +29,11 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]... [--
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的任务（如 SWE-bench 实例）。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
+- **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
+  - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
+  - `--param fork_policy=pre_write`：第一层从“首次写之前”的状态分叉；`fixed` 固定分 `branching` 个，`dynamic` 由 fork judge 决定是否继续分叉（需 host `job_progress`，否则回退 `fixed`）。
+  - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
+  - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 - **预算**默认不限。MCTS 的花费主要取决于搜索轮次 `max_iters` 和分支数 `branching`。需要限制时可单独或同时指定 `--max-tokens N` 和 `--max-minutes M`。省略的选项仍会使用配置中已有的 `defaults.budget`。MCTS 默认预留已配置时间或 token 额度的 10% 用于收尾。触及预留时，停止原因包含 `finish_reserve_ratio` 和实际用量。
 
 命令先显示确认信息：目标、算法、参数、预算和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。运行受理后在后台进行，关闭终端不影响运行。重复执行同一条命令会发起新的运行。

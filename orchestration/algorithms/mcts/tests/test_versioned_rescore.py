@@ -1,0 +1,124 @@
+"""P5 versioned global rescore tests."""
+from __future__ import annotations
+
+import unittest
+
+from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node, recompute_values
+
+
+def make_coord(**overrides):
+    root = Node("root", state_id="s")
+    kwargs = dict(
+        host=object(),
+        run_context=object(),
+        step=lambda *a: None,
+        max_expansions=1,
+        branching=2,
+        max_concurrent=1,
+    )
+    kwargs.update(overrides)
+    return Coordinator(root, **kwargs), root
+
+
+class RecomputeValuesTests(unittest.TestCase):
+    def test_refreshes_value_preserves_visits(self):
+        root = Node("root")
+        c0 = Node("root/c0", parent=root, depth=1)
+        c0.score, c0.value, c0.visits = 0.5, 10.0, 1
+        c1 = Node("root/c1", parent=root, depth=1)
+        c1.score, c1.value, c1.visits = 1.0, 20.0, 1
+        root.children = [c0, c1]
+        root.visits = 2
+        recompute_values(root)
+        self.assertEqual(c0.value, 0.5)
+        self.assertEqual(c1.value, 1.0)
+        self.assertEqual(root.value, 1.5)
+        self.assertEqual(c0.visits, 1)
+        self.assertEqual(c1.visits, 1)
+        self.assertEqual(root.visits, 2)
+
+    def test_failed_child_contributes_zero(self):
+        root = Node("root")
+        c0 = Node("root/c0", parent=root, depth=1, failed=True)
+        c0.score = 0.9
+        c1 = Node("root/c1", parent=root, depth=1)
+        c1.score = 0.3
+        root.children = [c0, c1]
+        recompute_values(root)
+        self.assertEqual(root.value, 0.3)
+
+
+class NoteRevisionTests(unittest.TestCase):
+    def test_versioned_pends_epoch(self):
+        coordinator, _ = make_coord(search_policy="versioned")
+        coordinator.note_revision(0)
+        coordinator.note_revision(1)
+        self.assertEqual(coordinator.latest_revision, 1)
+        self.assertEqual(coordinator._pending_epoch_revision, 1)
+
+    def test_default_never_pends_epoch(self):
+        coordinator, _ = make_coord(search_policy="default")
+        coordinator.note_revision(1)
+        self.assertEqual(coordinator.latest_revision, 1)
+        self.assertIsNone(coordinator._pending_epoch_revision)
+
+    def test_older_revision_is_ignored(self):
+        coordinator, _ = make_coord(search_policy="versioned")
+        coordinator.note_revision(3)
+        coordinator.note_revision(2)
+        self.assertEqual(coordinator.latest_revision, 3)
+        self.assertEqual(coordinator._pending_epoch_revision, 3)
+
+
+class DrainEpochTests(unittest.TestCase):
+    def test_skips_while_busy(self):
+        coordinator, _ = make_coord(search_policy="versioned")
+        coordinator.note_revision(1)
+        coordinator._drain_epoch_if_ready([object()], {})
+        self.assertEqual(coordinator._pending_epoch_revision, 1)
+        self.assertFalse(coordinator.epoch_in_progress)
+
+    def test_rescores_completed_nodes_when_idle(self):
+        coordinator, root = make_coord(search_policy="versioned")
+        child = Node("root/c0", parent=root, depth=1)
+        child.state_id = "s0"
+        root.children = [child]
+        calls = []
+        def rescore(node, revision):
+            calls.append((node.node_id, revision))
+            return 1.0, "ok", True
+        coordinator.set_rescore_fn(rescore)
+        coordinator.note_revision(1)
+        coordinator._drain_epoch_if_ready([], {})
+        self.assertIsNone(coordinator._pending_epoch_revision)
+        self.assertEqual(calls, [("root/c0", 1)])
+        self.assertEqual(child.score, 1.0)
+        self.assertEqual(child.oracle_version, 1)
+        self.assertEqual(child.feedback, "ok")
+
+    def test_no_nodes_does_not_call_rescore(self):
+        coordinator, _ = make_coord(search_policy="versioned")
+        called = []
+        coordinator.set_rescore_fn(lambda n, r: called.append(r) or (1.0, "ok", True))
+        coordinator.note_revision(0)
+        coordinator._drain_epoch_if_ready([], {})
+        self.assertEqual(called, [])
+        self.assertIsNone(coordinator._pending_epoch_revision)
+
+
+class RunPolicyTests(unittest.TestCase):
+    def test_versioned_forces_concurrent(self):
+        coordinator, _ = make_coord(search_policy="versioned", max_concurrent=1)
+        coordinator._run_concurrent = lambda: "concurrent"
+        coordinator._run_serial = lambda: "serial"
+        self.assertEqual(coordinator.run(), "concurrent")
+
+    def test_default_single_worker_stays_serial(self):
+        coordinator, _ = make_coord(search_policy="default", max_concurrent=1)
+        coordinator._run_concurrent = lambda: "concurrent"
+        coordinator._run_serial = lambda: "serial"
+        self.assertEqual(coordinator.run(), "serial")
+
+
+if __name__ == "__main__":
+    unittest.main()

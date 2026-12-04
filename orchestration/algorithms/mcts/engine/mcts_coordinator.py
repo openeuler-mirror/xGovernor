@@ -2,13 +2,15 @@
 from __future__ import annotations
 import os
 import math
+import threading
+import time
 from collections import deque
 from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
 from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
-from .fork_policy import ForkContext, ForkDecision
+from .fork_policy import ForkContext, ForkDecision, is_write_event
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
@@ -44,6 +46,7 @@ class Node:
     branch_id: str | None = None
     job_id: str | None = None
     oracle_version: int | None = None
+    batch_id: int | None = None
     score: float = 0.0
     pending_children: int = 0
     solver_input: SolverInput | None = None
@@ -80,6 +83,20 @@ class Node:
 
 def backprop(node: Node, reward: float) -> None:
     while node: node.update(reward); node = node.parent
+
+
+def recompute_values(root: Node) -> None:
+    """Recompute ``value`` from current scores, keeping ``visits`` untouched."""
+    def walk(node: Node) -> float:
+        if node.failed:
+            return 0.0
+        total = node.score
+        for child in node.children:
+            total += walk(child)
+        node.value = total
+        return node.value
+    walk(root)
+
 
 def iter_tree(node: Node):
     yield node
@@ -135,7 +152,9 @@ class Coordinator:
                  step: Callable[[Node, Node, HostCapabilities], Expansion], max_expansions: int,
                  branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
                  should_stop=None, max_concurrent: int = 1, run: RunContext | None = None,
-                 should_fork: ForkDecision | None = None, observe=None):
+                 should_fork: ForkDecision | None = None, search_policy: str = "default",
+                 fork_policy: str = "fixed", challenge: bool = False,
+                 challenge_mode: str = "any_pass", observe=None):
         run_context = run_context or run
         if run_context is None: raise ValueError("run_context is required")
         self.root, self.host, self.run_context, self.step = root, host, run_context, step
@@ -148,14 +167,37 @@ class Coordinator:
         self.should_stop = should_stop or (lambda: False)
         self.observe = observe
         self.should_fork = should_fork
+        self.search_policy = search_policy
+        self.fork_policy = fork_policy
+        self.challenge = challenge
+        self.challenge_mode = challenge_mode
         self.dynamic_fork_count = 0
         self._progress = SimpleQueue()
         self._child_indices: dict[str, int] = {}
         self._path_counts: dict[str, int] = {}
+        self._epoch_lock = threading.Lock()
+        self.latest_revision: int | None = None
+        self._pending_epoch_revision: int | None = None
+        self.epoch_in_progress = False
+        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None]] | None = None
+        self.on_challenge: Callable[[int], None] | None = None
+        self._next_batch_counter = 0
+        self.batch_scores: dict[int, list[tuple[str, float]]] = {}
+        self.challenged_batches: set[tuple[int, int | None]] = set()
+        self.challenge_satisfied = False
+        self._pre_write_done: set[str] = set()
+
+    @property
+    def _event_driven(self) -> bool:
+        return self.should_fork is not None or self.fork_policy == "pre_write"
 
     def run(self) -> Node:
         self.root.state_id = self.root.state_id or self.run_context.root_state_id
-        if self.max_concurrent > 1 or self.should_fork is not None:
+        if (self.max_concurrent > 1
+                or self.should_fork is not None
+                or self.fork_policy == "pre_write"
+                or self.search_policy == "versioned"
+                or self.challenge):
             return self._run_concurrent()
         return self._run_serial()
 
@@ -226,7 +268,8 @@ class Coordinator:
         )
         try:
             while True:
-                if first_error is None and (self.run_context.cancelled or self.should_stop()):
+                self._drain_epoch_if_ready(queue, futures)
+                if first_error is None and self._stop_requested():
                     queue.clear()
 
                 if first_error is None:
@@ -241,7 +284,7 @@ class Coordinator:
                         break
                     continue
 
-                done, _ = wait(tuple(futures), timeout=.02 if self.should_fork is not None else None, return_when=FIRST_COMPLETED)
+                done, _ = wait(tuple(futures), timeout=.02 if self._event_driven else None, return_when=FIRST_COMPLETED)
                 for future in done:
                     job = futures.pop(future)
                     try:
@@ -265,6 +308,17 @@ class Coordinator:
                     job.parent.pending_children = max(
                         0, job.parent.pending_children - 1
                     )
+                    if (self.fork_policy == "pre_write"
+                            and job.parent.parent is None
+                            and job.parent.node_id not in self._pre_write_done):
+                        self._pre_write_done.add(job.parent.node_id)
+                        to_add = max(0, self.branching - len(job.parent.children))
+                        for _ in range(to_add):
+                            sibling = self._new_child(job.parent)
+                            sibling.fork_source = job.child.node_id
+                            sibling.batch_id = job.child.batch_id
+                            queue.append(_Job(job.parent, sibling))
+                            job.parent.pending_children += 1
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
         if first_error is not None:
@@ -272,7 +326,7 @@ class Coordinator:
         return best_node(self.root)
 
     def _reserve(self, queue: deque[_Job]) -> bool:
-        if self.run_context.cancelled or self.should_stop():
+        if self._stop_requested():
             return False
         if self.expansion_count >= self.max_expansions:
             return False
@@ -280,17 +334,92 @@ class Coordinator:
         if parent is None or not parent.state_id:
             return False
         # Dynamic mode replaces pre-expansion: start one path, then append on events.
-        count = 1 if self.should_fork is not None else self.branching
+        if self.fork_policy == "pre_write" and parent.parent is None:
+            count = 1
+        elif self.should_fork is not None:
+            count = 1
+        else:
+            count = self.branching
+        batch_id = self._next_batch_id()
         parent.pending_children += count
         self._path_counts[parent.node_id] = self._path_counts.get(parent.node_id, 0) + count
         for _ in range(count):
-            queue.append(_Job(parent, self._new_child(parent)))
+            child = self._new_child(parent)
+            child.batch_id = batch_id
+            queue.append(_Job(parent, child))
         self.expansion_count += 1
         return True
 
     def on_progress(self, child: Node, event: dict) -> None:
-        if self.should_fork is not None:
+        if self._event_driven:
             self._progress.put((child, event))
+
+    def set_rescore_fn(self, fn) -> None:
+        self.rescore_fn = fn
+
+    def note_revision(self, revision: int | None) -> None:
+        if revision is None:
+            return
+        with self._epoch_lock:
+            if self.latest_revision is None or revision > self.latest_revision:
+                self.latest_revision = revision
+            if self.search_policy == "versioned":
+                if (self._pending_epoch_revision is None
+                        or revision > self._pending_epoch_revision):
+                    self._pending_epoch_revision = revision
+
+    def consume_revision(self, revision: int | None) -> None:
+        """Record an already-rescored revision without queuing another epoch.
+
+        Challenge forces a whole-tree rescore inline; it must not also leave a
+        pending epoch that would rescore the same revision again on the next
+        coordinator loop.
+        """
+        if revision is None:
+            return
+        with self._epoch_lock:
+            if self.latest_revision is None or revision > self.latest_revision:
+                self.latest_revision = revision
+            self._pending_epoch_revision = None
+
+    def _drain_epoch_if_ready(self, queue, futures) -> None:
+        with self._epoch_lock:
+            if self._pending_epoch_revision is None:
+                return
+            if futures or queue:
+                return
+            revision = self._pending_epoch_revision
+            self._pending_epoch_revision = None
+            self.epoch_in_progress = True
+        try:
+            self._rebuild_epoch(revision)
+        finally:
+            self.epoch_in_progress = False
+
+    def _rebuild_epoch(self, revision: int) -> None:
+        if self.rescore_fn is None:
+            return
+        nodes = [
+            node for node in iter_tree(self.root)
+            if node is not self.root and not node.failed and node.state_id
+        ]
+        if not nodes:
+            return
+        started = time.monotonic()
+        for node in nodes:
+            try:
+                score, feedback, passed = self.rescore_fn(node, revision)
+            except Exception:
+                continue
+            node.record_evaluation(revision, float(score), str(feedback), passed)
+        recompute_values(self.root)
+        if self.observe:
+            self.observe(
+                "epoch",
+                revision=revision,
+                node_count=len(nodes),
+                rescore_ms=round((time.monotonic() - started) * 1000, 1),
+            )
 
     def _new_child(self, parent: Node) -> Node:
         index = self._child_indices.get(parent.node_id, len(parent.children))
@@ -314,9 +443,30 @@ class Coordinator:
             parent = source.parent
             if parent is None:
                 continue
+            if self.fork_policy == "pre_write":
+                if parent.parent is not None:
+                    continue
+                if parent.node_id in self._pre_write_done:
+                    continue
+                if not is_write_event(event):
+                    continue
+                if not source.solver_running or source.solver_input is None:
+                    continue
+                if not any(job.child is source and not future.done() for future, job in futures.items()):
+                    continue
+                to_add = self.branching - (len(parent.children) + parent.pending_children)
+                self._pre_write_done.add(parent.node_id)
+                for _ in range(max(0, to_add)):
+                    child = self._new_child(parent)
+                    child.fork_source = source.node_id
+                    child.solver_input = source.solver_input
+                    child.batch_id = source.batch_id
+                    parent.pending_children += 1
+                    queue.append(_Job(parent, child))
+                continue
             limit = 4 if source.turn_id == 1 else 2
             if (self.should_fork is None or self._path_counts.get(parent.node_id, 0) >= limit
-                    or self.run_context.cancelled or self.should_stop()):
+                    or self._stop_requested()):
                 continue
             if not source.solver_running or source.solver_input is None:
                 continue
@@ -330,7 +480,7 @@ class Coordinator:
                 raise TypeError("fork decision must return bool")
             if not decision:
                 continue
-            if not source.solver_running or self.run_context.cancelled or self.should_stop():
+            if not source.solver_running or self._stop_requested():
                 continue
             child = self._new_child(parent)
             child.fork_source = source.node_id
@@ -381,6 +531,54 @@ class Coordinator:
         child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
         parent.children.append(child)
         backprop(child, exp.score)
+        self._record_batch_score(child)
+        if self._batch_saturated(child.batch_id):
+            self._maybe_challenge(child.batch_id)
+
+    def _next_batch_id(self) -> int:
+        self._next_batch_counter += 1
+        return self._next_batch_counter
+
+    def _record_batch_score(self, child: Node) -> None:
+        if child.batch_id is None:
+            return
+        self.batch_scores.setdefault(child.batch_id, []).append((child.node_id, child.score))
+
+    def _batch_saturated(self, batch_id: int | None) -> bool:
+        if not self.challenge or batch_id is None:
+            return False
+        items = self.batch_scores.get(batch_id, [])
+        return len(items) == self.branching and all(score >= 1.0 for _, score in items)
+
+    def _maybe_challenge(self, batch_id: int) -> None:
+        if batch_id is None:
+            return
+        key = (batch_id, self.latest_revision)
+        if key in self.challenged_batches:
+            return
+        self.challenged_batches.add(key)
+        if self.on_challenge is not None:
+            self.on_challenge(batch_id)
+
+    def set_challenge_fn(self, fn: Callable[[int], None]) -> None:
+        self.on_challenge = fn
+
+    def finish_challenge(self, success: bool) -> None:
+        if success:
+            self.challenge_satisfied = True
+
+    def _stop_requested(self) -> bool:
+        return (self.run_context.cancelled or self.should_stop() or self.challenge_satisfied)
+
+    def batch_nodes(self, batch_id: int):
+        parent: Node | None = None
+        children: list[Node] = []
+        for node in iter_tree(self.root):
+            if node.batch_id == batch_id:
+                children.append(node)
+                if parent is None:
+                    parent = node.parent
+        return parent, children
 
     def _eligible_leaves(self, node: Node):
         if node.failed or node.pending_children:

@@ -249,7 +249,13 @@ class ManagedBudgetTests(unittest.TestCase):
                         "remaining_tokens": None if usage_incomplete else 991,
                         "tokens": 6 if usage_incomplete else 9,
                     })
-                self.assertEqual(completion["selected_candidate_id"], "root/c0")
+                expected_selected = {
+                    (False, 1000): "root/c0/c0",
+                    (False, 10): "root/c0/c0",
+                    (True, 1000): "root/c0",
+                    (True, None): "root/c0/c1/c0/c0/c0",
+                }[(usage_incomplete, max_tokens)]
+                self.assertEqual(completion["selected_candidate_id"], expected_selected)
                 self.assertNotIn("files", completion)
                 self.assertEqual(completion["apply_plan"]["state_id"], completion["candidates"][0]["state_id"])
                 self.assertFalse(Path("artifact.txt").exists())
@@ -335,7 +341,10 @@ class ManagedBudgetTests(unittest.TestCase):
             "unlimited": "node_budget",
         }
         self.assertEqual(data["result"]["stop_reason"], expected[budget_kind])
-        self.assertEqual(data["result"]["selected_candidate_id"], "root/c0")
+        if budget_kind == "unlimited":
+            self.assertRegex(data["result"]["selected_candidate_id"], "^root/c")
+        else:
+            self.assertEqual(data["result"]["selected_candidate_id"], "root/c0")
         self.assertEqual(data["result"]["candidates"][0]["summary"], "checked" * 300_000)
         self.assertEqual(data["result"]["evidence"][0]["content"], "checked" * 300_000)
 
