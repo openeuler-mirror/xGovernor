@@ -389,13 +389,19 @@ fn retire(root: &Path, ledger: &Ledger, mut record: Record) -> Result<()> {
     } else {
         None
     };
+    let workspace = root.join("worktrees").join(record.id.to_string());
+    if is_instance(&record) && is_directory(&workspace)? && !repository.owns_worktree(&workspace)? {
+        return Err(conflict(
+            "worktree directory has no matching private Git registration",
+        ));
+    }
     record.phase = Phase::Deleting;
     ledger.put(&record)?;
     if let Some(commit) = record.commit.as_deref() {
         repository.retire(&record.git_ref(), commit)?;
     }
     if is_instance(&record) {
-        repository.remove_worktree(&root.join("worktrees").join(record.id.to_string()))?;
+        repository.remove_worktree(&workspace)?;
         remove_directory(&scratch)?;
     }
     git::remove_index(&root.join("scratch"), &record.id)?;
@@ -407,15 +413,6 @@ fn cleanup(root: &Path, ledger: &Ledger, owner: &str) -> Result<bool> {
         if record.owner != owner || record.backend.0 != KIND {
             return Err(conflict(
                 "worktree resource belongs to a different run owner",
-            ));
-        }
-        let workspace = root.join("worktrees").join(record.id.to_string());
-        if is_instance(&record)
-            && is_directory(&workspace)?
-            && !repository(root).owns_worktree(&workspace)?
-        {
-            return Err(conflict(
-                "worktree directory has no matching private Git registration",
             ));
         }
         retire(root, ledger, record)?;

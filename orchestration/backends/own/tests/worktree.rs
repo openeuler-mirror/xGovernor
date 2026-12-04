@@ -690,6 +690,16 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     let (backend, provider, request) =
         diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
     let directory = provider.run_directory().to_path_buf();
+    let quota = SqliteProviderInstanceLedger::open_with_deployment_quota(
+        &directory.join("platform.sqlite"),
+        &directory.join("quota.sqlite"),
+        &request.context.run_id,
+    )
+    .unwrap();
+    let reservations = || quota.run_capacity_reservations(ProviderKind("worktree".into()));
+    let reserved = reservations().await.unwrap();
+    assert_eq!(reserved.len(), 1);
+    assert_eq!(reserved[0].runtime_id, request.branch_id);
     let instance = provider.list_instances().await.unwrap().pop().unwrap();
     let lease = directory
         .join("worktree/scratch")
@@ -704,10 +714,7 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     drop(backend);
 
     let db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
-    db.execute(
-        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
-        [],
-    ).unwrap();
+    expire_worktree_lease(&db);
     let reap = || {
         OwnBackend::reap_local_run(
             &directory,
@@ -722,9 +729,11 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
         .remaining
         .iter()
         .any(|item| item.kind == "branch" && item.id == request.branch_id));
+    assert_eq!(reservations().await.unwrap().len(), 1);
     drop(lease);
 
     let receipt = reap().await.unwrap().unwrap();
+    assert!(reservations().await.unwrap().is_empty());
     assert_eq!(receipt.status, ReclaimStatus::Complete, "{receipt:?}");
     assert!(receipt.remaining.is_empty());
     let snapshot_count: u32 = db
@@ -737,6 +746,59 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     assert_eq!(snapshot_count, 0);
     assert!(provider.list_instances().await.unwrap().is_empty());
     assert!(!directory.join("worktree/repository").exists());
+}
+
+fn expire_worktree_lease(db: &rusqlite::Connection) {
+    db.execute(
+        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
+        [],
+    ).unwrap();
+}
+
+#[tokio::test]
+async fn reap_preserves_checkout_without_private_git_registration() {
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let directory = provider.run_directory();
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    let repository = directory.join("worktree/repository");
+    let registration = repository
+        .join("worktrees")
+        .join(&instance.instance_id.0)
+        .join("gitdir");
+    let branch_ref = format!("refs/xgovernor/instances/{}", instance.instance_id.0);
+    let commit = git(&repository, &["rev-parse", "--verify", &branch_ref]);
+    fs::remove_file(registration).unwrap();
+    drop(backend);
+
+    expire_worktree_lease(&rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap());
+    let receipt = OwnBackend::reap_local_run(
+        directory,
+        &request.context.run_id,
+        "fixture",
+        Arc::new(TestAgent::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt.status, ReclaimStatus::Unknown);
+    assert!(receipt
+        .remaining
+        .iter()
+        .any(|item| item.kind == "branch" && item.id == request.branch_id));
+    assert!(
+        receipt
+            .message
+            .contains("no matching private Git registration"),
+        "{receipt:?}"
+    );
+    assert!(workspace.join("baseline.sh").is_file());
+    assert_eq!(
+        git(&repository, &["rev-parse", "--verify", &branch_ref]),
+        commit
+    );
 }
 
 #[tokio::test]

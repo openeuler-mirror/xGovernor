@@ -117,7 +117,14 @@ impl OwnBackend {
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
-            Arc::new(SqliteProviderInstanceLedger::open(&ledger_path).map_err(internal)?),
+            Arc::new(
+                SqliteProviderInstanceLedger::open_with_deployment_quota(
+                    &ledger_path,
+                    &directory.join("quota.sqlite"),
+                    run_id,
+                )
+                .map_err(internal)?,
+            ),
             ProviderKind("worktree".into()),
             InstanceManagerConfig::new(1),
         ));
