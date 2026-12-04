@@ -867,11 +867,12 @@ impl<'a> Worker<'a> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in pending {
-            match self.poll_job(&id).await {
-                Ok(Some(JobState::Completed(value))) => self.account_job(&id, &value.usage).await?,
-                Ok(Some(JobState::Failed(value))) => self.account_job(&id, &value.usage).await?,
-                _ => {}
-            }
+            let usage = match self.poll_job(&id).await {
+                Ok(Some(JobState::Completed(value))) => value.usage,
+                Ok(Some(JobState::Failed(value))) => value.usage,
+                _ => continue,
+            };
+            self.account_job(&id, &usage).await?;
         }
         Ok(())
     }
@@ -1348,24 +1349,27 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
     }
 
-    async fn account_job(&mut self, job: &str, usage: &BTreeMap<String, u64>) -> Result<()> {
-        if self.resources.jobs.get(job) == Some(&true) {
-            return Ok(());
-        }
-        let mut delta = Usage::default();
-        Self::add_usage(&mut delta, usage);
-        let known = !usage.contains_key("observed_total_tokens")
-            && (usage.contains_key("total_tokens")
-                || usage.contains_key("tokens")
-                || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens")));
-        delta.token_usage_incomplete = usage.contains_key("observed_total_tokens")
+    async fn account_job(&mut self, job: &str, usage: &BTreeMap<String, u64>) -> Result<bool> {
+        let known = usage.contains_key("total_tokens")
+            || usage.contains_key("tokens")
+            || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens"));
+        let incomplete = usage.contains_key("observed_total_tokens")
             || (!known && self.resources.turn_jobs.contains(job));
+        if self.resources.jobs.get(job) == Some(&true) {
+            return Ok(incomplete);
+        }
+        let mut delta = Usage {
+            token_usage_incomplete: incomplete,
+            ..Usage::default()
+        };
+        Self::add_usage(&mut delta, usage);
         let job_id = job.to_owned();
         self.usage = self
             .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta))
             .await?;
         self.resources.jobs.insert(job.into(), true);
-        self.persist().await
+        self.persist().await?;
+        Ok(incomplete)
     }
 
     async fn poll_job(&self, job: &str) -> Result<Option<JobState>> {
@@ -1404,9 +1408,9 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
                 ),
                 _ => continue,
             };
-            self.account_job(&job, &usage).await?;
+            let incomplete = self.account_job(&job, &usage).await?;
             let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
-            if usage.contains_key("observed_total_tokens") {
+            if incomplete {
                 params.insert("token_usage_incomplete".into(), json!(true));
             }
             if params
@@ -2888,16 +2892,16 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             &run_id,
             manager.run_directory(&run_id)?,
         );
-        worker.account_job("command", &BTreeMap::new()).await?;
+        assert!(!worker.account_job("command", &BTreeMap::new()).await?);
         assert!(!worker.usage.token_usage_incomplete);
         worker
             .resources
             .turn_jobs
             .extend(["partial".into(), "missing".into()]);
         let observed = [("observed_total_tokens".into(), 17)].into();
-        worker.account_job("partial", &observed).await?;
-        worker.account_job("partial", &observed).await?;
-        worker.account_job("missing", &BTreeMap::new()).await?;
+        assert!(worker.account_job("partial", &observed).await?);
+        assert!(worker.account_job("partial", &observed).await?);
+        assert!(worker.account_job("missing", &BTreeMap::new()).await?);
         assert_eq!(worker.usage.tokens, 17);
         assert!(worker.usage.token_usage_incomplete);
         Ok(())

@@ -98,6 +98,7 @@
 | 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
 | Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`、`output_tokens`。 |
 | 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 设 OpenCode 上游模型请求和 shell 工具的秒数。xiaoO 解题使用同一配置，每次非流式模型尝试使用模型请求时限。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
+| Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
 | 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
 | 评测 | `limits.evaluation_timeout_s` 统一覆盖。Generic 和 ZSoft 缺省 180 秒，SWE-bench pytest 和官方评测缺省 1,800 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
 | 暂态重试 | `limits.transient_retries`，缺省重试 3 次。xg-server 可用 `XGOVERNOR_TRANSIENT_RETRIES`。 |

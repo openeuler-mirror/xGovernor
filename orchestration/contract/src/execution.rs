@@ -53,7 +53,6 @@ pub enum Capability {
     Snapshot,
     Fork,
     AgentTurn,
-    /// The backend enforces a host-assigned model token allowance per turn.
     CancelJob,
     Inspect,
     Exec,

@@ -33,10 +33,6 @@ class RpcHostCapabilities:
         timeout_ms = params.get("timeout_ms") or None
         if timeout_ms is None and self.default_timeout_ms is not None:
             timeout_ms = self.default_timeout_ms()
-        if getattr(self, "operation_timeout_ms", None) is not None:
-            remaining = self.operation_timeout_ms()
-            if remaining is not None:
-                timeout_ms = remaining if timeout_ms is None else min(timeout_ms, remaining)
         params = dict(params)
         if timeout_ms is None:
             params.pop("timeout_ms", None)

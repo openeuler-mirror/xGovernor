@@ -20,7 +20,7 @@ from xgovernor_opencode_host.run_opencode_mcts import (
     build_parser,
     opencode_generic_test,
 )
-from xgovernor_mcts.engine.executor import BenchmarkStrategy
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from test_benchmark_strategy import ScriptedHost
 
 
@@ -399,6 +399,14 @@ class AgentTurnExecTests(unittest.TestCase):
             self.assertEqual(len(candidates), 1, candidates)
             self.assertEqual(candidates[0].node.node_id, "root/c0")
             self.assertIn("print('fixed')", candidates[0].artifact)
+
+            executor = RunExecutor(
+                {"plugin_id": "mcts", "run_id": "run", "root_state_id": state,
+                 "granted_capabilities": []},
+                None, lambda *_: None, strategy=BenchmarkStrategy(task), legacy_host_timeouts=True,
+            )
+            with patch.object(executor, "host", adapter), patch.object(executor, "wait_job", waiter.wait_job):
+                self.assertEqual(executor._export_final_files(node)["app.py"], "print('fixed')\n")
 
     def test_selector_excludes_the_root_when_the_solver_candidate_scores_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -141,7 +141,7 @@ impl<C: RunClient> McpServer<C> {
                         .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Confirm the run limits and expected duration before starting. Present unset token or time limits as unlimited (不限). If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
+                    "instructions": "If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
                 })
             }
             "ping" => json!({}),
@@ -369,7 +369,7 @@ fn tools(scope: StartScope) -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Start => (
-                "Start a background run. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. Token and time limits are optional. Confirm the limits and expected duration with the user first. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
+                "Start a background run. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
                 scoped_start_schema(scope),
             ),
             RunAction::Follow => (

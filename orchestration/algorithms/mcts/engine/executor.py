@@ -896,7 +896,6 @@ class RunExecutor:
         self.official_started = False
         self.official_done = False
         if self.managed_parameters is not None:
-            self.host.operation_timeout_ms = self.operation_timeout_ms
             managed_host = self.host
             previous = managed_host.peer.on_notification
 
@@ -1107,8 +1106,6 @@ class RunExecutor:
             return {}
         if task_ops.artifact_reader(task, files=True) is None:
             return {}
-        if self.managed_parameters is None:
-            self.deadline = max(self.deadline, time.monotonic() + 180.0)
         export_timeout_ms = self.operation_timeout_ms()
         if self.managed_parameters is None and export_timeout_ms is not None:
             export_timeout_ms = max(60_000, export_timeout_ms)

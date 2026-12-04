@@ -65,7 +65,7 @@ def trial_server_url() -> str:
 
 
 def trial_enabled(task) -> bool:
-    """URL 已设置即启用（kernel 题也提交；判题成本 2~4 分钟/次，由预算与超时兜底）。
+    """URL 已设置即启用（kernel 题也提交；判题耗时 2~4 分钟/次）。
 
     任何内部错误都视为关闭（保守降级）。
     """
