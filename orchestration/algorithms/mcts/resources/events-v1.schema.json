@@ -226,11 +226,10 @@
               "revision_diff": {"type": "string"},
               "node_id": {"type": "string"},
               "round": {"type": "integer"},
-              "phase": {"type": "string"},
+              "phase": {"enum": ["started", "completed", "unchanged", "failed"]},
               "base_revision": {"type": "integer"},
               "trigger_nodes": {"type": "array", "items": {"type": "string"}},
               "revision": {"type": "integer"},
-              "digest": {"type": "string"},
               "state_ref": {"type": "string"}
             }
           }}}
@@ -241,6 +240,7 @@
             "required": ["node_id", "stage"],
             "properties": {
               "parent_id": {"type": "string"},
+              "round": {"type": "integer"},
               "fork_source": {"type": "string"},
               "error_class": {"type": "string"},
               "node_id": {"type": "string"},
@@ -252,13 +252,12 @@
         {
           "if": {"properties": {"name": {"const": "branch_message"}}},
           "then": {"properties": {"data": {
-            "required": ["node_id", "role", "summary"],
+            "required": ["node_id", "attempt", "summary"],
             "properties": {
               "attempt": {"type": "integer"},
               "stop_reason": {"enum": ["max_turns", "model_output_limit"]},
-              "job_id": {"type": ["string", "null"]},
               "node_id": {"type": "string"},
-              "role": {"type": "string"},
+              "round": {"type": "integer"},
               "summary": {"type": "string"},
               "query": {"type": "string"},
               "tools": {"type": "array", "items": {"type": "string"}}
@@ -268,9 +267,17 @@
         {
           "if": {"properties": {"name": {"const": "parent_choice"}}},
           "then": {"properties": {"data": {
-            "required": ["node_id", "round", "visits", "uct"],
+            "required": ["node_id", "round", "visits", "uct", "candidates"],
             "properties": {
-              "candidates": {"type": "array"},
+              "candidates": {"type": "array", "items": {
+                "type": "object",
+                "required": ["node_id", "visits", "uct"],
+                "properties": {
+                  "node_id": {"type": "string"},
+                  "visits": {"type": "integer"},
+                  "uct": {"type": ["number", "null"]}
+                }
+              }},
               "node_id": {"type": "string"},
               "round": {"type": "integer"},
               "visits": {"type": "integer"},
@@ -285,6 +292,7 @@
             "properties": {
               "node_id": {"type": "string"},
               "attempt": {"type": "integer"},
+              "round": {"type": "integer"},
               "reason": {"type": "string"}
             }
           }}}
@@ -294,13 +302,19 @@
           "then": {"properties": {"data": {
             "required": ["node_id", "feedback", "revision", "score", "purpose"],
             "properties": {
-              "checks": {"type": "array"},
+              "checks": {"type": "array", "items": {
+                "type": "object",
+                "required": ["result", "line"],
+                "properties": {
+                  "result": {"enum": ["pass", "fail"]},
+                  "line": {"type": "string"}
+                }
+              }},
               "node_id": {"type": "string"},
               "feedback": {"type": "string"},
               "revision": {"type": ["integer", "null"]},
               "score": {"type": "number"},
-              "purpose": {"type": "string"},
-              "state_ref": {"type": "string"}
+              "purpose": {"enum": ["solver", "parent_retest", "epoch_retest", "challenge_retest"]}
             }
           }}}
         },
@@ -409,7 +423,8 @@
                 "properties": {
                   "node_id": {"type": "string"},
                   "reason": {"type": "string"},
-                  "partial_output": {"type": "string"}
+                  "partial_output": {"type": "string"},
+                  "truncated": {"type": "boolean"}
                 },
                 "additionalProperties": false
               }

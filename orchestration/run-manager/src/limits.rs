@@ -67,6 +67,13 @@ impl Limits {
         self.validate().map_err(|error| error.to_string())
     }
 
+    pub(crate) fn mcts_detail_max_bytes() -> usize {
+        std::env::var("XG_MCTS_DETAIL_MAX_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4096)
+    }
+
     pub fn configure_worker(&self, command: &mut std::process::Command) {
         use platform_deployment::limits::{GIT_CLONE_TIMEOUT_ENV, TRANSIENT_RETRIES_ENV};
         let limits = self.e2b_bootstrap;

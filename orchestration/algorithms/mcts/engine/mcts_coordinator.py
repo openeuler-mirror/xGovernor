@@ -53,6 +53,7 @@ class Node:
     solver_running: bool = False
     turn_id: int = 0
     fork_source: str | None = None
+    search_round: int | None = None
     progress_sequence: int = 0
     visible_text: str = ''
     failed: bool = False
@@ -216,6 +217,8 @@ class Coordinator:
 
     def _fork_child(self, child, state_id):
         edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
+        if child.search_round is not None:
+            edge["round"] = child.search_round
         if child.fork_source:
             edge["fork_source"] = child.fork_source
         if self.observe:
@@ -236,6 +239,7 @@ class Coordinator:
             for i in range(self.branching):
                 if self.run_context.cancelled: break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
+                child.search_round = self.expansion_count + 1
                 branch = self._fork_child(child, parent.state_id)
                 child.branch_id = branch['branch_id']
                 try:
@@ -314,6 +318,7 @@ class Coordinator:
                         for _ in range(to_add):
                             sibling = self._new_child(job.parent)
                             sibling.fork_source = job.child.node_id
+                            sibling.search_round = job.child.search_round
                             sibling.batch_id = job.child.batch_id
                             queue.append(_Job(job.parent, sibling))
                             job.parent.pending_children += 1
@@ -344,6 +349,7 @@ class Coordinator:
         for _ in range(count):
             child = self._new_child(parent)
             child.batch_id = batch_id
+            child.search_round = self.expansion_count + 1
             queue.append(_Job(parent, child))
         self.expansion_count += 1
         return True
@@ -457,6 +463,7 @@ class Coordinator:
                 for _ in range(max(0, to_add)):
                     child = self._new_child(parent)
                     child.fork_source = source.node_id
+                    child.search_round = source.search_round
                     child.solver_input = source.solver_input
                     child.batch_id = source.batch_id
                     parent.pending_children += 1
@@ -482,6 +489,7 @@ class Coordinator:
                 continue
             child = self._new_child(parent)
             child.fork_source = source.node_id
+            child.search_round = source.search_round
             child.solver_input = source.solver_input
             parent.pending_children += 1
             queue.append(_Job(parent, child))

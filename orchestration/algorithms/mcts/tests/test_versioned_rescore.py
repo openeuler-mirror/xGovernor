@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from test_benchmark_strategy import ExecutorStub, ScriptedHost
+from xgovernor_mcts.bridge.event_validator import load_validator
+from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node, recompute_values
 
 
@@ -104,6 +109,30 @@ class DrainEpochTests(unittest.TestCase):
         coordinator._drain_epoch_if_ready([], {})
         self.assertEqual(called, [])
         self.assertIsNone(coordinator._pending_epoch_revision)
+
+
+class RescoreEventTests(unittest.TestCase):
+    def test_emits_the_revision_of_the_script_actually_scored(self):
+        task = SimpleNamespace(spec=SimpleNamespace(
+            id="generic", oracle_rel_path="verify.sh", snapshot_scoring_oracle=True,
+            evaluation_checks=lambda line: [{"result": "pass", "line": line}],
+        ))
+        strategy = BenchmarkStrategy(task)
+        strategy._published_oracle = (2, b"verify v2", "author-state")
+        executor = ExecutorStub(ScriptedHost())
+        node = Node("root/c0", state_id="state-root")
+        with patch("xgovernor_mcts.engine.executor.task_ops.evaluate", return_value=(1, "PASS")) as score:
+            strategy.rescore_node(executor, node, 1)
+            strategy._rescore_all(executor, Node("root", children=[node]), 2)
+        self.assertEqual([call.args[3] for call in score.call_args_list], [b"verify v2"] * 2)
+        validator = load_validator()
+        for (name, data), purpose in zip(executor.events, ("epoch_retest", "challenge_retest"), strict=True):
+            self.assertEqual((name, data["revision"], data["purpose"]), ("evaluation", 2, purpose))
+            self.assertEqual(data["checks"], [{"result": "pass", "line": "PASS"}])
+            validator.validate({"type": "extension", "payload": {
+                "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:events:1",
+                "name": name, "data": data,
+            }})
 
 
 class RunPolicyTests(unittest.TestCase):
