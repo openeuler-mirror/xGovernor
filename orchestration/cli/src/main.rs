@@ -181,7 +181,7 @@ async fn run() -> Result<()> {
     }
     if let Action::Export { run_id, output } = args.action {
         RunManager::open_read_only(&config.runs_dir)?
-            .with_configuration(&config)
+            .with_run_configuration(&config, &run_id)?
             .export_run(&run_id, &output, config.export_max_bytes)?;
         return Ok(());
     }

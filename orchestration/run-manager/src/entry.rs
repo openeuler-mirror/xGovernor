@@ -37,12 +37,23 @@ pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
 }
 
 /// Prepare the human confirmation prompt without exposing the approval proof.
-pub fn confirmation_view(preview: &Value, config: &Configuration) -> Value {
+pub fn confirmation_view(
+    preview: &Value,
+    config: &Configuration,
+    selection: &BackendSelection,
+) -> Value {
     let mut view = preview.clone();
     if let Some(fields) = view.as_object_mut() {
         fields.remove("confirm_token");
     }
-    crate::redaction::value(&mut view, &crate::worker::configured_secrets(config));
+    let with_model = configured_backend(config, selection)
+        .ok()
+        .and_then(|backend| solver::configured_solver(backend, false).ok())
+        .is_some_and(|(kind, _)| kind.uses_deployment_model());
+    crate::redaction::value(
+        &mut view,
+        &crate::worker::configured_secrets(config, with_model),
+    );
     view
 }
 
@@ -91,7 +102,10 @@ pub async fn admitted_service(
             capabilities: backend.capabilities(),
         }],
     )?
-    .with_configuration(config)
+    .with_secrets(crate::worker::configured_secrets(
+        config,
+        identity.kind.uses_deployment_model(),
+    ))
     .with_admitted_solver(descriptor.kind, identity);
     Ok(Service {
         manager,
@@ -227,9 +241,10 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
             } else {
                 "execution_failed"
             };
-            let message = crate::worker::redact_diagnostic(error.to_string(), config);
+            let manager = manager.with_run_configuration(config, run_id)?;
+            let message = crate::redaction::text(error.to_string(), &manager.secrets);
             // Approval and assembly run before this worker opens any environment.
-            let (manager, run_id) = (manager.clone(), run_id.to_owned());
+            let run_id = run_id.to_owned();
             tokio::task::spawn_blocking(move || {
                 manager.fail_initialization(
                     &run_id,
@@ -405,8 +420,15 @@ assert not sys.stdin.readline()
             RunErrorCode::BackendUnavailable
         );
         assert!(service.manager.find_start(&request.start_key)?.is_none());
-        fs::write(path.join("model.key"), "synthetic")?;
+        fs::write(path.join("model.key"), "")?;
         fs::set_permissions(path.join("model.key"), fs::Permissions::from_mode(0o600))?;
+        let rejected = admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert!(rejected.to_string().contains("credential file is empty"));
+        assert!(service.manager.find_start(&request.start_key)?.is_none());
+        fs::write(path.join("model.key"), "synthetic")?;
         let admitted = admitted_service(&service, &config, &request).await?;
         let run_id = admitted.manager.start_run(request.clone())?.run_id;
         let identity = admitted.manager.solver_identity(&run_id)?.unwrap();

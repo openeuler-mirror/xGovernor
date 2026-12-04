@@ -54,7 +54,6 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
     let mut config = json!({
         "runs_dir": "runs", "algorithms_dir": "algorithms",
         "workspace_approval_key_ref": format!("file:{}", root.join("approval.key").display()),
-        "models":{"solver":{"provider":"test","model":"test","api_base":"https://example.invalid","credential_ref":"env:MODEL"}},
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
             "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30,"opencode_executable":opencode
@@ -75,7 +74,6 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .current_dir(root)
             .env_remove("XG_GO_WORKSPACE_ROOTS")
-            .env("MODEL", "synthetic-model-key")
             .args([
                 "--config",
                 "config.json",

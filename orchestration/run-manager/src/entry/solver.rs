@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::{config::*, Result};
 
-fn configured_solver(
+pub(super) fn configured_solver(
     backend: &BackendDescriptor,
     legacy: bool,
 ) -> Result<(SolverAgentKind, &Path)> {

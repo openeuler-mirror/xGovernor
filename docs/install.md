@@ -67,7 +67,7 @@ export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH
 
 ## 配置
 
-安装完成后，需要填写以下三项：
+默认用 OpenCode 解题。请用运行 xg-go 的账户在 OpenCode 中通过 `/connect` 登录服务商，并在全局配置 `~/.config/opencode/opencode.json` 中写入 `"model": "<provider>/<model>"`。然后配置第 3 项的 E2B 密钥，改用 xiaoO 解题时再配置第 1、2 项。
 
 1. `~/.config/xg-go/config.json`：在 `models.solver` 中把 `api_base` 改为模型服务的端点，把 `model` 改为模型名。其他字段保持不变。
 
@@ -147,7 +147,7 @@ OpenCode 与 dsh 通过 npm 安装，需要 Node.js（OpenCode 需 22.19 或更�
 
 | Agent | 安装 | 说明 |
 | --- | --- | --- |
-| OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 支持 2.3.0 及以上。首次启动后用 `/connect` 连接模型服务，用 `/models` 选择模型 |
+| OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 支持 2.3.0 及以上。按[配置](#配置)登录服务商并设置默认模型 |
 | dsh | `npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1` | 运行 `dsh web --host 127.0.0.1 --no-open`，在打开的本机页面中设置模型。执行 shell 工具需要 Bubblewrap（`bwrap`）或 Landlock |
 | xiaoO | 在 xiaoO 源码目录执行 `cargo install --path apps/endside`（需要 Rust），详见 xiaoO 项目说明 | 需为 v0.2.0 或更高版本。在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中配置模型，密钥通过 `api_key_env` 指定的环境变量传入。用 xiaoO 解题或托管 xiaoO 会话时，需使用 [ACP 预览构建](build.md#准备-xiaoo-预览构建) |
 

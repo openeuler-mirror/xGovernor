@@ -32,7 +32,11 @@ pub async fn command(
     )
     .await?;
     if prompt && io::stdin().is_terminal() && response["status"] == "confirmation_required" {
-        confirm_workspace(&confirmation_view(&response, &entry.config))?;
+        confirm_workspace(&confirmation_view(
+            &response,
+            &entry.config,
+            &request.config.backend,
+        ))?;
         return start_command(
             &entry.service,
             &entry.config,
@@ -74,7 +78,12 @@ mod tests {
             .unwrap();
         let mut preview = confirmation(&request, None);
         preview["goal"] = json!("repair db_password=fictional-preview");
-        let text = serde_json::to_string_pretty(&confirmation_view(&preview, &config)).unwrap();
+        let text = serde_json::to_string_pretty(&confirmation_view(
+            &preview,
+            &config,
+            &request.config.backend,
+        ))
+        .unwrap();
         assert!(!text.contains(preview["confirm_token"].as_str().unwrap()));
         assert!(!text.contains("fictional-preview"));
     }

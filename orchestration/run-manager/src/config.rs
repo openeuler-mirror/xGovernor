@@ -34,6 +34,7 @@ pub struct Configuration {
     /// Private signing key for local workspace approvals (file:/absolute/path).
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
+    #[serde(default)]
     pub models: BTreeMap<String, ModelDescriptor>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
@@ -294,6 +295,12 @@ pub struct DockerDescriptor {
 pub enum SolverAgentKind {
     Opencode,
     Xiaoo,
+}
+
+impl SolverAgentKind {
+    pub(crate) fn uses_deployment_model(self) -> bool {
+        self == Self::Xiaoo
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

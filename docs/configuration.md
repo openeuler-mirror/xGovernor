@@ -2,7 +2,7 @@
 
 ## xg-go 配置
 
-配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。通常只需填写模型和密钥（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
+配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。默认使用 OpenCode 中设置的模型，只需填写 E2B 密钥（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
 
 | 字段 | 缺省值或要求 |
 | --- | --- |
@@ -10,7 +10,7 @@
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
 | `swebench_python` | 仅在运行 SWE-bench 评测时需要。填写评测所用 Python 的绝对路径。 |
-| `models` | 必填对象。以部署自选别名区分模型，后端默认引用 `solver`。 |
+| `models` | 用 xiaoO 解题时填写，以部署自选别名区分模型，后端默认引用 `solver`。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 仅在运行 SWE-bench 或 DeepSWE 评测时需要，安装生成的配置不包含此项。未配置时使用下文“任务和镜像”中的默认设置。 |
@@ -44,7 +44,7 @@
 
 | Agent | 协议 | `capabilities` 支持 |
 | --- | --- | --- |
-| OpenCode 解题 | `openai-completions` | 可声明 `max_tokens`、`context_window` 和文本输入。 |
+| OpenCode 解题 | 由 OpenCode 决定 | 使用 OpenCode 中设置的默认模型和登录凭据。 |
 | xiaoO 解题和会话 | `openai-completions` 用于 `openai`、`openai-compatible`、`deepseek`，`anthropic-messages` 用于 `anthropic` | 可声明 `max_tokens`、`input: ["text"]` 和至少 4,096 token 的 `context_window`。显式 `reasoning` 或图像输入会被拒绝。 |
 | Pi 会话 | `openai-completions`、`openai-responses`、`anthropic-messages` | 支持 `reasoning`、文本或图像输入、上下文和输出 token 上限。省略的字段优先取 Pi 内置目录值。目录中没有的模型必须显式声明 `context_window`，推理与输入类型分别缺省为关闭与文本。 |
 
@@ -57,8 +57,8 @@
 | 后端子对象 | 字段 |
 | --- | --- |
 | `e2b` | `api_url`、`domain`、`envd_scheme`、`credential_ref`、`timeout_secs` 必填。随包示例使用 `https://api.e2b.app`、`e2b.app`、`https`、文件引用、3600 秒。 |
-| `e2b` | `model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
-| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
+| `e2b` | `model` 用于 xiaoO 解题，默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
+| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`model` 用于 xiaoO 解题，默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
 
 **改用 xiaoO 解题。** 在 `backends[].e2b` 或 `backends[].docker` 中加入下面的字段，`executable` 为 worker 主机上 xiaoO [预览构建](build.md#准备-xiaoo-预览构建)的绝对路径。省略时使用 OpenCode。
 
@@ -94,10 +94,10 @@
 
 | 范围 | 配置与默认值 |
 | --- | --- |
-| 每次模型输出 | OpenCode、Pi 和 xiaoO 读取 `models.<name>.capabilities.max_tokens`。提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。xiaoO 在 Anthropic Messages 路径缺省发送 16,384。xiaoO 后台摘要使用 ACP 的独立上限 `limits.summary_llm_max_tokens`。 |
+| 每次模型输出 | Pi 和 xiaoO 读取 `models.<name>.capabilities.max_tokens`。提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。xiaoO 在 Anthropic Messages 路径缺省发送 16,384。xiaoO 后台摘要使用 ACP 的独立上限 `limits.summary_llm_max_tokens`。 |
 | 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
-| Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`、`output_tokens`。 |
-| 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 设 OpenCode 上游模型请求和 shell 工具的秒数。xiaoO 解题使用同一配置，每次非流式模型尝试使用模型请求时限。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
+| Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`。 |
+| 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 分别设模型请求和命令的秒数。模型请求时限用于 xiaoO 解题的每次非流式尝试。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
 | Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
 | 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
 | 评测 | `limits.evaluation_timeout_s` 统一覆盖。Generic 和 ZSoft 缺省 180 秒，SWE-bench pytest 和官方评测缺省 1,800 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |

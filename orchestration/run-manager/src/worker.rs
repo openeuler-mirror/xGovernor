@@ -111,8 +111,8 @@ impl StderrTail {
         self.bytes.extend(chunk);
     }
 
-    fn diagnostic(&self, config: &Configuration) -> (String, bool) {
-        let mut text = redact_diagnostic(String::from_utf8_lossy(&self.bytes).into_owned(), config);
+    fn diagnostic(&self, secrets: &[String]) -> (String, bool) {
+        let mut text = redact_text(String::from_utf8_lossy(&self.bytes).into_owned(), secrets);
         let truncated = trim_stderr_tail(&mut text);
         (text.trim_end().into(), truncated)
     }
@@ -127,10 +127,11 @@ fn trim_stderr_tail(text: &mut String) -> bool {
     start > 0
 }
 
-pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
-    let refs = config
-        .models
-        .values()
+pub(crate) fn configured_secrets(config: &Configuration, with_model: bool) -> Vec<String> {
+    let refs = with_model
+        .then(|| config.models.values())
+        .into_iter()
+        .flatten()
         .map(|model| (model.credential_ref.as_str(), CredentialPurpose::Model))
         .chain(
             config
@@ -145,13 +146,10 @@ pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
             Some(value.as_str().ok()?.to_owned())
         })
         .chain(
-            [
-                "MCTS_OWN_MODEL_KEY",
-                "MCTS_OWN_E2B_KEY",
-                "XGOVERNOR_BEARER_TOKEN",
-            ]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok()),
+            ["MCTS_OWN_E2B_KEY", "XGOVERNOR_BEARER_TOKEN"]
+                .into_iter()
+                .chain(with_model.then_some("MCTS_OWN_MODEL_KEY"))
+                .filter_map(|name| std::env::var(name).ok()),
         )
         .collect();
     let mut secrets: Vec<_> = raw_secrets
@@ -185,10 +183,6 @@ fn redact_result_text(result: &mut Value, secrets: &[String]) {
             scrub(Some(item), secrets);
         }
     }
-}
-
-pub(crate) fn redact_diagnostic(text: String, config: &Configuration) -> String {
-    redact_text(text, &configured_secrets(config))
 }
 
 use crate::redaction::text as redact_text;
@@ -418,7 +412,7 @@ pub(crate) async fn execute_claimed(
     request: StartRequest,
     root: Option<RootDescription>,
 ) -> Result<()> {
-    let manager = manager.with_secrets(configured_secrets(config));
+    let manager = manager.with_run_configuration(config, run_id)?;
     let directory = manager.run_directory(run_id)?;
     let mut backend = backend;
     let recording = if config.record_execution {
@@ -459,7 +453,7 @@ pub(crate) async fn execute_claimed(
             result = Some(value);
         }
         Err(error) => {
-            let message = redact_diagnostic(error.to_string(), config);
+            let message = redact_text(error.to_string(), &manager.secrets);
             worker
                 .ledger(move |manager, id| manager.fail(id, message))
                 .await?;
@@ -970,7 +964,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             .run_with_lease(root, zsoft_directory, swebench_instance, monitor.failure())
             .await;
         if let Err(error) = monitor.stop().await {
-            let message = redact_diagnostic(error.to_string(), self.config);
+            let message = redact_text(error.to_string(), &self.manager.secrets);
             if let Err(record_error) = self
                 .event(EventPayload::Extension {
                     namespace: "run-manager".into(),
@@ -981,7 +975,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
                 })
                 .await
             {
-                let record_error = redact_diagnostic(record_error.to_string(), self.config);
+                let record_error = redact_text(record_error.to_string(), &self.manager.secrets);
                 eprintln!(
                     "run {}: lease monitor stop failed ({message}), diagnostic write failed ({record_error})",
                     self.run_id
@@ -1166,7 +1160,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         } else {
             None
         };
-        let secrets = configured_secrets(self.config);
+        let secrets = self.manager.secrets.clone();
         let mut initialized = false;
         let mut started = false;
         let mut tick = tokio::time::interval(CONTROL_POLL_INTERVAL);
@@ -1580,9 +1574,9 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         let status = match self.deliver_artifacts(&value, &mut result).await {
             Ok(()) => RunStatus::Completed,
             Err(error) => {
-                let message = redact_diagnostic(
+                let message = redact_text(
                     format!("selected-result delivery failed: {error}"),
-                    self.config,
+                    &self.manager.secrets,
                 );
                 let failure = message.clone();
                 self.ledger(move |manager, id| manager.fail(id, failure))
@@ -1759,7 +1753,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         let output = output?;
         let stderr = stderr?;
         if !output.status.success() {
-            let (tail, truncated) = stderr.diagnostic(self.config);
+            let (tail, truncated) = stderr.diagnostic(&self.manager.secrets);
             let mut detail = format!("task patch filter exited with {}", output.status);
             if truncated {
                 detail.push_str(" (stderr truncated)");
@@ -3562,8 +3556,9 @@ exec python3 "$@"
         let run_id = manager.start_run(request).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
             "runs_dir":directory.path(), "algorithms_dir":directory.path(),
-            "models":{"solver":{"provider":"test","model":"test","api_base":"http://localhost",
-                "credential_ref":format!("env:{SECRET_ENV}")}}
+            "backends":[{"kind":"e2b","driver":"own","e2b":{
+                "api_url":"http://localhost","domain":"localhost","envd_scheme":"http",
+                "credential_ref":format!("env:{SECRET_ENV}"),"timeout_secs":60}}]
         }))
         .unwrap();
         std::env::set_var(SECRET_ENV, SECRET);

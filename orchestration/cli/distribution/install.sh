@@ -245,7 +245,7 @@ for name in $packages; do
 done
 config="$HOME/.config/xg-go/config.json"
 printf 'Configuration: %s\n' "$config"
-printf 'Before the first run, set your model in %s (see https://atomgit.com/openeuler/xGovernor/blob/dev/docs/install.md#配置).\n' "$config"
+printf 'For OpenCode, sign in with /connect and set "model": "<provider>/<model>" in ~/.config/opencode/opencode.json for the account running xg-go.\n'
 printf '\n%s\n' 'Optional: to run xg-go by name, add this line to ~/.bashrc'
 case "$packages" in
     *xg-server*) printf '%s\n' '  export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH"' ;;
