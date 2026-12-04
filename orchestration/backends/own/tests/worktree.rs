@@ -268,7 +268,7 @@ async fn execution_interface_on_worktree() {
                         repository: repository.into(),
                         commit: baseline.clone(),
                     },
-                    working_directory: ".".into(),
+                    working_directory: "/testbed".into(),
                     network_policy,
                 },
             })
@@ -451,6 +451,7 @@ async fn execution_interface_on_worktree() {
         }
         backend.cleanup().await.unwrap();
         assert!(provider.list_instances().await.unwrap().is_empty());
+        assert!(!state_dir.join("worktree/repository").exists());
     }
 }
 
@@ -647,7 +648,7 @@ async fn diff_fixture(
                     repository: repository.into(),
                     commit,
                 },
-                working_directory: ".".into(),
+                working_directory: "/testbed".into(),
                 network_policy,
             },
         })
@@ -1070,7 +1071,7 @@ async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
         "lease_ttl_ms": 60_000,
         "tasks": {"swe_bench": {
             "image": "fixture",
-            "working_directory": ".",
+            "working_directory": "/testbed",
             "default_network_policy": "allow_internet",
             "instances": {"fixture": {"repository": repository, "commit": baseline}}
         }}

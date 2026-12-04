@@ -2526,7 +2526,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 repository: repository.into(),
                 commit: git(&["rev-parse", "HEAD"])?,
             },
-            working_directory: ".".into(),
+            working_directory: "/testbed".into(),
             network_policy: NetworkPolicy::AllowInternet,
         };
         execute_claimed(&manager, &config, Arc::new(own), &id, request, Some(root)).await?;
