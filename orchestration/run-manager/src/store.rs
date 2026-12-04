@@ -148,7 +148,7 @@ impl RunManager {
     ) -> Result<Self> {
         let with_model = self
             .solver_identity(run_id)?
-            .is_some_and(|solver| solver.kind == crate::config::SolverAgentKind::Xiaoo);
+            .is_some_and(|solver| solver.kind.uses_deployment_model());
         Ok(self.with_secrets(crate::worker::configured_secrets(config, with_model)))
     }
 

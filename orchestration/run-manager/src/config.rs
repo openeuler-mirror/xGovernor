@@ -297,6 +297,12 @@ pub enum SolverAgentKind {
     Xiaoo,
 }
 
+impl SolverAgentKind {
+    pub(crate) fn uses_deployment_model(self) -> bool {
+        self == Self::Xiaoo
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolverAgent {

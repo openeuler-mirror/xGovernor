@@ -45,6 +45,7 @@ fn unsupported_version() -> RuntimeError {
 }
 
 const ACTIVE_PLUGINS: &[&str] = &[
+    "opencode.models.dev",
     "opencode.provider.opencode",
     "opencode.provider.dynamic",
     "opencode.config.policy",
@@ -317,9 +318,6 @@ async fn import_login(executable: &Path, root: &Path) -> Result<(PathBuf, String
         .map_err(|_| transfer_error())?;
     if !export.wait().await.is_ok_and(|status| status.success()) || !import.status.success() {
         return Err(transfer_error());
-    }
-    if String::from_utf8_lossy(&import.stdout).trim() == "Imported 0 credentials" {
-        return Err(invalid("OpenCode provider has no login credentials"));
     }
     Ok((config, provider))
 }
@@ -665,7 +663,6 @@ impl OpenCodeRuntime {
             .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
             .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
             .env("OPENCODE_FILEWATCHER_DISABLE", "1")
-            .env("OPENCODE_DISABLE_FREE_MODELS", "1")
             .env("OPENCODE_FLAGS", "-all")
             .env("XG_OPERATION_URL", &bridge_url)
             .env("XG_OPERATION_TOKEN", &bridge.token);
@@ -1457,7 +1454,13 @@ fn turn_usage(before: &[Value], after: &[Value]) -> (RuntimeUsage, bool) {
         complete = Some(complete.unwrap_or(true) && input.is_some() && output.is_some());
         usage.input_tokens = add(usage.input_tokens, input);
         usage.output_tokens = add(usage.output_tokens, output);
-        usage.total_tokens = add(usage.total_tokens, tokens["reasoning"].as_u64());
+        for count in [
+            &tokens["reasoning"],
+            &tokens["cache"]["read"],
+            &tokens["cache"]["write"],
+        ] {
+            usage.total_tokens = add(usage.total_tokens, count.as_u64());
+        }
     }
     usage.total_tokens = usage
         .total_tokens

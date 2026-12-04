@@ -49,7 +49,7 @@ pub fn confirmation_view(
     let with_model = configured_backend(config, selection)
         .ok()
         .and_then(|backend| solver::configured_solver(backend, false).ok())
-        .is_some_and(|(kind, _)| kind == crate::config::SolverAgentKind::Xiaoo);
+        .is_some_and(|(kind, _)| kind.uses_deployment_model());
     crate::redaction::value(
         &mut view,
         &crate::worker::configured_secrets(config, with_model),
@@ -104,7 +104,7 @@ pub async fn admitted_service(
     )?
     .with_secrets(crate::worker::configured_secrets(
         config,
-        identity.kind == crate::config::SolverAgentKind::Xiaoo,
+        identity.kind.uses_deployment_model(),
     ))
     .with_admitted_solver(descriptor.kind, identity);
     Ok(Service {

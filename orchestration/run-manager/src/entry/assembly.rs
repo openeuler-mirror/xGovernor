@@ -43,7 +43,7 @@ pub(super) async fn assemble(
         (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
         _ => return Err("own backend requires matching E2B or Docker configuration".into()),
     };
-    let llm = (identity.kind == SolverAgentKind::Xiaoo).then(|| config.resolve_model(model_name));
+    let llm = (identity.kind.uses_deployment_model()).then(|| config.resolve_model(model_name));
     let llm = llm.transpose().map_err(|error| {
         RunError::new(
             RunErrorCode::BackendUnavailable,

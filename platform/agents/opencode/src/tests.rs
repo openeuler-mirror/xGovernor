@@ -14,6 +14,31 @@ fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+#[test]
+fn turn_usage_counts_all_native_tokens_for_new_assistant_messages() {
+    let history = json!({"id":"history","type":"assistant","tokens":{"input":100}});
+    let after = [
+        history.clone(),
+        json!({"id":"tool","type":"assistant","tokens":{
+            "input":10,"output":2,"reasoning":3,"cache":{"read":20,"write":4}
+        }}),
+        json!({"id":"reply","type":"assistant","tokens":{
+            "input":5,"output":6,"reasoning":0,"cache":{"read":40,"write":0}
+        }}),
+    ];
+    assert_eq!(
+        turn_usage(&[history], &after),
+        (
+            RuntimeUsage {
+                input_tokens: 15,
+                output_tokens: 8,
+                total_tokens: 90
+            },
+            true
+        ),
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory() -> TestResult
