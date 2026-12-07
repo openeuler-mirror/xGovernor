@@ -120,16 +120,40 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         }
         return Ok(());
     }
-    if let Action::View { port } = args.action {
+    if let Action::View {
+        runs_dir,
+        port,
+        listen,
+        token_file,
+        public_host,
+        show_share_link,
+    } = args.action
+    {
+        let runs_dir = runs_dir
+            .map(std::path::absolute)
+            .transpose()?
+            .unwrap_or(config.runs_dir);
         let mut command = std::process::Command::new(&config.python_executable);
         command
             .args(["-I", "-m", "xgovernor_viewer", "serve", "--runs-dir"])
-            .arg(&config.runs_dir)
+            .arg(runs_dir)
             .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin");
         if let Some(port) = port {
             command.arg("--port").arg(port.to_string());
+        }
+        if let Some(address) = listen {
+            command.arg("--listen").arg(address);
+        }
+        if let Some(path) = token_file {
+            command.arg("--token-file").arg(std::path::absolute(path)?);
+        }
+        if let Some(host) = public_host {
+            command.arg("--public-host").arg(host);
+        }
+        if show_share_link {
+            command.arg("--show-share-link");
         }
         return Err(command.exec().into());
     }

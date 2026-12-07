@@ -24,7 +24,7 @@ fn viewer_uses_installed_module_from_an_isolated_directory() -> orchestration_ru
     let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
     fs::write(
         site.join("xgovernor_viewer.py"),
-        "import os, sys\nprint(os.getcwd(), sys.flags.isolated, os.getenv('VIEW_CALLER_SECRET', 'unset'), os.environ['PATH'], sep='\\n')\n",
+        "import json, os, sys\nprint(os.getcwd(), sys.flags.isolated, os.getenv('VIEW_CALLER_SECRET', 'unset'), os.environ['PATH'], json.dumps(sys.argv[1:]), sep='\\n')\n",
     )?;
     let caller = root.path().join("caller");
     fs::create_dir(&caller)?;
@@ -45,6 +45,19 @@ fn viewer_uses_installed_module_from_an_isolated_directory() -> orchestration_ru
         .arg("--config")
         .arg(configuration)
         .arg("view")
+        .args([
+            "--runs-dir",
+            "records",
+            "--port",
+            "38766",
+            "--listen",
+            "0.0.0.0",
+            "--token-file",
+            "access-token",
+            "--public-host",
+            "viewer.example",
+            "--show-share-link",
+        ])
         .current_dir(&caller)
         .env("VIEW_CALLER_SECRET", "not-for-the-viewer")
         .env("PATH", "/caller/path")
@@ -54,9 +67,26 @@ fn viewer_uses_installed_module_from_an_isolated_directory() -> orchestration_ru
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let arguments = output
+        .stdout
+        .strip_prefix(b"/\n1\nunset\n/usr/local/bin:/usr/bin:/bin\n")
+        .expect("viewer runs in an isolated environment");
     assert_eq!(
-        output.stdout,
-        b"/\n1\nunset\n/usr/local/bin:/usr/bin:/bin\n"
+        serde_json::from_slice::<serde_json::Value>(arguments)?,
+        json!([
+            "serve",
+            "--runs-dir",
+            caller.join("records"),
+            "--port",
+            "38766",
+            "--listen",
+            "0.0.0.0",
+            "--token-file",
+            caller.join("access-token"),
+            "--public-host",
+            "viewer.example",
+            "--show-share-link",
+        ])
     );
     Ok(())
 }
