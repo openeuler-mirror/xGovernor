@@ -6,7 +6,7 @@ version='@XG_VERSION@'
 mode=
 location=
 packages=xg-go
-plugins=default
+agent=default
 no_viewer=
 
 fail() {
@@ -24,33 +24,32 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --no-plugin)
-            [ "$plugins" = default ] || [ -z "$plugins" ] || fail "choose either --no-plugin or --plugin"
-            plugins=
+            [ "$agent" = default ] || [ "$agent" = skip ] || fail "choose either --no-plugin or --plugin"
+            agent=skip
             ;;
         --plugin)
             [ "$#" -ge 2 ] || fail "--plugin requires a value"
             case "$2" in
-                opencode|xiaoo|dsh) ;;
-                *) fail "unknown plugin: $2 (choose opencode, xiaoo or dsh)" ;;
+                opencode|xiaoo) ;;
+                *) fail "unknown plugin: $2 (choose opencode or xiaoo)" ;;
             esac
-            case "$plugins" in
-                default) plugins=$2 ;;
-                '') fail "choose either --no-plugin or --plugin" ;;
-                *) case " $plugins " in *" $2 "*) ;; *) plugins="$plugins $2" ;; esac ;;
+            case "$agent" in
+                default|"$2") agent=$2 ;;
+                skip) fail "choose either --no-plugin or --plugin" ;;
+                *) fail "choose one agent with --plugin" ;;
             esac
             shift
             ;;
         --with-server) packages='xg-go xg-server' ;;
         --no-viewer) no_viewer=--no-viewer ;;
         -h|--help)
-            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo|dsh]... [--no-plugin] [--with-server] [--no-viewer]'
+            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo] [--no-plugin] [--with-server] [--no-viewer]'
             exit 0
             ;;
         *) fail "unknown option: $1" ;;
     esac
     shift
 done
-[ "$plugins" != default ] || plugins=opencode
 case "$mode" in
     --from) [ -d "$location" ] || fail "release directory not found: $location" ;;
     --base-url)
@@ -96,15 +95,13 @@ log=$(mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX") || {
     fail "cannot create an installation log"
 }
 rollback=
-installed_plugins=
 cleanup() {
     status=$?
     trap - 0 HUP INT TERM
     if [ "$status" -ne 0 ]; then
         case " $rollback " in
             *" xg-go "*)
-                # Plugins registered by this run point at the xg-go being rolled back.
-                for target in $installed_plugins; do
+                for target in $(sed -n 's/^Registered agent plugin: \(opencode\|xiaoo\)$/\1/p' "$log"); do
                     PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target" --uninstall >>"$log" 2>&1 ||
                         printf '%s\n' "install.sh: could not remove the $target plugin" >&2
                 done
@@ -257,25 +254,19 @@ installer = runpy.run_path(sys.argv[1])
 print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
 PYTHON
 ) || show_failure "Reading xg-go configuration"
-for target in $plugins; do
-    case "$target" in
-        opencode) agent_name=OpenCode ;;
-        xiaoo) agent_name=xiaoO ;;
-        dsh) agent_name=dsh ;;
-    esac
-    step "Registering $agent_name plugin" env PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target"
-    installed_plugins="$installed_plugins $target"
-done
+set -- "$config" --install-version "$version" --log "$log"
+if [ "$agent" != default ]; then
+    set -- "$@" --agent "$agent"
+fi
+python3 -IB "$prefix/xg-go/plugins/setup.py" "$@" || show_failure "Setting up agent"
 rollback=
 
-printf '\n'
-for name in $packages; do
-    printf 'Installed %s in %s\n' "$name" "$prefix/$name"
-done
 printf 'Configuration: %s\n' "$config"
-printf 'For OpenCode, sign in with /connect and set "model": "<provider>/<model>" in ~/.config/opencode/opencode.json for the account running xg-go.\n'
 case "$packages" in
-    *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
+    *xg-server*)
+        printf 'Installed xg-server in %s\n' "$prefix/xg-server"
+        printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"'
+        ;;
 esac
 sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"
 sed -n '/^Replay viewer: /p; /^Find the replay viewer address /p; /Start the viewer with: /p' "$log"

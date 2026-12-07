@@ -17,7 +17,7 @@ algorithm included in the bundle.
 
 ```mermaid
 flowchart TD
-    Agent[OpenCode, xiaoO, dsh] --> Go[xg-go]
+    Agent[OpenCode, xiaoO] --> Go[xg-go]
     Shell[Command line] --> Go
     Client[HTTP or MCP client] --> Server[xg-server]
     Server --> Go

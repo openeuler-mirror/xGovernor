@@ -87,6 +87,35 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         );
         return Ok(());
     }
+    let setup_script = config
+        .package_directory
+        .as_ref()
+        .map(|root| root.join("plugins/setup.py"))
+        .filter(|path| path.is_file());
+    if matches!(args.action, Action::Setup) {
+        let script = setup_script.ok_or("Install xg-go from a release to use xg-go setup")?;
+        return Err(std::process::Command::new(&config.python_executable)
+            .arg("-IB")
+            .arg(script)
+            .arg(&config_path)
+            .exec()
+            .into());
+    }
+    if matches!(args.action, Action::Run { .. }) {
+        if let Some(script) = setup_script {
+            let status = std::process::Command::new(&config.python_executable)
+                .arg("-IB")
+                .arg(script)
+                .arg(&config_path)
+                .arg("--check-registration")
+                .status()?;
+            match status.code() {
+                Some(0) => (),
+                Some(1) => return Err("No agent is set up yet. Run: xg-go setup".into()),
+                _ => return Err("Could not check Agent setup. Run: xg-go setup".into()),
+            }
+        }
+    }
     if let Action::Install {
         target,
         config_dir,
@@ -307,6 +336,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .await?,
         )?,
         Action::Algorithms
+        | Action::Setup
         | Action::Install { .. }
         | Action::Reap
         | Action::Export { .. }

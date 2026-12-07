@@ -3,7 +3,7 @@ set -eo pipefail
 
 bash -n "$1"
 source "$1"
-for command in run status result cancel list export reconcile-usage; do
+for command in run status result cancel list export reconcile-usage setup; do
     grep -q "$command" "$1"
 done
 

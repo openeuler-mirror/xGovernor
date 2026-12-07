@@ -1,13 +1,11 @@
 # 安装 xGovernor
 
-本文介绍如何安装 xg-go，并在命令行或 OpenCode、xiaoO、dsh 等 Agent 中使用。部署会话服务 xg-server 见[部署与运维](deploy.md)，自己构建安装包见[从源码构建](build.md)。
+本文介绍如何安装 xg-go，并在命令行或 OpenCode 或 xiaoO 中使用。部署会话服务 xg-server 见[部署与运维](deploy.md)，自己构建安装包见[从源码构建](build.md)。
 
 ## 准备
 
 - Linux 或 macOS 主机（x86_64 或 ARM64），Python 3.11–3.14。
-- OpenCode 2.2.6 或更高版本（xg-go 默认使用 OpenCode 解题），安装方法见[准备入口 Agent](#准备入口-agent)。
-
-如需在 xiaoO 或 dsh 中使用 xg-go，还需安装相应的 Agent，见同一节。
+- 使用前准备 OpenCode 或 xiaoO，见[准备入口 Agent](#准备入口-agent)。也可以先安装 xg-go，再运行 `xg-go setup`。
 
 ## 安装
 
@@ -37,26 +35,20 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
 
 ### 安装选项
 
-默认安装 xg-go 及 OpenCode 插件，所有文件位于当前用户目录下，无需 root 权限。可在安装命令末尾添加以下选项：
+安装器会列出 PATH 上可用的 OpenCode 和 xiaoO，询问要用哪一个。按 Enter 可跳过。没有终端时不询问，没有检测到 Agent 时仍会完成安装。安装后可运行 `xg-go setup` 选择或更换 Agent。
 
-- `--plugin <名称>`：安装指定 Agent 的插件，名称为 `opencode`、`xiaoo` 或 `dsh`；可重复使用以安装多个插件。指定后不再默认安装 OpenCode 插件。
-- `--no-plugin`：仅安装 xg-go，不安装插件。
+- `--plugin opencode` 或 `--plugin xiaoo`：直接选择已安装的 Agent，适用于非交互安装。
+- `--no-plugin`：跳过本次插件注册。
 - `--with-server`：同时安装 xg-server。
 - `--no-viewer`：关闭回放查看器用户服务。
 
 有 systemd 用户实例时，安装器注册并启动 `xg-go-viewer.service`，安装结束时打印实际访问地址。没有用户实例时，安装器给出手动启动提示。访问方式见[回放查看器](viewer.md)。
 
-例如，安装 OpenCode 与 xiaoO 插件并同时安装 xg-server：
+例如，非交互安装并选择 OpenCode：
 
-```bash
-# 在线安装：选项写在 --base-url 的地址之后
-(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0/install.sh | sh -s -- --base-url https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0 --plugin opencode --plugin xiaoo --with-server)
-
-# 离线安装：选项写在 --from 的目录之后
-sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode --plugin xiaoo --with-server
+```sh
+sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode
 ```
-
-安装插件前，需先安装相应的 Agent，见[准备入口 Agent](#准备入口-agent)。安装完成后，也可单独安装或卸载插件，见[安装平台插件](#安装平台插件)。
 
 安装中断后，重新执行同一条命令可继续完成安装。
 
@@ -70,7 +62,7 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode --p
 
 ## 配置
 
-本机运行使用安装器生成的 worktree 配置。请用运行 xg-go 的账户在 OpenCode 中通过 `/connect` 登录服务商，并在全局配置 `~/.config/opencode/opencode.json` 中设置 `"model": "<provider>/<model>"`。要使用 E2B 或改用 xiaoO 解题，请按[配置参考](configuration.md#后端)添加对应设置。
+本机运行使用安装器生成的 worktree 配置。模型在 Agent 中设置。选好 Agent 后，安装器会注册插件并发送一条简短消息来检查模型。模型检查失败时，安装仍会完成。修正 Agent 的模型设置后，可运行 `xg-go setup` 重新检查。E2B 等后端的设置见[配置参考](configuration.md#后端)。
 
 检查安装：
 
@@ -129,7 +121,7 @@ xg-go algorithms
 
 ### 准备入口 Agent
 
-OpenCode 与 dsh 通过 npm 安装，需要 Node.js（OpenCode 需 22.19 或更高，dsh 需 24.9 或更高），可从 [nodejs.org](https://nodejs.org/) 下载。
+通过 npm 安装 OpenCode 需要 Node.js 22.19 或更高，可从 [nodejs.org](https://nodejs.org/) 下载。
 
 | Agent | 安装 | 说明 |
 | --- | --- | --- |
@@ -142,12 +134,10 @@ OpenCode 与 dsh 通过 npm 安装，需要 Node.js（OpenCode 需 22.19 或更�
 ### 安装平台插件
 
 ```sh
-xg-go install --target opencode   # install.sh 已默认安装
-xg-go install --target xiaoo
-xg-go install --target dsh
+xg-go setup
 ```
 
-安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。本机 worktree 直接受理，受理后会在当前对话中跟随进度。E2B 上传会先展示待上传的文件并请求确认。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
+已经设置过的 Agent 会作为默认值，按 Enter 保留。完成设置后重启 Agent，再输入 `/xg-go <目标>` 或 `/mcts <目标>`。本机 worktree 直接受理，受理后会在当前对话中跟随进度。E2B 上传会先展示待上传的文件并请求确认。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。
 
 **示例：在 OpenCode 中运行问候示例**
 
@@ -194,7 +184,7 @@ python3 xg-go/install.py --upgrade
 ```sh
 xg-go reap                                  # 回收已结束运行的沙箱
 xg-go list                                  # 确认没有进行中的运行
-xg-go install --target opencode --uninstall # 卸载插件；其他插件将 opencode 换成 xiaoo 或 dsh
+xg-go install --target opencode --uninstall # 卸载插件；如果选择了 xiaoO，将 opencode 换成 xiaoo
 python3 ~/.local/share/xg-go/uninstall.py --uninstall
 ```
 
@@ -207,7 +197,7 @@ python3 ~/.local/share/xg-go/uninstall.py --uninstall
 - **E2B 额度不足**：用 `xg-go list` 查看是否有未结束的运行，运行 `xg-go reap` 回收后再试。
 - **模型服务连不上或返回 429**：用 `xg-go result RUN_ID` 查看失败原因，核对端点、模型名和密钥；遇到限流时降低并发后重试。主机需要代理时，在启动 xg-go 的环境中设置 `HTTPS_PROXY` 等变量。
 - **结果为 `no_candidates`**：本次没有可交付的补丁。查看 `result.limitations` 中的原因，或在 `xg-go view` 中查看失败的节点。
-- **先装了 xg-go、后装 OpenCode**：确认 `command -v opencode` 能找到 OpenCode。本机 worktree 从 PATH 查找 OpenCode。E2B 可在 `backends[].e2b.opencode_executable` 中指定绝对路径。
+- **先装了 xg-go、后装 OpenCode**：确认 `command -v opencode` 能找到 OpenCode，再运行 `xg-go setup`。本机 worktree 从 PATH 查找 OpenCode。E2B 可在 `backends[].e2b.opencode_executable` 中指定绝对路径。
 - **端口被占用**：查看器省略 `--port` 时从 38765 起寻找空闲端口，也可用 `xg-go view --port N` 指定空闲端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
 
 已知限制见[使用指南](usage.md#已知限制)。

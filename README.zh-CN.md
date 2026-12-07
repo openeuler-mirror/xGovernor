@@ -14,7 +14,7 @@ xGovernor 的编排层 xg-go 使用可选算法协调多个 Agent 和分支，�
 
 ```mermaid
 flowchart TD
-    Agent[OpenCode、xiaoO、dsh] --> Go[xg-go]
+    Agent[OpenCode、xiaoO] --> Go[xg-go]
     Shell[命令行] --> Go
     Client[HTTP 或 MCP 客户端] --> Server[xg-server]
     Server --> Go

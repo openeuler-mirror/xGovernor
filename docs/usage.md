@@ -18,7 +18,7 @@ xg-go algorithms                    # 列出已安装的算法
 
 使用非默认配置时，在子命令前加 `--config PATH`。每个命令的参数用 `xg-go help <命令>` 查看。
 
-在 OpenCode、xiaoO、dsh 中用法相同：`/xg-go <目标>`、`/xg-go status RUN_ID` 等，或用算法名 `/mcts <目标>`。在 Pi、xiaoO 托管会话中也可发送 `/xg-go <目标>`，代码取自会话工作区，`status`、`result`、`cancel` 可省略运行 ID，默认指最近一次运行。
+在 OpenCode 和 xiaoO 中用法相同：`/xg-go <目标>`、`/xg-go status RUN_ID` 等，或用算法名 `/mcts <目标>`。在 xiaoO 托管会话中也可发送 `/xg-go <目标>`，代码取自会话工作区，`status`、`result`、`cancel` 可省略运行 ID，默认指最近一次运行。
 
 ## 发起运行
 
@@ -46,7 +46,7 @@ generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、�
 在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
 通过 SSH 使用终端版 OpenCode 和本机 xg-go 时，提交新的 `/mcts <目标>` 后，输入框上方立即切换到本次任务并显示等待受理；收到运行 ID 后自动刷新 MCTS 树、出题轮次、评分脚本版本和得分。绿色标出选中路径，◆ 标出选中的节点。终态树保留在会话中。输入 `/mcts-tree RUN_ID` 可单独查看实时树或最终树，也可输入 `/mcts-tree` 选择运行。按 Esc 关闭查看窗口。
 
-OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 和 dsh 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在 Pi、xiaoO 托管会话中，`/xg-go status` 查看最近运行。HTTP 客户端为 `/sessions/turns` 请求设置 `Accept: text/event-stream`，可用 `/xg-go follow RUN_ID --after N` 从序号 N 持续接收进度和终态。普通 JSON 调用返回本次查询的画面。
+OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在 xiaoO 托管会话中，`/xg-go status` 查看最近运行。HTTP 客户端为 `/sessions/turns` 请求设置 `Accept: text/event-stream`，可用 `/xg-go follow RUN_ID --after N` 从序号 N 持续接收进度和终态。普通 JSON 调用返回本次查询的画面。
 
 ```sh
 xg-go status RUN_ID                  # 从当前状态开始跟随
@@ -73,9 +73,8 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 | --- | --- | --- |
 | OpenCode | `~/.config/opencode` 下的 `plugins/xg-go.js`、`commands/xg-go.md`、`skills/xg-go/` | `xg-go_run_start` |
 | xiaoO | `~/.config/xiaoo/mcp.json` 的 `mcpServers.xg-go`，Skill 在 `~/.xiaoo/skills/xg-go/` | `mcp__xg-go__run_start` |
-| dsh | `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh`）中的标记块，Skill 在 `$DSH_HOME/skills/xg-go/` | `mcp__xg-go__run_start` |
 
-xiaoO 中显式的 MCP 配置或工作区 `.mcp.json` 优先于用户配置，请确认其中包含 `xg-go`。dsh 请使用支持 MCP 和 Skill 的 `headless` profile。
+xiaoO 中显式的 MCP 配置或工作区 `.mcp.json` 优先于用户配置，请确认其中包含 `xg-go`。
 
 **远端模式。** 插件默认在本机运行 xg-go。要改为连接 xg-server，安装插件前设置：
 
@@ -85,7 +84,7 @@ xiaoO 中显式的 MCP 配置或工作区 `.mcp.json` 优先于用户配置，�
 | `XGOVERNOR_BEARER_TOKEN` | 服务的访问令牌，Agent 启动时从环境读取，不写入配置文件 |
 | `XG_GO_CLIENT_ID` | 只在绑定会话时需要，填会话的写者 ID |
 
-OpenCode 在每次启动时读取这些变量；xiaoO 和 dsh 在安装插件时读取地址和客户端 ID，修改后需重装插件。
+OpenCode 在每次启动时读取这些变量；xiaoO 在安装插件时读取地址和客户端 ID，修改后需重装插件。
 
 ## 结果、导出与回放
 
@@ -128,11 +127,10 @@ SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docke
 
 使用时请留意以下限制。Docker、worktree 后端另见[已知缺陷](deploy.md#已知缺陷)。
 
-- Pi 只能作为 xg-server 托管会话使用，没有本机插件。OpenCode 与 dsh 只提供本机插件，不能作为托管会话。
-- 以数字开头命名的算法不会生成 dsh 斜杠命令，只能通过 Skill 使用。
+- OpenCode 只提供本机插件，不能作为托管会话。
 - 跟随与状态快照显示算法最近报告的 token 用量。完整计量可从 `xg-go view` 或导出结果中查看。
 - 托管会话中，运行在准备阶段（回执只有 `start_key`）时不能取消，等取得 `run_id` 后再取消。
-- 指定会话后端时，Pi 与 xiaoO 的字段不同，分别为 `ext.runtime_pi.backend_id` 与 `ext.xiaoo.backend_id`。
+- 指定 xiaoO 托管会话的后端时，使用 `ext.xiaoo.backend_id`。
 - 模型服务持续限流时，单个分支启动失败可能使整个运行提前结束。
 - 会话回合进行中宿主重启时，会话可能恢复到回合开始前的状态，而工作区的改动已经发生。
 - 失败的运行经 `xg-go reap` 回收后，`status` 仍可能显示清理状态未知，以 `reap` 的输出为准。
