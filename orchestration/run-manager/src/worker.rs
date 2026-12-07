@@ -453,7 +453,11 @@ pub(crate) async fn execute_claimed(
             result = Some(value);
         }
         Err(error) => {
-            let message = redact_text(error.to_string(), &manager.secrets);
+            let reason = match error.downcast_ref::<BackendError>() {
+                Some(BackendError::Rejected { message, .. }) => message.clone(),
+                _ => error.to_string(),
+            };
+            let message = redact_text(reason, &manager.secrets);
             worker
                 .ledger(move |manager, id| manager.fail(id, message))
                 .await?;

@@ -1531,7 +1531,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
         .contains("event: receipt"));
     let progress = body.frame().await.unwrap().unwrap().into_data().unwrap();
     let progress = std::str::from_utf8(&progress).unwrap();
-    assert!(progress.contains("event: progress") && progress.contains("当前 · 阶段 Accepted"));
+    assert!(progress.contains("event: progress") && progress.contains("Phase Accepted"));
     let streamed_id = serde_json::from_str::<serde_json::Value>(
         std::str::from_utf8(&receipt)
             .unwrap()
@@ -1554,7 +1554,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
         .unwrap();
     let rest = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let rest = std::str::from_utf8(&rest).unwrap();
-    assert!(rest.contains("结束 · Completed") && rest.contains("\"terminal\":true"));
+    assert!(rest.contains("Finished · Completed") && rest.contains("\"terminal\":true"));
     let turn = |verb: String| {
         json!({
             "runtime_id":"runtime-1","text":format!("/xg-go {verb}"),"lease":{"client_id":"owner"}
@@ -1593,12 +1593,12 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     let rows = page["rows"].as_array().unwrap();
     assert!(rows
         .iter()
-        .any(|line| line.as_str().unwrap().starts_with("#2 ")));
+        .any(|line| line.as_str().unwrap().ends_with("Running: worker running")));
     assert!(rows
         .iter()
-        .all(|line| !line.as_str().unwrap().starts_with("#1 ")));
+        .all(|line| !line.as_str().unwrap().contains("awaiting worker")));
     let text = page["text"].as_str().unwrap();
-    assert!(!text.contains("#1 ") && text.contains("结束 · Completed"));
+    assert!(!text.contains("awaiting worker") && text.contains("Finished · Completed"));
     let query = |verb| send(restarted.clone(), turns, turn(verb));
     assert_eq!(query("status".into()).await.1["run"]["run_id"], accepted[1]);
     assert_eq!(query("result".into()).await.1["run"]["run_id"], accepted[1]);

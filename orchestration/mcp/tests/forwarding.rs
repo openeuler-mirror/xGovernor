@@ -21,6 +21,7 @@ enum Reply {
     Start(StartResponse),
     Status(StatusResponse),
     StatusAfterPolls(StatusResponse),
+    FailedStatus(StatusResponse),
     Cancel(CancelResponse),
     Result(ResultResponse),
     List(ListResponse),
@@ -77,7 +78,9 @@ impl RunClient for &LocalClient {
                     .map_or(request.after_sequence, |event| event.sequence);
                 Ok(response)
             }
-            Reply::Status(mut response) | Reply::StatusAfterPolls(mut response) => {
+            Reply::Status(mut response)
+            | Reply::StatusAfterPolls(mut response)
+            | Reply::FailedStatus(mut response) => {
                 if !response.events.is_empty() {
                     response
                         .events
@@ -111,6 +114,15 @@ impl RunClient for &LocalClient {
             .push((RunAction::Result, json!(request)));
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
+            Reply::FailedStatus(response) => Ok(ResultResponse {
+                run: response.run,
+                patch_view: response.patch_view,
+                result: None,
+                failure: Some(orchestration_contract::execution::Failure {
+                    code: "execution_failed".into(),
+                    message: "OpenCode has no default model configured".into(),
+                }),
+            }),
             _ => panic!("unexpected action"),
         }
     }
@@ -224,7 +236,7 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         assert!(response["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("阶段 Running"));
+            .contains("Phase Running"));
     }
     assert_eq!(*client.calls.lock().unwrap(), expected_calls);
 
@@ -296,9 +308,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
                     .collect(),
                 },
             },
-            approval: StartApproval {
-                workspace: None,
-            },
+            approval: StartApproval { workspace: None },
             source_session: None,
         },
         Reply::Start(StartResponse {
@@ -416,8 +426,15 @@ async fn list_preserves_filters_and_pagination() {
 #[tokio::test]
 async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
     let event = |sequence, kind, payload: Value| {
+        let timestamp = match sequence {
+            4 => "2026-01-01T00:00:12Z",
+            5 => "2026-01-01T00:00:13Z",
+            6 => "2026-01-01T00:59:59Z",
+            7 => "2026-01-01T01:00:00Z",
+            _ => "2026-01-01T00:00:00Z",
+        };
         serde_json::from_value(json!({
-            "run_id":"run", "sequence":sequence, "timestamp":"2026-01-01T00:00:00Z",
+            "run_id":"run", "sequence":sequence, "timestamp":timestamp,
             "source":{"source":"worker","source_sequence":sequence},"type":kind,"payload":payload
         }))
         .unwrap()
@@ -431,8 +448,8 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
             events: vec![
                 event(
                     1,
-                    "node",
-                    json!({"node_id":"left","role":"solver","parents":[],"status":"running"}),
+                    "lifecycle",
+                    json!({"status":"accepted","summary":"accepted; awaiting worker","cleanup":"pending"}),
                 ),
                 event(
                     2,
@@ -444,8 +461,41 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
                     "selection",
                     json!({"candidate_ids":["left"],"reason":"highest score"}),
                 ),
+                event(
+                    4,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"branch_message",
+                        "data":{"node_id":"left","job_id":"internal","query":"private prompt",
+                                "summary":"Thinking.\n<solution>Done.\nSecond line.</solution>"}
+                    }),
+                ),
+                event(
+                    5,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"plugin.progress",
+                        "data":{"summary":"submission selector candidates=2 min_score=1.0"}
+                    }),
+                ),
+                event(
+                    6,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"evaluation",
+                        "data":{"node_id":"left","score":0.75,"revision":1,"purpose":"challenge_retest"}
+                    }),
+                ),
+                event(
+                    7,
+                    "extension",
+                    json!({
+                        "namespace":"mcts","version":"1","schema":"events","name":"search_stopped",
+                        "data":{"reason":"node_budget"}
+                    }),
+                ),
             ],
-            next_sequence: 3,
+            next_sequence: 7,
             has_more: false,
         })),
     };
@@ -456,10 +506,14 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
         .unwrap();
     let result = &page["result"]["structuredContent"]["result"];
     let text = result["text"].as_str().unwrap();
-    assert!(!text.contains("#1") && !text.contains("#2"));
-    assert!(text.contains("#3") && text.contains("最高分 0.75 left"));
-    assert!(text.contains("活跃 无") && text.contains("17 字节"));
-    assert_eq!(result["next_sequence"], 3);
+    assert!(!text.contains("awaiting worker") && !text.contains("left scored"));
+    assert!(text.contains("0:00 Selected left") && text.contains("Best 0.75 left"));
+    assert!(text.contains("Active none") && text.contains("17 bytes"));
+    assert!(text.lines().any(|line| line == "0:12 left replied: Done."));
+    assert!(!text.contains("candidates="));
+    assert!(text.contains("59:59 left evaluated 0.75 (v1) · challenge retest"));
+    assert!(text.contains("1:00:00 Search stopped: node limit"));
+    assert_eq!(result["next_sequence"], 7);
     assert_eq!(result["terminal"], true);
     assert!(client
         .calls
@@ -476,8 +530,11 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     let client = LocalClient {
         calls: Mutex::new(Vec::new()),
         request_fixture: None,
-        response: Ok(Reply::Status(StatusResponse {
-            run: summary(RunStatus::Failed),
+        response: Ok(Reply::FailedStatus(StatusResponse {
+            run: RunSummary {
+                cleanup: CleanupStatus::Complete,
+                ..summary(RunStatus::Failed)
+            },
             events,
             next_sequence: 5,
             has_more: false,
@@ -496,7 +553,7 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     };
     let first = page(0).await;
     assert_eq!(first.next_sequence, 2);
-    assert!(first.has_more && !first.terminal && !first.text.contains("#3"));
+    assert!(first.has_more && !first.terminal && !first.text.contains("Selected a"));
     let status = orchestration_mcp::follow::status(
         &&client,
         StatusRequest {
@@ -514,15 +571,21 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
             && !display.contains("Failed")
     );
     let next = page(first.next_sequence).await;
-    assert!(next.text.contains("#3") && !next.text.contains("#1"));
+    assert!(next.text.contains("0:00 Selected a") && !next.text.contains("forked from root"));
     assert_eq!(next.next_sequence, 4);
     let end = page(next.next_sequence).await;
-    assert!(end.terminal && end.text.contains("#5 a score=—") && end.text.contains("无可应用改动"));
+    let reason = "OpenCode has no default model configured";
+    assert!(end.terminal && end.text.contains("0:00 a scored —"));
+    assert!(end.text.contains(&format!("0:00 Failed: {reason}")));
+    let finished = format!("Finished · Failed · {reason} · Cleanup Complete");
+    assert!(end.text.ends_with(&finished));
     let latest = orchestration_mcp::follow::Follow::default()
         .read(&&client, "run", None)
         .await
         .unwrap();
-    assert!(latest.text.starts_with("历史 #6 Failed"));
+    assert!(latest.text.starts_with("Phase Failed"));
+    assert!(latest.text.contains(&format!("0:00 Failed: {reason}")));
+    assert!(latest.text.ends_with(&finished));
 }
 
 #[tokio::test]
@@ -581,7 +644,7 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         let page = response().await;
         let text = page["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("next_sequence=8 terminal=true\n"));
-        assert!(text.contains("结束"));
+        assert!(text.contains("Finished"));
         caller_output.shutdown().await.unwrap();
     },);
     served.unwrap();

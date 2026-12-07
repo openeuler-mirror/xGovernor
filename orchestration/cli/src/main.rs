@@ -1,4 +1,5 @@
 mod follow;
+mod output;
 mod start;
 use std::io::IsTerminal;
 
@@ -23,6 +24,9 @@ struct Arguments {
     /// Explicit unified configuration; no legacy environment fallback.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Emit structured JSON for scripts.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     action: Action,
 }
@@ -33,6 +37,9 @@ enum Action {
     Run {
         #[arg(long, conflicts_with = "direct")]
         request: Option<PathBuf>,
+        /// Print the receipt and leave the run in the background.
+        #[arg(long)]
+        detach: bool,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -46,16 +53,14 @@ enum Action {
         #[arg(long, requires = "request")]
         confirm_workspace: Option<String>,
     },
-    /// Print live run progress. Ctrl-C detaches the observer.
-    Follow {
+    /// Follow a run in the terminal, or return one snapshot for scripts.
+    Status {
         run_id: String,
-        #[arg(long, alias = "from")]
+        #[arg(long, aliases = ["after", "from"])]
         after_sequence: Option<u64>,
-        /// Emit one JSON progress view per update for plugin hosts.
         #[arg(long)]
-        frames: bool,
+        limit: Option<u32>,
     },
-    Status(Query),
     Cancel(Query),
     Result(Query),
     /// Write a portable JSON run record to a new file.
@@ -101,21 +106,56 @@ struct Query {
     words: Vec<String>,
 }
 
+impl Arguments {
+    fn normalize_output_flags(&mut self) {
+        let words = match &mut self.action {
+            Action::Run { direct, detach, .. } => {
+                *detach |= take_flag(direct, "--detach");
+                direct
+            }
+            Action::Result(query) | Action::List(query) => &mut query.words,
+            _ => return,
+        };
+        self.json |= take_flag(words, "--json");
+    }
+}
+
+fn take_flag(words: &mut Vec<String>, flag: &str) -> bool {
+    let mut options = true;
+    let mut found = false;
+    words.retain(|word| {
+        options &= word != "--";
+        let matched = options && word == flag;
+        found |= matched;
+        !matched
+    });
+    found
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(error) = run().await {
+    let mut args = Arguments::parse();
+    args.normalize_output_flags();
+    let human = !args.json && std::io::stdout().is_terminal();
+    if let Err(error) = run(args, human).await {
         eprintln!(
             "{}",
-            error
-                .downcast_ref::<RunError>()
-                .map_or_else(|| error.to_string(), RunError::json)
+            error.downcast_ref::<RunError>().map_or_else(
+                || error.to_string(),
+                |error| {
+                    if human {
+                        output::first_line(&error.message)
+                    } else {
+                        error.json()
+                    }
+                }
+            )
         );
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let args = Arguments::parse();
+async fn run(args: Arguments, human: bool) -> Result<()> {
     let path = match args.config {
         Some(path) => path,
         None => {
@@ -199,7 +239,7 @@ async fn run() -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status(_) | Action::Result(_) | Action::List(_) | Action::Follow { .. }
+        Action::Status { .. } | Action::Result(_) | Action::List(_)
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -212,19 +252,21 @@ async fn run() -> Result<()> {
         executable: std::env::current_exe()?,
     };
     let query_verb = match &args.action {
-        Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
-        _ => "list",
+        Action::List(_) => "list",
+        _ => "",
     };
     let value = match args.action {
         Action::Run {
             request,
+            detach,
             direct,
             algorithm,
             confirm_workspace,
         } => {
-            if let Some(path) = request {
+            let client = start::McpEntry { service, config };
+            let value = if let Some(path) = request {
                 let wire =
                     serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?
                         .0;
@@ -232,37 +274,67 @@ async fn run() -> Result<()> {
                     wire,
                     algorithm.as_deref(),
                     None,
-                    Some(&config),
+                    Some(&client.config),
                 )?;
-                start::run(&service, &config, request, confirm_workspace).await?
+                start::run(
+                    &client.service,
+                    &client.config,
+                    request,
+                    confirm_workspace,
+                    !args.json,
+                )
+                .await?
             } else {
                 start::command(
-                    &start::McpEntry { service, config },
+                    &client,
                     Command::words(direct, true)?,
                     algorithm.as_deref(),
                     true,
+                    !args.json,
                 )
                 .await?
+            };
+            if human {
+                output::run(&value);
+                if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
+                    follow::run(&client, run, None, None).await?;
+                }
+                return Ok(());
             }
+            value
         }
-        Action::Status(query)
-        | Action::Cancel(query)
-        | Action::Result(query)
-        | Action::List(query) => {
+        Action::Status {
+            run_id,
+            after_sequence,
+            limit,
+        } => {
+            let client = start::McpEntry { service, config };
+            if human {
+                return follow::run(&client, &run_id, after_sequence, limit).await;
+            }
+            let mut words = vec!["status".to_owned()];
+            if let Some(after) = after_sequence {
+                words.extend(["--after-sequence".into(), after.to_string()]);
+            }
+            if let Some(limit) = limit {
+                words.extend(["--limit".into(), limit.to_string()]);
+            }
+            words.extend(["--".into(), run_id]);
+            Command::words(words, false)?.query(&client, None).await?
+        }
+        Action::Cancel(query) | Action::Result(query) | Action::List(query) => {
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
-            Command::words(words, false)?
-                .query(&start::McpEntry { service, config }, None)
-                .await?
-        }
-        Action::Follow {
-            run_id,
-            after_sequence,
-            frames,
-        } => {
             let client = start::McpEntry { service, config };
-            return follow::run(&client, &run_id, after_sequence, frames).await;
+            let value = Command::words(words, false)?.query(&client, None).await?;
+            match (human, query_verb) {
+                (true, "result") => {
+                    return output::result(&client, serde_json::from_value(value)?, None).await
+                }
+                (true, "list") => return output::list(&client, value).await,
+                _ => value,
+            }
         }
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
@@ -294,12 +366,6 @@ async fn run() -> Result<()> {
             unreachable!()
         }
     };
-    if std::io::stdout().is_terminal() && query_verb == "status" {
-        if let Some(display) = value["display"].as_str() {
-            println!("{display}");
-            return Ok(());
-        }
-    }
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
@@ -309,6 +375,20 @@ mod tests {
     use super::*;
     use orchestration_run_manager::entry::{command::CommandSource, normalize_start_request};
     use serde_json::json;
+
+    #[test]
+    fn run_output_flags_leave_positional_arguments_after_the_separator() {
+        let mut args = Arguments::try_parse_from([
+            "xg-go", "run", "repair", "--detach", "--json", "--", "--detach",
+        ])
+        .unwrap();
+        args.normalize_output_flags();
+        let Action::Run { detach, direct, .. } = args.action else {
+            unreachable!();
+        };
+        assert!(args.json && detach);
+        assert_eq!(direct, ["repair", "--", "--detach"]);
+    }
 
     #[test]
     fn direct_flags_build_the_same_request_as_json() {
