@@ -1,0 +1,97 @@
+#[derive(Parser)]
+#[command(
+    name = "xg-go",
+    bin_name = "xg-go",
+    about = "Run algorithms in durable background workers"
+)]
+struct Arguments {
+    /// Explicit unified configuration; no legacy environment fallback.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Emit structured JSON for scripts.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Start a background run from flags or a JSON request.
+    Run {
+        #[arg(long, conflicts_with = "direct")]
+        request: Option<PathBuf>,
+        /// Print the receipt and leave the run in the background.
+        #[arg(long)]
+        detach: bool,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "GOAL AND OPTIONS"
+        )]
+        direct: Vec<String>,
+        /// Installed algorithm name. Defaults to mcts when the request omits it.
+        #[arg(short, long)]
+        algorithm: Option<String>,
+        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
+        #[arg(long, requires = "request")]
+        confirm_workspace: Option<String>,
+    },
+    /// Follow a run in the terminal, or return one snapshot for scripts.
+    Status {
+        run_id: String,
+        #[arg(long, aliases = ["after", "from"])]
+        after_sequence: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Cancel(Query),
+    Result(Query),
+    /// Write a portable JSON run record to a new file.
+    Export {
+        run_id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Serve the local run viewer in the foreground.
+    View {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    List {
+        /// Print one recent run ID per line.
+        #[arg(long)]
+        ids: bool,
+        #[command(flatten)]
+        query: Query,
+    },
+    Mcp,
+    /// List the installed algorithms.
+    Algorithms,
+    /// Settle expired own E2B resources from durable run journals.
+    Reap,
+    /// Reconcile the recorded model usage of an interrupted run.
+    ReconcileUsage {
+        run_id: String,
+    },
+    Install {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        uninstall: bool,
+    },
+    #[command(hide = true)]
+    Worker {
+        #[arg(long, hide = true)]
+        supervise: bool,
+        run_id: String,
+    },
+}
+
+#[derive(clap::Args)]
+struct Query {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    words: Vec<String>,
+}

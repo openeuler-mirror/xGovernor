@@ -74,7 +74,7 @@ def snapshot(root, commit, source):
 
 
 def cargo_build(source, profile, env, target):
-    cargo = ['cargo', 'build', '--locked', '--profile', profile,
+    cargo = ['cargo', 'build', '--locked', '--message-format=json-render-diagnostics', '--profile', profile,
              '-p', 'orchestration-cli', '-p', 'session-server', '-p', 'platform-agent-pi',
              '--bin', 'xg-go', '--bin', 'xg-server', '--bin', 'pi-worker']
     flags = env.get('CARGO_ENCODED_RUSTFLAGS')
@@ -88,8 +88,12 @@ def cargo_build(source, profile, env, target):
     if target:
         cargo.extend(('--target', target))
         target_dir /= target
-    subprocess.run(cargo, check=True, cwd=source, env=env)
-    return target_dir / ('debug' if profile == 'dev' else 'release')
+    output = subprocess.check_output(cargo, cwd=source, env=env, text=True)
+    cli = 'path+' + (source / 'orchestration/cli').as_uri()
+    completion = next(Path(event['out_dir']) / 'xg-go.bash'
+                      for event in map(json.loads, output.splitlines())
+                      if event['reason'] == 'build-script-executed' and event['package_id'].split('#')[0] == cli)
+    return target_dir / ('debug' if profile == 'dev' else 'release'), completion
 
 
 def python_wheels(source, wheelhouse, work, env, wheel_platform):
@@ -112,7 +116,7 @@ def python_wheels(source, wheelhouse, work, env, wheel_platform):
                    check=True, env=env)
 
 
-def stage_package(package, source, target, work, env, wheel_platform):
+def stage_package(package, source, target, work, env, wheel_platform, completion):
     package.mkdir()
     shutil.copy2(source / DISTRIBUTION / 'install.py', package)
     bin_dir = package / 'bin'
@@ -131,6 +135,9 @@ def stage_package(package, source, target, work, env, wheel_platform):
         shutil.copy2(source / DISTRIBUTION / 'xg-server.service', package / 'share')
         shutil.copy2(source / DISTRIBUTION / 'server.env.example', package / 'share')
     else:
+        bash_completion = package / 'share/bash-completion/xg-go'
+        bash_completion.parent.mkdir()
+        shutil.copy2(completion, bash_completion)
         shutil.copytree(source / 'orchestration/cli/examples', package / 'examples')
         for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
             shutil.copytree(source / 'orchestration' / directory, package / directory)
@@ -209,10 +216,10 @@ def main():
             launcher.chmod(0o755)
             if wheel_platform:
                 env.update(npm_config_cpu=npm_cpu, npm_config_os='linux')
-            target = cargo_build(source, args.profile, env, args.target)
+            target, completion = cargo_build(source, args.profile, env, args.target)
             for name, archive in zip(names, archives):
                 package = work / name
-                stage_package(package, source, target, work, env, wheel_platform)
+                stage_package(package, source, target, work, env, wheel_platform, completion)
                 distribution = dict(metadata, name=name, version=version, files=package_inventory(source, package))
                 (package / 'distribution.json').write_text(
                     json.dumps(distribution, sort_keys=True, indent=2) + '\n', encoding='utf-8')

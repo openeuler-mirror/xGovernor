@@ -14,97 +14,7 @@ use orchestration_run_manager::{
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(
-    name = "xg-go",
-    bin_name = "xg-go",
-    about = "Run algorithms in durable background workers"
-)]
-struct Arguments {
-    /// Explicit unified configuration; no legacy environment fallback.
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// Emit structured JSON for scripts.
-    #[arg(long, global = true)]
-    json: bool,
-    #[command(subcommand)]
-    action: Action,
-}
-
-#[derive(Subcommand)]
-enum Action {
-    /// Start a background run from flags or a JSON request.
-    Run {
-        #[arg(long, conflicts_with = "direct")]
-        request: Option<PathBuf>,
-        /// Print the receipt and leave the run in the background.
-        #[arg(long)]
-        detach: bool,
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "GOAL AND OPTIONS"
-        )]
-        direct: Vec<String>,
-        /// Installed algorithm name. Defaults to mcts when the request omits it.
-        #[arg(short, long)]
-        algorithm: Option<String>,
-        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
-        #[arg(long, requires = "request")]
-        confirm_workspace: Option<String>,
-    },
-    /// Follow a run in the terminal, or return one snapshot for scripts.
-    Status {
-        run_id: String,
-        #[arg(long, aliases = ["after", "from"])]
-        after_sequence: Option<u64>,
-        #[arg(long)]
-        limit: Option<u32>,
-    },
-    Cancel(Query),
-    Result(Query),
-    /// Write a portable JSON run record to a new file.
-    Export {
-        run_id: String,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Serve the local run viewer in the foreground.
-    View {
-        #[arg(long)]
-        port: Option<u16>,
-    },
-    List(Query),
-    Mcp,
-    /// List the installed algorithms.
-    Algorithms,
-    /// Settle expired own E2B resources from durable run journals.
-    Reap,
-    /// Reconcile the recorded model usage of an interrupted run.
-    ReconcileUsage {
-        run_id: String,
-    },
-    Install {
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        config_dir: Option<PathBuf>,
-        #[arg(long)]
-        uninstall: bool,
-    },
-    #[command(hide = true)]
-    Worker {
-        #[arg(long, hide = true)]
-        supervise: bool,
-        run_id: String,
-    },
-}
-
-#[derive(clap::Args)]
-struct Query {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    words: Vec<String>,
-}
+include!("arguments.rs");
 
 impl Arguments {
     fn normalize_output_flags(&mut self) {
@@ -113,7 +23,11 @@ impl Arguments {
                 *detach |= take_flag(direct, "--detach");
                 direct
             }
-            Action::Result(query) | Action::List(query) => &mut query.words,
+            Action::Result(query) => &mut query.words,
+            Action::List { ids, query } => {
+                *ids |= take_flag(&mut query.words, "--ids");
+                &mut query.words
+            }
             _ => return,
         };
         self.json |= take_flag(words, "--json");
@@ -239,7 +153,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status { .. } | Action::Result(_) | Action::List(_)
+        Action::Status { .. } | Action::Result(_) | Action::List { .. }
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -251,10 +165,11 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         configuration: config_path,
         executable: std::env::current_exe()?,
     };
+    let ids = matches!(args.action, Action::List { ids: true, .. });
     let query_verb = match &args.action {
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
-        Action::List(_) => "list",
+        Action::List { .. } => "list",
         _ => "",
     };
     let value = match args.action {
@@ -322,12 +237,21 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             words.extend(["--".into(), run_id]);
             Command::words(words, false)?.query(&client, None).await?
         }
-        Action::Cancel(query) | Action::Result(query) | Action::List(query) => {
+        Action::Cancel(query) | Action::Result(query) | Action::List { query, .. } => {
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
             let client = start::McpEntry { service, config };
-            let value = Command::words(words, false)?.query(&client, None).await?;
+            let command = Command::words(words, false)?;
+            if ids {
+                let request = command.list_request()?;
+                let page = client.service.manager.list_recent_runs(request)?;
+                for run in page.runs {
+                    println!("{}", run.run_id);
+                }
+                return Ok(());
+            }
+            let value = command.query(&client, None).await?;
             match (human, query_verb) {
                 (true, "result") => {
                     return output::result(&client, serde_json::from_value(value)?, None).await

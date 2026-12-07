@@ -17,6 +17,19 @@ import install
 
 
 class InstallTest(unittest.TestCase):
+    def test_command_link_selects_path_or_falls_back(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
+            home = Path(temp)
+            local_bin = home / '.local/bin'
+            for path, uid, expected in [
+                (f'{home / "bin"}:{local_bin}:/usr/bin', 0, (local_bin / 'xg-go', True)),
+                ('/usr/local/bin:/usr/bin', 0, (Path('/usr/local/bin/xg-go'), True)),
+                ('/usr/bin', 1000, (local_bin / 'xg-go', False)),
+            ]:
+                with self.subTest(path=path, uid=uid), patch.dict(os.environ, HOME=temp, PATH=path):
+                    with patch.object(os, 'geteuid', return_value=uid):
+                        self.assertEqual(install.command_link(), expected)
+
     def test_custom_deployment_uninstalls_using_manifest_without_credentials(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -30,6 +43,11 @@ class InstallTest(unittest.TestCase):
             (bootstrap / 'helper.py').write_text('# distribution helper')
             (bootstrap / 'command_tree.py').write_text('# distribution command supervisor')
             (bundle / 'bin/xg-go').touch()
+            script = bundle / 'share/bash-completion/xg-go'
+            script.parent.mkdir()
+            script.write_text('# xg-go Bash completion')
+            link = root / '.local/bin/xg-go'
+            completion = root / 'xdg/bash-completion/completions/xg-go'
             shutil.copy2(install.__file__, bundle / 'install.py')
             (bundle / 'examples/config.json').write_text(json.dumps({
                 'models': {'solver': {'credential_ref': 'file:solver.key'}}, 'backends': [],
@@ -45,15 +63,23 @@ class InstallTest(unittest.TestCase):
                 prefix = root / f'install{index}'
                 config = root / f'config{index}' / 'config.json'
                 with (
-                    patch.dict(os.environ, {'HOME': str(root)}),
+                    patch.dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / 'xdg'),
+                               PATH=f'{link.parent}:{os.environ["PATH"]}'),
                     patch.object(install, '__file__', str(bundle / 'install.py')),
                     patch.object(sys, 'argv', ['install.py', '--prefix', str(prefix), '--config', str(config)]),
                     patch.object(install.subprocess, 'run'),
                     patch.object(install, 'relocate_venv'),
                     patch.object(install.shutil, 'which', return_value='/usr/bin/opencode'),
-                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
                 ):
                     install.main()
+                if index == 0:
+                    self.assertEqual(link.readlink(), prefix / 'bin/xg-go')
+                    self.assertEqual(completion.read_text(), script.read_text())
+                else:
+                    for path in (link, completion):
+                        self.assertIn(f'Skipping existing file: {path}', output.getvalue())
+                        self.assertEqual(path.read_text(), 'user file')
                 installed = prefix / 'share/xgovernor/docker-bootstrap'
                 for helper in bootstrap.iterdir():
                     self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())
@@ -79,6 +105,13 @@ class InstallTest(unittest.TestCase):
                                env=dict(os.environ, HOME=str(root)))
                 self.assertFalse(prefix.exists())
                 self.assertFalse(config.parent.exists())
+                for path in (link, completion):
+                    if index == 0:
+                        self.assertFalse(os.path.lexists(path))
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('user file')
+                    else:
+                        self.assertEqual(path.read_text(), 'user file')
             self.assertTrue(all(len(key) == 32 for key in keys))
             self.assertNotEqual(*keys)
 

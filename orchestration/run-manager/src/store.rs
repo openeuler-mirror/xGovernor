@@ -804,7 +804,24 @@ impl RunManager {
     pub fn list_runs_scoped(
         &self,
         request: ListRequest,
+        allowed: impl FnMut(&RunSummary) -> Result<bool>,
+    ) -> Result<ListResponse> {
+        self.list_runs_ordered(request, allowed, false)
+    }
+
+    pub fn list_recent_runs(&self, request: ListRequest) -> Result<ListResponse> {
+        if request.cursor.is_some() {
+            let message = "--ids does not support --cursor";
+            return Err(RunError::new(RunErrorCode::InvalidRequest, message).into());
+        }
+        self.list_runs_ordered(request, |_| Ok(true), true)
+    }
+
+    fn list_runs_ordered(
+        &self,
+        request: ListRequest,
         mut allowed: impl FnMut(&RunSummary) -> Result<bool>,
+        recent: bool,
     ) -> Result<ListResponse> {
         orchestration_mcp::validate_page_size(request.limit)?;
         let Some(connection) = self.reader_if_present()? else {
@@ -813,16 +830,18 @@ impl RunManager {
                 next_cursor: None,
             });
         };
-        let mut query = connection.prepare("SELECT id FROM runs WHERE id>?1 ORDER BY id")?;
-        let ids = query
-            .query_map([request.cursor.as_deref().unwrap_or("")], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut query = connection.prepare(if recent {
+            "SELECT id FROM runs WHERE id>?1 ORDER BY rowid DESC"
+        } else {
+            "SELECT id FROM runs WHERE id>?1 ORDER BY id"
+        })?;
+        let ids = query.query_map([request.cursor.as_deref().unwrap_or("")], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut runs = Vec::new();
         let mut cursor = None;
         for id in ids {
-            let run = self.read(&id, |_, record| Ok(record.summary.clone()))?;
+            let run = self.read(&id?, |_, record| Ok(record.summary.clone()))?;
             if request.source_session_id.as_ref().is_some_and(|filter| {
                 run.source_session.as_ref().map(|s| &s.session_id) != Some(filter)
             }) {
@@ -836,6 +855,9 @@ impl RunManager {
                 break;
             }
             runs.push(run);
+            if recent && runs.len() == request.limit as usize {
+                break;
+            }
         }
         Ok(ListResponse {
             runs,
