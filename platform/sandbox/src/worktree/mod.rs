@@ -23,6 +23,7 @@ use crate::OperationAttach;
 type Result<T> = std::result::Result<T, ProviderControlError>;
 type Id = uuid::Uuid;
 const KIND: &str = "worktree";
+const SOURCE_REF: &str = "refs/xg/source";
 
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
@@ -49,6 +50,26 @@ struct Options {
 }
 
 impl WorktreeProvider {
+    pub fn source_checkout(path: &Path) -> Result<(PathBuf, String)> {
+        git::source_checkout(path)
+    }
+
+    pub async fn snapshot_checkout(&self, head: String) -> Result<String> {
+        self.with_ledger(move |provider, _| {
+            let source = &provider.config.source_repository;
+            let repository = provider.repository();
+            let id = Id::new_v4();
+            let index = provider.config.state_dir.join(format!("{id}.index"));
+            repository.import(source, &head)?;
+            let commit = repository.commit(source, &index, &head, true);
+            git::remove_index(&provider.config.state_dir, &id)?;
+            let commit = commit?;
+            repository.publish(SOURCE_REF, &commit)?;
+            Ok(commit)
+        })
+        .await
+    }
+
     pub fn open(mut config: WorktreeConfig) -> Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(unsupported("host process supervision requires Linux"));
@@ -287,6 +308,7 @@ impl WorktreeProvider {
             == (Resource::Instance {
                 restored_from: None,
             })
+            && !self.repository().has_ref(SOURCE_REF, &commit)?
         {
             self.repository()
                 .import(&self.config.source_repository, &commit)?;
@@ -343,9 +365,9 @@ impl WorktreeProvider {
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
-            let commit = self
-                .repository()
-                .commit(&self.workspace(branch.id), &index, parent)?;
+            let commit =
+                self.repository()
+                    .commit(&self.workspace(branch.id), &index, parent, false)?;
             git::remove_index(&scratch, &record.id)?;
             record.commit = Some(commit.clone());
             ledger.put(&record)?;

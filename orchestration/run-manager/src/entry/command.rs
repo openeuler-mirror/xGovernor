@@ -370,7 +370,14 @@ pub async fn start_command(
         start_key: None,
     }
     .bind(&mut request)?;
-    if token.is_some() {
+    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic")
+        && service.manager.local_entry
+    {
+        return Err(invalid(
+            "start a generic task with --repo instead of --task generic",
+        ));
+    }
+    if token.is_some() || super::select_local_worktree(service, config, &request) {
         let consent = manifest.map_or(WorkspaceConsent::Preview, WorkspaceConsent::Binding);
         return start(service, config, request, consent).await;
     }

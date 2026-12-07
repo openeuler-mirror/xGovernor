@@ -7,15 +7,6 @@
     "path": "/absolute/path/to/greeting"
   },
   "config": {
-    "network_policy": "offline",
-    "backend": {"selection": "explicit", "backend": "e2b"},
-    "requirements": {
-      "capabilities": ["prepare_root", "snapshot", "fork", "agent_turn", "exec", "diff"],
-      "isolation": "sandbox",
-      "joint_snapshots": true,
-      "independent_branches": true,
-      "can_reset_history": true
-    },
     "algorithm": {
       "namespace": "mcts",
       "version": "1",

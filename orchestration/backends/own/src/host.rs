@@ -206,8 +206,10 @@ impl OwnBackend {
                             return Err(error(ErrorCode::CapabilityDenied, "requested repository differs from the configured worktree source").into());
                         }
                     }
-                    execution::validate_git_workspace(repository, None)
-                        .map_err(|_| error(ErrorCode::InvalidParams, "HTTPS repository required"))?;
+                    if b.0.worktree.is_none() || !Path::new(repository).is_absolute() {
+                        execution::validate_git_workspace(repository, None)
+                            .map_err(|_| error(ErrorCode::InvalidParams, "HTTPS repository required"))?;
+                    }
                     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
@@ -227,7 +229,14 @@ impl OwnBackend {
                             options["bootstrap"] = json!(true);
                         }
                         Environment::Worktree => {
-                            options["commit"] = json!(commit);
+                            let source = b.0.worktree.as_ref().expect("worktree source");
+                            let start = if Path::new(repository).is_absolute() {
+                                source.provider.snapshot_checkout(commit.clone()).await
+                                    .map_err(internal)?
+                            } else {
+                                commit.clone()
+                            };
+                            options["commit"] = json!(start);
                         }
                     }
                     b.provision_root_inner(

@@ -17,4 +17,4 @@ For a newly accepted run start at `after_sequence: 0`; omit the cursor for a cur
 In OpenCode, call `xg_go_live_follow` through the available tool interface. When it is listed under `execute`, run `return await tools.xg_go_live_follow({ run_id, after_sequence })` there with the accepted ID and cursor. Otherwise call `run_follow` with the run ID,
 show each new event once in the conversation with the single current status line, then repeat with the returned `next_sequence` as
 `after_sequence` until terminal or the user detaches. Stop observing on detach.
-Present the terminal summary and ask before applying a nonempty delivered patch.
+Present the terminal summary, including the patch location and application outcome from xg-go. Ask before applying a delivered patch manually.

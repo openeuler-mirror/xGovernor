@@ -88,7 +88,7 @@ The root environment provides pytest. From `/home/user/workspace/repo`, run exac
 
 `/home/user/workspace/run_in_instance.sh pytest testcases.py`
 
-Validate the exact final file at `/home/user/workspace/repo/testcases.py`, in that location, through that command and runner. Do not copy, move, rename, import, or install it into a project test package. Do not substitute Django's `runtests.py`, another pytest target, a custom runner, or a modified command merely because it makes tests work. Do not pipe through `head`, `tail`, `grep`, or another command that can hide the real exit status. The workspace is offline. Report missing environment dependencies without changing the environment.
+Validate the exact final file at `/home/user/workspace/repo/testcases.py`, in that location, through that command and runner. Do not copy, move, rename, import, or install it into a project test package. Do not substitute Django's `runtests.py`, another pytest target, a custom runner, or a modified command merely because it makes tests work. Do not pipe through `head`, `tail`, `grep`, or another command that can hide the real exit status. Report missing environment dependencies without changing the environment.
 
 If the exact command exposes missing pytest/dependencies, collection/import errors, fixtures, temporary-model registration, missing tables, database setup, settings/configuration, discovery, runner behavior, or any other execution-mechanism failure:
 

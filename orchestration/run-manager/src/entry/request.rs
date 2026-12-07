@@ -1,3 +1,4 @@
+use orchestration_contract::execution::Isolation;
 use orchestration_contract::run::{CodeSource, RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
 
@@ -60,6 +61,11 @@ pub fn normalize_start_request(
         .map(|task| task.network)
         .unwrap_or(registration.network);
     let defaults = mcts_parameters(registration, &value["code_source"]["reference"]);
+    let isolation = if value["code_source"]["kind"] == "local_repository" {
+        Isolation::Workspace
+    } else {
+        Isolation::Sandbox
+    };
     let config = value
         .get_mut("config")
         .and_then(Value::as_object_mut)
@@ -72,7 +78,7 @@ pub fn normalize_start_request(
         .or_insert_with(|| json!(network));
     config
         .entry("requirements")
-        .or_insert_with(|| json!(registration.requirements()));
+        .or_insert_with(|| json!(registration.requirements(isolation)));
     if let Some(algorithm) = config.get("algorithm") {
         if name.is_some_and(|name| algorithm["namespace"].as_str() != Some(name)) {
             return Err(invalid_start(
@@ -173,14 +179,24 @@ mod tests {
             request.config.algorithm.parameters["task"]["mode"],
             "sweverified"
         );
-        assert_eq!(request.config.network_policy, NetworkPolicy::Offline);
-        deployment.tasks.get_mut("swe_bench").unwrap().network = NetworkPolicy::AllowInternet;
+        assert_eq!(request.config.network_policy, NetworkPolicy::AllowInternet);
+        let mut generic = raw.clone();
+        generic["code_source"] = json!({"kind":"local_repository","path":"."});
         assert_eq!(
-            normalize(raw.clone(), &deployment)
+            normalize(generic, &deployment)
                 .unwrap()
                 .config
                 .network_policy,
             NetworkPolicy::AllowInternet
+        );
+        let mut explicit = raw.clone();
+        explicit["config"]["network_policy"] = json!("offline");
+        assert_eq!(
+            normalize(explicit, &deployment)
+                .unwrap()
+                .config
+                .network_policy,
+            NetworkPolicy::Offline
         );
 
         assert!(normalize(

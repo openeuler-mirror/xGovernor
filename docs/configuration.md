@@ -2,7 +2,7 @@
 
 ## xg-go 配置
 
-配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。默认使用 OpenCode 中设置的模型，只需填写 E2B 密钥（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
+配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。本机 worktree 使用 OpenCode 中设置的模型（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
 
 | 字段 | 缺省值或要求 |
 | --- | --- |
@@ -52,7 +52,9 @@
 
 ### 后端
 
-`backends[]` 中每项包含 `kind`、`driver` 和同名子对象。发行版支持 `driver: "own"` 的 E2B 和 Docker，每种最多一个；未指定时自动选择 E2B，其次 Docker。
+安装器为本机 Git 仓库启用 worktree，条目为 `{"kind":"worktree","driver":"own"}`。worktree 从 PATH 查找 OpenCode，使用当前用户的文件权限、网络和主目录。显式离线或更强的隔离要求会被拒绝。
+
+需要 E2B 或 Docker 时，向 `backends[]` 添加相应的 `kind`、`driver: "own"` 和同名子对象，每种最多一个。评测自动选择 E2B，其次 Docker。
 
 | 后端子对象 | 字段 |
 | --- | --- |
@@ -129,14 +131,14 @@ xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent �
 
 ## 任务和镜像
 
-运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
+运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`，以及可选的 `default_network_policy` 和 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
 
 | 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
 | --- | --- | --- | --- |
-| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `offline` |
+| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `allow_internet` |
 | `deepswe` | `deepswe/{reference}:latest` | `/testbed` | `allow_internet` |
 
-SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
+SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。任务分支沿用运行的网络策略，可在请求中显式设置 `config.network_policy: "offline"`。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
 
 ZSoft 是可选任务模式，需另行提供任务包，在配置顶层设置 `"zsoft_tasks_dir": "/path/to/zsoft-l1/tasks"`。详见[任务模块](../orchestration/tasks/README.md)。
 

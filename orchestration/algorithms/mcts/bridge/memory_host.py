@@ -45,7 +45,6 @@ class HostMergeClient:
             state_id,
             timeout_ms=timeout,
             idempotency_key=operation_key(state_id, f"{self.run_id}:{self.profile}:fork", messages),
-            offline=True,
         )
         branch_id = branch["branch_id"]
         try:

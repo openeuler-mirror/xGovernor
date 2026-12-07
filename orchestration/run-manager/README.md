@@ -48,11 +48,8 @@ Changes to the workspace, destination, E2B credential or signing key require a
 fresh preview.
 
 
-`network_policy(source, override)` resolves SWE-bench to offline and DeepSWE to
-allow internet; unknown task defaults require an explicit policy. The common
-start request already contains the required effective policy and a supplied
-value is an explicit override. Persist it before creating any branch. Execution
-callers must load that record and use the contract's RPC fork mapping.
+Runs default to internet access, including SWE-bench. An explicit network
+policy overrides the default. Forks inherit the recorded run policy.
 
 Configuration is loaded by `Configuration::load`. See the
 [configuration reference](../../docs/configuration.md). Backend configuration
