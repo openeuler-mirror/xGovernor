@@ -8,7 +8,6 @@
     "reference": "psf__requests-6028"
   },
   "config": {
-    "network_policy": "offline",
     "backend": {
       "selection": "auto"
     },

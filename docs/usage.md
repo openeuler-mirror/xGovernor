@@ -5,7 +5,7 @@
 ## 常用命令
 
 ```sh
-xg-go run "<目标>"                  # 在当前仓库发起运行，确认后在后台执行
+xg-go run "<目标>"                  # 在当前 Git 仓库直接发起后台运行
 xg-go status RUN_ID                 # 查看进度和事件
 xg-go result RUN_ID                 # 查看结果、选中的候选和交付文件
 xg-go list                          # 列出运行
@@ -27,7 +27,7 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 ```
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
-- **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的任务（如 SWE-bench 实例）。
+- **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的评测（如 SWE-bench 实例）。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
 - **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
@@ -35,7 +35,7 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 
-命令先显示确认信息：目标、算法、参数和要上传的文件清单。在终端中核对后输入 `yes` 开始运行；在脚本或 Agent 中，回执包含 `confirm_token`，在原命令末尾加 `--confirm TOKEN` 再执行一次。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。
+本机 Git 仓库默认由 worktree 直接受理并返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。
 
 需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
 
@@ -59,13 +59,13 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 
 ## 本机工作区上传
 
-使用本机仓库时，xg-go 把代码上传到 E2B 沙箱（只支持 E2B）。确认信息会列出上传的文件、排除项和警告，请在确认前核对：未登记的嵌套 Git 仓库会按普通文件上传，很大的忽略目录可能占满清单限额。
+需要在 E2B 沙箱运行本机仓库时，用 JSON 请求显式选择 `config.backend: {"selection":"explicit","backend":"e2b"}`。上传前请核对文件清单、排除项和警告。
 
 确认只对当时的文件和上传目标有效。文件或目标有变化，或者更换了 E2B 密钥、批准密钥，需要重新确认。在脚本中用 JSON 请求上传本机仓库时，先用 `xg-go run --request request.json --json </dev/null` 取得预览，核对后用 `--confirm-workspace` 原样传回预览中的 `workspace_approval.manifest_ref`。
 
 ## 平台插件与 Skill
 
-插件安装见[安装指南](install.md#安装平台插件)。插件为 Agent 注册 xg-go 的 MCP 工具、`/xg-go` 和 `/<算法名>` 命令，以及 xg-go Skill（其中说明了哪些任务适合用 xg-go）。Agent 先展示确认信息，经用户同意后才发起运行。更新算法后重装插件，可刷新命令和 Skill 中的算法列表。
+插件安装见[安装指南](install.md#安装平台插件)。插件为 Agent 注册 xg-go 的 MCP 工具、`/xg-go` 和 `/<算法名>` 命令，以及 xg-go Skill（其中说明了哪些任务适合用 xg-go）。本机 worktree 直接受理。需要上传时，Agent 展示确认信息并等待用户同意。更新算法后重装插件，可刷新命令和 Skill 中的算法列表。
 
 | Agent | 写入位置 | 工具名示例 |
 | --- | --- | --- |
@@ -91,6 +91,8 @@ OpenCode 在每次启动时读取这些变量；xiaoO 和 dsh 在安装插件时
 - 交付文件在运行目录 `~/.local/share/xg-go/runs/RUN_ID/` 下，如 `selected.patch`（选中的补丁）、`workspace.tar`，具体视任务而定。完整事件通过状态页或导出读取。
 - `xg-go export RUN_ID --output run.json`：导出事件、结果、选择依据和补丁，不含 `workspace.tar`。
 - `xg-go view [--port N]`：在前台启动本机回放查看器（默认端口 8765）。打开终端打印的一次性网址，可切换运行、查看补丁、载入导出的 JSON。该网址相当于临时凭据，不要分享。
+
+worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新文件作为起点。结束时先检查再应用选中补丁，原仓库的 HEAD 和暂存区保持不变。如果补丁有冲突，工作区保持原样，结果会显示 Git 原因和补丁位置。
 
 会话中的运行以会话工作区为补丁根，仓库在 `repo/` 下时用 `git apply -p2` 应用。
 

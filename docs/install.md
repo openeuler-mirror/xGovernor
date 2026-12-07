@@ -5,8 +5,6 @@
 ## 准备
 
 - x86_64 或 aarch64 的 Linux 主机，Python 3.11–3.14。
-- 一个可用的大模型服务，以及其端点地址、模型名和 API 密钥。
-- 一个 E2B 账户的 API 密钥。Agent 在 E2B 沙箱中运行。
 - OpenCode 2.3.0 或更高版本（xg-go 默认使用 OpenCode 解题），安装方法见[准备入口 Agent](#准备入口-agent)。
 
 如需在 xiaoO 或 dsh 中使用 xg-go，还需安装相应的 Agent，见同一节。
@@ -67,23 +65,7 @@ export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH
 
 ## 配置
 
-默认用 OpenCode 解题。请用运行 xg-go 的账户在 OpenCode 中通过 `/connect` 登录服务商，并在全局配置 `~/.config/opencode/opencode.json` 中写入 `"model": "<provider>/<model>"`。然后配置第 3 项的 E2B 密钥，改用 xiaoO 解题时再配置第 1、2 项。
-
-1. `~/.config/xg-go/config.json`：在 `models.solver` 中把 `api_base` 改为模型服务的端点，把 `model` 改为模型名。其他字段保持不变。
-
-   ```json
-   "solver": {
-     "provider": "openai-compatible",
-     "model": "your-model",
-     "api_base": "https://models.example.invalid/v1",
-     "credential_ref": "file:/home/your-user/.config/xg-go/credentials/solver.key"
-   }
-   ```
-
-2. `~/.config/xg-go/credentials/solver.key`：写入模型服务的 API 密钥，一行。
-3. `~/.config/xg-go/credentials/e2b.key`：写入 E2B 的 API 密钥，一行。
-
-密钥文件的权限须为 `0600`（安装器已设置）。不要把密钥写进配置文件或命令参数。
+本机运行使用安装器生成的 worktree 配置。请用运行 xg-go 的账户在 OpenCode 中通过 `/connect` 登录服务商，并在全局配置 `~/.config/opencode/opencode.json` 中设置 `"model": "<provider>/<model>"`。要使用 E2B 或改用 xiaoO 解题，请按[配置参考](configuration.md#后端)添加对应设置。
 
 检查安装：
 
@@ -120,7 +102,7 @@ xg-go algorithms
        --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-   终端列出目标和要上传的文件。输入 `yes` 后，运行回执包含 `run_id`。
+   运行直接受理，回执包含 `run_id`。
 
 4. 查询状态，直到输出中 `run.status` 为 `completed`：
 
@@ -128,10 +110,9 @@ xg-go algorithms
    xg-go status RUN_ID    # 将 RUN_ID 替换为第 3 步返回的 run_id
    ```
 
-5. 应用补丁并验证：
+5. xg-go 自动应用选中的补丁。查看 `xg-go result RUN_ID` 中的应用结果，再运行验证：
 
    ```sh
-   git apply --include=greeting.py ~/.local/share/xg-go/runs/RUN_ID/selected.patch    # 将 RUN_ID 替换为第 3 步返回的 run_id
    python3 -B check_greeting.py && echo ok
    ```
 
@@ -161,7 +142,7 @@ xg-go install --target xiaoo
 xg-go install --target dsh
 ```
 
-安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。Agent 先展示目标和上传文件，经用户确认后才开始运行；受理后会在当前对话中跟随进度。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
+安装后重启 Agent。在 Agent 中输入 `/xg-go <目标>` 或 `/mcts <目标>` 发起运行，也可以直接请 Agent 使用 xg-go 处理任务。本机 worktree 直接受理，受理后会在当前对话中跟随进度。E2B 上传会先展示待上传的文件并请求确认。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。使用 dsh 时，请以 `dsh --profile headless` 启动。若 dsh 使用了非默认的配置目录（通过 `DSH_HOME` 指定），安装或卸载 dsh 插件时需在同一环境中设置相同的 `DSH_HOME`。
 
 **示例：在 OpenCode 中运行问候示例**
 
@@ -179,11 +160,11 @@ xg-go install --target dsh
    /xg-go Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. For the verification script verify.sh, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure. --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-3. OpenCode 展示目标和要上传的文件，核对后回复确认。OpenCode 发起运行并返回 `run_id`。
+3. OpenCode 发起本机运行并显示 `run_id`。
 
 4. 输入 `/xg-go status RUN_ID`（将 RUN_ID 替换为上一步返回的 run_id）查询进度，直到运行状态为 `completed`。
 
-5. 按 Ctrl+C 退出 OpenCode，按[第一次运行](#第一次运行)第 5 步应用补丁并验证，输出 `ok` 即表示运行成功。
+5. 按 Ctrl+C 退出 OpenCode，按[第一次运行](#第一次运行)第 5 步查看应用结果并验证，输出 `ok` 即表示运行成功。
 
 卸载插件：`xg-go install --target <名称> --uninstall`。各插件写入的文件见[平台插件与 Skill](usage.md#平台插件与-skill)。
 
@@ -219,7 +200,7 @@ python3 ~/.local/share/xg-go/uninstall.py --uninstall
 - **E2B 额度不足**：用 `xg-go list` 查看是否有未结束的运行，运行 `xg-go reap` 回收后再试。
 - **模型服务连不上或返回 429**：用 `xg-go result RUN_ID` 查看失败原因，核对端点、模型名和密钥；遇到限流时降低并发后重试。主机需要代理时，在启动 xg-go 的环境中设置 `HTTPS_PROXY` 等变量。
 - **结果为 `no_candidates`**：本次没有可交付的补丁。查看 `result.limitations` 中的原因，或在 `xg-go view` 中查看失败的节点。
-- **先装了 xg-go、后装 OpenCode**：把 `command -v opencode` 输出的路径填入 `config.json` 中 `backends[].e2b.opencode_executable`。
+- **先装了 xg-go、后装 OpenCode**：确认 `command -v opencode` 能找到 OpenCode。本机 worktree 从 PATH 查找 OpenCode。E2B 可在 `backends[].e2b.opencode_executable` 中指定绝对路径。
 - **端口被占用**：查看器用 `xg-go view --port N` 换端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
 
 已知限制见[使用指南](usage.md#已知限制)。
