@@ -497,7 +497,20 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     return deployment["paths"].get("config")
 
 
-def main():
+def configuration_path(config, prefix):
+    config = config.expanduser().absolute()
+    owned_path(config, stat.S_ISREG)
+    check_targets({config}, {prefix, config.parent / "credentials"})
+    if config.is_relative_to(prefix) or prefix.is_relative_to(
+        config.parent / "credentials"
+    ):
+        raise ValueError(
+            "Configuration and credentials must be outside the installation prefix"
+        )
+    return config
+
+
+def main(*, upgrade_existing=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
@@ -532,14 +545,8 @@ def main():
                 parser.error("Bundle contents do not match the distribution manifest")
             if name == "xg-server" and config is not None:
                 parser.error("--config is only supported by xg-go")
-            if name == "xg-go" and not args.upgrade and config is None:
-                config = Path.home() / ".config/xg-go/config.json"
             if config is not None:
-                config = config.expanduser().absolute()
-                owned_path(config, stat.S_ISREG)
-                check_targets({config}, {prefix, config.parent / "credentials"})
-                if config.is_relative_to(prefix) or prefix.is_relative_to(config.parent / "credentials"):
-                    parser.error("Configuration and credentials must be outside the installation prefix")
+                config = configuration_path(config, prefix)
         owned_path(prefix, stat.S_ISDIR)
         journal, retired = journal_paths(prefix)
         descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
@@ -550,18 +557,60 @@ def main():
                 if not recovering or (prefix / DEPLOYMENT).is_file():
                     uninstall(prefix)
                 return
-            if not args.upgrade and (prefix / DEPLOYMENT).is_file():
-                deployment = read_deployment(prefix)
-                if (deployment["name"], deployment["commit"], deployment["paths"].get("config")) != (
-                    name, distribution["commit"], str(config) if config is not None else None
+            upgrade = args.upgrade
+            deployment = (
+                read_deployment(prefix)
+                if not upgrade and (prefix / DEPLOYMENT).is_file()
+                else None
+            )
+            if deployment is not None:
+                if deployment["name"] != name:
+                    raise ValueError(f"Expected a {name} installation")
+                if upgrade_existing and deployment["commit"] != distribution["commit"]:
+                    upgrade = True
+                    print(
+                        f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
+                        f"{distribution['version']}/{distribution['commit']}"
+                    )
+            if name == "xg-go" and config is None and not upgrade:
+                config = configuration_path(
+                    Path.home() / ".config/xg-go/config.json", prefix
+                )
+            if deployment is not None and not upgrade:
+                command = shlex.join(
+                    [
+                        "python3",
+                        str(source / "install.py"),
+                        "--upgrade",
+                        "--prefix",
+                        str(prefix),
+                    ]
+                )
+                if (deployment["commit"], deployment["paths"].get("config")) != (
+                    distribution["commit"],
+                    str(config) if config is not None else None,
                 ):
-                    raise ValueError("A different deployment exists; use its configuration and --upgrade")
-                if any(not os.path.lexists(payload_path(prefix, path)) for path in deployment["files"]):
-                    raise ValueError("The deployment has missing files; use --upgrade to reinstall")
+                    raise ValueError(f"A different deployment exists; run {command}")
+                if any(
+                    not os.path.lexists(payload_path(prefix, path))
+                    for path in deployment["files"]
+                ):
+                    raise ValueError(
+                        f"The deployment has missing files; run {command} to reinstall"
+                    )
                 config = deployment["paths"].get("config")
             else:
                 try:
-                    config = install(source, prefix, config, distribution, args.upgrade, journal, retired, descriptor)
+                    config = install(
+                        source,
+                        prefix,
+                        config,
+                        distribution,
+                        upgrade,
+                        journal,
+                        retired,
+                        descriptor,
+                    )
                 except Exception:
                     if journal.exists() and not (journal / PLAN).is_file():
                         retire(journal, retired)

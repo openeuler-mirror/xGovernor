@@ -226,7 +226,13 @@ for name in $packages; do
     if [ "$state" = new ]; then
         rollback="$name $rollback"
     fi
-    step "Installing $name" python3 "$work/$name/install.py"
+    step "Installing $name" python3 -I -c '
+import runpy
+import sys
+
+sys.argv[0] = sys.argv.pop(1)
+runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
+' "$work/$name/install.py"
 done
 for target in $plugins; do
     case "$target" in
@@ -249,4 +255,4 @@ printf 'For OpenCode, sign in with /connect and set "model": "<provider>/<model>
 case "$packages" in
     *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
 esac
-sed -n '/^Skipping existing file: /p; /^To use xg-go, /p' "$log"
+sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"
