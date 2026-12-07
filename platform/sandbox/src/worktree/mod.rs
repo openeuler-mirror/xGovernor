@@ -18,21 +18,11 @@ use serde_json::{json, Value};
 
 use self::git::Repository;
 use self::ledger::{Ledger, Phase, Record, Resource};
-use crate::{
-    local::{build_local_backend, LocalOperationBackend},
-    OperationAttach,
-};
+use crate::OperationAttach;
 
 type Result<T> = std::result::Result<T, ProviderControlError>;
 type Id = uuid::Uuid;
 const KIND: &str = "worktree";
-
-/// Facts supplied by the administrator of the enclosing execution environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WorktreeDeployment {
-    pub container_isolated: bool,
-    pub network_isolated: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
@@ -40,11 +30,6 @@ pub struct WorktreeConfig {
     pub state_dir: PathBuf,
     /// Local checkout or Git repository from which to import immutable roots.
     pub source_repository: PathBuf,
-    pub instance_ttl: Duration,
-    pub snapshot_ttl: Duration,
-    pub deployment: WorktreeDeployment,
-    /// Trusted options accepted by the local operation backend.
-    pub path_isolation: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -59,7 +44,6 @@ pub struct WorktreeProvider {
 struct Options {
     commit: Option<String>,
     offline: Option<bool>,
-    workspace_root: Option<PathBuf>,
     #[serde(rename = "metadata")]
     _metadata: Option<Value>,
 }
@@ -72,9 +56,6 @@ impl WorktreeProvider {
         if !config.state_dir.is_absolute() || !config.source_repository.is_absolute() {
             return Err(invalid("state and source paths must be absolute"));
         }
-        if config.instance_ttl.as_millis() == 0 || config.snapshot_ttl.as_millis() == 0 {
-            return Err(invalid("positive instance and snapshot TTLs are required"));
-        }
         config.state_dir = std::fs::canonicalize(&config.state_dir).map_err(io)?;
         let source_exists = match std::fs::canonicalize(&config.source_repository) {
             Ok(source) => {
@@ -84,29 +65,16 @@ impl WorktreeProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(io(error)),
         };
-        if config.deployment.container_isolated {
-            require_unmounted(&config.state_dir)?;
-            require_unmounted(&config.source_repository)?;
-        }
-        let git_dir = source_exists
-            .then(|| git::common_dir(&config.source_repository))
-            .transpose()?;
-        if let Some(git_dir) = git_dir
-            .as_ref()
-            .filter(|_| config.deployment.container_isolated)
-        {
-            require_unmounted(git_dir)?;
-        }
-        if overlaps(&config.state_dir, &config.source_repository)
-            || git_dir
-                .as_ref()
-                .is_some_and(|git_dir| overlaps(&config.state_dir, git_dir))
-            || (source_exists
-                && git::worktree_paths(&config.source_repository)?
-                    .iter()
-                    .any(|workspace| overlaps(&config.state_dir, workspace)))
-        {
-            return Err(invalid("state directory and Git source must be separate"));
+        if source_exists {
+            let git_dir = git::common_dir(&config.source_repository)?;
+            let checkout = git::checkout_root(&config.source_repository, &git_dir)?;
+            if overlaps(&config.state_dir, &git_dir)
+                || checkout
+                    .as_ref()
+                    .is_some_and(|root| overlaps(&config.state_dir, root))
+            {
+                return Err(invalid("state directory and Git source must be separate"));
+            }
         }
         config.state_dir = config.state_dir.join("worktree");
         ensure_private_directory(&config.state_dir)?;
@@ -115,15 +83,50 @@ impl WorktreeProvider {
         for part in ["repository", "worktrees", "scratch"] {
             ensure_directory(&config.state_dir.join(part))?;
         }
-        let provider = Self {
-            kind: ProviderKind(KIND.into()),
-            config: Arc::new(config),
-            operations: Default::default(),
-        };
+        let provider = Self::from_config(config);
         provider
             .repository()
             .initialize(&provider.config.source_repository)?;
         Ok(provider)
+    }
+
+    fn from_config(config: WorktreeConfig) -> Self {
+        Self {
+            kind: ProviderKind(KIND.into()),
+            config: Arc::new(config),
+            operations: Default::default(),
+        }
+    }
+
+    /// Open the existing journal for run recovery without consulting the source repository.
+    pub fn open_for_recovery(run_dir: &Path, owner: &str) -> Result<Self> {
+        let root = run_dir.join("worktree");
+        validate_private_directory(&root)?;
+        let root = std::fs::canonicalize(root).map_err(io)?;
+        let ledger = Ledger::open_existing(&root)?
+            .ok_or_else(|| conflict("worktree resource ledger is missing"))?;
+        if ledger
+            .list()?
+            .iter()
+            .any(|record| record.owner != owner || record.backend.0 != KIND)
+        {
+            return Err(conflict(
+                "worktree resource belongs to a different run owner",
+            ));
+        }
+        Ok(Self::from_config(WorktreeConfig {
+            state_dir: root,
+            source_repository: ledger.source()?,
+        }))
+    }
+
+    pub fn has_repository(&self) -> Result<bool> {
+        is_directory(&self.repository().directory)
+    }
+
+    pub fn temporary_directory(&self, instance: &ProviderInstanceId) -> Result<PathBuf> {
+        let id = Id::parse_str(&instance.0).map_err(|_| invalid("invalid worktree instance ID"))?;
+        Ok(self.scratch(id).join("tmp"))
     }
 
     /// Directory shared by the run owner and the out-of-process reaper.
@@ -134,28 +137,20 @@ impl WorktreeProvider {
             .expect("worktree run directory")
     }
 
-    pub fn deployment(&self) -> WorktreeDeployment {
-        self.config.deployment
-    }
-
-    pub fn snapshot_ttl(&self) -> Duration {
-        self.config.snapshot_ttl
-    }
-
-    /// Sweep an existing run journal without consulting its Git source or starting a worker.
-    pub async fn reap_expired_in(run_dir: &Path, owner: &str) -> Result<Option<usize>> {
+    /// Remove private Git resources after the caller has locked the run for cleanup.
+    pub async fn cleanup_run(run_dir: &Path, owner: &str) -> Result<bool> {
         let root = run_dir.join("worktree");
         let owner = owner.to_owned();
         tokio::task::spawn_blocking(move || {
             if !is_directory(&root)? {
-                return Ok(None);
+                return Ok(false);
             }
             validate_private_directory(&root)?;
             let root = std::fs::canonicalize(root).map_err(io)?;
             let Some(ledger) = Ledger::open_existing(&root)? else {
-                return Ok(None);
+                return Ok(false);
             };
-            reap(&root, &ledger, &owner, now_ms()).map(Some)
+            cleanup(&root, &ledger, &owner)
         })
         .await
         .map_err(io)?
@@ -186,87 +181,26 @@ impl WorktreeProvider {
         self.config.state_dir.join("scratch").join(id.to_string())
     }
 
-    fn options(&self, value: Value, limits: ProviderResourceLimits) -> Result<Options> {
+    fn options(value: Value, limits: ProviderResourceLimits) -> Result<Options> {
         let options: Options = if value.is_null() {
             Options::default()
         } else {
             serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?
         };
-        if options.workspace_root.as_ref().is_some_and(|path| {
-            !path.is_absolute()
-                || path == Path::new("/")
-                || path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-        }) {
-            return Err(invalid("an absolute non-root workspace path is required"));
+        if options.offline == Some(true) {
+            return Err(unsupported("offline worktree execution"));
         }
-        if options.workspace_root.is_some()
-            && self.deployment().container_isolated
-            && self.config.path_isolation.is_some()
+        if limits.vcpu_count.is_some()
+            || limits.memory_mb.is_some()
+            || limits.disk_mb.is_some()
+            || limits.timeout_ms.is_some()
         {
-            return Err(unsupported(
-                "a mounted workspace with a separate local path policy",
-            ));
-        }
-        if options
-            .offline
-            .is_some_and(|offline| offline != self.deployment().network_isolated)
-        {
-            return Err(unsupported("requested network policy"));
-        }
-        if limits.vcpu_count.is_some() || limits.memory_mb.is_some() || limits.disk_mb.is_some() {
-            return Err(unsupported("per-worktree CPU, memory or disk limits"));
-        }
-        if limits.timeout_ms == Some(0) {
-            return Err(invalid("timeout_ms must be positive"));
+            return Err(unsupported("per-worktree resource limits"));
         }
         Ok(options)
     }
 
-    fn local(&self, id: Id) -> Result<Arc<LocalOperationBackend>> {
-        let scratch = self.scratch(id);
-        let policy = self.config.path_isolation.as_ref().map(|options| {
-            let mut options = options.clone();
-            let workspace = self.workspace(id);
-            if options["kind"] == "workspace" {
-                options["kind"] = json!("linux_bubblewrap");
-            }
-            if options["kind"] == "linux_bubblewrap" {
-                if options["writable_roots"].is_null() || options["writable_roots"] == json!([]) {
-                    options["writable_roots"] = json!([workspace]);
-                }
-                if let Some(roots) = options["writable_roots"].as_array_mut() {
-                    roots.push(json!(scratch));
-                }
-            }
-            options
-        });
-        self.local_with_policy(id, policy)
-    }
-
-    fn local_with_policy(
-        &self,
-        id: Id,
-        policy: Option<Value>,
-    ) -> Result<Arc<LocalOperationBackend>> {
-        let scratch = self.scratch(id);
-        build_local_backend(
-            self.workspace(id),
-            Some(scratch.join("home")),
-            Some(scratch.join("tmp")),
-            Some("/bin/bash".into()),
-            policy,
-        )
-        .map_err(failure)
-    }
-
     fn instance(&self, record: &Record) -> ProviderInstance {
-        let isolated = self.deployment().network_isolated;
-        let mut lifecycle = std::collections::BTreeSet::from([ProviderCapability::Snapshot]);
-        if isolated {
-            lifecycle.insert(ProviderCapability::NetworkIsolation);
-        }
         ProviderInstance {
             backend_id: record.backend.clone(),
             provider: self.kind.clone(),
@@ -279,7 +213,7 @@ impl WorktreeProvider {
             endpoint: Some(ProviderEndpoint::Local),
             snapshot: None,
             capabilities: ProviderCapabilities {
-                lifecycle,
+                lifecycle: [ProviderCapability::Snapshot].into(),
                 operation_plane: ProviderOperationCapabilities {
                     exec: true,
                     file_read: true,
@@ -287,7 +221,7 @@ impl WorktreeProvider {
                     search: true,
                     export_file: true,
                     lsp: true,
-                    network: !isolated,
+                    network: true,
                 },
             },
             resources: Default::default(),
@@ -295,9 +229,6 @@ impl WorktreeProvider {
                 "workspace_root": self.workspace(record.id),
                 "owner_ref": record.owner,
                 "request_id": record.request,
-                "expires_at_ms": record.expires_at_ms,
-                "container_isolated": self.deployment().container_isolated,
-                "network_isolated": isolated,
             }),
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.created_at_ms,
@@ -312,7 +243,6 @@ impl WorktreeProvider {
             serialized_handle: None,
             metadata: json!({
                 "git_commit": record.commit,
-                "expires_at_ms": record.expires_at_ms,
                 "filesystem_only": true,
             }),
             created_at_ms: record.created_at_ms,
@@ -320,9 +250,9 @@ impl WorktreeProvider {
     }
 
     fn verify_ready(&self, record: &Record) -> Result<()> {
-        if record.phase != Phase::Ready || record.expires_at_ms <= now_ms() {
+        if record.phase != Phase::Ready {
             return Err(conflict(
-                "worktree resource is pending removal, incomplete, or expired",
+                "worktree resource is incomplete or pending removal",
             ));
         }
         let commit = record
@@ -330,9 +260,6 @@ impl WorktreeProvider {
             .as_deref()
             .ok_or_else(|| conflict("missing Git commit in ledger"))?;
         self.repository().verify(&record.git_ref(), commit)?;
-        if let Some(home) = &record.home_commit {
-            self.repository().verify(&record.home_ref(), home)?;
-        }
         if is_instance(record)
             && (!is_directory(&self.workspace(record.id))?
                 || !self
@@ -346,11 +273,7 @@ impl WorktreeProvider {
 
     fn provision(&self, ledger: &Ledger, mut record: Record) -> Result<ProviderInstance> {
         if let Some(old) = correlated(ledger, &record)? {
-            if old.resource != record.resource
-                || old.commit != record.commit
-                || old.logical_root != record.logical_root
-                || old.home_commit != record.home_commit
-            {
+            if old.resource != record.resource || old.commit != record.commit {
                 return Err(conflict("worktree request reused with different arguments"));
             }
             self.verify_ready(&old)?;
@@ -374,18 +297,9 @@ impl WorktreeProvider {
             self.repository()
                 .add_worktree(&self.workspace(record.id), &commit)?;
             ensure_directory(&self.scratch(record.id))?;
-            let home = self.scratch(record.id).join("home");
-            ensure_directory(&home)?;
-            if let Some(commit) = &record.home_commit {
-                self.repository().publish(&record.home_ref(), commit)?;
-                let scratch = self.config.state_dir.join("scratch");
-                let index = scratch.join(format!("{}.index", record.id));
-                self.repository().restore_home(&home, &index, commit)?;
-                git::remove_index(&scratch, &record.id)?;
-            }
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
             let _lease = operations::branch_lease(&self.scratch(record.id))?;
-            self.local(record.id)?;
+
             record.phase = Phase::Ready;
             ledger.put(&record)?;
             Ok(self.instance(&record))
@@ -413,8 +327,6 @@ impl WorktreeProvider {
             correlation,
             Resource::Snapshot { source: branch.id },
             None,
-            millis(self.config.snapshot_ttl),
-            branch.logical_root,
         );
         if let Some(old) = correlated(ledger, &record)? {
             if old.resource != record.resource {
@@ -431,20 +343,13 @@ impl WorktreeProvider {
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
-            let commit =
-                self.repository()
-                    .commit(&self.workspace(branch.id), &index, Some(parent))?;
+            let commit = self
+                .repository()
+                .commit(&self.workspace(branch.id), &index, parent)?;
             git::remove_index(&scratch, &record.id)?;
-            let home_commit =
-                self.repository()
-                    .commit(&self.scratch(branch.id).join("home"), &index, None)?;
             record.commit = Some(commit.clone());
-            record.home_commit = Some(home_commit.clone());
             ledger.put(&record)?;
             self.repository().publish(&record.git_ref(), &commit)?;
-            self.repository()
-                .publish(&record.home_ref(), &home_commit)?;
-            git::remove_index(&scratch, &record.id)?;
             record.phase = Phase::Ready;
             ledger.put(&record)?;
             Ok(self.snapshot(&record, branch.id))
@@ -484,51 +389,38 @@ fn retire(root: &Path, ledger: &Ledger, mut record: Record) -> Result<()> {
     } else {
         None
     };
+    let workspace = root.join("worktrees").join(record.id.to_string());
+    if is_instance(&record) && is_directory(&workspace)? && !repository.owns_worktree(&workspace)? {
+        return Err(conflict(
+            "worktree directory has no matching private Git registration",
+        ));
+    }
     record.phase = Phase::Deleting;
     ledger.put(&record)?;
     if let Some(commit) = record.commit.as_deref() {
         repository.retire(&record.git_ref(), commit)?;
     }
-    if let Some(home) = &record.home_commit {
-        repository.retire(&record.home_ref(), home)?;
-    }
     if is_instance(&record) {
-        repository.remove_worktree(&root.join("worktrees").join(record.id.to_string()))?;
+        repository.remove_worktree(&workspace)?;
         remove_directory(&scratch)?;
     }
     git::remove_index(&root.join("scratch"), &record.id)?;
     ledger.remove(record.id)
 }
 
-fn reap(root: &Path, ledger: &Ledger, owner: &str, at: u64) -> Result<usize> {
-    let mut removed = 0;
-    let mut failed = None;
+fn cleanup(root: &Path, ledger: &Ledger, owner: &str) -> Result<bool> {
     for record in ledger.list()? {
-        if record.phase == Phase::Deleting || record.expires_at_ms <= at {
-            let result = (|| {
-                if record.owner != owner || record.backend.0 != KIND {
-                    return Err(conflict(
-                        "worktree resource belongs to a different run owner",
-                    ));
-                }
-                let workspace = root.join("worktrees").join(record.id.to_string());
-                if is_instance(&record)
-                    && is_directory(&workspace)?
-                    && !repository(root).owns_worktree(&workspace)?
-                {
-                    return Err(conflict(
-                        "worktree directory has no matching private Git registration",
-                    ));
-                }
-                retire(root, ledger, record)
-            })();
-            match result {
-                Ok(()) => removed += 1,
-                Err(error) => failed = Some(error),
-            }
+        if record.owner != owner || record.backend.0 != KIND {
+            return Err(conflict(
+                "worktree resource belongs to a different run owner",
+            ));
         }
+        retire(root, ledger, record)?;
     }
-    failed.map_or(Ok(removed), Err)
+    let directory = repository(root).directory;
+    let removed = is_directory(&directory)?;
+    remove_directory(&directory)?;
+    Ok(removed)
 }
 
 impl Provider for WorktreeProvider {
@@ -544,12 +436,11 @@ impl Provider for WorktreeProvider {
 #[async_trait]
 impl ProviderLifecycle for WorktreeProvider {
     async fn create(&self, request: ProviderCreateRequest) -> Result<ProviderInstance> {
-        let options = self.options(request.provider_options, request.resource_limits)?;
+        let options = Self::options(request.provider_options, request.resource_limits)?;
         let commit = options
             .commit
             .ok_or_else(|| invalid("a root commit is required"))?
             .to_ascii_lowercase();
-        let ttl = instance_ttl(&self.config, request.resource_limits);
         self.with_ledger(move |provider, ledger| {
             let record = new_record(
                 request.backend_id,
@@ -559,8 +450,6 @@ impl ProviderLifecycle for WorktreeProvider {
                     restored_from: None,
                 },
                 Some(commit),
-                ttl,
-                options.workspace_root,
             );
             provider.provision(ledger, record)
         })
@@ -568,28 +457,20 @@ impl ProviderLifecycle for WorktreeProvider {
     }
 
     async fn load(&self, request: ProviderLoadRequest) -> Result<ProviderInstance> {
-        let options = self.options(request.provider_options, request.resource_limits)?;
+        let options = Self::options(request.provider_options, request.resource_limits)?;
         if options.commit.is_some() {
             return Err(invalid("restore takes its commit from the snapshot"));
         }
         let ProviderLoadSource::Snapshot(snapshot) = request.source else {
             return Err(unsupported("load without a worktree snapshot"));
         };
-        let ttl = instance_ttl(&self.config, request.resource_limits);
         self.with_ledger(move |provider, ledger| {
             let source = lookup(ledger, &snapshot.0, &request.backend_id, false)?;
             if source.owner != request.owner_ref {
                 return Err(conflict("snapshot belongs to a different owner"));
             }
             provider.verify_ready(&source)?;
-            if options
-                .workspace_root
-                .as_ref()
-                .is_some_and(|path| Some(path) != source.logical_root.as_ref())
-            {
-                return Err(conflict("restore workspace path differs from its snapshot"));
-            }
-            let mut branch = new_record(
+            let branch = new_record(
                 request.backend_id,
                 request.owner_ref,
                 request.correlation,
@@ -597,10 +478,7 @@ impl ProviderLifecycle for WorktreeProvider {
                     restored_from: Some(source.id),
                 },
                 source.commit,
-                ttl,
-                source.logical_root,
             );
-            branch.home_commit = source.home_commit;
             provider.provision(ledger, branch)
         })
         .await
@@ -707,33 +585,10 @@ impl OperationAttach for WorktreeProvider {
             operations.retain(|_, operation| operation.strong_count() != 0);
             let scratch = provider.scratch(record.id);
             ensure_directory(&scratch.join("tmp"))?;
-            let executor = provider.local(record.id)?;
-            let files = if record.logical_root.is_some() && provider.deployment().container_isolated
-            {
-                // Mount aliases are applied to commands; direct file APIs
-                // must enforce the matching private workspace and home scope.
-                provider.local_with_policy(
-                    record.id,
-                    Some(json!({
-                        "kind": "linux_bubblewrap",
-                        "allow_network": !provider.deployment().network_isolated,
-                        "writable_roots": [
-                            provider.workspace(record.id),
-                            scratch.join("home"),
-                            scratch.join("tmp"),
-                        ],
-                    })),
-                )?
-            } else {
-                executor.clone()
-            };
             let operation = Arc::new(operations::WorktreeOperations::new(
-                files,
-                executor,
+                provider.workspace(record.id),
                 scratch,
-                record.logical_root,
-                provider.deployment(),
-            ));
+            )?);
             operations.insert(record.id, Arc::downgrade(&operation));
             Ok(operation as Arc<dyn OperationBackend>)
         })
@@ -791,10 +646,7 @@ fn new_record(
     correlation: Value,
     resource: Resource,
     commit: Option<String>,
-    ttl_ms: u64,
-    logical_root: Option<PathBuf>,
 ) -> Record {
-    let now = now_ms();
     Record {
         id: Id::new_v4(),
         backend,
@@ -804,12 +656,9 @@ fn new_record(
             .filter(|id| !id.is_empty())
             .map(str::to_owned),
         resource,
-        logical_root,
-        home_commit: None,
         phase: Phase::Creating,
         commit,
-        created_at_ms: now,
-        expires_at_ms: now.saturating_add(ttl_ms),
+        created_at_ms: now_ms(),
     }
 }
 
@@ -825,26 +674,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn instance_ttl(config: &WorktreeConfig, limits: ProviderResourceLimits) -> u64 {
-    millis(config.instance_ttl).min(limits.timeout_ms.unwrap_or(u64::MAX))
-}
-
 fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
-}
-
-fn require_unmounted(path: &Path) -> Result<()> {
-    for mount in operations::SYSTEM_MOUNTS {
-        let root = Path::new(mount);
-        if path.starts_with(root)
-            || std::fs::canonicalize(root).is_ok_and(|root| path.starts_with(root))
-        {
-            return Err(invalid(format!(
-                "worktree state and Git source must be outside system mount {mount}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn ensure_private_directory(path: &Path) -> Result<()> {

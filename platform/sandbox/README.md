@@ -7,7 +7,7 @@
 - `local` 在宿主目录执行，可为文件和进程配置 bubblewrap 或 seatbelt 路径隔离。
 - [`docker`](src/docker/README.md) 使用宿主配置的镜像，能力取决于网络和快照设置。
 - `e2b` 通过 E2B API 管理沙箱，经 envd 执行操作。
-- `worktree` 从 Git 基线物化工作树，由外层部署声明容器和网络隔离能力。
+- `worktree` 在宿主执行，拒绝显式离线。
 
 [实例管理器](src/quota/README.md)绑定 provider 实例、分配容量并协调资源回收。
 SQLite 账本记录实例身份、部署绑定、提供方元数据和回收状态。会话管理器在对账、重附着及删除前核对绑定。E2B 重附着从当前部署设置解析控制面、数据面和凭据。

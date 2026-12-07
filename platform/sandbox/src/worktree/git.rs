@@ -1,4 +1,3 @@
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -58,71 +57,55 @@ pub(super) fn common_dir(source: &Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(directory).map_err(io)
 }
 
-pub(super) fn worktree_paths(directory: &Path) -> Result<Vec<PathBuf>> {
-    let result = output(
-        command(directory),
-        &["worktree", "list", "--porcelain", "-z"],
-    )?;
-    let raw = if result.status.success() {
-        return Ok(result
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter_map(|item| item.strip_prefix(b"worktree "))
-            .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
-            .collect());
-    } else {
-        // Git versions shipped in older task images lack the NUL form.
-        checked(command(directory), &["worktree", "list", "--porcelain"])?
-    };
-    raw.split(|&byte| byte == b'\n')
-        .filter_map(|entry| entry.strip_prefix(b"worktree "))
-        .map(unquote_worktree_path)
-        .collect()
-}
-
-fn unquote_worktree_path(raw: &[u8]) -> Result<PathBuf> {
-    use std::ffi::{OsStr, OsString};
-    use std::os::unix::ffi::OsStringExt;
-
-    if !raw.starts_with(b"\"") {
-        return Ok(PathBuf::from(OsStr::from_bytes(raw)));
-    }
-    let raw = raw
-        .strip_prefix(b"\"")
-        .and_then(|path| path.strip_suffix(b"\""))
-        .ok_or_else(|| invalid("unterminated Git worktree path"))?;
-    let mut decoded = Vec::new();
-    let mut bytes = raw.iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            decoded.push(byte);
-            continue;
+pub(super) fn checkout_root(source: &Path, common: &Path) -> Result<Option<PathBuf>> {
+    let flags = text(checked(
+        command(source),
+        &["rev-parse", "--is-bare-repository", "--is-inside-work-tree"],
+    )?)?;
+    match flags.as_str() {
+        "true\nfalse" => Ok(None),
+        "false\ntrue" => {
+            let root = text(checked(command(source), &["rev-parse", "--show-toplevel"])?)?;
+            std::fs::canonicalize(root).map(Some).map_err(io)
         }
-        let byte = match bytes.next() {
-            Some(byte @ (b'\\' | b'"')) => byte,
-            Some(b'a') => 7,
-            Some(b'b') => 8,
-            Some(b't') => b'\t',
-            Some(b'n') => b'\n',
-            Some(b'v') => 11,
-            Some(b'f') => 12,
-            Some(b'r') => b'\r',
-            Some(a @ b'0'..=b'3') => {
-                let mut value = a - b'0';
-                for _ in 0..2 {
-                    let digit = bytes
-                        .next()
-                        .filter(|b| (b'0'..=b'7').contains(b))
-                        .ok_or_else(|| invalid("invalid Git worktree path octal escape"))?;
-                    value = value * 8 + (digit - b'0');
+        _ => {
+            let admin = text(checked(
+                command(source),
+                &["rev-parse", "--absolute-git-dir"],
+            )?)?;
+            let admin = Path::new(&admin);
+            let link = admin.join("gitdir");
+            match std::fs::read(&link) {
+                Ok(path) => {
+                    let checkout = admin.join(text(path)?);
+                    std::fs::canonicalize(
+                        checkout
+                            .parent()
+                            .ok_or_else(|| invalid("missing checkout root"))?,
+                    )
+                    .map(Some)
+                    .map_err(io)
                 }
-                value
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let configured = output(
+                        command(source),
+                        &["config", "--path", "--get", "core.worktree"],
+                    )?;
+                    if configured.status.success() {
+                        return std::fs::canonicalize(admin.join(text(configured.stdout)?))
+                            .map(Some)
+                            .map_err(io);
+                    }
+                    Ok(common
+                        .file_name()
+                        .filter(|name| *name == ".git")
+                        .and_then(|_| common.parent())
+                        .map(Path::to_path_buf))
+                }
+                Err(error) => Err(io(error)),
             }
-            _ => return Err(invalid("invalid Git worktree path escape")),
-        };
-        decoded.push(byte);
+        }
     }
-    Ok(OsString::from_vec(decoded).into())
 }
 
 pub(super) struct Repository {
@@ -202,15 +185,13 @@ impl Repository {
     }
 
     pub fn owns_worktree(&self, workspace: &Path) -> Result<bool> {
-        Ok(worktree_paths(&self.directory)?
-            .iter()
-            .any(|path| path == workspace))
+        Ok(self.worktree_registration(workspace)?.is_some())
     }
 
     pub fn remove_worktree(&self, workspace: &Path) -> Result<()> {
-        if self.owns_worktree(workspace)? {
+        if let Some(registration) = self.worktree_registration(workspace)? {
             if super::is_directory(workspace)? {
-                self.restore_git_link(workspace)?;
+                Self::restore_git_link(workspace, &registration)?;
             }
             checked(
                 command(&self.directory),
@@ -227,50 +208,59 @@ impl Repository {
         super::remove_directory(workspace)
     }
 
-    fn restore_git_link(&self, workspace: &Path) -> Result<()> {
-        use std::io::Write;
+    fn worktree_registration(&self, workspace: &Path) -> Result<Option<PathBuf>> {
         let link = workspace.join(".git");
         let expected = path_string(&link)?.as_bytes();
-        for entry in std::fs::read_dir(self.directory.join("worktrees")).map_err(io)? {
+        let entries = match std::fs::read_dir(self.directory.join("worktrees")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io(error)),
+        };
+        for entry in entries {
             let entry = entry.map_err(io)?;
             if !entry.file_type().map_err(io)?.is_dir() {
                 continue;
             }
             let directory = entry.path();
-            let file = match std::fs::read(directory.join("gitdir")) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(io(error)),
-            };
-            if file.strip_suffix(b"\n").unwrap_or(&file) != expected {
-                continue;
-            }
-            let contents = format!("gitdir: {}\n", path_string(&directory)?);
-            match std::fs::symlink_metadata(&link) {
-                Ok(metadata)
-                    if metadata.is_file()
-                        && std::fs::read(&link).map_err(io)? == contents.as_bytes() => {}
-                Ok(_) => {
-                    return Err(conflict(
-                        "worktree Git link differs from the private repository",
-                    ))
+            match std::fs::read(directory.join("gitdir")) {
+                Ok(file) if file.strip_suffix(b"\n").unwrap_or(&file) == expected => {
+                    return Ok(Some(directory));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let mut file = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&link)
-                        .map_err(io)?;
-                    file.write_all(contents.as_bytes()).map_err(io)?;
-                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io(error)),
             }
-            return Ok(());
         }
-        Err(conflict("worktree Git identity is missing"))
+        Ok(None)
     }
 
-    pub fn commit(&self, workspace: &Path, index: &Path, parent: Option<&str>) -> Result<String> {
+    fn restore_git_link(workspace: &Path, registration: &Path) -> Result<()> {
+        use std::io::Write;
+        let link = workspace.join(".git");
+        let contents = format!("gitdir: {}\n", path_string(registration)?);
+        match std::fs::symlink_metadata(&link) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && std::fs::read(&link).map_err(io)? == contents.as_bytes() =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(conflict(
+                "worktree Git link differs from the private repository",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&link)
+                    .map_err(io)?;
+                file.write_all(contents.as_bytes()).map_err(io)
+            }
+            Err(error) => Err(io(error)),
+        }
+    }
+
+    pub fn commit(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {
         let command_for_index = || {
             let mut command = command(workspace);
             command
@@ -285,10 +275,7 @@ impl Repository {
                 .env("GIT_COMMITTER_EMAIL", "worktree@xgovernor.local");
             command
         };
-        checked(
-            command_for_index(),
-            &["read-tree", parent.unwrap_or("--empty")],
-        )?;
+        checked(command_for_index(), &["read-tree", parent])?;
         checked(command_for_index(), &["add", "--all"])?;
         let entries = checked(command_for_index(), &["ls-files", "--stage", "-z"])?;
         if entries
@@ -300,26 +287,17 @@ impl Repository {
             ));
         }
         let tree = text(checked(command_for_index(), &["write-tree"])?)?;
-        let mut args = vec!["commit-tree", &tree, "-m", "Worktree snapshot"];
-        if let Some(parent) = parent {
-            args.extend(["-p", parent]);
-        }
-        text(checked(command_for_index(), &args)?)
-    }
-
-    pub fn restore_home(&self, home: &Path, index: &Path, commit: &str) -> Result<()> {
-        let git = || {
-            let mut git = command(home);
-            git.arg("--git-dir")
-                .arg(&self.directory)
-                .arg("--work-tree")
-                .arg(home)
-                .env("GIT_INDEX_FILE", index);
-            git
-        };
-        checked(git(), &["read-tree", commit])?;
-        checked(git(), &["checkout-index", "--all"])?;
-        Ok(())
+        text(checked(
+            command_for_index(),
+            &[
+                "commit-tree",
+                &tree,
+                "-m",
+                "Worktree snapshot",
+                "-p",
+                parent,
+            ],
+        )?)
     }
 
     pub fn publish(&self, name: &str, commit: &str) -> Result<()> {

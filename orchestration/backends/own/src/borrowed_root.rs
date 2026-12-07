@@ -65,7 +65,7 @@ fn verify_root_network(
             }
         }
         Environment::Docker => metadata["network_mode"] == if online { "bridge" } else { "none" },
-        Environment::Worktree(_) => metadata["network_isolated"].as_bool() == Some(!online),
+        Environment::Worktree => online,
     };
     if !allowed {
         return Err(error(
