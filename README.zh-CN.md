@@ -9,7 +9,7 @@ xGovernor 的编排层 xg-go 使用可选算法协调多个 Agent 和分支，�
 | 模块组 | 职责 |
 | --- | --- |
 | [执行平台](platform/README.md) | 为两个产品提供共用的执行环境、操作、检查点和 Agent 适配器。 |
-| [编排](orchestration/README.md) | 提供运行管理、算法、任务，以及 xg-go 的 CLI、MCP 服务、插件、Skill 和回放查看器。 |
+| [编排](orchestration/README.md) | 提供运行管理、算法、任务，以及 xg-go 的 CLI、MCP 服务、插件、Skill 和[回放查看器](docs/viewer.md)。 |
 | [会话服务](session/server/README.md) | xg-server 提供 HTTP/SSE 会话，并使用同机安装的 xg-go 托管运行。 |
 
 ```mermaid

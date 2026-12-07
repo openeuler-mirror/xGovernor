@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -28,6 +29,9 @@ class InstallTest(unittest.TestCase):
             home = root / "home"
             release.mkdir()
             home.mkdir()
+            systemctl = root / "systemctl"
+            systemctl.write_text("#!/bin/sh\nexit 1\n")
+            systemctl.chmod(0o755)
             for directory in install.PACKAGE_DIRS["xg-go"]:
                 (bundle / directory).mkdir(parents=True)
             completion = bundle / "share/bash-completion/xg-go"
@@ -67,7 +71,7 @@ class InstallTest(unittest.TestCase):
                 HOME=str(home),
                 XDG_DATA_HOME=str(home / ".local/share"),
                 TMPDIR=str(root),
-                PATH=f"{home / '.local/bin'}:{os.environ['PATH']}",
+                PATH=f"{home / '.local/bin'}:{root}:{os.environ['PATH']}",
             )
             command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
             for commit in ("old-commit", "new-commit"):
@@ -105,6 +109,7 @@ class InstallTest(unittest.TestCase):
             self.assertIn(
                 "Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", result.stdout
             )
+            self.assertIn("Start the viewer with: xg-go view", result.stdout.splitlines())
             self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
             backups = list(config.parent.glob("config.json.*.bak"))
@@ -146,7 +151,7 @@ class InstallTest(unittest.TestCase):
                     env,
                     HOME=str(custom_home),
                     XDG_DATA_HOME=str(custom_home / ".local/share"),
-                    PATH=f'{custom_home / ".local/bin"}:{os.environ["PATH"]}',
+                    PATH=f'{custom_home / ".local/bin"}:{root}:{os.environ["PATH"]}',
                 )
                 subprocess.run(
                     [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
@@ -159,6 +164,10 @@ class InstallTest(unittest.TestCase):
                 )
                 self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
                 self.assertIn(f"Configuration: {custom}", rerun.stdout)
+                self.assertIn(
+                    f"Start the viewer with: xg-go --config {shlex.quote(str(custom))} view",
+                    rerun.stdout.splitlines(),
+                )
                 self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
                                  ["--config", str(custom), "install", "--target", "xiaoo"])
                 self.assertEqual(custom.read_bytes(), saved_config)
@@ -172,6 +181,50 @@ class InstallTest(unittest.TestCase):
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("python3 install.py --upgrade from the extracted new bundle",
                               rejected.stderr)
+
+    def test_viewer_service_lifecycle_and_missing_user_manager(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix = root / "xg-go % build"
+            config = root / "$profile.json"
+            unit = root / "config/systemd/user/xg-go-viewer.service"
+            invocation = "1234" * 8
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(args)
+                if args[0] == "journalctl":
+                    self.assertEqual(args[-1], f"_SYSTEMD_INVOCATION_ID={invocation}")
+                    return subprocess.CompletedProcess(args, 0, "http://127.0.0.1:38766/\n")
+                if "--property=InvocationID" in args:
+                    return subprocess.CompletedProcess(args, 0, invocation + "\n")
+                return subprocess.CompletedProcess(args, 0, "")
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", side_effect=run),
+            ):
+                self.assertEqual(install.viewer_service(prefix, config), "Replay viewer: http://127.0.0.1:38766/")
+                self.assertIn(f'"{root}/xg-go %% build/bin/xg-go" "--config" "{root}/$$profile.json" "view"',
+                              unit.read_text())
+                self.assertIn(["systemctl", "--user", "enable", "--now", unit.name], calls)
+                install.viewer_service(prefix, config, remove=True)
+                self.assertIn(["systemctl", "--user", "disable", "--now", unit.name], calls)
+                self.assertFalse(unit.exists())
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run,
+            ):
+                message = install.viewer_service(prefix, config)
+                self.assertEqual(
+                    message, f"Start the viewer with: xg-go --config {shlex.quote(str(config))} view",
+                )
+                run.assert_called_once_with(["systemctl", "--user", "show-environment"],
+                                            capture_output=True, text=True)
+                self.assertFalse(unit.exists())
 
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
