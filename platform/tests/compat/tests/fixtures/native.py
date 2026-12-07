@@ -94,9 +94,10 @@ def opencode():
     if sys.argv[1:] == ["--version"]:
         print("opencode v" + settings["version"])
         return
-    if sys.argv[1:3] == ["debug", "config"]:
+    if sys.argv[1:4] == ["api", "GET", "/api/config"]:
         print(json.dumps([{"path": str(origin / "opencode.json"),
-                           "info": {"model": {"providerID": "fixture", "model": "test"}}}]))
+                           "info": {"model": {"providerID": "fixture", "model": "test"},
+                                    "providers": {"fixture": {"settings": {"apiKey": "fixture-key"}}}}}]))
         return
     if sys.argv[1:3] == ["auth", "export"]:
         print("[]")
