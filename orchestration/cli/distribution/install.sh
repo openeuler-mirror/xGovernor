@@ -102,7 +102,7 @@ cleanup() {
             *" xg-go "*)
                 # Plugins registered by this run point at the xg-go being rolled back.
                 for target in $installed_plugins; do
-                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target" --uninstall >>"$log" 2>&1 ||
+                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target" --uninstall >>"$log" 2>&1 ||
                         printf '%s\n' "install.sh: could not remove the $target plugin" >&2
                 done
                 ;;
@@ -226,15 +226,33 @@ for name in $packages; do
     if [ "$state" = new ]; then
         rollback="$name $rollback"
     fi
-    step "Installing $name" python3 "$work/$name/install.py"
+    step "Installing $name" python3 -I -c '
+import runpy
+import sys
+
+sys.argv[0] = sys.argv.pop(1)
+runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
+' "$work/$name/install.py"
+    if [ "$name" = xg-go ]; then
+        sed -n '/^Removed deprecated field /p' "$log"
+    fi
 done
+config=$(python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
+from pathlib import Path
+import runpy
+import sys
+
+installer = runpy.run_path(sys.argv[1])
+print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
+PYTHON
+) || show_failure "Reading xg-go configuration"
 for target in $plugins; do
     case "$target" in
         opencode) agent_name=OpenCode ;;
         xiaoo) agent_name=xiaoO ;;
         dsh) agent_name=dsh ;;
     esac
-    step "Registering $agent_name plugin" env PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" install --target "$target"
+    step "Registering $agent_name plugin" env PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target"
     installed_plugins="$installed_plugins $target"
 done
 rollback=
@@ -243,10 +261,9 @@ printf '\n'
 for name in $packages; do
     printf 'Installed %s in %s\n' "$name" "$prefix/$name"
 done
-config="$HOME/.config/xg-go/config.json"
 printf 'Configuration: %s\n' "$config"
 printf 'For OpenCode, sign in with /connect and set "model": "<provider>/<model>" in ~/.config/opencode/opencode.json for the account running xg-go.\n'
 case "$packages" in
     *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
 esac
-sed -n '/^Skipping existing file: /p; /^To use xg-go, /p' "$log"
+sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"

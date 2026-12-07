@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 
 
 DEPLOYMENT = "deployment.json"
@@ -289,6 +290,37 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+def stage_budget_removal(config, journal):
+    try:
+        with config.open("rb") as stream:
+            original = stream.read()
+            mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+    except FileNotFoundError:
+        return {}, {}, None
+    settings = json.loads(original)
+    defaults = settings.get("defaults") if isinstance(settings, dict) else None
+    if not isinstance(defaults, dict) or "budget" not in defaults:
+        return {}, {}, None
+
+    del defaults["budget"]
+    if not defaults:
+        del settings["defaults"]
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    backup = config.with_name(f"{config.name}.{timestamp}.bak")
+    staged_backup = journal / "config-backup"
+    staged_backup.write_bytes(original)
+    staged_backup.chmod(0o600)
+    staged_config = journal / "config-migrated.json"
+    write_json(staged_config, settings)
+    staged_config.chmod(mode)
+    writes = {str(backup): staged_backup.name, str(config): staged_config.name}
+    before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": mode}
+    prior_states = {str(backup): None, str(config): before}
+    notice = f"Removed deprecated field defaults.budget from {config} (backup: {backup})"
+    return writes, prior_states, notice
+
+
 def journal_paths(prefix):
     digest = hashlib.sha256(os.fsencode(prefix)).hexdigest()
     journal = Path.home() / f".xg-install-{digest}"
@@ -374,6 +406,7 @@ def apply_plan(journal, plan):
         if staged.is_symlink():
             temporary.symlink_to(os.readlink(staged))
         else:
+            os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             shutil.copy2(staged, temporary)
         temporary.replace(path)
     for entry in plan["remove"]:
@@ -391,6 +424,8 @@ def apply_plan(journal, plan):
     temporary.unlink(missing_ok=True)
     shutil.copy2(journal / DEPLOYMENT, temporary)
     temporary.replace(destination)
+    if notice := plan.get("configuration_notice"):
+        print(notice)
 
 
 def recover(journal, retired):
@@ -433,12 +468,19 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     staged.mkdir()
     install_payload(source, staged, prefix, name, lock)
     external = {}
+    configuration_states = {}
+    configuration_notice = None
     directories = {prefix}
-    if not upgrade and name == "xg-go":
-        paths, references, external = configure_go(source, prefix, config, journal)
-        deployment["paths"].update(paths)
-        deployment["credential_refs"] = references
-        directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
+    if name == "xg-go":
+        if upgrade:
+            external, configuration_states, configuration_notice = stage_budget_removal(
+                Path(deployment["paths"]["config"]), journal
+            )
+        else:
+            paths, references, external = configure_go(source, prefix, config, journal)
+            deployment["paths"].update(paths)
+            deployment["credential_refs"] = references
+            directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
 
     writes = {}
     for path in sorted(staged.rglob("*")):
@@ -482,6 +524,8 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
               for path, staged_file in sources.items()}
     states.update({str(path): [file_state(path), None] for path in obsolete})
+    for path, before in configuration_states.items():
+        states[path][0] = before
     plan = {
         "states": states,
         "mkdir": list(map(str, append_dirs)),
@@ -491,13 +535,28 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         "deployment": str(destination),
         "temporary": f".xg-install-{secrets.token_hex(16)}",
     }
+    if configuration_notice:
+        plan["configuration_notice"] = configuration_notice
     write_json(journal / PLAN, plan)
     apply_plan(journal, plan)
     retire(journal, retired)
     return deployment["paths"].get("config")
 
 
-def main():
+def configuration_path(config, prefix):
+    config = config.expanduser().absolute()
+    owned_path(config, stat.S_ISREG)
+    check_targets({config}, {prefix, config.parent / "credentials"})
+    if config.is_relative_to(prefix) or prefix.is_relative_to(
+        config.parent / "credentials"
+    ):
+        raise ValueError(
+            "Configuration and credentials must be outside the installation prefix"
+        )
+    return config
+
+
+def main(*, upgrade_existing=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
@@ -510,6 +569,12 @@ def main():
     source = Path(__file__).resolve().parent
     try:
         bundled = Path(__file__).name != "uninstall.py"
+        if not bundled and not args.uninstall:
+            command = shlex.join(["python3", str(source / "uninstall.py"), "--uninstall"])
+            parser.error(
+                f"To uninstall, run {command}. To upgrade, run "
+                "python3 install.py --upgrade from the extracted new bundle."
+            )
         if args.uninstall and args.config is not None:
             parser.error("--uninstall reads paths from the deployment manifest")
         distribution = json.loads((source / DISTRIBUTION).read_bytes()) if bundled and not args.uninstall else None
@@ -532,14 +597,8 @@ def main():
                 parser.error("Bundle contents do not match the distribution manifest")
             if name == "xg-server" and config is not None:
                 parser.error("--config is only supported by xg-go")
-            if name == "xg-go" and not args.upgrade and config is None:
-                config = Path.home() / ".config/xg-go/config.json"
             if config is not None:
-                config = config.expanduser().absolute()
-                owned_path(config, stat.S_ISREG)
-                check_targets({config}, {prefix, config.parent / "credentials"})
-                if config.is_relative_to(prefix) or prefix.is_relative_to(config.parent / "credentials"):
-                    parser.error("Configuration and credentials must be outside the installation prefix")
+                config = configuration_path(config, prefix)
         owned_path(prefix, stat.S_ISDIR)
         journal, retired = journal_paths(prefix)
         descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
@@ -550,18 +609,64 @@ def main():
                 if not recovering or (prefix / DEPLOYMENT).is_file():
                     uninstall(prefix)
                 return
-            if not args.upgrade and (prefix / DEPLOYMENT).is_file():
-                deployment = read_deployment(prefix)
-                if (deployment["name"], deployment["commit"], deployment["paths"].get("config")) != (
-                    name, distribution["commit"], str(config) if config is not None else None
+            upgrade = args.upgrade
+            deployment = (
+                read_deployment(prefix)
+                if not upgrade and (prefix / DEPLOYMENT).is_file()
+                else None
+            )
+            if deployment is not None:
+                if deployment["name"] != name:
+                    raise ValueError(f"Expected a {name} installation")
+                different_commit = deployment["commit"] != distribution["commit"]
+                missing_files = any(
+                    not os.path.lexists(payload_path(prefix, path))
+                    for path in deployment["files"]
+                )
+                if upgrade_existing:
+                    config = deployment["paths"].get("config")
+                    upgrade = different_commit or missing_files
+                    if different_commit:
+                        print(
+                            f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
+                            f"{distribution['version']}/{distribution['commit']}"
+                        )
+            if name == "xg-go" and config is None and not upgrade:
+                config = configuration_path(
+                    Path.home() / ".config/xg-go/config.json", prefix
+                )
+            if deployment is not None and not upgrade:
+                command = shlex.join(
+                    [
+                        "python3",
+                        str(source / "install.py"),
+                        "--upgrade",
+                        "--prefix",
+                        str(prefix),
+                    ]
+                )
+                if (deployment["commit"], deployment["paths"].get("config")) != (
+                    distribution["commit"],
+                    str(config) if config is not None else None,
                 ):
-                    raise ValueError("A different deployment exists; use its configuration and --upgrade")
-                if any(not os.path.lexists(payload_path(prefix, path)) for path in deployment["files"]):
-                    raise ValueError("The deployment has missing files; use --upgrade to reinstall")
+                    raise ValueError(f"A different deployment exists; run {command}")
+                if missing_files:
+                    raise ValueError(
+                        f"The deployment has missing files; run {command} to reinstall"
+                    )
                 config = deployment["paths"].get("config")
             else:
                 try:
-                    config = install(source, prefix, config, distribution, args.upgrade, journal, retired, descriptor)
+                    config = install(
+                        source,
+                        prefix,
+                        config,
+                        distribution,
+                        upgrade,
+                        journal,
+                        retired,
+                        descriptor,
+                    )
                 except Exception:
                     if journal.exists() and not (journal / PLAN).is_file():
                         retire(journal, retired)

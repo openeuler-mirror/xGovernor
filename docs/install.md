@@ -172,7 +172,9 @@ xg-go install --target dsh
 
 ### 升级或重装
 
-先等运行结束，停止入口 Agent 和 xg-server。将新版本的安装包下载到 `~/xg-release` 后执行：
+先等运行结束，停止入口 Agent 和 xg-server。使用新版本的发布地址或离线目录重新运行[安装命令](#安装)即可升级，配置、密钥和运行记录都会保留。需要同时升级 xg-server 时，加上 `--with-server`。
+
+也可以将新版本的安装包下载到 `~/xg-release`，解包后手动升级：
 
 ```sh
 mkdir ~/xg-upgrade && cd ~/xg-upgrade
@@ -180,7 +182,7 @@ tar -xzf ~/xg-release/xg-go-<版本>-linux-<架构>.tar.gz
 python3 xg-go/install.py --upgrade
 ```
 
-已安装 xg-server 时，再解包 `xg-server-<版本>-linux-<架构>.tar.gz` 并执行 `python3 xg-server/install.py --upgrade`。升级完成后可删除 `~/xg-upgrade`。配置、密钥和运行记录都会保留。不要对同一位置同时运行两次安装或升级。部署了 xg-server 时，升级前还要清查会话，见[部署与运维](deploy.md#清查旧会话和-checkpoint)。
+已安装 xg-server 时，再解包 `xg-server-<版本>-linux-<架构>.tar.gz` 并执行 `python3 xg-server/install.py --upgrade`。升级完成后可删除 `~/xg-upgrade`。不要对同一位置同时运行两次安装或升级。部署了 xg-server 时，升级前还要清查会话，见[部署与运维](deploy.md#清查旧会话和-checkpoint)。
 
 ### 卸载
 

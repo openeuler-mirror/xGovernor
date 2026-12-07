@@ -1,22 +1,178 @@
 """Tests for the native bundle installer."""
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import install
 
 
 class InstallTest(unittest.TestCase):
+    def test_one_command_install_upgrades_and_preserves_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "xg-go"
+            release = root / "release"
+            home = root / "home"
+            release.mkdir()
+            home.mkdir()
+            for directory in install.PACKAGE_DIRS["xg-go"]:
+                (bundle / directory).mkdir(parents=True)
+            completion = bundle / "share/bash-completion/xg-go"
+            completion.parent.mkdir()
+            completion.touch()
+            binary = bundle / "bin/xg-go"
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/plugin-args"\n')
+            binary.chmod(0o755)
+            (bundle / "examples/config.json").write_text(
+                '{"models": {}, "backends": []}'
+            )
+            shutil.copy2(install.__file__, bundle / "install.py")
+            with ZipFile(
+                bundle / "wheelhouse/fixture-1-py3-none-any.whl", "w"
+            ) as wheel:
+                wheel.writestr(
+                    "fixture-1.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: fixture\nVersion: 1\n",
+                )
+                wheel.writestr(
+                    "fixture-1.dist-info/WHEEL",
+                    "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                )
+                wheel.writestr("fixture-1.dist-info/RECORD", "")
+
+            launcher = release / "install.sh"
+            launcher.write_text(
+                Path(install.__file__)
+                .with_name("install.sh")
+                .read_text()
+                .replace("@XG_VERSION@", "0.1.0")
+            )
+            archive = release / f"xg-go-0.1.0-linux-{os.uname().machine}.tar.gz"
+            config = home / ".config/xg-go/config.json"
+            env = dict(
+                os.environ,
+                HOME=str(home),
+                XDG_DATA_HOME=str(home / ".local/share"),
+                TMPDIR=str(root),
+                PATH=f"{home / '.local/bin'}:{os.environ['PATH']}",
+            )
+            command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
+            for commit in ("old-commit", "new-commit"):
+                (bundle / install.DISTRIBUTION).write_text(
+                    json.dumps(
+                        {
+                            "name": "xg-go",
+                            "version": "0.1.0",
+                            "commit": commit,
+                            "machine": os.uname().machine,
+                            "python": list(sys.version_info[:2]),
+                            "files": install.inventory(bundle),
+                        }
+                    )
+                )
+                with tarfile.open(archive, "w:gz") as package:
+                    package.add(bundle, arcname=bundle.name)
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                archive.with_suffix(".gz.sha256").write_text(
+                    f"{digest}  {archive.name}\n"
+                )
+                result = subprocess.run(
+                    command, check=False, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if commit == "old-commit":
+                    settings = json.loads(config.read_bytes())
+                    settings["export_max_bytes"] = 42
+                    expected_configuration = settings.copy()
+                    settings["defaults"] = {"budget": {"max_tokens": 300_000}}
+                    old_configuration = json.dumps(settings)
+                    config.write_text(old_configuration)
+                    config.chmod(0o640)
+
+            self.assertIn(
+                "Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", result.stdout
+            )
+            self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+            backups = list(config.parent.glob("config.json.*.bak"))
+            self.assertEqual(len(backups), 1)
+            backup = backups[0]
+            self.assertEqual(backup.read_text(), old_configuration)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertIn(
+                f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
+                result.stdout,
+            )
+            custom_config = config.read_text()
+            manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
+            self.assertEqual(json.loads(manifest.read_bytes())["commit"], "new-commit")
+
+            repeated = subprocess.run(
+                command, check=False, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+            self.assertNotIn("Upgrading", repeated.stdout)
+            self.assertEqual(config.read_text(), custom_config)
+            self.assertEqual(list(config.parent.glob("config.json.*.bak")), backups)
+
+            with self.subTest(scenario="same release with missing payload"):
+                native = manifest.parent / "bin/xg-go-native"
+                native.unlink()
+                repaired = subprocess.run(
+                    command, check=False, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertTrue(native.is_file())
+                self.assertEqual(config.read_text(), custom_config)
+
+            with self.subTest(scenario="deployment with custom configuration"):
+                custom_home = root / "custom-home"
+                custom_home.mkdir()
+                custom = custom_home / "custom-config.json"
+                custom_env = dict(
+                    env,
+                    HOME=str(custom_home),
+                    XDG_DATA_HOME=str(custom_home / ".local/share"),
+                    PATH=f'{custom_home / ".local/bin"}:{os.environ["PATH"]}',
+                )
+                subprocess.run(
+                    [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
+                    check=True, env=custom_env, capture_output=True,
+                )
+                saved_config = custom.read_bytes()
+                rerun = subprocess.run(
+                    [*command[:-1], "--plugin", "xiaoo"],
+                    check=False, env=custom_env, capture_output=True, text=True,
+                )
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertIn(f"Configuration: {custom}", rerun.stdout)
+                self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
+                                 ["--config", str(custom), "install", "--target", "xiaoo"])
+                self.assertEqual(custom.read_bytes(), saved_config)
+
+            with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
+                uninstaller = manifest.parent / "uninstall.py"
+                rejected = subprocess.run(
+                    [sys.executable, str(uninstaller), "--upgrade"],
+                    check=False, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("python3 install.py --upgrade from the extracted new bundle",
+                              rejected.stderr)
+
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
             home = Path(temp)
