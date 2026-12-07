@@ -25,7 +25,7 @@ pub async fn start_prepared_compat(
     material: Box<dyn platform_contracts_agent::PreparedAgentStart>,
     context: platform_contracts_agent::RuntimeExecutionContext,
 ) -> Result<(), platform_contracts_agent::RuntimeError> {
-    use platform_contracts_agent::{DriverExecutionContext, RuntimeError};
+    use platform_contracts_agent::{AgentNetworkPolicy, DriverExecutionContext, RuntimeError};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let conflict = |error: platform_contracts_agent::ExecutionFailure| RuntimeError::Conflict {
         code: error.code,
@@ -39,6 +39,7 @@ pub async fn start_prepared_compat(
             material,
             DriverExecutionContext {
                 operation_backend: context.operation_backend,
+                network_policy: AgentNetworkPolicy::Offline,
                 startup_deadline: Some(deadline),
                 generation: reservation.generation(),
                 credential: reservation.credential().map_err(conflict)?,

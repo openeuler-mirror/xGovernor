@@ -1,8 +1,8 @@
 use crate::{admit_instance, AdmissionProvider, AdmittedStart, InstanceAdmission};
 use platform_contracts_agent::{
-    AdmissionPurpose, AdmissionRequest, AgentDriver, AgentRuntime, ExecutionFailure,
-    ExecutionFailureKind, RestoreMode, RuntimeCapabilities, RuntimeCapability, RuntimeError,
-    RuntimeExecutionContext, RuntimeStartRequest,
+    AdmissionPurpose, AdmissionRequest, AgentDriver, AgentNetworkPolicy, AgentRuntime,
+    ExecutionFailure, ExecutionFailureKind, RestoreMode, RuntimeCapabilities, RuntimeCapability,
+    RuntimeError, RuntimeExecutionContext, RuntimeStartRequest,
 };
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
@@ -33,6 +33,7 @@ pub struct StartupTarget {
     pub required: BTreeSet<RuntimeCapability>,
     deadline: Option<Instant>,
     overall_deadline: Option<Instant>,
+    agent_network_policy: AgentNetworkPolicy,
 }
 
 impl StartupTarget {
@@ -51,7 +52,14 @@ impl StartupTarget {
             required: BTreeSet::new(),
             deadline: deadline.into(),
             overall_deadline: None,
+            agent_network_policy: AgentNetworkPolicy::Offline,
         }
+    }
+
+    /// Supply the run's network policy for Agent-native tools.
+    pub fn with_agent_network_policy(mut self, policy: AgentNetworkPolicy) -> Self {
+        self.agent_network_policy = policy;
+        self
     }
 
     /// Include provider acquisition and legacy runtime startup in the deadline.
@@ -98,6 +106,7 @@ impl StartupTarget {
                 },
                 required_capabilities: &self.required,
                 binding: &request.binding,
+                agent_network_policy: self.agent_network_policy,
                 provider: AdmissionProvider {
                     backend: self.backend.clone(),
                     options: self.options.clone(),

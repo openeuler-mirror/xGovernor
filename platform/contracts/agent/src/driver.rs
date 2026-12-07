@@ -113,8 +113,16 @@ pub enum TurnDispatchError {
     ResultUnknown(RuntimeError),
 }
 
+/// The host's network policy for Agent-native tools in this execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentNetworkPolicy {
+    Offline,
+    AllowInternet,
+}
+
 pub struct DriverExecutionContext {
     pub operation_backend: Arc<dyn OperationBackend>,
+    pub network_policy: AgentNetworkPolicy,
     /// Optional overall startup deadline. Component probes have their own deadlines.
     pub startup_deadline: Option<Instant>,
     pub generation: u64,

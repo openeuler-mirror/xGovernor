@@ -447,7 +447,12 @@ async fn operation_binding_rejects_stale_and_cross_session_requests() {
     let dir = tempfile::tempdir().unwrap();
     let backend =
         platform_sandbox::local::local_backend(dir.path().into(), None, None, None).unwrap();
-    let bridge = Bridge::new(backend, "control-password".into(), AgentLimits::default());
+    let bridge = Bridge::new(
+        backend,
+        "control-password".into(),
+        AgentLimits::default(),
+        &[],
+    );
     *bridge.session.write().await = "branch-a".into();
     *bridge.turn.write().await = Some("current".into());
     let (url, task) = bridge.listen().await.unwrap();
@@ -462,6 +467,65 @@ async fn operation_binding_rejects_stale_and_cross_session_requests() {
     }
     assert!(!dir.path().join("forbidden").exists());
     task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0 and a configured login"]
+async fn online_exposes_native_web_tools() -> TestResult {
+    check_web_tools(AgentNetworkPolicy::AllowInternet).await
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0 and a configured login"]
+async fn offline_hides_native_web_tools() -> TestResult {
+    check_web_tools(AgentNetworkPolicy::Offline).await
+}
+
+async fn check_web_tools(policy: AgentNetworkPolicy) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
+    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
+    let prepared = checked(OpenCodeStart::prepare(
+        &request("web-tools", None),
+        None,
+        AgentLimits::default(),
+    ))?;
+    let session = checked(
+        runtime
+            .launch_prepared(prepared, backend, PLUGIN, policy)
+            .await,
+    )?;
+    let allow_web = policy == AgentNetworkPolicy::AllowInternet;
+    let result = async {
+        let inventory = checked(session.api.get("/api/plugin").await)?;
+        let config = controlled_config("test", "opencode.provider.test", "bridge.js", allow_web);
+        for tool in ["websearch", "webfetch"] {
+            let id = format!("opencode.tool.{tool}");
+            assert_eq!(
+                inventory["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| { entry["id"] == id && entry["state"]["status"] == "active" }),
+                allow_web,
+                "{tool} activation",
+            );
+            assert_eq!(
+                config["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|rule| { rule["action"] == tool && rule["effect"] == "allow" }),
+                allow_web,
+                "{tool} permission",
+            );
+        }
+        assert!(session.bridge.ready.load(Ordering::Acquire));
+        Ok(())
+    }
+    .await;
+    session.child.lock().await.terminate().await;
+    result
 }
 
 async fn controlled_session() -> TestResultSession {
@@ -489,14 +553,18 @@ type TestResultSession =
 async fn controlled_active_plugins() -> TestResult {
     let (runtime, s, _dir) = controlled_session().await?;
     let inventory = checked(s.api.get("/api/plugin").await)?;
-    assert!(checked(plugins_ready(&inventory, &s.provider_plugin))?);
+    assert!(checked(plugins_ready(
+        &inventory,
+        &s.provider_plugin,
+        false
+    ))?);
     println!("active plugin inventory: {inventory}");
     let mut unexpected = inventory.clone();
     unexpected["data"]
         .as_array_mut()
         .unwrap()
         .push(json!({"id":"opencode.browser","state":{"status":"active"}}));
-    assert!(plugins_ready(&unexpected, &s.provider_plugin).is_err());
+    assert!(plugins_ready(&unexpected, &s.provider_plugin, false).is_err());
     let mut rx = checked(
         runtime
             .submit_turn(RuntimeTurnRequest {
@@ -537,7 +605,8 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
     checked(s.validate_info(&info).await)?;
     assert!(checked(plugins_ready(
         &checked(s.api.get("/api/plugin").await)?,
-        &s.provider_plugin
+        &s.provider_plugin,
+        false,
     ))?);
     assert_eq!(info["capabilities"]["persistentPty"], true);
     let response = s
@@ -570,7 +639,7 @@ async fn turn_timeout_reports_deadline_failure() -> TestResult {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let bridge = Bridge::new(backend, "control".into(), AgentLimits::default());
+    let bridge = Bridge::new(backend, "control".into(), AgentLimits::default(), &[]);
     *bridge.session.write().await = "native".into();
     let mut command = private_opencode_command(Path::new("/usr/bin/sleep"), root.path());
     let child = ControlledChild::spawn(command.arg("60"), ProcessGroup::Own)?;
@@ -723,7 +792,7 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let bridge = Bridge::new(backend, "control".into(), AgentLimits::default());
+    let bridge = Bridge::new(backend, "control".into(), AgentLimits::default(), &[]);
     *bridge.session.write().await = "native".into();
     let export_started = Arc::new(tokio::sync::Notify::new());
     let app = Router::new()
@@ -930,11 +999,16 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         Some(snapshot),
         AgentLimits::default(),
     ))?;
-    let restored = checked(runtime.launch_prepared(prepared, backend, &delayed).await)?;
+    let restored = checked(
+        runtime
+            .launch_prepared(prepared, backend, &delayed, AgentNetworkPolicy::Offline)
+            .await,
+    )?;
     assert_ne!(source.api.url, restored.api.url);
     assert!(checked(plugins_ready(
         &checked(restored.api.get("/api/plugin").await)?,
         &restored.provider_plugin,
+        false,
     ))?);
     runtime
         .sessions
@@ -1004,7 +1078,7 @@ async fn tools_return_complete_output_by_default_and_mark_explicit_pages() -> Te
             ..Default::default()
         },
     ] {
-        let bridge = Bridge::new(backend.clone(), "test-password".into(), limits);
+        let bridge = Bridge::new(backend.clone(), "test-password".into(), limits, &[]);
         *bridge.session.write().await = "branch".into();
         *bridge.turn.write().await = Some("active".into());
         backend.begin_turn("active").await?;

@@ -24,6 +24,7 @@ use std::sync::{
 use tokio::sync::{Mutex, RwLock};
 
 pub(crate) const TOOLS: &[&str] = &["shell", "read", "write", "edit", "glob", "grep"];
+pub(crate) const WEB_TOOLS: &[&str] = &["websearch", "webfetch"];
 
 pub(crate) struct Bridge {
     pub backend: Arc<dyn OperationBackend>,
@@ -33,6 +34,7 @@ pub(crate) struct Bridge {
     pub activity: RwLock<()>,
     mutations: Mutex<()>,
     pub ready: AtomicBool,
+    pub web_tools: &'static [&'static str],
     control_password: String,
     limits: AgentLimits,
 }
@@ -42,6 +44,7 @@ impl Bridge {
         backend: Arc<dyn OperationBackend>,
         control_password: String,
         limits: AgentLimits,
+        web_tools: &'static [&'static str],
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
@@ -51,6 +54,7 @@ impl Bridge {
             activity: RwLock::new(()),
             mutations: Mutex::new(()),
             ready: AtomicBool::new(false),
+            web_tools,
             control_password,
             limits,
         })
@@ -292,14 +296,12 @@ async fn ready(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value>)
     if !b.authorized(&h) {
         return StatusCode::UNAUTHORIZED;
     }
-    let tools = v["tools"].as_array();
-    if tools.is_none_or(|ts| {
-        !TOOLS
-            .iter()
-            .all(|t| ts.iter().any(|v| v.as_str() == Some(t)))
-            || ts
-                .iter()
-                .any(|v| !TOOLS.contains(&v.as_str().unwrap_or("")))
+    let expected = TOOLS.iter().chain(b.web_tools);
+    if v["tools"].as_array().is_none_or(|tools| {
+        tools.len() != expected.clone().count()
+            || !expected
+                .clone()
+                .all(|id| tools.iter().any(|tool| tool.as_str() == Some(id)))
     }) {
         return StatusCode::CONFLICT;
     }
