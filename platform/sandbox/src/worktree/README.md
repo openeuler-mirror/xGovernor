@@ -1,8 +1,8 @@
 # Worktree provider
 
-Use E2B in production. Worktree is experimental. The
-[installation guide](../../../../docs/deploy.md#实验后端) describes when
-to use the experimental backends.
+Use E2B when you need offline execution or stronger isolation. The
+[deployment guide](../../../../docs/deploy.md#实验后端) describes
+the available backends.
 
 ## Supported features
 
@@ -14,8 +14,8 @@ to use the experimental backends.
 
 ## Requirements and limits
 
-Worktree is available through host integrations. The distributed xg-go
-does not wire up this backend. Use a Linux host with Git and a locally
+The xg-go installer enables worktree by default for local Git repositories.
+Use a Linux host with Git and a locally
 accessible source repository. The run directory must be outside the source
 checkout and its Git directory. Commands start in the branch checkout with
 the host user's permissions, network and home directory, and a private
