@@ -32,6 +32,7 @@ pub struct Follow {
 #[derive(Clone)]
 struct EventLine {
     sequence: u64,
+    timestamp_ms: Option<i64>,
     text: String,
     failed: bool,
     terminal_text: TerminalText,
@@ -44,17 +45,41 @@ enum TerminalText {
     InResult,
 }
 
+#[derive(Clone, Copy)]
+enum EventPrefix {
+    Sequence,
+    ElapsedSince(Option<i64>),
+}
+
 impl EventLine {
-    fn render(&self, reason: Option<&str>, compact: bool) -> Option<String> {
+    fn render(&self, reason: Option<&str>, compact: bool, prefix: EventPrefix) -> Option<String> {
         let text = match (&self.terminal_text, compact) {
             (TerminalText::Short(text), true) => text,
             (TerminalText::InResult, true) => return None,
             _ => &self.text,
         };
+        let prefix = match prefix {
+            EventPrefix::Sequence => format!("#{}", self.sequence),
+            EventPrefix::ElapsedSince(start) => self
+                .timestamp_ms
+                .zip(start)
+                .map(|(event, start)| elapsed_clock(event.saturating_sub(start).max(0) / 1000))
+                .unwrap_or_else(|| "—".into()),
+        };
         match reason.filter(|_| self.failed) {
-            Some(reason) => Some(format!("#{} Failed: {reason}", self.sequence)),
-            None => Some(format!("#{} {text}", self.sequence)),
+            Some(reason) => Some(format!("{prefix} Failed: {reason}")),
+            None => Some(format!("{prefix} {text}")),
         }
+    }
+}
+
+fn elapsed_clock(seconds: i64) -> String {
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+    if minutes < 60 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{}:{:02}:{seconds:02}", minutes / 60, minutes % 60)
     }
 }
 
@@ -209,15 +234,20 @@ impl Follow {
     }
 
     pub fn consume(&mut self, row: RunEvent) -> Option<String> {
-        self.event_line(row)
-            .and_then(|line| line.render(None, false))
+        let line = self.event_line(row)?;
+        line.render(None, false, EventPrefix::ElapsedSince(self.first))
     }
 
     fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
         self.cursor = row.sequence;
-        if let Ok(time) = row.timestamp.parse::<DateTime<Utc>>() {
-            self.first.get_or_insert(time.timestamp_millis());
-            self.last = Some(time.timestamp_millis());
+        let timestamp_ms = row
+            .timestamp
+            .parse::<DateTime<Utc>>()
+            .ok()
+            .map(|time| time.timestamp_millis());
+        if let Some(timestamp) = timestamp_ms {
+            self.first.get_or_insert(timestamp);
+            self.last = Some(timestamp);
         }
         let failed = matches!(
             &row.event,
@@ -329,6 +359,7 @@ impl Follow {
         };
         Some(EventLine {
             sequence: row.sequence,
+            timestamp_ms,
             text: first_line(&text),
             failed,
             terminal_text,
@@ -420,6 +451,7 @@ impl Follow {
         after: Option<u64>,
         details: Vec<EventLine>,
         settings: &Settings,
+        prefix: EventPrefix,
     ) -> Update {
         let terminal = !page.has_more
             && matches!(
@@ -437,12 +469,12 @@ impl Follow {
         let reason = reason.as_deref();
         let details: Vec<_> = details
             .iter()
-            .filter_map(|line| line.render(reason, self.compact))
+            .filter_map(|line| line.render(reason, self.compact, prefix))
             .collect();
         let mut tail: VecDeque<_> = self
             .tail
             .iter()
-            .filter_map(|line| line.render(reason, self.compact))
+            .filter_map(|line| line.render(reason, self.compact, prefix))
             .flat_map(|line| settings.rows(&line))
             .collect();
         tail.drain(..tail.len().saturating_sub(settings.height));
@@ -565,7 +597,10 @@ impl Follow {
                 if after.is_some_and(|cursor| cursor > self.cursor) {
                     return Err("follow cursor is beyond the recorded run".into());
                 }
-                return Ok(self.render(client, &page, after, details, &settings).await);
+                let prefix = EventPrefix::ElapsedSince(self.first);
+                return Ok(self
+                    .render(client, &page, after, details, &settings, prefix)
+                    .await);
             }
         }
     }
@@ -588,7 +623,14 @@ pub async fn snapshot(
         follow.project(&page, None, &settings);
         if attached || !page.has_more {
             let update = follow
-                .render(client, &page, None, Vec::new(), &settings)
+                .render(
+                    client,
+                    &page,
+                    None,
+                    Vec::new(),
+                    &settings,
+                    EventPrefix::Sequence,
+                )
                 .await;
             let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
             value["display"] = update.text.into();
@@ -622,7 +664,14 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
     }
     let details = follow.project(&page, Some(after), &settings);
     let update = follow
-        .render(client, &page, Some(after), details, &settings)
+        .render(
+            client,
+            &page,
+            Some(after),
+            details,
+            &settings,
+            EventPrefix::Sequence,
+        )
         .await;
     let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
     let text = if update.text.is_empty() {

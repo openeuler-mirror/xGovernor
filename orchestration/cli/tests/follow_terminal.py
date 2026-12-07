@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -11,7 +12,8 @@ import time
 import fcntl
 
 cli, config, run = sys.argv[1:]
-observed = b"#3 candidate running"
+clock = rb"[0-9]+:(?:[0-9]{2}:)?[0-9]{2}"
+observed = clock + rb" candidate running"
 leave_screen = b"\x1b[?1049l"
 
 for key in (b"q", b"\x1b", b"\x03"):
@@ -23,7 +25,7 @@ for key in (b"q", b"\x1b", b"\x03"):
     try:
         output = b""
         deadline = time.monotonic() + 5
-        while observed not in output:
+        while not re.search(observed, output):
             ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
             assert ready, output
             output += os.read(terminal, 65536)
@@ -36,10 +38,10 @@ for key in (b"q", b"\x1b", b"\x03"):
                 break
         assert leave_screen in output, output
         tail = output.split(leave_screen, 1)[1]
-        assert b"#1 Accepted, waiting for worker\r\n" in tail, output
-        assert b"#2 Running\r\n" in tail, output
+        assert b"0:00 Accepted, waiting for worker\r\n" in tail, output
+        assert re.search(clock + rb" Running\r\n", tail), output
         assert "Oracle —".encode() not in output, output
-        assert observed in tail, output
+        assert re.search(observed, tail), output
         assert f"Detached. Resume with: xg-go status {run}".encode() in tail, output
     finally:
         if child.poll() is None:

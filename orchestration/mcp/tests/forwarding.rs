@@ -426,8 +426,15 @@ async fn list_preserves_filters_and_pagination() {
 #[tokio::test]
 async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
     let event = |sequence, kind, payload: Value| {
+        let timestamp = match sequence {
+            4 => "2026-01-01T00:00:12Z",
+            5 => "2026-01-01T00:00:13Z",
+            6 => "2026-01-01T00:59:59Z",
+            7 => "2026-01-01T01:00:00Z",
+            _ => "2026-01-01T00:00:00Z",
+        };
         serde_json::from_value(json!({
-            "run_id":"run", "sequence":sequence, "timestamp":"2026-01-01T00:00:00Z",
+            "run_id":"run", "sequence":sequence, "timestamp":timestamp,
             "source":{"source":"worker","source_sequence":sequence},"type":kind,"payload":payload
         }))
         .unwrap()
@@ -441,8 +448,8 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
             events: vec![
                 event(
                     1,
-                    "node",
-                    json!({"node_id":"left","role":"solver","parents":[],"status":"running"}),
+                    "lifecycle",
+                    json!({"status":"accepted","summary":"accepted; awaiting worker","cleanup":"pending"}),
                 ),
                 event(
                     2,
@@ -499,13 +506,13 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
         .unwrap();
     let result = &page["result"]["structuredContent"]["result"];
     let text = result["text"].as_str().unwrap();
-    assert!(!text.contains("#1") && !text.contains("#2"));
-    assert!(text.contains("#3") && text.contains("Best 0.75 left"));
+    assert!(!text.contains("awaiting worker") && !text.contains("left scored"));
+    assert!(text.contains("0:00 Selected left") && text.contains("Best 0.75 left"));
     assert!(text.contains("Active none") && text.contains("17 bytes"));
-    assert!(text.lines().any(|line| line == "#4 left replied: Done."));
+    assert!(text.lines().any(|line| line == "0:12 left replied: Done."));
     assert!(!text.contains("candidates="));
-    assert!(text.contains("#6 left evaluated 0.75 (v1) · challenge retest"));
-    assert!(text.contains("#7 Search stopped: node limit"));
+    assert!(text.contains("59:59 left evaluated 0.75 (v1) · challenge retest"));
+    assert!(text.contains("1:00:00 Search stopped: node limit"));
     assert_eq!(result["next_sequence"], 7);
     assert_eq!(result["terminal"], true);
     assert!(client
@@ -546,7 +553,7 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
     };
     let first = page(0).await;
     assert_eq!(first.next_sequence, 2);
-    assert!(first.has_more && !first.terminal && !first.text.contains("#3"));
+    assert!(first.has_more && !first.terminal && !first.text.contains("Selected a"));
     let status = orchestration_mcp::follow::status(
         &&client,
         StatusRequest {
@@ -564,12 +571,12 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
             && !display.contains("Failed")
     );
     let next = page(first.next_sequence).await;
-    assert!(next.text.contains("#3") && !next.text.contains("#1"));
+    assert!(next.text.contains("0:00 Selected a") && !next.text.contains("forked from root"));
     assert_eq!(next.next_sequence, 4);
     let end = page(next.next_sequence).await;
     let reason = "OpenCode has no default model configured";
-    assert!(end.terminal && end.text.contains("#5 a scored —"));
-    assert!(end.text.contains(&format!("#6 Failed: {reason}")));
+    assert!(end.terminal && end.text.contains("0:00 a scored —"));
+    assert!(end.text.contains(&format!("0:00 Failed: {reason}")));
     let finished = format!("Finished · Failed · {reason} · Cleanup Complete");
     assert!(end.text.ends_with(&finished));
     let latest = orchestration_mcp::follow::Follow::default()
@@ -577,7 +584,7 @@ async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
         .await
         .unwrap();
     assert!(latest.text.starts_with("Phase Failed"));
-    assert!(latest.text.contains(&format!("#6 Failed: {reason}")));
+    assert!(latest.text.contains(&format!("0:00 Failed: {reason}")));
     assert!(latest.text.ends_with(&finished));
 }
 
