@@ -52,7 +52,7 @@ xg-go status RUN_ID --from 0          # 从受理开始跟随
 xg-go status RUN_ID --json --after-sequence 12  # 读取一页事件
 ```
 
-终端首行以英文显示阶段、轮次、活跃节点、出题版本、当前版本的最高分、用时和已报告的 token，随后逐条显示事件摘要。方向键和 PgUp/PgDn 翻看详情，End 回到最新事件，q、Esc 或 Ctrl-C 脱离观察，并将本次已观察的历史写回终端。`xg-go status RUN_ID` 在终端持续跟随，带 `--json` 或输出到非终端时返回一次快照。`XG_FOLLOW_HEIGHT` 和 `XG_FOLLOW_WIDTH` 分别控制详情区行数（默认 8）与折行宽度（默认 100 列）。使用快照模式时，指定 `--after-sequence` 或 `--limit` 可取得对应事件及续读游标。Markdown 与文本长内容可按事件序号从 `run_status` 或导出记录读取，查看器可离线打开导出的记录。跟随断开后用最后显示的 `next_sequence` 续接。运行结束时，终端 `status` 显示选中候选、资源清理状态和补丁情况。`xg-go result RUN_ID` 显示运行结论、解答摘要、用时、token 和补丁位置，失败时显示原因。脚本可用 `--json` 读取结构化结果。本地运行可在运行目录读取 `selected.patch`。远程查看器通过受控制品接口按需读取已登记的补丁正文。托管会话在源工作区生成可应用的完整补丁，结果会给出补丁路径。
+终端首行以英文显示阶段、轮次、活跃节点、出题版本、当前版本的最高分、用时和已报告的 token，随后逐条显示事件摘要。方向键和 PgUp/PgDn 翻看详情，End 回到最新事件，q、Esc 或 Ctrl-C 脱离观察，并将本次已观察的历史写回终端。`xg-go status RUN_ID` 在终端持续跟随，带 `--json` 或输出到非终端时返回一次快照。终端画面按窗口大小显示；插件与 MCP 画面的详情区行数和折行宽度分别由 `XG_FOLLOW_HEIGHT`（默认 8）和 `XG_FOLLOW_WIDTH`（默认 100 列）控制。使用快照模式时，指定 `--after-sequence` 或 `--limit` 可取得对应事件及续读游标。Markdown 与文本长内容可按事件序号从 `run_status` 或导出记录读取，查看器可离线打开导出的记录。跟随断开后用最后显示的 `next_sequence` 续接。运行结束时，终端 `status` 显示选中候选、资源清理状态和补丁情况。`xg-go result RUN_ID` 显示运行结论、解答摘要、用时、token 和补丁位置，失败时显示原因。脚本可用 `--json` 读取结构化结果。本地运行可在运行目录读取 `selected.patch`。远程查看器通过受控制品接口按需读取已登记的补丁正文。托管会话在源工作区生成可应用的完整补丁，结果会给出补丁路径。
 
 Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到的文本保存在 `partial_output`。输出额度触顶的候选须有实际产品差异（不含 Author 的评分制品）且通过独立评估，才能参加终选。终选记录会标明入选候选的停止原因。
 
