@@ -256,3 +256,16 @@ body.dragging .drop { border-color: var(--accent); }
   .event-row { grid-template-columns: 36px 56px minmax(0, 1fr); }
   .event-row .time { display: none; }
 }
+
+/* Agent turn trace */
+ol.trace { list-style: none; margin: 0; padding: 6px 10px; border-top: 1px solid var(--border); }
+.trace-step { padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.trace-step:last-child { border-bottom: 0; }
+.trace-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.trace-at { min-width: 64px; color: var(--muted); font-size: 12px; }
+.trace-kind { font-size: 12px; padding: 0 6px; border-radius: 4px; background: var(--surface-2); }
+.trace-kind.tool { background: var(--ok-soft); color: var(--ok); }
+.trace-kind.thought { color: var(--muted); }
+.trace-args { margin: 4px 0 0 72px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.trace-text { margin: 4px 0 0 72px; }
+.trace-step details { margin-left: 72px; }
