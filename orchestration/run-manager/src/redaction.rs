@@ -4,6 +4,8 @@ use orchestration_contract::event::{EventPayload, RunEvent};
 use orchestration_contract::run::RunResult;
 use serde_json::Value;
 
+use crate::limits::Limits;
+
 pub(crate) const HIDDEN: &str = "[REDACTED]";
 
 fn secret_field(name: &str) -> bool {
@@ -274,6 +276,63 @@ pub(crate) fn payload(event: EventPayload, secrets: &[String]) -> crate::Result<
     Ok(serde_json::from_value(data)?)
 }
 
+pub(crate) fn excerpt(event: &mut EventPayload) {
+    let EventPayload::Extension {
+        namespace,
+        name,
+        data,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let fields: &[&str] = match (namespace.as_str(), name.as_str()) {
+        ("mcts", "author_round") => &["reason", "revision_diff"],
+        ("mcts", "branch_message") => &["summary", "query"],
+        ("mcts", "evaluation") => &["feedback"],
+        ("mcts", "retry") => &["reason"],
+        ("mcts", "turn_failed") => &["reason", "partial_output"],
+        _ => return,
+    };
+    let limit = Limits::mcts_detail_max_bytes();
+    let mut truncated = false;
+    for &field in fields {
+        if let Some(Value::String(text)) = data.get_mut(field) {
+            truncated |= truncate(text, limit);
+        }
+    }
+    if let Some(checks) = data.get_mut("checks").and_then(Value::as_array_mut) {
+        let mut remaining = limit;
+        checks.retain_mut(|check| {
+            let Some(Value::String(line)) = check.get_mut("line") else {
+                return true;
+            };
+            if remaining == 0 {
+                truncated = true;
+                return false;
+            }
+            truncated |= truncate(line, remaining);
+            remaining -= line.len();
+            true
+        });
+    }
+    if truncated {
+        data["truncated"] = Value::Bool(true);
+    }
+}
+
+fn truncate(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    true
+}
+
 pub(crate) fn stored_event(raw: &str, secrets: &[String]) -> crate::Result<RunEvent> {
     let mut row: RunEvent = serde_json::from_str(raw)?;
     row.event = payload(row.event, secrets)?;
@@ -296,6 +355,30 @@ pub(crate) fn result_fields(result: &mut RunResult, secrets: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_excerpt_cuts_redacted_text_at_a_utf8_boundary() {
+        let event = EventPayload::Extension {
+            namespace: "mcts".into(),
+            version: "1".into(),
+            schema: "urn:xgovernor:mcts:events:1".into(),
+            name: "branch_message".into(),
+            data: serde_json::json!({
+                "node_id": "root/c0",
+                "summary": format!("token=fictional {}", "字".repeat(4096)),
+            }),
+        };
+        let mut event = payload(event, &[]).unwrap();
+        excerpt(&mut event);
+        let EventPayload::Extension { data, .. } = event else {
+            panic!("expected extension");
+        };
+        let summary = data["summary"].as_str().unwrap();
+        assert!(summary.starts_with("token=[REDACTED] "));
+        assert!(summary.len() <= 4096);
+        assert_eq!(data["node_id"], "root/c0");
+        assert_eq!(data["truncated"], true);
+    }
 
     #[test]
     fn numeric_metrics_keep_their_wire_type() {

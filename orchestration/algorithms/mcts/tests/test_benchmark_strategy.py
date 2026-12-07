@@ -127,7 +127,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
             with patch.object(host, "file_read", side_effect=RuntimeError("api_key=fixture-read-value")), \
                  patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=0):
                 with self.assertRaisesRegex(RuntimeError, "did not create valid oracle"):
-                    strategy._author_init_once(executor)
+                    strategy._author_init_once(executor, 0)
             self.assertIn(("plugin.progress", {"summary": "Author produced no valid oracle."}), notifications)
             self.assertIn("branch_message", str(notifications))
             self.assertIn("fixture-author-value", str(notifications))

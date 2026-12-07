@@ -189,7 +189,8 @@ class RunChallengeTests(unittest.TestCase):
         strategy = self._strategy()
         strategy._challenge_evidence = lambda executor, root: "evidence"
 
-        def fake_sync_author(executor, query, triggers):
+        def fake_sync_author(executor, query, triggers, *, reason):
+            self.assertEqual(reason, "Full-score challenge")
             strategy._published_oracle = (1, b"verify-v2", "state-author")
         strategy._sync_author = fake_sync_author
         strategy._rescore_all = lambda executor, root, revision: ["root/c0", "root/c1"]
@@ -213,7 +214,7 @@ class RunChallengeTests(unittest.TestCase):
 
         strategy = self._strategy()
         strategy._challenge_evidence = lambda executor, root: "evidence"
-        strategy._sync_author = lambda executor, query, triggers: None  # no revision
+        strategy._sync_author = lambda executor, query, triggers, **kwargs: None  # no revision
         executor = self._executor(coordinator, strategy)
 
         success, passed = strategy.run_challenge(executor, 7)

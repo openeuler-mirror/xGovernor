@@ -941,7 +941,8 @@ impl RunManager {
         event: EventPayload,
         after_terminal: bool,
     ) -> Result<()> {
-        let event = crate::redaction::payload(event, &self.secrets)?;
+        let mut event = crate::redaction::payload(event, &self.secrets)?;
+        crate::redaction::excerpt(&mut event);
         self.update(run_id, |tx, record| {
             require_owner(record)?;
             if terminal(record.summary.status) && !after_terminal {

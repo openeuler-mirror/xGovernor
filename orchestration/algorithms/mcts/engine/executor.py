@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 import difflib
-import hashlib
 import json
 import os
 import re
@@ -70,14 +69,21 @@ def _turn_stop(job):
     return outcome if outcome in INCOMPLETE_TURN_OUTCOMES else None
 
 
-def _branch_message(executor, job, node_id, role, *, query="", attempt=0):
+def _branch_message(executor, job, node_id, *, query="", attempt=0, author_round=None):
     visible = _job_field(job, "output", "") or ""
     tools = [tool["name"] for batch in _job_field(job, "progress", [])
              for tool in batch.get("tools", []) if isinstance(tool.get("name"), str)]
-    executor.extension("branch_message", node_id=node_id, role=role,
-                       summary=visible, query=query, tools=tools, attempt=attempt,
-                       **({"stop_reason": reason} if (reason := _turn_stop(job)) else {}),
-                       job_id=_job_field(job, "job_id"))
+    executor.extension("branch_message", node_id=node_id,
+                       summary=visible, tools=tools, attempt=attempt,
+                       **({"query": query} if query else {}),
+                       **({"round": author_round} if author_round is not None else {}),
+                       **({"stop_reason": reason} if (reason := _turn_stop(job)) else {}))
+
+
+def _evaluation(executor, task, node_id, purpose, revision, score, feedback):
+    checks = getattr(getattr(task, "spec", None), "evaluation_checks", None)
+    executor.extension("evaluation", node_id=node_id, purpose=purpose, revision=revision,
+                       score=score, feedback=feedback, **({"checks": checks(feedback)} if checks else {}))
 
 
 def _is_valid_python_source(data: bytes) -> bool:
@@ -246,14 +252,14 @@ class BenchmarkStrategy:
         fast instead of hanging.
         """
         try:
-            with self._round(executor, (), initial=True):
-                self._author_init_once(executor)
+            with self._round(executor, (), initial=True) as number:
+                self._author_init_once(executor, number)
         except BaseException as exc:
             self.author_error = exc
         finally:
             self.oracle_ready.set()
 
-    def _author_init_once(self, executor: "RunExecutor") -> None:
+    def _author_init_once(self, executor: "RunExecutor", number: int) -> None:
         """Create the author oracle on an isolated fork of the clean search root."""
         host = executor.host
         branch = host.fork(self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init:fork")
@@ -263,7 +269,7 @@ class BenchmarkStrategy:
             with self._initial_author_lock:
                 self._initial_author = (branch_id, receipt)
             author_job = executor.wait_job(receipt)
-            _branch_message(executor, author_job, "author", "author")
+            _branch_message(executor, author_job, "author", author_round=number)
             if reason := _turn_stop(author_job):
                 raise ExpansionStopped(f"Author initialization stopped: {reason}")
             author_output = _job_field(author_job, "output", "")
@@ -304,7 +310,7 @@ class BenchmarkStrategy:
                     f"satisfy the Author contract and be runnable by the scorer. {check} "
                     "Do not return code only in chat."
                 )
-                executor.extension("retry", node_id="author", attempt=attempt, reason=problem)
+                executor.extension("retry", node_id="author", round=number, attempt=attempt, reason=problem)
                 receipt = host.agent_turn(
                     branch_id,
                     rescue,
@@ -313,7 +319,7 @@ class BenchmarkStrategy:
                     profile="author-init",
                 )
                 author_job = executor.wait_job(receipt)
-                _branch_message(executor, author_job, "author", "author", attempt=attempt)
+                _branch_message(executor, author_job, "author", attempt=attempt, author_round=number)
                 if reason := _turn_stop(author_job):
                     raise ExpansionStopped(f"Author repair stopped: {reason}")
                 author_output = _job_field(author_job, "output", "") or author_output
@@ -358,38 +364,40 @@ class BenchmarkStrategy:
     def _round(self, executor, triggers, *, initial=False, reason=""):
         number = self.author_round
         self.author_round += 1
-        fields = {"round": number, "trigger_nodes": list(triggers)}
-        previous = self.oracle_bytes
+        fields = {"node_id": "author", "round": number, "trigger_nodes": list(triggers)}
+        base, previous, _ = self._published_oracle
         if not initial:
-            fields["reason"] = reason
-            fields["base_revision"] = self.oracle_version
-        executor.extension("author_round", node_id="author", phase="started", **fields)
+            fields["base_revision"] = base
+        executor.extension("author_round", phase="started", **fields,
+                           **({"reason": reason} if reason else {}))
         try:
-            yield
-        except BaseException:
-            executor.extension("author_round", node_id="author", phase="failed", **fields)
+            yield number
+        except BaseException as exc:
+            executor.extension("author_round", phase="failed", reason=str(exc), **fields)
             raise
         else:
-            if not initial and previous != self.oracle_bytes:
-                fields["revision_diff"] = "\n".join(difflib.unified_diff(
-                    previous.decode(errors="replace").splitlines(),
-                    self.oracle_bytes.decode(errors="replace").splitlines(),
-                    fromfile=f"v{fields['base_revision']}", tofile=f"v{self.oracle_version}", lineterm=""))
-            executor.extension("author_round", node_id="author", phase="completed",
-                               revision=self.oracle_version, state_ref=self.author_state_id,
-                               digest=hashlib.sha256(self.oracle_bytes).hexdigest(), **fields)
+            revision, published, state = self._published_oracle
+            if not initial and revision == base:
+                executor.extension("author_round", phase="unchanged", revision=revision, **fields)
+                return
+            diff = "\n".join(difflib.unified_diff(
+                previous.decode(errors="replace").splitlines(),
+                published.decode(errors="replace").splitlines(),
+                fromfile="/dev/null" if initial else f"v{base}", tofile=f"v{revision}", lineterm=""))
+            executor.extension("author_round", phase="completed", revision=revision,
+                               state_ref=state, revision_diff=diff, **fields)
 
-    def _sync_author(self, executor: "RunExecutor", query: str, triggers=()) -> None:
+    def _sync_author(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
         try:
-            self._sync_author_once(executor, query, triggers)
+            self._sync_author_once(executor, query, triggers, reason=reason)
         except (HostJobFailed, ExpansionStopped) as exc:
             executor.event("node", node_id="author", parents=["root"], role="author", status="failed")
             executor.extension("turn_failed", node_id="author", reason=str(exc), **_failure_output(exc))
 
-    def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=()) -> None:
+    def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
         if not query.strip() or not self.author_state_id:
             return
-        with self._oracle_lock, self._round(executor, triggers, reason=query):
+        with self._oracle_lock, self._round(executor, triggers, reason=reason or query) as number:
             version, original, state = self._published_oracle
             host = executor.host
             scope = operation_key(state, "author-revision", query)
@@ -400,7 +408,7 @@ class BenchmarkStrategy:
                 prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
                 job = executor.wait_job(receipt)
-                _branch_message(executor, job, "author", "author")
+                _branch_message(executor, job, "author", author_round=number)
                 if reason := _turn_stop(job):
                     raise ExpansionStopped(f"Author revision stopped: {reason}")
                 updated = host.file_read(branch_id, repo_path, timeout_ms=executor.operation_timeout_ms())
@@ -577,7 +585,7 @@ class BenchmarkStrategy:
                 profile=profile or self.solver_profile,
             )
             job = executor.wait_job(receipt)
-            _branch_message(executor, job, child.node_id, "solver", attempt=attempt)
+            _branch_message(executor, job, child.node_id, attempt=attempt)
             solver_output = _job_field(job, "output", "") or solver_output
             child.stop_reason = _turn_stop(job)
         if child.stop_reason:
@@ -620,7 +628,7 @@ class BenchmarkStrategy:
             **options,
         )
 
-    def rescore_node(self, executor: "RunExecutor", node: Node, revision: int):
+    def rescore_node(self, executor: "RunExecutor", node: Node, revision: int, *, purpose="epoch_retest"):
         """Re-evaluate a completed node with the current oracle (P5 epoch)."""
         host = executor.host
         branch = self._fork_for_scoring(
@@ -629,12 +637,17 @@ class BenchmarkStrategy:
         )
         try:
             snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
-            scoring_oracle = self.oracle_bytes if snapshot_oracle else self.oracle
+            if snapshot_oracle:
+                revision, scoring_oracle, _ = self._published_oracle
+            else:
+                scoring_oracle = self.oracle
             result = task_ops.evaluate(
                 self.task, host, branch["branch_id"], scoring_oracle,
                 wait_job=executor.wait_job, scorer=self.scorer,
             )
-            return float(result[0]), str(result[1]), getattr(result, "passed", None)
+            score, feedback = float(result[0]), str(result[1])
+            _evaluation(executor, self.task, node.node_id, purpose, revision, score, feedback)
+            return score, feedback, getattr(result, "passed", None)
         finally:
             host.release(
                 branch["branch_id"], timeout_ms=executor.operation_timeout_ms(),
@@ -684,7 +697,7 @@ class BenchmarkStrategy:
         passed_nodes: list[str] = []
         for node in nodes:
             try:
-                score, feedback, passed = self.rescore_node(executor, node, revision)
+                score, feedback, passed = self.rescore_node(executor, node, revision, purpose="challenge_retest")
             except Exception:
                 continue
             node.record_evaluation(revision, float(score), str(feedback), passed)
@@ -704,7 +717,7 @@ class BenchmarkStrategy:
         previous = self.oracle_version
         executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
         evidence = self._challenge_evidence(executor, coordinator.root)
-        self._sync_author(executor, evidence, [child.node_id for child in children])
+        self._sync_author(executor, evidence, [child.node_id for child in children], reason="Full-score challenge")
         new_revision = self.oracle_version
         if new_revision == previous:
             return False, []
@@ -750,9 +763,8 @@ class BenchmarkStrategy:
                             oracle_bytes if snapshot_oracle else self.task.oracle_host_path,
                             wait_job=executor.wait_job, scorer=self.scorer,
                         )
-                        executor.extension("evaluation", node_id=parent.node_id, purpose="parent_retest",
-                                           score=float(result[0]), feedback=str(result[1]),
-                                           revision=current_version, state_ref=parent.state_id)
+                        _evaluation(executor, self.task, parent.node_id, "parent_retest", current_version,
+                                    float(result[0]), str(result[1]))
                         return result
                     finally:
                         host.release(retest_branch["branch_id"], timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:{child.node_id}:parent-retest-release")
@@ -775,6 +787,7 @@ class BenchmarkStrategy:
                 child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version)
         else:
             prompt, solver_profile, current_version = replay.text, replay.profile, replay.oracle_version
+        executor.extension("node_stage", node_id=child.node_id, stage="solving")
         remaining = executor.operation_timeout_ms()
         receipt = host.agent_turn(
             child.branch_id, prompt, timeout_ms=remaining,
@@ -792,7 +805,7 @@ class BenchmarkStrategy:
             job = executor.wait_job(receipt)
         harvested = harvest_triplet(job)
         child.stop_reason = _turn_stop(job)
-        _branch_message(executor, job, child.node_id, "solver", query=harvested["query"])
+        _branch_message(executor, job, child.node_id, query=harvested["query"])
         self._ensure_solver_artifact(
             executor, child, _job_field(job, "output", ""), profile=solver_profile,
         )
@@ -802,6 +815,8 @@ class BenchmarkStrategy:
             child.branch_id, timeout_ms=executor.operation_timeout_ms(),
             idempotency_key=f"{executor.context.run_id}:{child.node_id}:solution",
         )
+        executor.extension("node_stage", node_id=child.node_id, stage="pending_score",
+                           state_ref=solution_snapshot["state_id"])
         if child.stop_reason:
             patch = host.diff(child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms())
             if not filter_workspace_patch(patch, oracle=self.task.spec.oracle_rel_path):
@@ -811,8 +826,7 @@ class BenchmarkStrategy:
             raise TimeoutError("timed out waiting for author oracle")
         if self.author_error is not None:
             raise self.author_error
-        executor.extension("node_stage", node_id=child.node_id, stage="scoring",
-                           state_ref=solution_snapshot["state_id"])
+        executor.extension("node_stage", node_id=child.node_id, stage="scoring")
         score_branch = self._fork_for_scoring(
             executor, host, solution_snapshot["state_id"],
             f"{executor.context.run_id}:{child.node_id}:score-fork",
@@ -835,6 +849,7 @@ class BenchmarkStrategy:
             raise ValueError("benchmark scorer must return score in [0, 1]")
         executor.emit("plugin.progress", {"summary": f"Evaluated {child.node_id}: {score}"})
         passed = getattr(evaluation, "passed", None)
+        _evaluation(executor, self.task, child.node_id, "solver", current_version, float(score), str(evidence))
         if child.stop_reason and passed is not True:
             raise ExpansionFailed(f"Solver stopped with {child.stop_reason} and its deliverable did not pass evaluation")
         if not child.stop_reason:
@@ -978,7 +993,7 @@ class RunExecutor:
                 {"type": kind, "payload": payload}, ensure_ascii=False, allow_nan=False)})
 
     def extension(self, name, **data):
-        if name in {"node_stage", "evaluation", "branch_message", "official_evaluation", "parent_choice", "author_round", "retry"}:
+        if name == "official_evaluation":
             data["tokens"] = self.tokens
         self.event("extension", namespace="mcts", version="1",
                    schema="urn:xgovernor:mcts:events:1", name=name, data=data)
@@ -1135,18 +1150,20 @@ class RunExecutor:
         self.extension("expansion", node_id=child.node_id, parent_id=parent.node_id)
         try:
             expansion = self.strategy.expand(self, parent, child, host)
-        except ExpansionStopped:
+        except ExpansionStopped as exc:
+            self.extension("node_stage", node_id=child.node_id, stage="stopped",
+                           error_class=type(exc).__name__)
             self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="stopped")
             raise
-        except HostJobFailed as exc:
-            self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="failed")
-            self.extension("turn_failed", node_id=child.node_id, reason=str(exc), **_failure_output(exc))
+        except RunCancelled:
             raise
-        checks = getattr(getattr(getattr(self.strategy, "task", None), "spec", None), "evaluation_checks", None)
-        self.extension("evaluation", node_id=child.node_id, purpose="solver", score=expansion.score,
-                       **({"checks": checks(expansion.feedback)} if checks else {}),
-                       feedback=expansion.feedback, revision=expansion.oracle_version,
-                       **({"state_ref": expansion.state_id} if expansion.state_id else {}))
+        except Exception as exc:
+            self.extension("node_stage", node_id=child.node_id, stage="failed",
+                           error_class=type(exc).__name__)
+            if isinstance(exc, HostJobFailed):
+                self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="failed")
+                self.extension("turn_failed", node_id=child.node_id, reason=str(exc), **_failure_output(exc))
+            raise
         self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="completed")
         self.event("score", node_id=child.node_id, metrics={"score": expansion.score},
                    evaluation_version=f"{getattr(self.strategy, 'evaluation_version', 'benchmark-v1')}:oracle-v{expansion.oracle_version}")

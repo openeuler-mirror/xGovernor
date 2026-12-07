@@ -2,7 +2,6 @@
 import base64
 from contextlib import chdir
 import json
-import jsonschema
 import os
 import tempfile
 from pathlib import Path
@@ -12,7 +11,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from xgovernor_mcts.bridge import managed
+from xgovernor_mcts.bridge import event_validator, managed
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from test_plugin_safety_gates import _params
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
@@ -106,6 +105,8 @@ class ManagedSearchTests(unittest.TestCase):
         product = "answer = 42\n"
         solver_turns = 0
         stopped = None
+        details = {}
+        validator = event_validator.load_validator()
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
              patch.object(managed, "StdioTransport", return_value=transport), \
              patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "0", "TMPDIR": directory,
@@ -148,8 +149,11 @@ class ManagedSearchTests(unittest.TestCase):
                         break
                     if method == "plugin.progress" and payload["summary"].startswith("mcts.event.v1 "):
                         event = json.loads(payload["summary"].removeprefix("mcts.event.v1 "))
-                        if event["payload"].get("name") == "search_stopped":
-                            stopped = event["payload"]["data"]
+                        validator.validate(event)
+                        if name := event["payload"].get("name"):
+                            details.setdefault(name, []).append(event["payload"]["data"])
+                            if name == "search_stopped":
+                                stopped = event["payload"]["data"]
                     if not method.startswith("host."):
                         continue
                     serial += 1
@@ -196,6 +200,14 @@ class ManagedSearchTests(unittest.TestCase):
                     self.fail("managed MCTS did not send a terminal result")
                 self.assertFalse(broken_material, "selection completed after enumeration failed")
                 self.assertEqual(solver_turns, 6)
+                author = details["author_round"][1]
+                self.assertEqual((author["round"], author["revision"]), (0, 0))
+                self.assertIn("+++ v0", author["revision_diff"])
+                self.assertIn({"node_id": "author", "round": 0, "attempt": 0, "summary": "", "tools": []},
+                              details["branch_message"])
+                first_fork = details["node_stage"][0]
+                self.assertEqual((first_fork["stage"], first_fork["round"]), ("forking", 1))
+                self.assertEqual(details["evaluation"][0]["checks"], [{"result": "pass", "line": "PASS checked"}])
                 self.assertEqual(completion["stop_reason"], "node_budget")
                 self.assertEqual(stopped, {"reason": "node_budget", "tokens": 19})
                 self.assertEqual(completion["selected_candidate_id"], "root/c0/c0/c0/c0/c0/c0")
@@ -320,15 +332,14 @@ class ManagedSearchTests(unittest.TestCase):
                      patch.object(run, "_run_official", side_effect=lambda node: finished.append("official") or (True, "report")), \
                      patch.object(run, "_write_search_trace"):
                     run.run()
-                schema = json.loads((Path(__file__).resolve().parents[1] /
-                                     "resources/events-v1.schema.json").read_text())
+                validator = event_validator.load_validator()
                 structured = [json.loads(data["summary"].removeprefix("mcts.event.v1 "))
                               for _, data in events
                               if data.get("summary", "").startswith("mcts.event.v1 ")]
                 self.assertTrue(any(event["payload"]["data"].get("partial_output") == "unfinished"
                                     for event in structured if event["payload"].get("name") == "turn_failed"))
                 for event in structured:
-                    jsonschema.Draft202012Validator(schema).validate(event)
+                    validator.validate(event)
                 self.assertEqual(events[-1][0], "plugin.completed")
                 result = events[-1][1]["result"]
                 self.assertEqual(len(result["candidates"]), expected_count)
