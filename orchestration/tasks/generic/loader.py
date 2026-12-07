@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from xgovernor_tasks.common.mode import LOADERS, ModeSpec, register
+from xgovernor_tasks.common.paths import TaskPaths
 
 from .task import GenericTask
 
@@ -36,4 +37,5 @@ def generic_task(
         task_id=task_id,
         goal=goal,
         task_spec=spec_dict,
+        paths=TaskPaths(".", "."),
     )

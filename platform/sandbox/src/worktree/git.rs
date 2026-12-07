@@ -1,3 +1,4 @@
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -47,6 +48,16 @@ fn text(bytes: Vec<u8>) -> Result<String> {
 fn path_string(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| invalid("worktree paths must be UTF-8"))
+}
+
+pub(super) fn source_checkout(path: &Path) -> Result<(PathBuf, String)> {
+    let root = text(checked(command(path), &["rev-parse", "--show-toplevel"])?)?;
+    let root = std::fs::canonicalize(root).map_err(io)?;
+    let head = text(checked(
+        command(&root),
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+    )?)?;
+    Ok((root, head))
 }
 
 pub(super) fn common_dir(source: &Path) -> Result<std::path::PathBuf> {
@@ -235,7 +246,6 @@ impl Repository {
     }
 
     fn restore_git_link(workspace: &Path, registration: &Path) -> Result<()> {
-        use std::io::Write;
         let link = workspace.join(".git");
         let contents = format!("gitdir: {}\n", path_string(registration)?);
         match std::fs::symlink_metadata(&link) {
@@ -260,7 +270,13 @@ impl Repository {
         }
     }
 
-    pub fn commit(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {
+    pub fn commit(
+        &self,
+        workspace: &Path,
+        index: &Path,
+        parent: &str,
+        from_source: bool,
+    ) -> Result<String> {
         let command_for_index = || {
             let mut command = command(workspace);
             command
@@ -276,7 +292,47 @@ impl Repository {
             command
         };
         checked(command_for_index(), &["read-tree", parent])?;
-        checked(command_for_index(), &["add", "--all"])?;
+        if from_source {
+            // Read the source's Git ignore rules, but write objects and index
+            // entries only to the run's private repository.
+            let source = || {
+                let mut git = command(workspace);
+                git.env_remove("GIT_CONFIG_GLOBAL").args([
+                    "-c",
+                    "core.splitIndex=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                ]);
+                git
+            };
+            let private_index = || {
+                let mut git = source();
+                git.env("GIT_OBJECT_DIRECTORY", self.directory.join("objects"))
+                    .env("GIT_INDEX_FILE", index);
+                git
+            };
+            checked(private_index(), &["add", "--all"])?;
+            let tracked_ignored = checked(
+                source(),
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )?;
+            if !tracked_ignored.is_empty() {
+                let mut paths = tempfile::tempfile_in(&self.directory).map_err(io)?;
+                paths.write_all(&tracked_ignored).map_err(io)?;
+                paths.rewind().map_err(io)?;
+                let mut git = private_index();
+                git.stdin(Stdio::from(paths));
+                checked(git, &["update-index", "--add", "--remove", "-z", "--stdin"])?;
+            }
+        } else {
+            checked(command_for_index(), &["add", "--all"])?;
+        }
         let entries = checked(command_for_index(), &["ls-files", "--stage", "-z"])?;
         if entries
             .split(|&byte| byte == 0)
@@ -308,8 +364,12 @@ impl Repository {
         Ok(())
     }
 
+    pub fn has_ref(&self, name: &str, commit: &str) -> Result<bool> {
+        Ok(self.resolve(name)?.as_deref() == Some(commit))
+    }
+
     pub fn verify(&self, name: &str, commit: &str) -> Result<()> {
-        if self.resolve(name)?.as_deref() == Some(commit) {
+        if self.has_ref(name, commit)? {
             Ok(())
         } else {
             Err(conflict("private Git ref does not match its ledger record"))

@@ -20,11 +20,15 @@ use crate::{
     Result, RunManager, Usage,
 };
 use orchestration_contract::{
-    execution::{CallContext, ExecutionBackend},
+    execution::{CallContext, EnvironmentRef, ExecutionBackend, RootDescription, WorkspaceSource},
     run::*,
 };
+use platform_sandbox::worktree::WorktreeProvider;
 use serde_json::Value;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Render a stable rejection without exposing internal storage diagnostics.
 pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
@@ -74,9 +78,24 @@ pub async fn admitted_service(
         )
         .into());
     }
+    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic") {
+        return Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            "start a generic task with --repo instead of --task generic",
+        )
+        .into());
+    }
     config.zsoft_directory_for(request)?;
     config.swebench_identity(request)?;
     let descriptor = configured_backend(config, &request.config.backend)?;
+    if descriptor.kind == BackendKind::Worktree && !select_local_worktree(service, config, request)
+    {
+        return Err(RunError::new(
+            RunErrorCode::WorkspaceUnsupported,
+            "worktree requires a local xg-go Git checkout",
+        )
+        .into());
+    }
     let identity = solver::admit(descriptor).await?;
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(
@@ -93,6 +112,7 @@ pub async fn admitted_service(
         false,
         None,
         None,
+        worktree_path(request),
     )
     .await?;
     let manager = RunManager::open(
@@ -121,6 +141,42 @@ pub enum WorkspaceConsent<'a> {
     Prompt(fn(&Value) -> Result<()>),
 }
 
+fn select_local_worktree(
+    service: &Service,
+    config: &Configuration,
+    request: &StartRequest,
+) -> bool {
+    service.manager.local_entry
+        && matches!(request.code_source, CodeSource::LocalRepository { .. })
+        && match request.config.backend {
+            BackendSelection::Auto => config
+                .backends
+                .iter()
+                .any(|b| b.kind == BackendKind::Worktree),
+            BackendSelection::Explicit(kind) => kind == BackendKind::Worktree,
+        }
+}
+
+fn worktree_path(request: &StartRequest) -> Option<&Path> {
+    match (&request.code_source, &request.config.backend) {
+        (
+            CodeSource::LocalRepository { path },
+            BackendSelection::Explicit(BackendKind::Worktree),
+        ) => Some(path),
+        _ => None,
+    }
+}
+
+fn checkout(path: &Path) -> Result<(PathBuf, String)> {
+    WorktreeProvider::source_checkout(path).map_err(|error| {
+        RunError::new(
+            RunErrorCode::InvalidRequest,
+            format!("a Git checkout with a commit is required: {error}"),
+        )
+        .into()
+    })
+}
+
 pub async fn start(
     service: &Service,
     config: &Configuration,
@@ -136,7 +192,23 @@ pub async fn start(
         )
         .into());
     }
+    let worktree = select_local_worktree(service, config, &request);
+    if worktree {
+        if !matches!(
+            consent,
+            WorkspaceConsent::Preview | WorkspaceConsent::Prompt(_)
+        ) || request.approval.workspace.is_some()
+        {
+            return Err(RunError::new(
+                RunErrorCode::WorkspaceApprovalMismatch,
+                "worktree does not use upload confirmation",
+            )
+            .into());
+        }
+        request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+    }
     let local = match &request.code_source {
+        CodeSource::LocalRepository { path } if worktree => Some(checkout(path)?.0),
         CodeSource::LocalRepository { path } => Some(std::path::absolute(path)?),
         _ if matches!(consent, WorkspaceConsent::Binding(_)) => {
             return Err("--confirm-workspace requires a local repository".into())
@@ -182,9 +254,10 @@ pub async fn start(
         return Ok(serde_json::to_value(existing)?);
     }
     let service = admitted_service(service, config, &request).await?;
-    let Some(path) = local else {
+    if worktree || local.is_none() {
         return Ok(serde_json::to_value(service.start_run(request)?)?);
-    };
+    }
+    let path = local.expect("local upload path");
     let backend = service.manager.workspace_backend(&request)?;
     request.config.backend = BackendSelection::Explicit(backend);
     let approval = match workspace::admit(config, &request, &path, backend, consent)? {
@@ -213,7 +286,23 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         None
     };
     let initialized = async {
-        let upload = workspace::worker_upload(config, &request)?;
+        let (upload, local_root) = if let Some(path) = worktree_path(&request) {
+            let (_, commit) = checkout(path)?;
+            (
+                None,
+                Some(RootDescription {
+                    environment: EnvironmentRef::Template("worktree".into()),
+                    workspace: WorkspaceSource::Git {
+                        repository: path.to_str().ok_or("worktree path must be UTF-8")?.into(),
+                        commit,
+                    },
+                    working_directory: crate::config::PACKAGE_ROOT.into(),
+                    network_policy: request.config.network_policy,
+                }),
+            )
+        } else {
+            (workspace::worker_upload(config, &request)?, None)
+        };
         let provider = open_run_backend(
             manager,
             config,
@@ -226,7 +315,7 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
             provider,
-            upload.map(|upload| upload.root),
+            local_root.or_else(|| upload.map(|upload| upload.root)),
         ))
     }
     .await;
@@ -340,6 +429,7 @@ async fn open_run_backend(
         execute,
         seed,
         workspace_upload,
+        worktree_path(request),
     )
     .await
 }

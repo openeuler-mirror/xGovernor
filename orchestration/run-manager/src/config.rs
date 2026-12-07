@@ -368,11 +368,11 @@ pub(crate) struct TaskRegistration {
 }
 
 impl TaskRegistration {
-    pub fn requirements(&self) -> ExecutionRequirements {
+    pub fn requirements(&self, isolation: Isolation) -> ExecutionRequirements {
         use Capability::*;
         ExecutionRequirements {
             capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
-            isolation: Isolation::Sandbox,
+            isolation,
             joint_snapshots: true,
             independent_branches: true,
             can_reset_history: true,

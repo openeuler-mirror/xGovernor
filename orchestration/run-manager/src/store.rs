@@ -134,11 +134,15 @@ pub struct RunManager {
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
+    pub(crate) local_entry: bool,
 }
 
 impl RunManager {
     pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
-        self.with_secrets(crate::worker::configured_secrets(config, false))
+        Self {
+            local_entry: true,
+            ..self.with_secrets(crate::worker::configured_secrets(config, false))
+        }
     }
 
     pub fn with_run_configuration(
@@ -168,6 +172,7 @@ impl RunManager {
             backends,
             secrets: Default::default(),
             admitted_solver: None,
+            local_entry: false,
         };
         manager.connection()?.execute_batch(
             "CREATE TABLE IF NOT EXISTS runs (
@@ -234,6 +239,7 @@ impl RunManager {
             backends: Vec::new(),
             secrets: Default::default(),
             admitted_solver: None,
+            local_entry: false,
         };
         manager.reader_if_present()?;
         Ok(manager)
@@ -344,17 +350,27 @@ impl RunManager {
             )
             .into());
         }
+        let worktree = request.config.backend == BackendSelection::Explicit(BackendKind::Worktree);
         let local_repository = matches!(&request.code_source, CodeSource::LocalRepository { .. });
         if let CodeSource::LocalRepository { path } = &request.code_source {
+            if worktree && !path.is_absolute() {
+                return Err(RunError::new(
+                    RunErrorCode::InvalidRequest,
+                    "worktree repository path must be absolute",
+                )
+                .into());
+            }
             let is_digest = |value: &str| {
                 value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
             };
-            if !path.is_absolute()
-                || !request.approval.workspace.as_ref().is_some_and(|approval| {
-                    is_digest(&approval.digest)
-                        && is_digest(&approval.manifest_ref)
-                        && request.config.backend == BackendSelection::Explicit(approval.backend)
-                })
+            if !worktree
+                && (!path.is_absolute()
+                    || !request.approval.workspace.as_ref().is_some_and(|approval| {
+                        is_digest(&approval.digest)
+                            && is_digest(&approval.manifest_ref)
+                            && request.config.backend
+                                == BackendSelection::Explicit(approval.backend)
+                    }))
             {
                 return Err(RunError::new(
                     RunErrorCode::WorkspaceApprovalMismatch,
@@ -395,7 +411,7 @@ impl RunManager {
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(error) => return Err(error.into()),
         }
-        let backend = if local_repository {
+        let backend = if local_repository && !worktree {
             self.workspace_backend(&request)?
         } else {
             select_backend(&request, &self.backends)?
@@ -609,6 +625,24 @@ impl RunManager {
                 result
             };
             let result = result.map(|mut result| {
+                if result
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.artifact_id == "selected.patch")
+                {
+                    if let (
+                        RunStatus::Completed,
+                        Some(BackendKind::Worktree),
+                        CodeSource::LocalRepository { path },
+                    ) = (status, record.summary.backend, &record.request.code_source)
+                    {
+                        let patch = self.root.join(run_id).join("selected.patch");
+                        if let Some(message) = crate::application::apply(path, &patch) {
+                            result.summary.push('\n');
+                            result.summary.push_str(&message);
+                        }
+                    }
+                }
                 crate::redaction::result_fields(&mut result, &self.secrets);
                 if result
                     .artifacts

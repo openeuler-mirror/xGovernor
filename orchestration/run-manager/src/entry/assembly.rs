@@ -15,6 +15,7 @@ use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{
     docker::{DockerConfig, DockerProvider},
     e2b::E2bProvider,
+    worktree::{WorktreeConfig, WorktreeProvider},
     SqliteProviderInstanceLedger,
 };
 use serde_json::json;
@@ -29,6 +30,7 @@ pub(super) async fn assemble(
     resolve_files: bool,
     borrowed: Option<orchestration_backend_own::BorrowedRoot>,
     upload: Option<&super::workspace::Upload>,
+    local: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
@@ -41,7 +43,24 @@ pub(super) async fn assemble(
             e2b.model.as_str()
         }
         (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
-        _ => return Err("own backend requires matching E2B or Docker configuration".into()),
+        (BackendKind::Worktree, None, None) if local.is_some() && cfg!(target_os = "linux") => {
+            if policy == NetworkPolicy::Offline {
+                return Err(RunError::new(
+                    RunErrorCode::CapabilityMismatch,
+                    "worktree does not support offline execution",
+                )
+                .into());
+            }
+            ""
+        }
+        (BackendKind::Worktree, None, None) => {
+            return Err(RunError::new(
+                RunErrorCode::BackendUnavailable,
+                "worktree requires a local Git checkout on Linux",
+            )
+            .into());
+        }
+        _ => return Err("own backend requires matching configuration".into()),
     };
     let llm = (identity.kind.uses_deployment_model()).then(|| config.resolve_model(model_name));
     let llm = llm.transpose().map_err(|error| {
@@ -58,7 +77,8 @@ pub(super) async fn assemble(
     )?);
     let runtime = solver::runtime(
         identity,
-        (resolve_files && descriptor.kind == BackendKind::E2b).then_some(directory),
+        (resolve_files && matches!(descriptor.kind, BackendKind::E2b | BackendKind::Worktree))
+            .then_some(directory),
         &config.limits,
     );
     let bootstrap = solver::bootstrap(identity.kind);
@@ -97,6 +117,32 @@ pub(super) async fn assemble(
         for (image, template) in &e2b.image_templates {
             own.register_image_template(image, template)?;
         }
+        (own, manager)
+    } else if let Some(source) = local {
+        let provider = Arc::new(WorktreeProvider::open(WorktreeConfig {
+            state_dir: directory.into(),
+            source_repository: source.into(),
+        })?);
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            ledger,
+            platform_contracts_sandbox::ProviderKind("worktree".into()),
+            InstanceManagerConfig::from_env(i64::MAX as usize)?,
+        ));
+        let own = OwnBackend::open_worktree(
+            &store,
+            runtime,
+            manager.clone(),
+            owner,
+            context,
+            grants(false),
+            policy,
+            None,
+            bootstrap,
+            provider,
+            source.to_str().ok_or("worktree path must be UTF-8")?.into(),
+        )?;
         (own, manager)
     } else {
         let settings = descriptor
