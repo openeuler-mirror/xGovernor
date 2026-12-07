@@ -9,23 +9,14 @@ revision of the scoring script; the graph shows the root and solver branches.
 The import buttons read exported records or run directories from the computer
 that runs the browser; runs on the viewer host are listed in the run picker.
 
-See the [usage guide](../../docs/usage.md#结果导出与回放) for opening a record.
 The address fragment `#run=<id>&tab=<events|node|result|run>&node=<id>`
 selects a run, side panel and node.
 
-## Open the local viewer
+## Open the viewer
 
-Run `xg-go view` from a terminal you own, then open the printed URL once.
-The viewer listens on `127.0.0.1` and requires its exact address and port.
-The URL signs your browser in and redirects to a page you can refresh while
-the viewer and browser session are active. Keep the launch URL private.
-If you close the browser session, restart the viewer for a fresh link.
-
-The direct `python -m xgovernor_viewer serve --runs-dir DIR` command uses
-the same sign-in flow. Both commands require terminal output and exit before
-listening if standard output is redirected. For SSH forwarding, allocate a
-remote terminal and forward the same port locally, then open the printed
-`127.0.0.1` URL in your local browser.
+See the [replay guide](../../docs/viewer.md) for loopback access, SSH forwarding
+and authenticated listeners. `python -m xgovernor_viewer serve --runs-dir DIR`
+uses the same listener and token options as `xg-go view`.
 
 ## Run record
 

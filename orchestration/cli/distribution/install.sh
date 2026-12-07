@@ -7,6 +7,7 @@ mode=
 location=
 packages=xg-go
 plugins=default
+no_viewer=
 
 fail() {
     printf '%s\n' "install.sh: $*" >&2
@@ -40,8 +41,9 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --with-server) packages='xg-go xg-server' ;;
+        --no-viewer) no_viewer=--no-viewer ;;
         -h|--help)
-            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo|dsh]... [--no-plugin] [--with-server]'
+            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo|dsh]... [--no-plugin] [--with-server] [--no-viewer]'
             exit 0
             ;;
         *) fail "unknown option: $1" ;;
@@ -226,13 +228,17 @@ for name in $packages; do
     if [ "$state" = new ]; then
         rollback="$name $rollback"
     fi
+    set -- "$work/$name/install.py"
+    if [ "$name" = xg-go ] && [ -n "$no_viewer" ]; then
+        set -- "$@" "$no_viewer"
+    fi
     step "Installing $name" python3 -I -c '
 import runpy
 import sys
 
 sys.argv[0] = sys.argv.pop(1)
 runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
-' "$work/$name/install.py"
+' "$@"
     if [ "$name" = xg-go ]; then
         sed -n '/^Removed deprecated field /p' "$log"
     fi
@@ -267,3 +273,4 @@ case "$packages" in
     *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
 esac
 sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"
+sed -n '/^Replay viewer: /p; /^Find the replay viewer address /p; /Start the viewer manually: /p' "$log"

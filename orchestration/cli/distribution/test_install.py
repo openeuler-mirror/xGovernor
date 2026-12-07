@@ -173,6 +173,49 @@ class InstallTest(unittest.TestCase):
                 self.assertIn("python3 install.py --upgrade from the extracted new bundle",
                               rejected.stderr)
 
+    def test_viewer_service_lifecycle_and_missing_user_manager(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix = root / "xg-go % build"
+            config = root / "$profile.json"
+            unit = root / "config/systemd/user/xg-go-viewer.service"
+            invocation = "1234" * 8
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(args)
+                if args[0] == "journalctl":
+                    self.assertEqual(args[-1], f"_SYSTEMD_INVOCATION_ID={invocation}")
+                    return subprocess.CompletedProcess(args, 0, "http://127.0.0.1:38766/\n")
+                if "--property=InvocationID" in args:
+                    return subprocess.CompletedProcess(args, 0, invocation + "\n")
+                return subprocess.CompletedProcess(args, 0, "")
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", side_effect=run),
+            ):
+                self.assertEqual(install.viewer_service(prefix, config), "Replay viewer: http://127.0.0.1:38766/")
+                self.assertIn(f'"{root}/xg-go %% build/bin/xg-go" "--config" "{root}/$$profile.json" "view"',
+                              unit.read_text())
+                self.assertIn(["systemctl", "--user", "enable", "--now", unit.name], calls)
+                install.viewer_service(prefix, config, remove=True)
+                self.assertIn(["systemctl", "--user", "disable", "--now", unit.name], calls)
+                self.assertFalse(unit.exists())
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run,
+            ):
+                message = install.viewer_service(prefix, config)
+                self.assertIn("Start the viewer manually: ", message)
+                self.assertNotIn("\n", message)
+                run.assert_called_once_with(["systemctl", "--user", "show-environment"],
+                                            capture_output=True, text=True)
+                self.assertFalse(unit.exists())
+
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
             home = Path(temp)
