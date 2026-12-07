@@ -129,11 +129,11 @@ xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent �
 
 ## 任务和镜像
 
-运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
+运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`，以及可选的 `default_network_policy` 和 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
 
 | 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
 | --- | --- | --- | --- |
-| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `offline` |
+| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `allow_internet` |
 | `deepswe` | `deepswe/{reference}:latest` | `/testbed` | `allow_internet` |
 
 SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。

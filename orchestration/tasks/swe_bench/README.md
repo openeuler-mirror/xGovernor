@@ -6,7 +6,7 @@
 | Lite | `--mode sweverified --testbench swelite` | `princeton-nlp/SWE-bench_Lite` | Supported |
 | Pro | `--mode sweverified --testbench swepro` | `ScaleAI/SWE-bench_Pro` | Unavailable |
 
-An offline root with `/testbed` requires pytest in
+A root with `/testbed` requires pytest in
 `/opt/miniconda3/envs/testbed`. Install the dependency while building the
 template. The build preserves pytest when the image already provides it.
 At runtime, `prepare` verifies the dependency and configures the task's
@@ -21,7 +21,7 @@ Git use the existing `/home/user/workspace/repo` and
 
 For E2B roots, use [the template builder](../../../tools/swebench/README.md#e2b-root-templates).
 The run configuration specifies the instance's immutable Git commit,
-its offline network policy and the resulting template ID.
+and the resulting template ID. Runs default to internet access.
 
 Official evaluation uses the selected patch, a SWE-bench
 harness installed on the host, and the host's existing instance image.

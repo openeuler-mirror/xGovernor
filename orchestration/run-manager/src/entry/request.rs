@@ -173,14 +173,24 @@ mod tests {
             request.config.algorithm.parameters["task"]["mode"],
             "sweverified"
         );
-        assert_eq!(request.config.network_policy, NetworkPolicy::Offline);
-        deployment.tasks.get_mut("swe_bench").unwrap().network = NetworkPolicy::AllowInternet;
+        assert_eq!(request.config.network_policy, NetworkPolicy::AllowInternet);
+        let mut generic = raw.clone();
+        generic["code_source"] = json!({"kind":"local_repository","path":"."});
         assert_eq!(
-            normalize(raw.clone(), &deployment)
+            normalize(generic, &deployment)
                 .unwrap()
                 .config
                 .network_policy,
             NetworkPolicy::AllowInternet
+        );
+        let mut explicit = raw.clone();
+        explicit["config"]["network_policy"] = json!("offline");
+        assert_eq!(
+            normalize(explicit, &deployment)
+                .unwrap()
+                .config
+                .network_policy,
+            NetworkPolicy::Offline
         );
 
         assert!(normalize(

@@ -256,7 +256,7 @@ class BenchmarkStrategy:
     def _author_init_once(self, executor: "RunExecutor") -> None:
         """Create the author oracle on an isolated fork of the clean search root."""
         host = executor.host
-        branch = host.fork(self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init:fork", offline=True)
+        branch = host.fork(self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init:fork")
         branch_id = branch["branch_id"]
         try:
             receipt = host.agent_turn(branch_id, self._prompts.init_author(), timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init", profile="author-init")
@@ -393,7 +393,7 @@ class BenchmarkStrategy:
             version, original, state = self._published_oracle
             host = executor.host
             scope = operation_key(state, "author-revision", query)
-            branch = host.fork(state, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:fork", offline=True)
+            branch = host.fork(state, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:fork")
             branch_id = branch["branch_id"]
             repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
             try:
@@ -617,7 +617,6 @@ class BenchmarkStrategy:
             state_id,
             timeout_ms=executor.operation_timeout_ms(),
             idempotency_key=key,
-            offline=True,
             **options,
         )
 

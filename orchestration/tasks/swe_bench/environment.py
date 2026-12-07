@@ -1,4 +1,4 @@
-"""Dependencies for an offline SWE-bench testbed root."""
+"""Dependencies for a SWE-bench testbed root."""
 
 from pathlib import Path
 

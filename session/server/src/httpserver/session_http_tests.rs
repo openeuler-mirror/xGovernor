@@ -1493,7 +1493,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     let backend = BackendRegistration {
         kind: BackendKind::E2b,
         capabilities: BackendCapabilities {
-            network_policies: [NetworkPolicy::Offline].into(),
+            network_policies: [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
             isolation: Isolation::Sandbox,
             joint_snapshots: true,
             independent_branches: true,

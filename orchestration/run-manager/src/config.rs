@@ -337,7 +337,7 @@ pub struct TaskDescriptor {
     /// Image naming pattern with {reference} replaced by the task instance ID.
     pub image: String,
     pub working_directory: String,
-    #[serde(rename = "default_network_policy")]
+    #[serde(rename = "default_network_policy", default = "default_network_policy")]
     pub(crate) network: NetworkPolicy,
     #[serde(default)]
     pub instances: BTreeMap<String, GitWorkspace>,
@@ -347,6 +347,10 @@ pub struct TaskDescriptor {
 pub struct GitWorkspace {
     pub repository: String,
     pub commit: String,
+}
+
+fn default_network_policy() -> NetworkPolicy {
+    NetworkPolicy::AllowInternet
 }
 
 fn default_lease() -> u64 {
@@ -381,14 +385,14 @@ const TASKS: &[TaskRegistration] = &[
         aliases: &["generic"],
         mode: "generic",
         reference_argument: None,
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: None,
     },
     TaskRegistration {
         aliases: &["swe_bench", "swe-bench", "sweverified"],
         mode: "sweverified",
         reference_argument: Some("instance_id"),
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: Some("swebench/sweb.eval.x86_64.{reference}:latest"),
     },
     TaskRegistration {
@@ -402,7 +406,7 @@ const TASKS: &[TaskRegistration] = &[
         aliases: &["zsoft"],
         mode: "zsoft",
         reference_argument: Some("task_id"),
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: None,
     },
 ];

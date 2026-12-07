@@ -222,8 +222,7 @@ class Coordinator:
             self.observe("node_stage", stage="forking", **edge)
         try:
             return self.host.fork(state_id, timeout_ms=self.timeout_ms,
-                                  idempotency_key=f"{self.run_context.run_id}:{child.node_id}:fork",
-                                  offline=True)
+                                  idempotency_key=f"{self.run_context.run_id}:{child.node_id}:fork")
         except Exception as exc:
             if self.observe:
                 self.observe("node_stage", stage="fork_failed", error_class=type(exc).__name__, **edge)
