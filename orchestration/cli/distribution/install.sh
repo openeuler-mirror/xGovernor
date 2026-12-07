@@ -273,4 +273,4 @@ case "$packages" in
     *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
 esac
 sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"
-sed -n '/^Replay viewer: /p; /^Find the replay viewer address /p; /Start the viewer manually: /p' "$log"
+sed -n '/^Replay viewer: /p; /^Find the replay viewer address /p; /Start the viewer with: /p' "$log"

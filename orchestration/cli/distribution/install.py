@@ -29,6 +29,7 @@ PLAN = "plan.json"
 JOURNAL_MARK = ".xgovernor-install"
 JOURNAL_VERSION = b"1"
 VIEWER_UNIT = "xg-go-viewer.service"
+DEFAULT_CONFIG = Path(".config/xg-go/config.json")
 
 
 def inventory(root):
@@ -213,7 +214,11 @@ def viewer_address(unit):
 
 def viewer_service(prefix, config, *, remove=False):
     args = [str(prefix / "bin/xg-go"), "--config", str(config), "view"]
-    manual = f"Start the viewer manually: {shlex.join(args)}"
+    manual_args = ["xg-go"]
+    if Path(config) != Path.home() / DEFAULT_CONFIG:
+        manual_args.extend(("--config", str(config)))
+    manual_args.append("view")
+    manual = f"Start the viewer with: {shlex.join(manual_args)}"
     command = " ".join(json.dumps(arg.replace("%", "%%"), ensure_ascii=False)
                        for arg in (args[0], "--config", args[2].replace("$", "$$"), "view"))
     content = ("[Unit]\nDescription=xGovernor replay viewer\n"
@@ -242,7 +247,7 @@ def viewer_service(prefix, config, *, remove=False):
             subprocess.run([*ctl, "daemon-reload"], check=True, stdout=sys.stderr)
         return None
     if not available:
-        return f"Systemd user services are unavailable. {manual}"
+        return manual
     fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
     if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
         return f"A different viewer service is already registered. {manual}"
@@ -707,7 +712,7 @@ def main(*, upgrade_existing=False):
                         )
             if name == "xg-go" and config is None and not upgrade:
                 config = configuration_path(
-                    Path.home() / ".config/xg-go/config.json", prefix
+                    Path.home() / DEFAULT_CONFIG, prefix
                 )
             if deployment is not None and not upgrade:
                 command = shlex.join(
