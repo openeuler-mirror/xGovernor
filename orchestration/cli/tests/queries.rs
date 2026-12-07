@@ -21,6 +21,14 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
         [record.to_string()],
     )
     .unwrap();
+    let mut second = record;
+    second["summary"]["run_id"] = json!("z-new");
+    second["summary"]["source_session"] = json!({"session_id": "scope"});
+    db.execute(
+        "INSERT INTO runs VALUES('z-new','second',?1)",
+        [second.to_string()],
+    )
+    .unwrap();
     let config = root.path().join("config.json");
     std::fs::write(
         &config,
@@ -29,7 +37,7 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
         .to_string(),
     )
     .unwrap();
-    db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted';")
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted' WHERE id='run';")
         .unwrap();
     for args in [vec!["status", "run"], vec!["result", "run"], vec!["list"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
@@ -50,6 +58,24 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
             "completed"
         );
     }
+    let ids = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&config)
+            .arg("list")
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let recent = ids(&["--ids"]);
+    assert!(recent.status.success(), "{:?}", recent.stderr);
+    assert_eq!(recent.stdout, b"z-new\nrun\n");
+    assert_eq!(ids(&["--limit", "1", "--ids"]).stdout, b"z-new\n");
+    assert_eq!(
+        ids(&["--ids", "--source-session-id", "scope"]).stdout,
+        b"z-new\n"
+    );
+    assert!(!ids(&["--ids", "--cursor", "run"]).status.success());
     assert!(
         !runs.join("run/state.json").exists(),
         "queries must not write projections"

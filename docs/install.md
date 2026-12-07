@@ -59,11 +59,9 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode --p
 
 ### 设置 PATH
 
-安装完成后，将 xg-go 加入 PATH，并写入 `~/.bashrc` 等 shell 启动文件：
+安装完成后可直接运行 `xg-go`。若安装器提示链接目录尚未加入 PATH，重新登录后即可使用，也可手动将提示中的目录加入 PATH。
 
-```sh
-export PATH="$HOME/.local/share/xg-go/bin:$HOME/.local/share/xg-server/bin:$PATH"
-```
+新开 Bash 终端后可用 Tab 补全命令和运行 ID（需已启用 bash-completion）。
 
 ## 配置
 

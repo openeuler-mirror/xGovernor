@@ -145,13 +145,25 @@ impl Command {
         ) && self.text.is_empty()
     }
 
+    fn validate_query_limit(&self) -> Result<()> {
+        let limit = self.options["limit"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        Ok(validate_page_size(limit)?)
+    }
+
+    pub fn list_request(self) -> Result<ListRequest> {
+        self.validate_query_limit()?;
+        if !self.text.is_empty() {
+            return Err(invalid("list does not take a run ID"));
+        }
+        Ok(serde_json::from_value(Value::Object(self.options))?)
+    }
+
     pub async fn query(mut self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
         if matches!(self.verb.as_str(), "list" | "status") {
-            let limit = self.options["limit"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(0);
-            validate_page_size(limit)?;
+            self.validate_query_limit()?;
         }
         if self.verb != "list" {
             let run_id = if self.text.is_empty() {

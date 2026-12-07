@@ -100,6 +100,48 @@ def read_deployment(prefix):
     return deployment
 
 
+def command_link():
+    path = os.environ.get("PATH", "").split(os.pathsep)
+    local_bin = Path.home() / ".local/bin"
+    for directory in (local_bin, Path.home() / "bin"):
+        if str(directory) in path:
+            return directory / "xg-go", True
+    system_bin = Path("/usr/local/bin")
+    if os.geteuid() == 0 and os.access(system_bin, os.W_OK):
+        return system_bin / "xg-go", True
+    return local_bin / "xg-go", False
+
+
+def owned_integration_files(deployment):
+    owned = set()
+    for entry, state in deployment.get("integration_files", {}).items():
+        try:
+            if file_state(Path(entry)) == state:
+                owned.add(entry)
+        except ValueError:
+            pass
+    return owned
+
+
+def stage_integration(staged, prefix, owned):
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    completion = data.resolve() / "bash-completion/completions/xg-go"
+    link, _ = command_link()
+    target = prefix / "bin/xg-go"
+    writes = {}
+    for path, source in ((completion, staged / "share/bash-completion/xg-go"),
+                         (link, staged.parent / "command-link")):
+        if path == target:
+            continue
+        if os.path.lexists(path) and str(path) not in owned:
+            print(f"Skipping existing file: {path}")
+            continue
+        if path == link:
+            source.symlink_to(target)
+        writes[str(path)] = str(source.relative_to(staged.parent))
+    return writes
+
+
 def external_files(deployment):
     paths = deployment["paths"]
     if deployment["name"] == "xg-server":
@@ -135,6 +177,7 @@ def deployment_dirs(prefix, deployment):
     if deployment["name"] == "xg-go":
         config = Path(paths["config"])
         allowed.update((*config.parents, Path(paths["credentials"])))
+        allowed.update(parent for entry in deployment.get("integration_files", {}) for parent in Path(entry).parents)
     directories = [Path(path) for path in deployment["created_dirs"]]
     for path in directories:
         if path in (Path("/"), Path.home()) or (path not in allowed and not path.is_relative_to(prefix)):
@@ -147,7 +190,7 @@ def uninstall(prefix):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
-    files += external_files(deployment)
+    files += external_files(deployment) + list(map(Path, owned_integration_files(deployment)))
     for path in files:
         validate_file(path)
     for path in files:
@@ -180,7 +223,7 @@ def install_payload(source, prefix, destination, name, lock):
     launcher = prefix / "bin/xg-go"
     launcher.rename(prefix / "bin/xg-go-native")
     launcher.write_text(
-        '#!/bin/sh\nbin=$(CDPATH="" cd -P -- "$(dirname -- "$0")" && pwd) || exit 1\n'
+        '#!/bin/sh\nlauncher=$(readlink -f -- "$0") || exit 1\nbin=${launcher%/*}\n'
         'export PATH="$bin/../python/bin:$PATH"\nexec "$bin/xg-go-native" "$@"\n'
     )
     launcher.chmod(0o755)
@@ -384,6 +427,7 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         old_dirs = []
         old_files = set()
 
+    owned = owned_integration_files(deployment)
     create_journal(journal)
     staged = journal / "payload"
     staged.mkdir()
@@ -408,6 +452,14 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
                 raise ValueError(f"Bundle file would replace an unowned file: {destination}")
             writes[str(destination)] = str(path.relative_to(journal))
 
+    if name == "xg-go":
+        integration = stage_integration(staged, prefix, owned)
+        deployment["integration_files"] = {
+            path: file_state(journal / source) for path, source in integration.items()
+        }
+        external.update(integration)
+        directories.update(Path(path).parent for path in integration)
+
     destination = prefix / DEPLOYMENT
     sources = {**writes, **external, str(destination): DEPLOYMENT}
     check_targets({Path(path) for path in sources}, directories)
@@ -424,6 +476,7 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     deployment.update(version=distribution["version"], commit=distribution["commit"], files=files,
                       created_dirs=[str(path) for path in sorted(created & keep)])
     obsolete = [payload_path(prefix, entry) for entry in sorted(old_files - set(files))]
+    obsolete.extend(Path(path) for path in sorted(owned - external.keys()))
     check_targets(set(obsolete) | {Path(path) for path in sources}, directories | set(prune))
     write_json(journal / DEPLOYMENT, deployment)
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
@@ -518,7 +571,12 @@ def main():
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Installed {name} {distribution['version']} into {prefix}")
-    print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
+    if name == "xg-go":
+        link, on_path = command_link()
+        if not on_path:
+            print(f"To use xg-go, start a new login session or add {link.parent} to PATH.")
+    else:
+        print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
     if config is not None:
         print(f"Configuration: {config}")
 
