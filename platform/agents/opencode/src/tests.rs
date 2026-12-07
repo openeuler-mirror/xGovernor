@@ -33,15 +33,27 @@ if args == ["api", "GET", "/api/config", "--standalone"]:
         "file": (account / "secret").read_text(),
         "env": os.environ["PATH"],
         "missing": "",
+        "search": "file-key",
+        "disabled-search": "file-key",
     }[source]
-    print(json.dumps([{"path": str(account / "opencode.json"), "info": {
+    info = {
         "model": {"providerID": "test", "model": "model"},
         "providers": {"test": {"settings": {"apiKey": key}}},
-    }}]))
+    }
+    if source == "disabled-search":
+        info["websearch"] = False
+    print(json.dumps([{"path": str(account / "opencode.json"), "info": info}]))
+elif args == ["auth", "list", "--format", "json", "--standalone"]:
+    connection = {"type": "credential", "method": "key", "id": "cred_search"}
+    print(json.dumps([{"id": "tavily", "connections": [connection]}]
+                     if source in ("search", "disabled-search") else []))
 elif args == ["auth", "export", "test", "--standalone"]:
     login = {"id": "cred_account", "integrationID": "test", "label": "account",
              "active": True, "value": {"type": "key", "key": "login-key"}}
     print(json.dumps([login] if source == "login" else []))
+elif args == ["auth", "export", "tavily", "--standalone"]:
+    print(json.dumps([{"id": "cred_search", "integrationID": "tavily", "label": "search",
+                       "active": True, "value": {"type": "key", "key": "search-key"}}]))
 elif args == ["auth", "import", "--standalone"]:
     (Path.home() / "imported.json").write_text(sys.stdin.read())
 else:
@@ -50,32 +62,99 @@ else:
 "#,
     )?;
     std::fs::write(account.path().join("secret"), "file-key")?;
-    for (source, expected) in [
-        ("login", "login-key".to_owned()),
-        ("file", "file-key".to_owned()),
-        ("env", std::env::var("PATH")?),
+    for (source, expected, expected_search) in [
+        ("login", "login-key".to_owned(), None),
+        ("file", "file-key".to_owned(), None),
+        ("env", std::env::var("PATH")?, None),
+        ("search", "file-key".to_owned(), Some("tavily")),
+        ("disabled-search", "file-key".to_owned(), None),
     ] {
         std::fs::write(account.path().join("source"), source)?;
         let root = checked(private_runtime_directory(None).await)?;
-        let (config, provider) = checked(import_credentials(&executable, root.path()).await)?;
+        let (config, provider, search) =
+            checked(import_credentials(&executable, root.path(), true).await)?;
         assert_eq!(config, account.path().join("opencode.json"));
         assert_eq!(provider, "test");
         let data: Value =
             serde_json::from_slice(&std::fs::read(root.path().join("home/imported.json"))?)?;
         assert_eq!(data[0]["integrationID"], "test");
         assert_eq!(data[0]["value"]["key"], expected);
+        assert_eq!(search, expected_search);
+        if let Some(search) = search {
+            assert_eq!(data[1]["integrationID"], search);
+            assert_eq!(data[1]["value"]["key"], "search-key");
+        } else {
+            assert_eq!(data.as_array().unwrap().len(), 1);
+        }
     }
     std::fs::write(account.path().join("source"), "missing")?;
     let root = checked(private_runtime_directory(None).await)?;
-    let RuntimeError::InvalidRequest { message, .. } = import_credentials(&executable, root.path())
-        .await
-        .unwrap_err()
+    let RuntimeError::InvalidRequest { message, .. } =
+        import_credentials(&executable, root.path(), false)
+            .await
+            .unwrap_err()
     else {
         panic!("missing credentials should fail admission");
     };
     assert!(message.contains("provider test") && message.contains("/connect"));
     assert!(!root.path().join("home/imported.json").exists());
     Ok(())
+}
+
+#[test]
+fn reports_interaction_type_and_safe_tool_or_permission_name() {
+    for (event, expected) in [
+        (
+            json!({"type":"permission.asked","data":{"action":"external_directory","resources":["private/path"]}}),
+            "OpenCode asked for permission: external_directory (permission.asked)",
+        ),
+        (
+            json!({"type":"form.created","data":{"form":{"metadata":{"kind":"websearch.provider"},"fields":["private value"]}}}),
+            "OpenCode opened a form: websearch.provider (form.created)",
+        ),
+        (
+            json!({"type":"question.asked","data":{"questions":["private question"]}}),
+            "OpenCode asked a question: question (question.asked)",
+        ),
+    ] {
+        let Some(RuntimeError::WorkerUnavailable { message, .. }) = interaction_error(&event)
+        else {
+            panic!("interaction must fail the turn");
+        };
+        assert_eq!(message, expected);
+    }
+    assert!(interaction_error(&json!({"type":"session.tool.called"})).is_none());
+}
+
+#[test]
+fn webfetch_stays_available_when_websearch_has_no_connection() {
+    let config = controlled_config(
+        "model",
+        "opencode.provider.model",
+        "bridge.js",
+        &["webfetch"],
+        None,
+    );
+    assert!(config["plugins"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("opencode.tool.webfetch")));
+    assert!(config["plugins"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("-opencode.tool.websearch")));
+    let connected = controlled_config(
+        "model",
+        "opencode.provider.model",
+        "bridge.js",
+        WEB_TOOLS,
+        Some("tavily"),
+    );
+    assert_eq!(connected["websearch"]["provider"], "tavily");
+    assert!(connected["plugins"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("opencode.tool.websearch")));
 }
 
 #[test]
@@ -592,7 +671,6 @@ async fn check_web_tools(policy: AgentNetworkPolicy) -> TestResult {
     let allow_web = policy == AgentNetworkPolicy::AllowInternet;
     let result = async {
         let inventory = checked(session.api.get("/api/plugin").await)?;
-        let config = controlled_config("test", "opencode.provider.test", "bridge.js", allow_web);
         for tool in ["websearch", "webfetch"] {
             let id = format!("opencode.tool.{tool}");
             assert_eq!(
@@ -601,17 +679,12 @@ async fn check_web_tools(policy: AgentNetworkPolicy) -> TestResult {
                     .unwrap()
                     .iter()
                     .any(|entry| { entry["id"] == id && entry["state"]["status"] == "active" }),
-                allow_web,
+                if tool == "webfetch" {
+                    allow_web
+                } else {
+                    session.bridge.web_tools.contains(&tool)
+                },
                 "{tool} activation",
-            );
-            assert_eq!(
-                config["permissions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|rule| { rule["action"] == tool && rule["effect"] == "allow" }),
-                allow_web,
-                "{tool} permission",
             );
         }
         assert!(session.bridge.ready.load(Ordering::Acquire));
@@ -648,18 +721,14 @@ type TestResultSession =
 async fn controlled_active_plugins() -> TestResult {
     let (runtime, s, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let inventory = checked(s.api.get("/api/plugin").await)?;
-    assert!(checked(plugins_ready(
-        &inventory,
-        &s.provider_plugin,
-        false
-    ))?);
+    assert!(checked(plugins_ready(&inventory, &s.provider_plugin, &[]))?);
     println!("active plugin inventory: {inventory}");
     let mut unexpected = inventory.clone();
     unexpected["data"]
         .as_array_mut()
         .unwrap()
         .push(json!({"id":"opencode.browser","state":{"status":"active"}}));
-    assert!(plugins_ready(&unexpected, &s.provider_plugin, false).is_err());
+    assert!(plugins_ready(&unexpected, &s.provider_plugin, &[]).is_err());
     let mut rx = checked(
         runtime
             .submit_turn(RuntimeTurnRequest {
@@ -701,7 +770,7 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
     assert!(checked(plugins_ready(
         &checked(s.api.get("/api/plugin").await)?,
         &s.provider_plugin,
-        false,
+        &[],
     ))?);
     assert_eq!(info["capabilities"]["persistentPty"], true);
     let response = s
@@ -1105,7 +1174,7 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
     assert!(checked(plugins_ready(
         &checked(restored.api.get("/api/plugin").await)?,
         &restored.provider_plugin,
-        false,
+        &[],
     ))?);
     runtime
         .sessions

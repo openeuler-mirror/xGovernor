@@ -81,8 +81,8 @@ const DISABLED_PLUGINS: &[&str] = &[
     "opencode.config.instruction",
     "opencode.config.reference",
 ];
-const WEB_PLUGINS: &[&str] = &[
-    "opencode.tool.webfetch",
+const FETCH_PLUGINS: &[&str] = &["opencode.tool.webfetch"];
+const SEARCH_PLUGINS: &[&str] = &[
     "opencode.tool.websearch",
     "opencode.config.websearch",
     "opencode.websearch.exa",
@@ -195,16 +195,29 @@ fn scan_credentials(window: &mut Vec<u8>, chunk: &[u8], secrets: &[&str]) -> boo
     found
 }
 
-fn active_plugins(allow_web: bool) -> impl Iterator<Item = &'static &'static str> {
+fn active_plugins(web_tools: &[&str]) -> impl Iterator<Item = &'static &'static str> {
     ACTIVE_PLUGINS
         .iter()
-        .chain(allow_web.then_some(WEB_PLUGINS).into_iter().flatten())
+        .chain(
+            web_tools
+                .contains(&"webfetch")
+                .then_some(FETCH_PLUGINS)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            web_tools
+                .contains(&"websearch")
+                .then_some(SEARCH_PLUGINS)
+                .into_iter()
+                .flatten(),
+        )
 }
 
 fn plugins_ready(
     value: &Value,
     provider_plugin: &str,
-    allow_web: bool,
+    web_tools: &[&str],
 ) -> Result<bool, RuntimeError> {
     let plugins = value["data"]
         .as_array()
@@ -215,7 +228,7 @@ fn plugins_ready(
             let id = plugin["id"]
                 .as_str()
                 .ok_or_else(|| failure("Invalid plugin identity"))?;
-            if id != provider_plugin && !active_plugins(allow_web).any(|allowed| *allowed == id) {
+            if id != provider_plugin && !active_plugins(web_tools).any(|allowed| *allowed == id) {
                 return Err(invalid("Unexpected active OpenCode plugin"));
             }
             active.insert(id);
@@ -223,7 +236,7 @@ fn plugins_ready(
             return Err(failure("OpenCode plugin activation failed"));
         }
     }
-    Ok(active_plugins(allow_web).all(|id| active.contains(id)))
+    Ok(active_plugins(web_tools).all(|id| active.contains(id)))
 }
 #[derive(Clone)]
 struct Api {
@@ -281,10 +294,96 @@ fn private_opencode_command(executable: &Path, root: &Path) -> Command {
     command
 }
 
+async fn export_login(mut command: Command, provider: &str) -> Option<Vec<Value>> {
+    let mut child = ControlledChild::spawn(
+        command
+            .args(["auth", "export", provider, "--standalone"])
+            .stdout(Stdio::piped()),
+        ProcessGroup::Own,
+    )
+    .ok()?;
+    let mut output = Vec::new();
+    child.stdout.take()?.read_to_end(&mut output).await.ok()?;
+    if !child.wait().await.ok()?.success() {
+        return None;
+    }
+    serde_json::from_slice(&output).ok()
+}
+
+fn key_credential(provider: &str, key: &str) -> Value {
+    json!({
+        "id": format!("cred_{}", uuid::Uuid::new_v4().simple()),
+        "integrationID": provider,
+        "label": "OpenCode configuration",
+        "active": true,
+        "value": {"type": "key", "key": key},
+    })
+}
+
+async fn connected_search(
+    user_command: impl Fn() -> Command,
+    selection: Option<&Value>,
+) -> Option<(&'static str, Value)> {
+    if selection == Some(&Value::Bool(false)) {
+        return None;
+    }
+    let output = user_command()
+        .args(["auth", "list", "--format", "json", "--standalone"])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let integrations: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+    let preferred = selection.and_then(|choice| choice["provider"].as_str());
+    for &provider in SEARCH_INTEGRATIONS {
+        if preferred.is_some_and(|id| id != "random" && id != provider) {
+            continue;
+        }
+        let Some(connection) = integrations
+            .iter()
+            .find(|entry| entry["id"] == provider)
+            .and_then(|entry| entry["connections"].get(0))
+            .filter(|entry| entry["status"].is_null())
+        else {
+            continue;
+        };
+        let credential = match connection["type"].as_str() {
+            Some("credential") if connection["method"] == "key" => {
+                export_login(user_command(), provider)
+                    .await
+                    .and_then(|entries| {
+                        entries.into_iter().find(|entry| {
+                            entry["id"] == connection["id"] && entry["value"]["type"] == "key"
+                        })
+                    })
+            }
+            Some("env") => connection["name"]
+                .as_str()
+                .and_then(|name| std::env::var(name).ok())
+                .filter(|key| !key.is_empty())
+                .map(|key| key_credential(provider, &key)),
+            _ => None,
+        };
+        if let Some(mut credential) = credential {
+            if credential["value"]["key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty())
+            {
+                credential["active"] = Value::Bool(true);
+                return Some((provider, credential));
+            }
+        }
+    }
+    None
+}
+
 async fn import_credentials(
     executable: &Path,
     root: &Path,
-) -> Result<(PathBuf, String), RuntimeError> {
+    allow_web: bool,
+) -> Result<(PathBuf, String, Option<&'static str>), RuntimeError> {
     let user_command = || {
         // OpenCode expands configuration references with the caller's HOME and environment.
         let mut command = Command::new(executable);
@@ -319,31 +418,14 @@ async fn import_credentials(
         })
         .ok_or_else(|| invalid("OpenCode has no default model configured"))?;
 
-    let export_error = || {
-        failure(&format!(
-            "Cannot read OpenCode credentials for provider {provider}"
-        ))
-    };
-    let mut export = ControlledChild::spawn(
-        user_command()
-            .args(["auth", "export", &provider, "--standalone"])
-            .stdout(Stdio::piped()),
-        ProcessGroup::Own,
-    )
-    .map_err(|_| export_error())?;
-    let mut login = Vec::new();
-    export
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut login)
+    let mut credentials = export_login(user_command(), &provider)
         .await
-        .map_err(|_| export_error())?;
-    if !export.wait().await.is_ok_and(|status| status.success()) {
-        return Err(export_error());
-    }
-    let credentials: Vec<Value> = serde_json::from_slice(&login).map_err(|_| export_error())?;
-    let payload = if credentials.is_empty() {
+        .ok_or_else(|| {
+            failure(&format!(
+                "Cannot read OpenCode credentials for provider {provider}"
+            ))
+        })?;
+    if credentials.is_empty() {
         let key = sources
             .iter()
             .rev()
@@ -354,18 +436,25 @@ async fn import_credentials(
                     "OpenCode has no credentials for provider {provider}. Sign in with /connect or set its apiKey in the OpenCode global configuration."
                 ))
             })?;
-        json!([{
-            "id": format!("cred_{}", uuid::Uuid::new_v4().simple()),
-            "integrationID": provider,
-            "label": "OpenCode configuration",
-            "active": true,
-            "value": {"type": "key", "key": key},
-        }])
-        .to_string()
-        .into_bytes()
-    } else {
-        login
-    };
+        credentials.push(key_credential(&provider, key));
+    }
+    let mut search_provider = None;
+    if allow_web {
+        let selection = sources
+            .iter()
+            .rev()
+            .find_map(|source| source["info"].get("websearch"));
+        if let Some((id, credential)) = connected_search(user_command, selection).await {
+            if !credentials
+                .iter()
+                .any(|entry| entry["id"] == credential["id"])
+            {
+                credentials.push(credential);
+            }
+            search_provider = Some(id);
+        }
+    }
+    let payload = Value::Array(credentials).to_string();
 
     let transfer_error = || {
         failure(&format!(
@@ -385,13 +474,13 @@ async fn import_credentials(
         .stdin
         .take()
         .unwrap()
-        .write_all(&payload)
+        .write_all(payload.as_bytes())
         .await
         .map_err(|_| transfer_error())?;
     if !import.wait().await.is_ok_and(|status| status.success()) {
         return Err(transfer_error());
     }
-    Ok((config, provider))
+    Ok((config, provider, search_provider))
 }
 
 async fn probe_output_tail(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, bool)> {
@@ -698,7 +787,9 @@ impl OpenCodeRuntime {
         let control_client = opencode_control_client()
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
         let root = private_runtime_directory(self.run_directory.as_deref()).await?;
-        let (user_config, provider) = import_credentials(&self.executable, root.path()).await?;
+        let allow_web = network_policy == AgentNetworkPolicy::AllowInternet;
+        let (user_config, provider, search_provider) =
+            import_credentials(&self.executable, root.path(), allow_web).await?;
         let config_dir = root.path().join("config");
         create_private_dir(&config_dir)
             .await
@@ -715,8 +806,11 @@ impl OpenCodeRuntime {
         let password = uuid::Uuid::new_v4().to_string();
         let limits = prepared.limits;
         // Native web tools use the OpenCode host's network, independently of the sandbox.
-        let allow_web = network_policy == AgentNetworkPolicy::AllowInternet;
-        let web_tools = if allow_web { WEB_TOOLS } else { &[] };
+        let web_tools = match (allow_web, search_provider) {
+            (true, Some(_)) => WEB_TOOLS,
+            (true, None) => &["webfetch"],
+            (false, _) => &[],
+        };
         let bridge = Bridge::new(backend, password.clone(), limits, web_tools);
         let (bridge_url, bridge_task) = bridge
             .listen()
@@ -728,7 +822,8 @@ impl OpenCodeRuntime {
             &provider,
             &provider_plugin,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
-            allow_web,
+            web_tools,
+            search_provider,
         );
         let mut command = private_opencode_command(&self.executable, root.path());
         command
@@ -915,10 +1010,10 @@ fn controlled_config(
     provider: &str,
     provider_plugin: &str,
     plugin: &str,
-    allow_web: bool,
+    web_tools: &[&str],
+    search_provider: Option<&str>,
 ) -> Value {
     let mut permissions = vec![json!({"action":"*","resource":"*","effect":"deny"})];
-    let web_tools = if allow_web { WEB_TOOLS } else { &[] };
     for t in TOOLS.iter().chain(web_tools) {
         permissions.push(json!({"action":t,"resource":"*","effect":"allow"}));
     }
@@ -931,29 +1026,41 @@ fn controlled_config(
         json!({"action":"integration.use","resource":"*","effect":"deny"}),
         json!({"action":"integration.use","resource":provider,"effect":"allow"}),
     ];
-    if allow_web {
-        policies.extend(
-            SEARCH_INTEGRATIONS
-                .iter()
-                .map(|id| json!({"action":"integration.use","resource":id,"effect":"allow"})),
-        );
+    if let Some(id) = search_provider {
+        policies.push(json!({"action":"integration.use","resource":id,"effect":"allow"}));
     } else {
         policies.push(json!({"action":"websearch.use","resource":"*","effect":"deny"}));
     }
     let disabled = DISABLED_PLUGINS
         .iter()
-        .chain((!allow_web).then_some(WEB_PLUGINS).into_iter().flatten());
+        .chain(
+            (!web_tools.contains(&"webfetch"))
+                .then_some(FETCH_PLUGINS)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            search_provider
+                .is_none()
+                .then_some(SEARCH_PLUGINS)
+                .into_iter()
+                .flatten(),
+        );
     let plugins = std::iter::once("-*".to_owned())
         .chain(disabled.map(|id| format!("-{id}")))
-        .chain(active_plugins(allow_web).map(|id| id.to_string()))
+        .chain(active_plugins(web_tools).map(|id| id.to_string()))
         .chain([provider_plugin.to_owned()])
         .collect::<Vec<_>>();
     let agent = json!({"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."});
-    json!({"update":"disable","share":"disabled","snapshots":false,"lsp":false,"formatter":false,"warming":false,
+    let mut config = json!({"update":"disable","share":"disabled","snapshots":false,"lsp":false,"formatter":false,"warming":false,
         "permissions":permissions,
         "plugins":plugins,
         "policies":policies,
-        "default_agent":"build","agents":{"build":agent}})
+        "default_agent":"build","agents":{"build":agent}});
+    if let Some(id) = search_provider {
+        config["websearch"] = json!({"provider": id});
+    }
+    config
 }
 impl Session {
     async fn wait_ready(&self) -> Result<String, RuntimeError> {
@@ -966,7 +1073,7 @@ impl Session {
                     let version = self.validate_info(&info).await?;
                     // /ready is sent inside setup; inventory is published only after setup returns.
                     let plugins = self.api.get("/api/plugin").await?;
-                    if plugins_ready(&plugins, &self.provider_plugin, !self.bridge.web_tools.is_empty())? && self.bridge.ready.load(Ordering::Acquire) {
+                    if plugins_ready(&plugins, &self.provider_plugin, self.bridge.web_tools)? && self.bridge.ready.load(Ordering::Acquire) {
                         return Ok(version);
                     }
                 }
@@ -1677,6 +1784,32 @@ fn turn_trace(before: &[Value], after: &[Value], secrets: &[&str]) -> RuntimeTur
     RuntimeTurnTrace::new(steps, complete)
 }
 
+fn interaction_error(event: &Value) -> Option<RuntimeError> {
+    let kind = event["type"].as_str()?;
+    let data = &event["data"];
+    let (message, name) = match kind {
+        "permission.asked" => ("OpenCode asked for permission", data["action"].as_str()),
+        "form.created" => (
+            "OpenCode opened a form",
+            data["form"]["metadata"]["kind"]
+                .as_str()
+                .or_else(|| data["form"]["metadata"]["integrationID"].as_str()),
+        ),
+        "question.asked" => ("OpenCode asked a question", Some("question")),
+        _ => return None,
+    };
+    // Form fields and permission resources can contain credentials or user input.
+    let name = name
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .unwrap_or("unknown");
+    Some(failure(&format!("{message}: {name} ({kind})")))
+}
+
 async fn drive_turn(
     s: &Session,
     r: &RuntimeTurnRequest,
@@ -1738,11 +1871,8 @@ async fn drive_turn(
                 if !relevant {
                     continue;
                 }
-                if matches!(
-                    event["type"].as_str(),
-                    Some("form.created" | "permission.asked" | "question.asked")
-                ) {
-                    return Err(failure("OpenCode requested unsupported user interaction"));
+                if let Some(error) = interaction_error(&event) {
+                    return Err(error);
                 }
                 if event["type"] == "session.text.delta" {
                     let text = event["data"]["delta"].as_str().unwrap_or("");
