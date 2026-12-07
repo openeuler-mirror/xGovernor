@@ -13,7 +13,7 @@ For installation and operation, see the [installation guide](../docs/install.md)
 - [Algorithms](algorithms/mcts/README.md), [tasks](tasks/README.md) and the Python
   SDK run in the installed Python environment. The algorithms communicate with
   the worker over stdio.
-- The [viewer](viewer/README.md) reads portable run records without execution
+- The [replay viewer](../docs/viewer.md) reads portable run records without execution
   access. [Compatibility tests](tests/README.md) cover the backend interface.
 
 ```sh

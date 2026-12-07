@@ -40,6 +40,9 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
 - `--plugin <名称>`：安装指定 Agent 的插件，名称为 `opencode`、`xiaoo` 或 `dsh`；可重复使用以安装多个插件。指定后不再默认安装 OpenCode 插件。
 - `--no-plugin`：仅安装 xg-go，不安装插件。
 - `--with-server`：同时安装 xg-server。
+- `--no-viewer`：关闭回放查看器用户服务。
+
+有 systemd 用户实例时，安装器注册并启动 `xg-go-viewer.service`，安装结束时打印实际访问地址。没有用户实例时，安装器给出手动启动提示。访问方式见[回放查看器](viewer.md)。
 
 例如，安装 OpenCode 与 xiaoO 插件并同时安装 xg-server：
 
@@ -118,7 +121,7 @@ xg-go algorithms
 
    输出 `ok`，即表示运行成功。
 
-运行过程和补丁也可以通过 `xg-go view` 在浏览器中查看；xg-go 运行在服务器上时，见[从另一台机器查看回放](usage.md#从另一台机器查看回放)。命令的完整用法见[使用指南](usage.md)。
+运行过程和补丁也可以通过 `xg-go view` 在浏览器中查看；xg-go 运行在服务器上时，见[从另一台机器查看回放](viewer.md#在自己电脑上查看远程服务器的运行)。命令的完整用法见[使用指南](usage.md)。
 
 ## 在 Agent 中使用
 
@@ -203,6 +206,6 @@ python3 ~/.local/share/xg-go/uninstall.py --uninstall
 - **模型服务连不上或返回 429**：用 `xg-go result RUN_ID` 查看失败原因，核对端点、模型名和密钥；遇到限流时降低并发后重试。主机需要代理时，在启动 xg-go 的环境中设置 `HTTPS_PROXY` 等变量。
 - **结果为 `no_candidates`**：本次没有可交付的补丁。查看 `result.limitations` 中的原因，或在 `xg-go view` 中查看失败的节点。
 - **先装了 xg-go、后装 OpenCode**：确认 `command -v opencode` 能找到 OpenCode。本机 worktree 从 PATH 查找 OpenCode。E2B 可在 `backends[].e2b.opencode_executable` 中指定绝对路径。
-- **端口被占用**：查看器用 `xg-go view --port N` 换端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
+- **端口被占用**：查看器省略 `--port` 时从 38765 起寻找空闲端口，也可用 `xg-go view --port N` 指定空闲端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
 
 已知限制见[使用指南](usage.md#已知限制)。

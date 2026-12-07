@@ -14,9 +14,9 @@ cargo test --locked -p orchestration-cli
 
 ## Export and view run records
 
-The CLI reads run records through the run manager and launches the
-[viewer](../viewer/README.md) with the configured runs directory. See the
-[user guide](../../docs/usage.md#结果导出与回放) for commands.
+Use `xg-go view` to open the configured runs directory in the browser. See the
+[replay guide](../../docs/viewer.md) for access and deployment, and the
+[usage guide](../../docs/usage.md#结果导出与回放) for exporting records.
 
 ## Schedule E2B expiry cleanup
 

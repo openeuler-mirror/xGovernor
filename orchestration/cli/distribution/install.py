@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 
 
@@ -26,6 +28,8 @@ PACKAGE_DIRS = {
 PLAN = "plan.json"
 JOURNAL_MARK = ".xgovernor-install"
 JOURNAL_VERSION = b"1"
+VIEWER_UNIT = "xg-go-viewer.service"
+DEFAULT_CONFIG = Path(".config/xg-go/config.json")
 
 
 def inventory(root):
@@ -187,6 +191,77 @@ def deployment_dirs(prefix, deployment):
     return directories
 
 
+def viewer_address(unit):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        show = subprocess.run(
+            ["systemctl", "--user", "show", "--property=InvocationID", "--value", unit],
+            capture_output=True, text=True,
+        )
+        invocation = show.stdout.strip()
+        if show.returncode == 0 and re.fullmatch(r"[0-9a-f]{32}", invocation) and invocation.strip("0"):
+            journal = subprocess.run(
+                ["journalctl", "--quiet", "--no-pager", "--output=cat", f"_SYSTEMD_INVOCATION_ID={invocation}"],
+                capture_output=True, text=True,
+            )
+            if journal.returncode == 0 and (address := re.search(
+                r"^http://127\.0\.0\.1:[0-9]+/$", journal.stdout, re.MULTILINE,
+            )):
+                return f"Replay viewer: {address[0]}"
+        time.sleep(0.2)
+    return f"Find the replay viewer address with journalctl --user-unit {unit}."
+
+
+def viewer_service(prefix, config, *, remove=False):
+    args = [str(prefix / "bin/xg-go"), "--config", str(config), "view"]
+    manual_args = ["xg-go"]
+    if Path(config) != Path.home() / DEFAULT_CONFIG:
+        manual_args.extend(("--config", str(config)))
+    manual_args.append("view")
+    manual = f"Start the viewer with: {shlex.join(manual_args)}"
+    command = " ".join(json.dumps(arg.replace("%", "%%"), ensure_ascii=False)
+                       for arg in (args[0], "--config", args[2].replace("$", "$$"), "view"))
+    content = ("[Unit]\nDescription=xGovernor replay viewer\n"
+               f"[Service]\nType=simple\nExecStart={command}\nStandardOutput=journal\n"
+               "[Install]\nWantedBy=default.target\n")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").absolute()
+    unit = config_home / "systemd/user" / VIEWER_UNIT
+    owned = not unit.is_symlink() and unit.is_file() and unit.read_text() == content
+    if remove and not owned:
+        return None
+    ctl = ["systemctl", "--user"]
+
+    def query(*options):
+        return subprocess.run([*ctl, *options], capture_output=True, text=True)
+
+    available = shutil.which("systemctl") and query("show-environment").returncode == 0
+    if remove:
+        owned_path(unit, stat.S_ISREG)
+        if available:
+            subprocess.run([*ctl, "disable", "--now", unit.name], check=True, stdout=sys.stderr)
+        link = unit.parent / "default.target.wants" / unit.name
+        if link.is_symlink() and link.resolve() == unit:
+            link.unlink()
+        unit.unlink()
+        if available:
+            subprocess.run([*ctl, "daemon-reload"], check=True, stdout=sys.stderr)
+        return None
+    if not available:
+        return manual
+    fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
+    if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
+        return f"A different viewer service is already registered. {manual}"
+    owned_path(unit, stat.S_ISREG)
+    if not owned:
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=unit.parent) as staged:
+            staged.write(content.encode())
+            staged.flush()
+            os.link(staged.name, unit)
+    subprocess.run([*ctl, "enable", "--now", unit.name], check=True, stdout=sys.stderr)
+    return viewer_address(unit.name)
+
+
 def uninstall(prefix):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
@@ -194,6 +269,8 @@ def uninstall(prefix):
     files += external_files(deployment) + list(map(Path, owned_integration_files(deployment)))
     for path in files:
         validate_file(path)
+    if deployment["name"] == "xg-go":
+        viewer_service(prefix, deployment["paths"]["config"], remove=True)
     for path in files:
         path.unlink(missing_ok=True)
     (prefix / DEPLOYMENT).unlink()
@@ -560,6 +637,7 @@ def main(*, upgrade_existing=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
+    parser.add_argument("--no-viewer", action="store_true", help="disable the xg-go replay viewer user service")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--upgrade", action="store_true", help="replace the package and keep deployment state")
     action.add_argument("--uninstall", action="store_true")
@@ -601,6 +679,7 @@ def main(*, upgrade_existing=False):
                 config = configuration_path(config, prefix)
         owned_path(prefix, stat.S_ISDIR)
         journal, retired = journal_paths(prefix)
+        viewer = None
         descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -633,7 +712,7 @@ def main(*, upgrade_existing=False):
                         )
             if name == "xg-go" and config is None and not upgrade:
                 config = configuration_path(
-                    Path.home() / ".config/xg-go/config.json", prefix
+                    Path.home() / DEFAULT_CONFIG, prefix
                 )
             if deployment is not None and not upgrade:
                 command = shlex.join(
@@ -671,6 +750,8 @@ def main(*, upgrade_existing=False):
                     if journal.exists() and not (journal / PLAN).is_file():
                         retire(journal, retired)
                     raise
+            if name == "xg-go":
+                viewer = viewer_service(prefix, config, remove=args.no_viewer)
         finally:
             os.close(descriptor)
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -684,6 +765,8 @@ def main(*, upgrade_existing=False):
             print(f"To use xg-go, add {link.parent} to PATH.")
     else:
         print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
+    if viewer:
+        print(viewer)
 
 
 if __name__ == "__main__":

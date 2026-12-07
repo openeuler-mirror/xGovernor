@@ -55,8 +55,24 @@ enum Action {
     },
     /// Serve the local run viewer in the foreground.
     View {
+        /// Read records from this directory instead of the configured runs directory.
+        #[arg(long, value_name = "PATH")]
+        runs_dir: Option<PathBuf>,
+        /// Listen on this port instead of finding a free port from 38765.
         #[arg(long)]
         port: Option<u16>,
+        /// Bind to this address (default: 127.0.0.1).
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// Use this private access token file for a non-loopback listener.
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// Published host for a non-loopback listener (required for wildcard addresses).
+        #[arg(long, value_name = "HOST")]
+        public_host: Option<String>,
+        /// Print the link containing the access token on a private terminal.
+        #[arg(long)]
+        show_share_link: bool,
     },
     List {
         /// Print one recent run ID per line.
