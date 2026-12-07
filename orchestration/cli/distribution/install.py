@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 
 
 DEPLOYMENT = "deployment.json"
@@ -289,6 +290,37 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+def stage_budget_removal(config, journal):
+    try:
+        with config.open("rb") as stream:
+            original = stream.read()
+            mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+    except FileNotFoundError:
+        return {}, {}, None
+    settings = json.loads(original)
+    defaults = settings.get("defaults") if isinstance(settings, dict) else None
+    if not isinstance(defaults, dict) or "budget" not in defaults:
+        return {}, {}, None
+
+    del defaults["budget"]
+    if not defaults:
+        del settings["defaults"]
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    backup = config.with_name(f"{config.name}.{timestamp}.bak")
+    staged_backup = journal / "config-backup"
+    staged_backup.write_bytes(original)
+    staged_backup.chmod(0o600)
+    staged_config = journal / "config-migrated.json"
+    write_json(staged_config, settings)
+    staged_config.chmod(mode)
+    writes = {str(backup): staged_backup.name, str(config): staged_config.name}
+    before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": mode}
+    prior_states = {str(backup): None, str(config): before}
+    notice = f"Removed deprecated field defaults.budget from {config} (backup: {backup})"
+    return writes, prior_states, notice
+
+
 def journal_paths(prefix):
     digest = hashlib.sha256(os.fsencode(prefix)).hexdigest()
     journal = Path.home() / f".xg-install-{digest}"
@@ -374,6 +406,7 @@ def apply_plan(journal, plan):
         if staged.is_symlink():
             temporary.symlink_to(os.readlink(staged))
         else:
+            os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             shutil.copy2(staged, temporary)
         temporary.replace(path)
     for entry in plan["remove"]:
@@ -391,6 +424,8 @@ def apply_plan(journal, plan):
     temporary.unlink(missing_ok=True)
     shutil.copy2(journal / DEPLOYMENT, temporary)
     temporary.replace(destination)
+    if notice := plan.get("configuration_notice"):
+        print(notice)
 
 
 def recover(journal, retired):
@@ -433,12 +468,19 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     staged.mkdir()
     install_payload(source, staged, prefix, name, lock)
     external = {}
+    configuration_states = {}
+    configuration_notice = None
     directories = {prefix}
-    if not upgrade and name == "xg-go":
-        paths, references, external = configure_go(source, prefix, config, journal)
-        deployment["paths"].update(paths)
-        deployment["credential_refs"] = references
-        directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
+    if name == "xg-go":
+        if upgrade:
+            external, configuration_states, configuration_notice = stage_budget_removal(
+                Path(deployment["paths"]["config"]), journal
+            )
+        else:
+            paths, references, external = configure_go(source, prefix, config, journal)
+            deployment["paths"].update(paths)
+            deployment["credential_refs"] = references
+            directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
 
     writes = {}
     for path in sorted(staged.rglob("*")):
@@ -482,6 +524,8 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
               for path, staged_file in sources.items()}
     states.update({str(path): [file_state(path), None] for path in obsolete})
+    for path, before in configuration_states.items():
+        states[path][0] = before
     plan = {
         "states": states,
         "mkdir": list(map(str, append_dirs)),
@@ -491,6 +535,8 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         "deployment": str(destination),
         "temporary": f".xg-install-{secrets.token_hex(16)}",
     }
+    if configuration_notice:
+        plan["configuration_notice"] = configuration_notice
     write_json(journal / PLAN, plan)
     apply_plan(journal, plan)
     retire(journal, retired)

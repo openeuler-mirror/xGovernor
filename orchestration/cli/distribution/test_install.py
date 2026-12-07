@@ -96,13 +96,27 @@ class InstallTest(unittest.TestCase):
                 if commit == "old-commit":
                     settings = json.loads(config.read_bytes())
                     settings["export_max_bytes"] = 42
-                    custom_config = json.dumps(settings)
-                    config.write_text(custom_config)
+                    expected_configuration = settings.copy()
+                    settings["defaults"] = {"budget": {"max_tokens": 300_000}}
+                    old_configuration = json.dumps(settings)
+                    config.write_text(old_configuration)
+                    config.chmod(0o640)
 
             self.assertIn(
                 "Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", result.stdout
             )
-            self.assertEqual(config.read_text(), custom_config)
+            self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+            backups = list(config.parent.glob("config.json.*.bak"))
+            self.assertEqual(len(backups), 1)
+            backup = backups[0]
+            self.assertEqual(backup.read_text(), old_configuration)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertIn(
+                f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
+                result.stdout,
+            )
+            custom_config = config.read_text()
             manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
             self.assertEqual(json.loads(manifest.read_bytes())["commit"], "new-commit")
 
@@ -112,6 +126,7 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
             self.assertNotIn("Upgrading", repeated.stdout)
             self.assertEqual(config.read_text(), custom_config)
+            self.assertEqual(list(config.parent.glob("config.json.*.bak")), backups)
 
             with self.subTest(scenario="same release with missing payload"):
                 native = manifest.parent / "bin/xg-go-native"

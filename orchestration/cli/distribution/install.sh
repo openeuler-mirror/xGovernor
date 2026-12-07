@@ -233,6 +233,9 @@ import sys
 sys.argv[0] = sys.argv.pop(1)
 runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
 ' "$work/$name/install.py"
+    if [ "$name" = xg-go ]; then
+        sed -n '/^Removed deprecated field /p' "$log"
+    fi
 done
 config=$(python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
 from pathlib import Path
