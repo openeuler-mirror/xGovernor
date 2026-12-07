@@ -69,6 +69,12 @@ def _turn_stop(job):
     return outcome if outcome in INCOMPLETE_TURN_OUTCOMES else None
 
 
+def _turn_binding(executor, receipt, node_id, *, attempt=0, author_round=None):
+    executor.extension("turn_binding", job_id=receipt["job_id"],
+                       node_id=node_id, attempt=attempt,
+                       **({"round": author_round} if author_round is not None else {}))
+
+
 def _branch_message(executor, job, node_id, *, query="", attempt=0, author_round=None):
     visible = _job_field(job, "output", "") or ""
     tools = [tool["name"] for batch in _job_field(job, "progress", [])
@@ -266,6 +272,7 @@ class BenchmarkStrategy:
         branch_id = branch["branch_id"]
         try:
             receipt = host.agent_turn(branch_id, self._prompts.init_author(), timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init", profile="author-init")
+            _turn_binding(executor, receipt, "author", author_round=number)
             with self._initial_author_lock:
                 self._initial_author = (branch_id, receipt)
             author_job = executor.wait_job(receipt)
@@ -318,6 +325,7 @@ class BenchmarkStrategy:
                     idempotency_key=f"{executor.context.run_id}:author:init:rescue:{attempt}",
                     profile="author-init",
                 )
+                _turn_binding(executor, receipt, "author", attempt=attempt, author_round=number)
                 author_job = executor.wait_job(receipt)
                 _branch_message(executor, author_job, "author", attempt=attempt, author_round=number)
                 if reason := _turn_stop(author_job):
@@ -407,6 +415,7 @@ class BenchmarkStrategy:
             try:
                 prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
+                _turn_binding(executor, receipt, "author", author_round=number)
                 job = executor.wait_job(receipt)
                 _branch_message(executor, job, "author", author_round=number)
                 if reason := _turn_stop(job):
@@ -584,6 +593,7 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve:rescue:{attempt}",
                 profile=profile or self.solver_profile,
             )
+            _turn_binding(executor, receipt, child.node_id, attempt=attempt)
             job = executor.wait_job(receipt)
             _branch_message(executor, job, child.node_id, attempt=attempt)
             solver_output = _job_field(job, "output", "") or solver_output
@@ -795,6 +805,7 @@ class BenchmarkStrategy:
             profile=solver_profile,
         )
         child.job_id = receipt["job_id"]
+        _turn_binding(executor, receipt, child.node_id)
         if event_driven:
             child.solver_running = True
             try:

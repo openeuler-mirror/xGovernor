@@ -181,6 +181,7 @@
             "author_round",
             "node_stage",
             "branch_message",
+            "turn_binding",
             "parent_choice",
             "retry",
             "evaluation",
@@ -262,6 +263,19 @@
               "query": {"type": "string"},
               "tools": {"type": "array", "items": {"type": "string"}}
             }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "turn_binding"}}},
+          "then": {"properties": {"data": {
+            "required": ["job_id", "node_id", "attempt"],
+            "properties": {
+              "job_id": {"type": "string"},
+              "node_id": {"type": "string"},
+              "attempt": {"type": "integer"},
+              "round": {"type": "integer"}
+            },
+            "additionalProperties": false
           }}}
         },
         {

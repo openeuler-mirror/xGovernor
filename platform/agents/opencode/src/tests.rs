@@ -103,6 +103,39 @@ fn turn_usage_counts_all_native_tokens_for_new_assistant_messages() {
     );
 }
 
+#[test]
+fn turn_trace_uses_only_new_assistant_parts_and_native_tool_times() {
+    let history =
+        json!({"id":"old","type":"assistant","content":[{"type":"text","text":"history"}]});
+    let after = [
+        history.clone(),
+        json!({"id":"prompt","type":"user","content":[{"type":"text","text":"question"}]}),
+        json!({"id":"new","type":"assistant","content":[
+            {"type":"tool","name":"read","time":{"created":90,"ran":100,"completed":108},
+             "state":{"status":"completed","input":{"path":"README.md"},
+                      "content":[{"type":"text","text":"file excerpt"}]}},
+            {"type":"text","text":"Done"}
+        ]}),
+    ];
+    let trace = turn_trace(&[history], &after, &[]);
+    assert_eq!(trace.coverage, RuntimeTraceCoverage::Partial);
+    assert_eq!(trace.steps.len(), 2);
+    let tool = &trace.steps[0];
+    assert_eq!(tool.seq, 1);
+    assert_eq!(tool.tool.as_deref(), Some("read"));
+    assert_eq!(
+        tool.args_excerpt.as_deref(),
+        Some(r#"{"path":"README.md"}"#)
+    );
+    assert_eq!(tool.output_excerpt.as_deref(), Some("file excerpt"));
+    assert_eq!(
+        (tool.at, tool.duration_ms, tool.timing_source),
+        (Some(100), Some(8), Some(RuntimeStepTiming::Agent))
+    );
+    assert_eq!(trace.steps[1].text_excerpt.as_deref(), Some("Done"));
+    assert!(trace.steps[1].at.is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn killed_worker_loses_its_listener_and_cold_reap_removes_its_private_directory() -> TestResult
@@ -427,7 +460,7 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
             log.push_str(&serde_json::to_string(&event)?);
             match event {
                 RuntimeEvent::ToolActivity{name,status:platform_contracts_agent::RuntimeToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
-                RuntimeEvent::Completed{outcome:RuntimeTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
+                RuntimeEvent::Completed{outcome:RuntimeTurnOutcome::Complete,usage,..}=>{assert!(usage.total_tokens>0);complete=true;},
                 RuntimeEvent::Failed{error,..}=>{
                     return Err(format!("turn failed: {}",error.message).into());
                 },
@@ -961,7 +994,8 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
                 input_tokens: 4,
                 output_tokens: 2,
                 total_tokens: 9
-            }
+            },
+            ..
         })
     ));
     assert!(!session.poisoned.load(Ordering::Acquire));
@@ -1024,7 +1058,7 @@ async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
         assert!(started.elapsed() >= Duration::from_secs(180));
         assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
-            RuntimeEvent::Failed { error, usage } => {
+            RuntimeEvent::Failed { error, usage, .. } => {
                 assert_eq!(error.code, "deadline_exceeded");
                 assert!(usage.total_tokens > 0);
             },
@@ -1088,7 +1122,7 @@ async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResul
         while let Some(event) = events.recv().await {
             match event {
                 RuntimeEvent::ToolActivity { status: platform_contracts_agent::RuntimeToolActivityStatus::Succeeded, .. } => tool = true,
-                RuntimeEvent::Completed { outcome: RuntimeTurnOutcome::Complete, usage } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
+                RuntimeEvent::Completed { outcome: RuntimeTurnOutcome::Complete, usage, .. } => { assert!(usage.total_tokens > 0); println!("restored usage={usage:?}"); completed = true; },
                 RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
                 _ => {},
             }

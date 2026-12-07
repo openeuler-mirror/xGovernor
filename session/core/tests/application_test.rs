@@ -642,6 +642,7 @@ impl AgentRuntime for CompletingRuntime {
         tx.send(RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Complete,
             usage: self.usage,
+            trace: None,
         })
         .await
         .unwrap();
@@ -1858,6 +1859,7 @@ async fn session_turn_and_interaction_deadlines_are_shared_by_pi_and_xiaoo() {
                 .send(RuntimeEvent::Completed {
                     outcome: RuntimeTurnOutcome::Complete,
                     usage: RuntimeUsage::default(),
+                    trace: None,
                 })
                 .await
                 .unwrap();
@@ -1916,6 +1918,7 @@ async fn slow_and_disconnected_subscribers_do_not_cancel_the_turn() {
                 .send(RuntimeEvent::Completed {
                     outcome: RuntimeTurnOutcome::ModelOutputLimit,
                     usage: RuntimeUsage::default(),
+                    trace: None,
                 })
                 .await
                 .unwrap();
@@ -2069,6 +2072,7 @@ async fn second_submit_while_a_turn_is_active_is_rejected_with_conflict() {
         .send(RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Complete,
             usage: RuntimeUsage::default(),
+            trace: None,
         })
         .await
         .unwrap();
@@ -2143,6 +2147,7 @@ impl AgentRuntime for CountingRuntime {
         tx.send(RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Complete,
             usage: RuntimeUsage::default(),
+            trace: None,
         })
         .await
         .unwrap();

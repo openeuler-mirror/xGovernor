@@ -33,6 +33,7 @@ async fn finish_cancelled_turn(runtime: &HoldingRuntime, mut submission: Session
                 output_tokens: usage.output_tokens,
                 total_tokens: usage.total_tokens,
             },
+            trace: None,
         })
         .await
         .unwrap();

@@ -287,6 +287,7 @@ pub(crate) fn excerpt(event: &mut EventPayload) {
         return;
     };
     let fields: &[&str] = match (namespace.as_str(), name.as_str()) {
+        ("agent", "turn_step") => &["tool", "args_excerpt", "output_excerpt", "text_excerpt"],
         ("mcts", "author_round") => &["reason", "revision_diff"],
         ("mcts", "branch_message") => &["summary", "query"],
         ("mcts", "evaluation") => &["feedback"],

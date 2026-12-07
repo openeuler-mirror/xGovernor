@@ -199,6 +199,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
                 RuntimeEvent::Completed {
                     outcome: RuntimeTurnOutcome::Complete,
                     usage,
+                    ..
                 } => break usage,
                 event if event.is_terminal() => {
                     panic!("unexpected runtime terminal event: {event:?}")

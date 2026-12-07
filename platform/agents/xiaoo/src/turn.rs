@@ -3,6 +3,7 @@ use crate::{
     wire::{Wire, USAGE},
     *,
 };
+use platform_agent_support::trace::TurnTraceCapture;
 use std::collections::HashMap;
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,7 @@ pub(crate) async fn run(
     tools: Option<BTreeSet<String>>,
     configured: Result<(), RuntimeError>,
     time_limit: Option<Duration>,
+    trace: &mut TurnTraceCapture,
 ) -> (RuntimeEvent, bool) {
     let mut callbacks = Callbacks::new(operations.clone());
     let mut timed_out = false;
@@ -38,6 +40,7 @@ pub(crate) async fn run(
                 events,
                 &form,
                 tools,
+                trace,
             );
             tokio::pin!(prompt);
             tokio::select! {
@@ -136,6 +139,7 @@ pub(crate) async fn run(
         RuntimeEvent::Completed {
             outcome,
             usage: usage.counts(),
+            trace: None,
         },
         false,
     )
@@ -171,6 +175,7 @@ async fn drive(
     events: &mpsc::Sender<RuntimeEvent>,
     form: &Form,
     allowed_tools: Option<BTreeSet<String>>,
+    trace: &mut TurnTraceCapture,
 ) -> Result<Value, RuntimeError> {
     let mut prompt = json!({
         "sessionId": session, "prompt": [{"type":"text","text":request.text}],
@@ -230,7 +235,7 @@ async fn drive(
                     if !callbacks.replies.is_empty() {
                         return Err(unavailable("ACP prompt completed with pending callbacks"));
                     }
-                    for event in text.finish(request, credentials) {
+                    for event in text.finish(request, credentials, trace) {
                         publish(events, cancel, event).await;
                     }
                     return Ok(incoming);
@@ -252,13 +257,26 @@ async fn drive(
                         Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                             let delta = value["content"]["text"].as_str()
                                 .ok_or_else(|| unavailable("invalid ACP text update"))?;
-                            text.push(request, kind == "agent_thought_chunk", delta, credentials)
+                            let thought = kind == "agent_thought_chunk";
+                            text.push(request, thought, delta, credentials, trace)
                         }
                         _ => {
                             if model::protected(value, credentials) {
                                 return Err(unavailable("ACP update contains a model credential"));
                             }
-                            update(value, &mut tools)?
+                            let event = update(value, &mut tools)?;
+                            if let Some(RuntimeEvent::ToolActivity { activity_id, phase, name, status, .. }) = &event {
+                                let args = value.get("rawInput").filter(|input| !input.is_null()).map(Value::to_string);
+                                match phase {
+                                    RuntimeToolActivityPhase::Begin => trace.start_tool(activity_id, Some(name), args),
+                                    RuntimeToolActivityPhase::End => {
+                                        let output = value.get("rawOutput").or_else(|| value.get("content"))
+                                            .filter(|output| !output.is_null()).map(Value::to_string);
+                                        trace.finish_tool(activity_id, Some(name), Some(*status), args, output);
+                                    }
+                                }
+                            }
+                            event
                         }
                     };
                     if let Some(event) = event {
@@ -332,6 +350,7 @@ impl TextStreams {
         thought: bool,
         delta: &str,
         credentials: &Credentials,
+        trace: &mut TurnTraceCapture,
     ) -> Option<RuntimeEvent> {
         let pending = if thought {
             &mut self.thought
@@ -340,6 +359,7 @@ impl TextStreams {
         };
         pending.push_str(delta);
         let delta = redact_pending(pending, credentials, false);
+        trace.text(text_step(thought), &delta);
         text_event(request, thought, delta, &mut self.sequence)
     }
 
@@ -347,15 +367,25 @@ impl TextStreams {
         &mut self,
         request: &RuntimeTurnRequest,
         credentials: &Credentials,
+        trace: &mut TurnTraceCapture,
     ) -> impl Iterator<Item = RuntimeEvent> {
         [(true, &mut self.thought), (false, &mut self.answer)]
             .into_iter()
             .filter_map(|(thought, pending)| {
                 let delta = redact_pending(pending, credentials, true);
+                trace.text(text_step(thought), &delta);
                 text_event(request, thought, delta, &mut self.sequence)
             })
             .collect::<Vec<_>>()
             .into_iter()
+    }
+}
+
+fn text_step(thought: bool) -> RuntimeStepKind {
+    if thought {
+        RuntimeStepKind::Thought
+    } else {
+        RuntimeStepKind::Reply
     }
 }
 
@@ -537,6 +567,7 @@ fn failed(code: &str, usage: Usage) -> RuntimeEvent {
             details: json!({"usage_complete":usage.complete,"usage_status":usage.status,"observed_usage":usage.observed()}),
         },
         usage: usage.counts(),
+        trace: None,
     }
 }
 
@@ -644,6 +675,7 @@ else:
                 None,
                 Ok(()),
                 time_limit,
+                &mut TurnTraceCapture::default(),
             ),
         )
         .await
@@ -672,7 +704,7 @@ send(id=prompt["id"], result={"stopReason":"cancelled","_meta":{"org.openeuler.x
             Some(Duration::from_millis(30)),
         )
         .await;
-        assert!(matches!(terminal, RuntimeEvent::Failed { error, usage }
+        assert!(matches!(terminal, RuntimeEvent::Failed { error, usage, .. }
             if error.code == "deadline_exceeded" && usage.total_tokens == 2));
     }
 }

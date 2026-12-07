@@ -740,7 +740,8 @@ impl AgentRuntime for XiaooRuntime {
             let Connection {
                 wire, credentials, ..
             } = &mut *connection;
-            let (terminal, poisoned) = turn::run(
+            let mut trace = platform_agent_support::trace::TurnTraceCapture::default();
+            let (mut terminal, poisoned) = turn::run(
                 wire,
                 &id,
                 &request,
@@ -752,8 +753,10 @@ impl AgentRuntime for XiaooRuntime {
                 tools,
                 configured,
                 time_limit,
+                &mut trace,
             )
             .await;
+            terminal.set_trace(trace.finish(true));
             if poisoned {
                 session.poisoned.store(true, Ordering::Release);
                 connection.wire.terminate().await;

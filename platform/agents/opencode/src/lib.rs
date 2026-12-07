@@ -1447,13 +1447,21 @@ impl AgentRuntime for OpenCodeRuntime {
             if cleanup.is_err() {
                 s.poisoned.store(true, Ordering::Release);
             }
-            let (usage, usage_complete) = if let Some(before) = before {
-                turn_usage(&before, s.messages().await.as_deref().unwrap_or_default())
+            let after = if before.is_some() {
+                s.messages().await
             } else {
-                (RuntimeUsage::default(), false)
+                None
             };
-            let event = match (result, cleanup) {
-                (Ok(outcome), Ok(())) => RuntimeEvent::Completed { outcome, usage },
+            let messages = before.as_deref().zip(after.as_deref());
+            let (usage, usage_complete) = messages
+                .map(|(before, after)| turn_usage(before, after))
+                .unwrap_or_default();
+            let mut event = match (result, cleanup) {
+                (Ok(outcome), Ok(())) => RuntimeEvent::Completed {
+                    outcome,
+                    usage,
+                    trace: None,
+                },
                 (result, cleanup) => {
                     let mut details = json!({"usage_complete": usage_complete});
                     let code = if let (Ok(outcome), Err(_)) = (&result, &cleanup) {
@@ -1483,9 +1491,17 @@ impl AgentRuntime for OpenCodeRuntime {
                             details,
                         },
                         usage,
+                        trace: None,
                     }
                 }
             };
+            if let Some((before, after)) = messages {
+                event.set_trace(turn_trace(
+                    before,
+                    after,
+                    &[&s.bridge.token, &s.api.password],
+                ));
+            }
             drop(_activity);
             drop(gate);
             if !usage_complete && matches!(event, RuntimeEvent::Completed { .. }) {
@@ -1581,6 +1597,84 @@ fn turn_usage(before: &[Value], after: &[Value]) -> (RuntimeUsage, bool) {
         .total_tokens
         .saturating_add(usage.input_tokens.saturating_add(usage.output_tokens));
     (usage, complete == Some(true))
+}
+
+fn turn_trace(before: &[Value], after: &[Value], secrets: &[&str]) -> RuntimeTurnTrace {
+    let history: BTreeSet<_> = before
+        .iter()
+        .filter_map(|message| message["id"].as_str())
+        .collect();
+    let mut complete = true;
+    let mut steps = Vec::new();
+    for message in after
+        .iter()
+        .filter(|message| message["type"] == "assistant")
+    {
+        let Some(id) = message["id"].as_str() else {
+            complete = false;
+            continue;
+        };
+        if history.contains(id) {
+            continue;
+        }
+        let Some(parts) = message["content"].as_array() else {
+            complete = false;
+            continue;
+        };
+        for part in parts {
+            let kind = match part["type"].as_str() {
+                Some("text") => RuntimeStepKind::Reply,
+                Some("reasoning") => RuntimeStepKind::Thought,
+                Some("tool") => RuntimeStepKind::Tool,
+                _ => continue,
+            };
+            let mut part = part.clone();
+            sanitize(&mut part, secrets);
+            let mut step = RuntimeTurnStep::new(kind);
+            let time = &part["time"];
+            step.at = time["ran"].as_u64().or_else(|| time["created"].as_u64());
+            step.duration_ms = step
+                .at
+                .zip(time["completed"].as_u64())
+                .and_then(|(start, end)| end.checked_sub(start));
+            step.timing_source = step.at.map(|_| RuntimeStepTiming::Agent);
+            if kind == RuntimeStepKind::Tool {
+                let state = &part["state"];
+                step.tool = part["name"].as_str().map(str::to_owned);
+                step.status = match state["status"].as_str() {
+                    Some("streaming" | "running") => Some(RuntimeToolActivityStatus::Running),
+                    Some("completed") => Some(RuntimeToolActivityStatus::Succeeded),
+                    Some("error") => Some(RuntimeToolActivityStatus::Failed),
+                    _ => None,
+                };
+                step.args_excerpt =
+                    state
+                        .get("input")
+                        .filter(|input| !input.is_null())
+                        .map(|input| {
+                            input
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| input.to_string())
+                        });
+                step.output_excerpt = state["content"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| state["error"]["message"].as_str().map(str::to_owned));
+            } else {
+                step.text_excerpt = part["text"].as_str().map(str::to_owned);
+            }
+            steps.push(step);
+        }
+    }
+    RuntimeTurnTrace::new(steps, complete)
 }
 
 async fn drive_turn(
