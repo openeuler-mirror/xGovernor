@@ -28,7 +28,7 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的评测（如 SWE-bench 实例）。
-- **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。MCTS 默认使用 `max_iters=3`、`branching=3` 和 `max_concurrent=3`。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
+- **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。MCTS 默认使用 `max_iters=3`、`branching=3` 和 `max_concurrent=3`，可在[配置文件](configuration.md#算法默认参数)中修改。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
 - **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
   - `--param fork_policy=pre_write`：第一层从“首次写之前”的状态分叉；`fixed` 固定分 `branching` 个，`dynamic` 由 fork judge 决定是否继续分叉（需 host `job_progress`，否则回退 `fixed`）。

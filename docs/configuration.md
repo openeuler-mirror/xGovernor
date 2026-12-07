@@ -25,6 +25,18 @@
 
 一次性 CLI 命令每次启动时读取配置，修改后立即生效。常驻进程（`xg-go mcp`、xg-server）只在启动时读取，修改后需重启它们及启动它们的 Agent。修改配置前，先停止受理并等在途运行结束，避免新旧配置混用（例如修改 `runs_dir` 后，worker 会去新目录查找运行）。
 
+### 算法默认参数
+
+可选的 `algorithm_parameters` 按已安装的算法名分组，只填写要调整的参数。参数按内置默认值、配置文件、本次运行（`--param` 或请求文件）的顺序合并，同名参数以后者为准。参数值按算法的参数模式校验，自定义算法使用其目录下的 `resources/run-config-v1.schema.json`。
+
+```json
+{
+  "algorithm_parameters": {
+    "mcts": {"max_iters": 4, "branching": 3, "max_concurrent": 2}
+  }
+}
+```
+
 ### 模型与凭据
 
 `models` 下每个条目以别名区分，后端默认使用 `solver`：

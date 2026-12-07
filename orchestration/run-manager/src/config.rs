@@ -1,6 +1,8 @@
 //! File configuration contains descriptors, never model credentials.
 use std::collections::BTreeMap;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_contract::execution::{
@@ -15,6 +17,7 @@ use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
 use platform_contracts_agent::ResolvedModel;
 use platform_deployment::model::resolve_model;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use platform_deployment::model::ModelEntry as ModelDescriptor;
 
@@ -25,6 +28,12 @@ use crate::Result;
 pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_algorithm_parameters",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
     #[serde(default)]
@@ -94,7 +103,58 @@ impl Configuration {
         if config.lease_ttl_ms < 300 {
             return Err("lease ttl must be at least 300ms".into());
         }
+        config
+            .validate_algorithm_parameters()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(config)
+    }
+
+    fn validate_algorithm_parameters(&self) -> Result<()> {
+        if self.algorithm_parameters.is_empty() {
+            return Ok(());
+        }
+
+        let mut entries = Vec::new();
+        for (name, parameters) in &self.algorithm_parameters {
+            let location = format!("algorithm_parameters.{name}");
+            let entry = self
+                .algorithm_entry(name)
+                .map_err(|error| format!("{location}: {error}"))?;
+            if !entry.is_file() {
+                return Err(format!("{location}: algorithm is not installed").into());
+            }
+            let schema = entry
+                .with_file_name("resources")
+                .join("run-config-v1.schema.json");
+            let schema = match std::fs::read_to_string(&schema) {
+                Ok(schema) => schema,
+                Err(error) if name == "mcts" && error.kind() == std::io::ErrorKind::NotFound => {
+                    include_str!("../../algorithms/mcts/resources/run-config-v1.schema.json").into()
+                }
+                Err(error) => {
+                    return Err(
+                        format!("{location}: cannot read {}: {error}", schema.display()).into(),
+                    );
+                }
+            };
+            entries.push((location, schema, parameters));
+        }
+
+        let mut input = tempfile::tempfile()?;
+        serde_json::to_writer(&mut input, &entries)?;
+        input.rewind()?;
+        let output = Command::new(&self.python_executable)
+            .args(["-B", "-c", VALIDATE_ALGORITHM_PARAMETERS])
+            .stdin(input)
+            .output()
+            .map_err(|error| format!("algorithm_parameters: cannot start Python: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_owned()
+                .into());
+        }
+        Ok(())
     }
 
     pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
@@ -138,6 +198,48 @@ impl Configuration {
         Ok(self.algorithms_dir.join(namespace).join("__main__.py"))
     }
 }
+
+fn deserialize_algorithm_parameters<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, BTreeMap<String, Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let groups = BTreeMap::<String, Value>::deserialize(deserializer)
+        .map_err(|error| D::Error::custom(format!("algorithm_parameters: {error}")))?;
+    groups
+        .into_iter()
+        .map(|(name, value)| {
+            let Value::Object(parameters) = value else {
+                return Err(D::Error::custom(format!(
+                    "algorithm_parameters.{name}: expected an object"
+                )));
+            };
+            Ok((name, parameters.into_iter().collect()))
+        })
+        .collect()
+}
+
+const VALIDATE_ALGORITHM_PARAMETERS: &str = r#"
+import json
+import sys
+
+import jsonschema
+
+for location, source, parameters in json.load(sys.stdin):
+    try:
+        schema = json.loads(source)
+        # Each file entry supplies only overrides, so top-level fields are optional.
+        if isinstance(schema, dict):
+            schema.pop("required", None)
+        jsonschema.validate(parameters, schema)
+    except jsonschema.ValidationError as error:
+        field = "".join(f".{part}" for part in error.absolute_path)
+        sys.exit(f"{location}{field}: {error.message}")
+    except (json.JSONDecodeError, jsonschema.SchemaError) as error:
+        sys.exit(f"{location}: invalid parameter schema: {error}")
+"#;
 
 /// Names that can be exposed as installed algorithm commands.
 pub fn installed_algorithms(config: &Configuration) -> Result<Vec<String>> {

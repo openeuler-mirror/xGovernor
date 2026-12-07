@@ -1,6 +1,7 @@
 use orchestration_contract::execution::Isolation;
 use orchestration_contract::run::{CodeSource, RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 use crate::config::{task_registration, Configuration, TaskRegistration};
 
@@ -94,21 +95,31 @@ pub fn normalize_start_request(
         }
     } else {
         let name = name.unwrap_or("mcts");
-        let mut defaults = if name == "mcts" { defaults } else { Map::new() };
-        defaults.extend(parameters.into_iter().flatten());
         config.insert(
             "algorithm".into(),
             json!({
                 "namespace": name,
                 "version": "1",
                 "schema": format!("urn:xgovernor:{name}:run-config:1"),
-                "parameters": defaults,
+                "parameters": parameters.unwrap_or_default(),
             }),
         );
     }
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
     let algorithm = &mut request.config.algorithm;
+    let mut effective = BTreeMap::new();
+    if algorithm.namespace == "mcts" {
+        effective.extend(defaults);
+    }
+    if let Some(configured) =
+        deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace))
+    {
+        effective.extend(configured.clone());
+    }
+    effective.append(&mut algorithm.parameters);
+    algorithm.parameters = effective;
+
     if algorithm.namespace == "mcts" {
         let parameters = &mut algorithm.parameters;
         if let (CodeSource::Task { reference, .. }, "sweverified") =
@@ -157,6 +168,84 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
 mod tests {
     use super::*;
     use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
+    use std::path::{Path, PathBuf};
+
+    fn write_algorithm_parameter_config(root: &Path, parameters: Value) -> PathBuf {
+        let algorithm = root.join("algorithms/mcts");
+        std::fs::create_dir_all(&algorithm).unwrap();
+        std::fs::write(algorithm.join("__main__.py"), "").unwrap();
+        let path = root.join("config.json");
+        let config = json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
+            "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON")
+                .unwrap_or_else(|_| "python3".into()),
+            "algorithm_parameters":parameters,
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn configured_algorithm_defaults_are_between_built_in_and_run_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Configuration::load(&write_algorithm_parameter_config(
+            root.path(),
+            json!({"mcts":{"branching":5,"max_concurrent":4}}),
+        ))
+        .unwrap();
+        let mut raw = json!({
+            "start_key":"key", "goal":"fix", "content":"",
+            "code_source":{"kind":"local_repository","path":"."},
+            "config":{}, "approval":{},
+        });
+        let overrides = json!({"max_concurrent":2});
+        let request = normalize_start_request(
+            raw.clone(),
+            None,
+            overrides.as_object().cloned(),
+            Some(&config),
+        )
+        .unwrap();
+        let parameters = &request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 5);
+        assert_eq!(parameters["max_concurrent"], 2);
+
+        raw["algorithm_parameters"] = overrides.clone();
+        assert_eq!(
+            normalize_start_request(raw.clone(), None, None, Some(&config)).unwrap(),
+            request
+        );
+        raw.as_object_mut().unwrap().remove("algorithm_parameters");
+        raw["config"]["algorithm"] = json!({
+            "namespace":"mcts", "version":"1", "schema":"urn:xgovernor:mcts:run-config:1",
+            "parameters":overrides,
+        });
+        assert_eq!(
+            normalize_start_request(raw, None, None, Some(&config)).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn invalid_configured_algorithm_defaults_identify_the_config_entry() {
+        let root = tempfile::tempdir().unwrap();
+        for (configuration, field) in [
+            (
+                json!({"mcts":{"max_iters":0}}),
+                "algorithm_parameters.mcts.max_iters",
+            ),
+            (
+                json!({"missing":{"max_iters":3}}),
+                "algorithm_parameters.missing",
+            ),
+        ] {
+            let path = write_algorithm_parameter_config(root.path(), configuration);
+            let error = Configuration::load(&path).unwrap_err().to_string();
+            assert!(error.contains("config.json"), "{error}");
+            assert!(error.contains(field), "{error}");
+        }
+    }
 
     #[test]
     fn omitted_mcts_parameters_use_the_default_search_scale() {
