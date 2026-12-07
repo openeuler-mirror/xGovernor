@@ -169,11 +169,9 @@ mod tests {
     use super::*;
     use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     fn write_algorithm_parameter_config(root: &Path, parameters: Value) -> PathBuf {
-        let algorithm = root.join("algorithms/mcts");
-        std::fs::create_dir_all(&algorithm).unwrap();
-        std::fs::write(algorithm.join("__main__.py"), "").unwrap();
         let path = root.join("config.json");
         let config = json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms",
@@ -190,7 +188,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = Configuration::load(&write_algorithm_parameter_config(
             root.path(),
-            json!({"mcts":{"branching":5,"max_concurrent":4}}),
+            json!({
+                "mcts":{"branching":5,"max_concurrent":4},
+                "unused":{"max_iters":0},
+            }),
         ))
         .unwrap();
         let mut raw = json!({
@@ -228,23 +229,39 @@ mod tests {
     }
 
     #[test]
-    fn invalid_configured_algorithm_defaults_identify_the_config_entry() {
+    fn invalid_configured_algorithm_defaults_are_rejected_at_algorithm_start() {
         let root = tempfile::tempdir().unwrap();
-        for (configuration, field) in [
-            (
-                json!({"mcts":{"max_iters":0}}),
-                "algorithm_parameters.mcts.max_iters",
-            ),
-            (
-                json!({"missing":{"max_iters":3}}),
-                "algorithm_parameters.missing",
-            ),
-        ] {
-            let path = write_algorithm_parameter_config(root.path(), configuration);
-            let error = Configuration::load(&path).unwrap_err().to_string();
-            assert!(error.contains("config.json"), "{error}");
-            assert!(error.contains(field), "{error}");
-        }
+        let path = write_algorithm_parameter_config(root.path(), json!({"mcts":{"max_iters":0}}));
+        let config = Configuration::load(&path).unwrap();
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            Some(&config),
+        )
+        .unwrap();
+        let runtime = root.path().join("runtime.json");
+        std::fs::write(&runtime, json!({"request":request}).to_string()).unwrap();
+        let output = Command::new(&config.python_executable)
+            .args([
+                "-B",
+                "-c",
+                "from xgovernor_mcts.bridge.managed import main; main()",
+            ])
+            .current_dir(root.path())
+            .env("XGOVERNOR_TASK_RUNTIME", runtime)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "MCTS accepted max_iters=0");
+        assert!(
+            error.contains("ValidationError") && error.contains("max_iters"),
+            "{error}"
+        );
     }
 
     #[test]
