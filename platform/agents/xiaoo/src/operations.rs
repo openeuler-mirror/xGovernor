@@ -31,7 +31,7 @@ pub enum CallbackError {
 }
 
 impl CallbackError {
-    pub fn response(self, credentials: &crate::Credentials) -> Value {
+    pub fn response(self) -> Value {
         let (unknown, details) = match self {
             Self::Denied => (false, None),
             Self::Unknown => (true, None),
@@ -39,13 +39,10 @@ impl CallbackError {
                 unknown,
                 details,
                 limit,
-            } => {
-                let details = (!credentials
-                    .values()
-                    .any(|secret| !secret.is_empty() && details.contains(secret)))
-                .then(|| tool_output::bytes(details, limit, "tool_output_bytes", false).0);
-                (unknown, details)
-            }
+            } => (
+                unknown,
+                Some(tool_output::bytes(details, limit, "tool_output_bytes", false).0),
+            ),
         };
         let mut response = if unknown {
             json!({"code":-32603,"message":"workspace operation result unknown"})
@@ -527,7 +524,6 @@ mod tests {
         backend.begin_turn("active").await.unwrap();
         let mut callbacks = Callbacks::new(operations.clone());
 
-        let credentials = Default::default();
         assert!(callbacks
             .dispatch(
                 json!(1),
@@ -537,7 +533,7 @@ mod tests {
             .await
             .is_none());
         let (_, write) = callbacks.replies.join_next().await.unwrap().unwrap();
-        assert_eq!(write.unwrap_err().response(&credentials)["code"], -32000);
+        assert_eq!(write.unwrap_err().response()["code"], -32000);
         assert!(!target.exists());
 
         let created = callbacks
@@ -554,7 +550,7 @@ mod tests {
             .await
             .is_none());
         let (_, wait) = callbacks.replies.join_next().await.unwrap().unwrap();
-        assert_eq!(wait.unwrap_err().response(&credentials)["code"], -32000);
+        assert_eq!(wait.unwrap_err().response()["code"], -32000);
         assert!(callbacks
             .dispatch(json!(4), "terminal/kill", created.clone())
             .await

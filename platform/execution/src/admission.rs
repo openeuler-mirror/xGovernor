@@ -87,12 +87,12 @@ pub struct AdmittedExecutable {
 }
 
 /// Check an adapter's configured installation without allocating an environment.
-pub async fn admit_executable(
+pub async fn admit_executable<'a>(
     probe: &dyn ExecutableProbe,
-    expected: &ExecutableRequirement,
+    expected: impl Into<Option<&'a ExecutableRequirement>>,
     deadline: Instant,
 ) -> Result<AdmittedExecutable, ExecutionFailure> {
-    check_executable(probe, Some(expected), deadline).await
+    check_executable(probe, expected.into(), deadline).await
 }
 
 async fn check_executable(

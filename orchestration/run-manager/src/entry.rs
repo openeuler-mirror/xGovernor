@@ -44,20 +44,13 @@ pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
 pub fn confirmation_view(
     preview: &Value,
     config: &Configuration,
-    selection: &BackendSelection,
+    _selection: &BackendSelection,
 ) -> Value {
     let mut view = preview.clone();
     if let Some(fields) = view.as_object_mut() {
         fields.remove("confirm_token");
     }
-    let with_model = configured_backend(config, selection)
-        .ok()
-        .and_then(|backend| solver::configured_solver(backend, false).ok())
-        .is_some_and(|(kind, _)| kind.uses_deployment_model());
-    crate::redaction::value(
-        &mut view,
-        &crate::worker::configured_secrets(config, with_model),
-    );
+    crate::redaction::value(&mut view, &crate::worker::configured_secrets(config));
     view
 }
 
@@ -120,10 +113,7 @@ pub async fn admitted_service(
             capabilities: backend.capabilities(),
         }],
     )?
-    .with_secrets(crate::worker::configured_secrets(
-        config,
-        identity.kind.uses_deployment_model(),
-    ))
+    .with_secrets(crate::worker::configured_secrets(config))
     .with_admitted_solver(descriptor.kind, identity, &service.manager);
     Ok(Service {
         manager,
@@ -448,11 +438,10 @@ assert request['method'] == 'initialize'
 assert request['params']['clientCapabilities']['terminal']
 print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
     'protocolVersion': 1,
-    'agentInfo': {'name': 'xiaoo', 'version': '0.1.0-acp.preview'},
-    '_meta': {'org.openeuler.xiaoo/build': {'commit': 'COMMIT'}},
+    'agentInfo': {'name': 'xiaoo', 'version': '5.0.0-fixture'},
     'agentCapabilities': {'loadSession': True, '_meta': {'org.openeuler.xiaoo/acp': {
-        'version': 1, 'mode': 'controlled-coding', 'turnToolPolicy': True,
-        'state': {'format': 'xiaoo-acp-conversation', 'version': 1, 'readVersions': [1]}}}}}}), flush=True)
+        'version': 1, 'mode': 'MODE', 'turnToolPolicy': True,
+        'state': {'format': 'xiaoo-acp-conversation', 'version': 1, 'readVersions': [1], 'writeVersions': [1]}}}}}}), flush=True)
 assert not sys.stdin.readline()
 "#;
 
@@ -461,8 +450,7 @@ assert not sys.stdin.readline()
         let root = tempfile::tempdir()?;
         let path = root.path();
         let executable = path.join("xiaoo");
-        let build = platform_agent_xiaoo::SUPPORTED_BUILD_COMMIT;
-        fs::write(&executable, ACP_PROBE.replace("COMMIT", "old"))?;
+        fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         fs::create_dir_all(path.join("algorithms/mcts"))?;
         fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
@@ -495,37 +483,21 @@ assert not sys.stdin.readline()
             .await
             .err()
             .unwrap();
-        assert!(rejected.to_string().contains("preview build"));
+        assert!(rejected
+            .to_string()
+            .contains("The installed xiaoO version is not supported by xg-go."));
         assert!(service.manager.find_start(&request.start_key)?.is_none());
 
-        fs::write(&executable, ACP_PROBE.replace("COMMIT", build))?;
-        let rejected = admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            rejected.downcast_ref::<RunError>().unwrap().code,
-            RunErrorCode::BackendUnavailable
-        );
-        assert!(service.manager.find_start(&request.start_key)?.is_none());
-        fs::write(path.join("model.key"), "")?;
-        fs::set_permissions(path.join("model.key"), fs::Permissions::from_mode(0o600))?;
-        let rejected = admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
-        assert!(rejected.to_string().contains("credential file is empty"));
-        assert!(service.manager.find_start(&request.start_key)?.is_none());
-        fs::write(path.join("model.key"), "synthetic")?;
+        fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-coding"))?;
         let admitted = admitted_service(&service, &config, &request).await?;
         let run_id = admitted.manager.start_run(request.clone())?.run_id;
         let identity = admitted.manager.solver_identity(&run_id)?.unwrap();
         assert_eq!(identity.kind, SolverAgentKind::Xiaoo);
         assert_eq!(identity.executable, executable);
-        assert_eq!(identity.build_commit.as_deref(), Some(build));
+        assert!(identity.version.is_none() && identity.build_commit.is_none());
 
         config.backends[0].e2b.as_mut().unwrap().solver_agent = None;
-        fs::write(&executable, ACP_PROBE.replace("COMMIT", "old"))?;
+        fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
         let retry = start(
             &service,
             &config,
@@ -552,7 +524,11 @@ assert not sys.stdin.readline()
         })?;
         assert_eq!(response.run.status, RunStatus::Failed);
         assert_eq!(response.run.cleanup, CleanupStatus::Complete);
-        assert!(response.failure.unwrap().message.contains("preview build"));
+        assert!(response
+            .failure
+            .unwrap()
+            .message
+            .contains("The installed xiaoO version is not supported by xg-go."));
         assert!(!admitted
             .manager
             .run_directory(&run_id)?

@@ -84,28 +84,20 @@ fn trim_stderr_tail(text: &mut String) -> bool {
     start > 0
 }
 
-pub(crate) fn configured_secrets(config: &Configuration, with_model: bool) -> Vec<String> {
-    let refs = with_model
-        .then(|| config.models.values())
-        .into_iter()
-        .flatten()
-        .map(|model| (model.credential_ref.as_str(), CredentialPurpose::Model))
-        .chain(
-            config
-                .backends
-                .iter()
-                .filter_map(|backend| backend.e2b.as_ref())
-                .map(|backend| (backend.credential_ref.as_str(), CredentialPurpose::E2b)),
-        );
+pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
+    let refs = config
+        .backends
+        .iter()
+        .filter_map(|backend| backend.e2b.as_ref());
     let raw_secrets: Vec<_> = refs
-        .filter_map(|(reference, purpose)| {
-            let value = resolve_credential_ref(reference, purpose).ok()?;
+        .filter_map(|backend| {
+            let value =
+                resolve_credential_ref(&backend.credential_ref, CredentialPurpose::E2b).ok()?;
             Some(value.as_str().ok()?.to_owned())
         })
         .chain(
             ["MCTS_OWN_E2B_KEY", "XGOVERNOR_BEARER_TOKEN"]
                 .into_iter()
-                .chain(with_model.then_some("MCTS_OWN_MODEL_KEY"))
                 .filter_map(|name| std::env::var(name).ok()),
         )
         .collect();

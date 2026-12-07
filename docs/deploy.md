@@ -201,7 +201,7 @@ XG_SERVER_URL="$XG_SERVER_URL" XGOVERNOR_BEARER_TOKEN="$(
 
 ### xiaoO 托管会话
 
-在 `server.env` 中把 `XGOVERNOR_XIAOO_ACP` 设为 xiaoO [预览构建](build.md#准备-xiaoo-预览构建)的绝对路径，重启服务。打开会话时请求 `"runtime_kind": "xiaoo"`：
+在 `server.env` 中把 `XGOVERNOR_XIAOO_ACP` 设为 [xiaoO ACP](build.md#准备-xiaoo-acp)的绝对路径，重启服务。打开会话时请求 `"runtime_kind": "xiaoo"`：
 
 ```json
 {
@@ -388,7 +388,6 @@ python3 "$HOME/.local/share/xg-go/uninstall.py" --uninstall
 
 - Docker 服务崩溃后可能残留容器、快照镜像或未结清的配额。先核对实际的容器和镜像，再决定是否重试，无法确认归属的资源保留不动。
 - worktree 在崩溃后可能留下分支及私有 Git 仓库。用 `xg-go reap` 重试清理，无法确定归属时交由管理员处理。
-- 实验性的 Docker SWE-bench 批跑需要初始化程序目录，见[批跑配置](../tools/swebench/README.md#依赖与配置)。
 
 [检查 Docker 残留](../platform/sandbox/src/docker/README.md#known-issues)
 · [检查 worktree 残留](../platform/sandbox/src/worktree/README.md#known-issues)

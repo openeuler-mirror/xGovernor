@@ -5,12 +5,9 @@ pub(super) struct XiaooStart {
     pub workspace: RuntimeWorkspace,
     pub binding: DeploymentBinding,
     pub snapshot: Option<Snapshot>,
-    pub selected: ResolvedModel,
     pub coding: bool,
     pub options: SessionOptions,
     pub config: String,
-    pub credentials: Credentials,
-    probe_config: String,
 }
 
 impl PreparedAgentStart for XiaooStart {}
@@ -33,11 +30,6 @@ impl XiaooStart {
             verify_binding(saved.binding.as_ref(), &request.binding)
                 .map_err(|_| configuration_conflict())?;
         }
-        let selected = request
-            .model
-            .clone()
-            .ok_or_else(|| invalid("xiaoO requires a deployment model profile"))?;
-        let model = Model::from_deployment(&selected)?;
         let settings = Settings::read(&request.ext)?;
         if settings.tools_enabled == Some(false)
             && snapshot.as_ref().is_some_and(|state| state.coding)
@@ -51,24 +43,8 @@ impl XiaooStart {
             Some(saved) => saved.options.clone(),
             None => SessionOptions::new(&settings, coding)?,
         };
-        let (config, credentials) = model::launch_config(
-            &model,
-            &options.reasoning,
-            options.role.as_ref(),
-            coding,
-            options.interactive,
-            limits,
-        )?;
-        let (probe_config, _) =
-            model::launch_config(&model, &options.reasoning, None, false, false, limits)?;
-        if snapshot
-            .as_ref()
-            .is_some_and(|state| model::protected(&state.conversation, &credentials))
-        {
-            return Err(state_error(
-                "portable conversation contains a configured credential",
-            ));
-        }
+        let config =
+            policy::launch_config(options.role.as_ref(), coding, options.interactive, limits)?;
         if snapshot.is_none() && request.workspace.metadata.get("url").is_some() && !coding {
             return Err(unsupported("xiaoo_git_workspace"));
         }
@@ -77,12 +53,9 @@ impl XiaooStart {
             workspace: request.workspace.clone(),
             binding: request.binding.clone(),
             snapshot,
-            selected,
             coding,
             options,
             config,
-            credentials,
-            probe_config,
         })
     }
 }
@@ -103,9 +76,7 @@ impl ExecutableProbe for XiaooDriver<'_> {
         &self,
         deadline: Instant,
     ) -> Result<ExecutableIdentity, RuntimeError> {
-        let identity = self.0.probe_executable(deadline).await?;
-        wire::verify_executable_identity(&identity)?;
-        Ok(identity)
+        self.0.probe_executable(deadline).await
     }
 }
 
@@ -119,7 +90,6 @@ impl AgentDriver for XiaooDriver<'_> {
         let mut features = AgentRuntime::capabilities(self.0);
         features.extend([
             RuntimeCapability::Interaction,
-            RuntimeCapability::ModelDescription,
             RuntimeCapability::RecentTurnTexts,
         ]);
         RuntimeCapabilities {
@@ -161,17 +131,10 @@ impl AgentDriver for XiaooDriver<'_> {
         if !(material.coding && material.options.interactive) {
             features.features.remove(&RuntimeCapability::Interaction);
         }
-        let model = &material.selected;
-        let probe_key = platform_agent_support::model_probe_key(
-            &material.binding,
-            (&model.api_base, &model.model, model.api),
-            ("xiaoo", &material.probe_config),
-            ("deployment", model.credential.as_bytes()),
-        );
         Ok(PreparedAdmission {
             features,
-            model_probe: ModelProbeTarget::Configured,
-            probe_key,
+            model_probe: ModelProbeTarget::AgentManaged,
+            probe_key: None,
             material: Box::new(material),
         })
     }
@@ -194,41 +157,6 @@ impl AgentDriver for XiaooDriver<'_> {
             return Err(state_error("invalid xiaoO checkpoint root or history"));
         }
         Ok(Box::new(snapshot))
-    }
-
-    async fn probe_model(
-        &self,
-        material: &dyn PreparedAgentStart,
-        deadline: Instant,
-    ) -> ModelProbeResult {
-        let result = async {
-            let material = (material as &dyn std::any::Any)
-                .downcast_ref::<XiaooStart>()
-                .ok_or_else(invalid_material)?;
-            let root = private_acp_config(&material.probe_config).await?;
-            let mut wire = Wire::spawn(self.0, root.path(), &material.credentials).await?;
-            let result = platform_agent_support::process::run_probe(
-                &mut wire,
-                deadline,
-                async |wire| {
-                    wire.initialize(false, false).await?;
-                    wire.probe().await
-                },
-                Wire::finish_probe,
-            )
-            .await?;
-            result.map_err(|_| RuntimeError::DeadlineExceeded {
-                message: "xiaoO model probe timed out".into(),
-            })?
-        }
-        .await;
-        match result {
-            Ok(()) => ModelProbeResult::Verified,
-            Err(error) => ModelProbeResult::Rejected {
-                kind: ProbeRejection::Unclassified,
-                error,
-            },
-        }
     }
 
     async fn start(
@@ -298,13 +226,6 @@ impl AgentDriver for XiaooDriver<'_> {
         AgentRuntime::answer_interaction(self.0, request).await
     }
 
-    async fn describe_llm(
-        &self,
-        runtime_id: &str,
-    ) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
-        AgentRuntime::describe_llm(self.0, runtime_id).await
-    }
-
     async fn recent_turn_texts(
         &self,
         runtime_id: &str,
@@ -322,92 +243,5 @@ impl AgentDriver for XiaooDriver<'_> {
         runtime_id: &str,
     ) -> Result<RuntimeStateSnapshot, RuntimeError> {
         AgentRuntime::export_state(self.0, runtime_id).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn acp_limits_are_omitted_or_mapped_from_the_deployment() {
-        let mut model = ResolvedModel {
-            profile: "solver".into(),
-            revision: 1,
-            provider: "deepseek".into(),
-            model: "example".into(),
-            api: LlmApi::OpenaiCompletions,
-            api_base: "https://models.invalid/v1".into(),
-            capabilities: None,
-            credential: ModelCredential::new(b"test-model-credential".to_vec()),
-        };
-        let start = |model: &ResolvedModel, ext| RuntimeStartRequest {
-            runtime_id: "solver".into(),
-            conversation_id: "solver".into(),
-            sender_id: "test".into(),
-            workspace: RuntimeWorkspace {
-                workspace_id: "branch".into(),
-                root: "/workspace".into(),
-                access: RuntimeWorkspaceAccess::ReadWrite,
-                revision: None,
-                metadata: Value::Null,
-            },
-            state: None,
-            model: Some(model.clone()),
-            binding: platform_deployment::model::deployment_binding(
-                Some(model),
-                "e2b",
-                None,
-                &Value::Null,
-            ),
-            ext,
-        };
-        let prepared = XiaooStart::prepare(
-            &start(&model, Default::default()),
-            None,
-            AgentLimits::default(),
-        )
-        .unwrap();
-        let config: Value = toml::from_str(&prepared.config).unwrap();
-        assert!(config["models"]["active"].get("max_tokens").is_none());
-        assert!(config["roles"].get("session").is_none());
-        assert!(config.get("limits").is_none());
-        assert!(config["delegation"].get("bash_timeout_ms").is_none());
-
-        model.capabilities = Some(LlmCapabilities {
-            max_tokens: Some(4096),
-            ..Default::default()
-        });
-        let request = start(&model, [("xiaoo".into(), json!({"max_turns":8}))].into());
-        let prepared = XiaooStart::prepare(
-            &request,
-            None,
-            AgentLimits {
-                model_timeout_s: Some(10),
-                command_timeout_s: Some(20),
-                transient_retries: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let config: Value = toml::from_str(&prepared.config).unwrap();
-        assert_eq!(config["models"]["active"]["max_tokens"], 4096);
-        assert_eq!(config["roles"]["session"]["max_turns"], 8);
-        assert_eq!(prepared.options.role.unwrap().max_turns, Some(8));
-        assert_eq!(
-            config["limits"],
-            json!({"llm_attempt_timeout_ms":10000,"retry_count":0})
-        );
-        assert!(config["delegation"].get("bash_timeout_ms").is_none());
-        assert!(config["delegation"].get("grep_timeout_ms").is_none());
-        assert_eq!(
-            Model::from_deployment(&model)
-                .unwrap()
-                .descriptor()
-                .capabilities
-                .unwrap()
-                .max_tokens,
-            Some(4096)
-        );
     }
 }

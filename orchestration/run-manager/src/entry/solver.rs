@@ -7,7 +7,7 @@ use std::{
 
 use orchestration_contract::run::{BackendKind, RunError, RunErrorCode};
 use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
-use platform_agent_xiaoo::{XiaooRuntime, SUPPORTED_BUILD_COMMIT, SUPPORTED_VERSION};
+use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeExtensions};
 use platform_execution::{
     admit_executable, AdmittedExecutable, ExecutableRequirement, VersionRequirement,
@@ -63,10 +63,12 @@ pub(super) async fn admit(backend: &BackendDescriptor) -> Result<SolverIdentity>
         version: None,
         build_commit: None,
     };
-    let admitted = admit_installation(&identity, &supported_installation(kind)).await?;
+    let admitted = admit_installation(&identity, supported_installation(kind).as_ref()).await?;
     identity.executable = admitted.path;
-    identity.version = Some(admitted.identity.version);
-    identity.build_commit = admitted.identity.build_commit;
+    if kind == SolverAgentKind::Opencode {
+        identity.version = Some(admitted.identity.version);
+        identity.build_commit = admitted.identity.build_commit;
+    }
     Ok(identity)
 }
 
@@ -86,8 +88,11 @@ pub(super) fn legacy_opencode(executable: &Path) -> SolverIdentity {
 
 pub(super) async fn verify(identity: &SolverIdentity) -> Result<()> {
     let expected = supported_installation(identity.kind);
-    if identity.version.as_deref().is_some_and(|version| {
-        !expected.version.satisfied_by(version) || identity.build_commit != expected.build_commit
+    if expected.as_ref().is_some_and(|expected| {
+        identity.version.as_deref().is_some_and(|version| {
+            !expected.version.satisfied_by(version)
+                || identity.build_commit != expected.build_commit
+        })
     }) {
         return Err(RunError::new(
             RunErrorCode::BackendUnavailable,
@@ -95,30 +100,20 @@ pub(super) async fn verify(identity: &SolverIdentity) -> Result<()> {
         )
         .into());
     }
-    admit_installation(identity, &expected).await?;
+    admit_installation(identity, expected.as_ref()).await?;
     Ok(())
 }
 
-fn supported_installation(kind: SolverAgentKind) -> ExecutableRequirement {
-    let (version, build_commit) = match kind {
-        SolverAgentKind::Opencode => (
-            VersionRequirement::AtLeast(MIN_OPENCODE_VERSION.into()),
-            None,
-        ),
-        SolverAgentKind::Xiaoo => (
-            VersionRequirement::Exact(SUPPORTED_VERSION.into()),
-            Some(SUPPORTED_BUILD_COMMIT.into()),
-        ),
-    };
-    ExecutableRequirement {
-        version,
-        build_commit,
-    }
+fn supported_installation(kind: SolverAgentKind) -> Option<ExecutableRequirement> {
+    (kind == SolverAgentKind::Opencode).then(|| ExecutableRequirement {
+        version: VersionRequirement::AtLeast(MIN_OPENCODE_VERSION.into()),
+        build_commit: None,
+    })
 }
 
 async fn admit_installation(
     identity: &SolverIdentity,
-    expected: &ExecutableRequirement,
+    expected: Option<&ExecutableRequirement>,
 ) -> Result<AdmittedExecutable> {
     let adapter = runtime(identity, None, &Default::default());
     let probe = adapter
@@ -133,7 +128,7 @@ async fn admit_installation(
                     SolverAgentKind::Opencode =>
                         ". Install OpenCode and configure the absolute path from command -v opencode",
                     SolverAgentKind::Xiaoo =>
-                        ". Install the supported xiaoO preview and configure the absolute path from command -v xiaoo",
+                        ". Install xiaoO with ACP support and configure the absolute path from command -v xiaoo",
                 });
             }
             RunError::new(RunErrorCode::BackendUnavailable, message)
@@ -192,17 +187,24 @@ mod tests {
                 (&executable, ExecutionFailureKind::BindingConflict),
             ] {
                 if rejection == ExecutionFailureKind::BindingConflict {
-                    write_fixture(&executable, kind, "1.0.0", &expected)?;
+                    write_fixture(&executable, kind, "1.0.0", false)?;
                 }
                 identity.executable = path.into();
                 let adapter = runtime(&identity, None, &Default::default());
                 let error = admit_executable(
                     adapter.executable_probe().unwrap(),
-                    &expected,
+                    expected.as_ref(),
                     Instant::now() + EXECUTABLE_PROBE_TIMEOUT,
                 )
                 .await
                 .unwrap_err();
+                let rejection = if kind == SolverAgentKind::Xiaoo
+                    && rejection == ExecutionFailureKind::BindingConflict
+                {
+                    ExecutionFailureKind::WorkerUnavailable
+                } else {
+                    rejection
+                };
                 assert_eq!(error.kind, rejection, "{kind:?}: {error:?}");
             }
 
@@ -219,9 +221,13 @@ mod tests {
             let adapter = runtime(&identity, None, &Default::default());
             let probe = adapter.executable_probe().unwrap();
             fs::write(&executable, "#!/bin/sh\nexec sleep 30\n")?;
-            let error = admit_executable(probe, &expected, Instant::now() + Duration::from_secs(1))
-                .await
-                .unwrap_err();
+            let error = admit_executable(
+                probe,
+                expected.as_ref(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(
                 error.kind,
                 ExecutionFailureKind::DeadlineExceeded,
@@ -233,14 +239,21 @@ mod tests {
                     identity.version = Some(MIN_OPENCODE_VERSION.into());
                     "2.4.0"
                 }
-                SolverAgentKind::Xiaoo => SUPPORTED_VERSION,
+                SolverAgentKind::Xiaoo => "9.9.9",
             };
-            write_fixture(&executable, kind, version, &expected)?;
+            write_fixture(&executable, kind, version, true)?;
             verify(&identity).await?;
-            let admitted = admit_installation(&identity, &expected).await?;
+            let admitted = admit_installation(&identity, expected.as_ref()).await?;
             assert_eq!(admitted.path, executable.canonicalize()?);
-            assert_eq!(admitted.identity.version, version);
-            assert_eq!(admitted.identity.build_commit, expected.build_commit);
+            assert_eq!(
+                admitted.identity.version,
+                if kind == SolverAgentKind::Xiaoo {
+                    ""
+                } else {
+                    version
+                }
+            );
+            assert_eq!(admitted.identity.build_commit, None);
         }
         Ok(())
     }
@@ -249,7 +262,7 @@ mod tests {
         path: &Path,
         kind: SolverAgentKind,
         version: &str,
-        expected: &ExecutableRequirement,
+        compatible: bool,
     ) -> Result<()> {
         let script = match kind {
             SolverAgentKind::Opencode => format!("#!/bin/sh\nprintf 'opencode v{version}\\n'\n"),
@@ -259,11 +272,10 @@ mod tests {
                     "result": {
                         "protocolVersion": 1,
                         "agentInfo": {"name": "xiaoo", "version": version},
-                        "_meta": {"org.openeuler.xiaoo/build": {"commit": expected.build_commit}},
                         "agentCapabilities": {"loadSession": true, "_meta": {
                             "org.openeuler.xiaoo/acp": {
-                                "version": 1, "mode": "controlled-coding", "turnToolPolicy": true,
-                                "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1]}
+                                "mode": if compatible { "controlled-coding" } else { "controlled-text" },
+                                "state": {"format": "xiaoo-acp-conversation", "readVersions": [1], "writeVersions": [1]}
                             }
                         }}
                     }

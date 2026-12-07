@@ -127,7 +127,7 @@ xg-go algorithms
 | --- | --- | --- |
 | OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 求解器支持 2.2.6 及以上，已有兼容版本可直接使用。按[配置](#配置)登录服务商并设置默认模型 |
 | dsh | `npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1` | 运行 `dsh web --host 127.0.0.1 --no-open`，在打开的本机页面中设置模型。执行 shell 工具需要 Bubblewrap（`bwrap`）或 Landlock |
-| xiaoO | 在 xiaoO 源码目录执行 `cargo install --path apps/endside`（需要 Rust），详见 xiaoO 项目说明 | 需为 v0.2.0 或更高版本。在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中配置模型，密钥通过 `api_key_env` 指定的环境变量传入。用 xiaoO 解题或托管 xiaoO 会话时，需使用 [ACP 预览构建](build.md#准备-xiaoo-预览构建) |
+| xiaoO | 在 xiaoO 源码目录执行 `cargo install --path apps/endside`（需要 Rust），详见 xiaoO 项目说明 | 需为 v0.2.0 或更高版本。在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中配置模型，密钥通过 `api_key_env` 指定的环境变量传入。用 xiaoO 解题或托管 xiaoO 会话时，需使用 [支持 ACP 的 xiaoO](build.md#准备-xiaoo-acp) |
 
 `npm --prefix "$HOME/.local"` 把程序装到 `~/.local/bin`，请确认它在 PATH 中。
 

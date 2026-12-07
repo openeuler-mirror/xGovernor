@@ -35,14 +35,13 @@ pub(super) async fn assemble(
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
     }
-    let model_name = match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
+    match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
         (BackendKind::E2b, Some(e2b), None) => {
             if e2b.timeout_secs == 0 {
                 return Err("E2B timeout must be positive".into());
             }
-            e2b.model.as_str()
         }
-        (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
+        (BackendKind::Docker, None, Some(_)) => {}
         (BackendKind::Worktree, None, None) if local.is_some() => {
             if policy == NetworkPolicy::Offline {
                 return Err(RunError::new(
@@ -51,7 +50,6 @@ pub(super) async fn assemble(
                 )
                 .into());
             }
-            ""
         }
         (BackendKind::Worktree, None, None) => {
             return Err(RunError::new(
@@ -62,14 +60,7 @@ pub(super) async fn assemble(
         }
         _ => return Err("own backend requires matching configuration".into()),
     };
-    let llm = (identity.kind.uses_deployment_model()).then(|| config.resolve_model(model_name));
-    let llm = llm.transpose().map_err(|error| {
-        RunError::new(
-            RunErrorCode::BackendUnavailable,
-            format!("selected backend model is unavailable: {error}"),
-        )
-    })?;
-    let llm = llm.filter(|_| resolve_files);
+    let llm = None;
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
         &deployment_db(),

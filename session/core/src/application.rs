@@ -1390,9 +1390,13 @@ impl SessionApplication {
             tx,
             move |mut event| {
                 if let RuntimeEvent::Extension { namespace, payload } = &event {
-                    usage_incomplete |= namespace == "opencode"
-                        && payload["kind"] == "usage_observation"
-                        && payload["status"] == "incomplete";
+                    usage_incomplete |= payload["kind"] == "usage_observation"
+                        && ((namespace == "opencode" && payload["status"] == "incomplete")
+                            || (namespace == "xiaoo"
+                                && matches!(
+                                    payload["status"].as_str(),
+                                    Some("partial" | "unavailable")
+                                )));
                 }
                 let usage_incomplete = usage_incomplete;
                 let receipts = Arc::clone(&receipts);
