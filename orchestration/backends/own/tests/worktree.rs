@@ -133,11 +133,13 @@ impl AgentRuntime for TestAgent {
                     output_tokens: 2,
                     total_tokens: 14,
                 },
+                trace: None,
             }
         } else {
             RuntimeEvent::Completed {
                 outcome,
                 usage: Default::default(),
+                trace: None,
             }
         };
         tx.try_send(terminal).unwrap();

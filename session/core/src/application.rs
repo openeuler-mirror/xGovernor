@@ -1518,6 +1518,7 @@ impl SessionApplication {
                                     details,
                                 },
                                 usage,
+                                trace: None,
                             };
                         }
                     }

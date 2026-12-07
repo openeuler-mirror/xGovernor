@@ -376,6 +376,8 @@ pub struct JobCompleted {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<AgentTurnOutcome>,
+    #[serde(skip)]
+    pub trace: Option<platform_contracts_agent::RuntimeTurnTrace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +387,8 @@ pub struct JobFailed {
     /// Output captured before the failure, when the backend kept any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_output: Option<String>,
+    #[serde(skip)]
+    pub trace: Option<platform_contracts_agent::RuntimeTurnTrace>,
 }
 
 /// One immutable terminal per job. Failed includes execution timeout or

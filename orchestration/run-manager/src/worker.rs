@@ -865,7 +865,14 @@ impl<'a> Worker<'a> {
             .map(|(id, _)| id.clone())
             .collect();
         for id in pending {
-            let usage = match self.poll_job(&id).await {
+            // Interrupted usage reconciliation can recover usage from durable jobs.
+            // Only the owning worker can publish the in-memory trace.
+            let state = if turns_only {
+                self.poll_job(&id).await
+            } else {
+                self.poll_job_with_trace(&id).await
+            };
+            let usage = match state {
                 Ok(Some(JobState::Completed(value))) => value.usage,
                 Ok(Some(JobState::Failed(value))) => value.usage,
                 _ => continue,
@@ -1384,6 +1391,21 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         }
     }
 
+    async fn poll_job_with_trace(&self, job: &str) -> Result<Option<JobState>> {
+        let mut state = self.poll_job(job).await?;
+        if self.resources.turn_jobs.contains(job) {
+            let trace = match &mut state {
+                Some(JobState::Completed(result)) => result.trace.take(),
+                Some(JobState::Failed(result)) => result.trace.take(),
+                _ => return Ok(state),
+            };
+            let job = job.to_owned();
+            self.ledger(move |manager, id| manager.record_turn_trace(id, &job, trace))
+                .await?;
+        }
+        Ok(state)
+    }
+
     async fn jobs(&mut self, input: &mut Writer<ChildStdin>) -> Result<()> {
         let jobs: Vec<_> = self
             .resources
@@ -1393,7 +1415,7 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             .map(|(id, _)| id.clone())
             .collect();
         for job in jobs {
-            let (method, payload, usage) = match self.poll_job(&job).await? {
+            let (method, payload, usage) = match self.poll_job_with_trace(&job).await? {
                 Some(JobState::Completed(value)) => (
                     "host.job.completed",
                     serde_json::to_value(&value)?,
@@ -2039,6 +2061,7 @@ mod tests {
             if self.large_payloads {
                 assert_eq!(job, "selector");
                 return Ok(JobState::Completed(JobCompleted {
+                    trace: None,
                     output: "partial".into(),
                     usage: BTreeMap::new(),
                     exit_code: None,
@@ -2049,6 +2072,7 @@ mod tests {
             assert!(self.turn_recovery.as_ref().unwrap().recover_receipt);
             assert_eq!(job, "recovered-job");
             Ok(JobState::Completed(JobCompleted {
+                trace: None,
                 output: String::new(),
                 usage: [("total_tokens".into(), 1)].into(),
                 exit_code: None,
@@ -2367,6 +2391,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                         RuntimeEvent::Completed {
                             outcome: RuntimeTurnOutcome::MaxTurns,
                             usage,
+                            trace: None,
                         }
                     }
                     1 => {
@@ -2376,6 +2401,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                         RuntimeEvent::Completed {
                             outcome: RuntimeTurnOutcome::ModelOutputLimit,
                             usage,
+                            trace: None,
                         }
                     }
                     _ => RuntimeEvent::Failed {
@@ -2386,6 +2412,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                             details: Value::Null,
                         },
                         usage,
+                        trace: None,
                     },
                 };
                 sender.try_send(terminal).unwrap();
@@ -2764,6 +2791,60 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         assert_eq!(exported["request"], projected);
         assert_eq!(projected["goal"], "Use [REDACTED] in the fixture");
         assert_eq!(projected["content"], projected["goal"]);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_trace_projection_redacts_and_deduplicates_steps() -> Result<()> {
+        use platform_contracts_agent::{RuntimeStepKind, RuntimeTurnStep, RuntimeTurnTrace};
+        use serde_json::{json, Value};
+
+        let root = tempfile::tempdir()?;
+        let manager = RunManager::open(
+            root.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: TestBackend::default().capabilities(),
+            }],
+        )?
+        .with_secrets(vec!["fixture-secret".into()]);
+        let run_id = manager.start_run(test_request("trace"))?.run_id;
+        manager.claim(&run_id)?;
+        let mut step = RuntimeTurnStep::new(RuntimeStepKind::Tool);
+        step.args_excerpt = Some("fixture-secret".into());
+        step.output_excerpt = Some("你".repeat(crate::limits::Limits::mcts_detail_max_bytes()));
+        let trace = RuntimeTurnTrace::new(vec![step], false);
+        manager.record_turn_trace(&run_id, "trace-job", Some(trace.clone()))?;
+        manager.record_turn_trace(&run_id, "trace-job", Some(trace))?;
+        manager.record_turn_trace(&run_id, "trace-job", None)?;
+        manager.record_turn_trace(&run_id, "legacy-job", None)?;
+
+        let projected = std::fs::read_to_string(root.path().join(run_id).join("events.jsonl"))?;
+        let events = projected
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let payloads = events
+            .iter()
+            .map(|event| &event["payload"])
+            .collect::<Vec<_>>();
+        let steps = payloads
+            .iter()
+            .filter(|payload| payload["name"] == "turn_step")
+            .collect::<Vec<_>>();
+        assert_eq!(steps.len(), 1);
+        let data = &steps[0]["data"];
+        assert_eq!(data["args_excerpt"], "[REDACTED]");
+        assert_eq!(data["truncated"], true);
+        assert!(
+            data["output_excerpt"].as_str().unwrap().len()
+                <= crate::limits::Limits::mcts_detail_max_bytes()
+        );
+        assert!(payloads
+            .iter()
+            .any(|payload| payload["name"] == "turn_trace"
+                && payload["data"] == json!({"job_id":"legacy-job","availability":"unavailable"})));
+        assert!(!projected.contains("fixture-secret"));
         Ok(())
     }
 

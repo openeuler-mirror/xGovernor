@@ -293,7 +293,7 @@ async fn stdio_turn_cancel_and_independent_restores() {
         .await
         .unwrap();
     let (_, terminal) = turn(&runtime, "original", "original history").await;
-    assert_eq!(
+    assert!(matches!(
         terminal,
         RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Complete,
@@ -301,9 +301,10 @@ async fn stdio_turn_cancel_and_independent_restores() {
                 input_tokens: 7,
                 output_tokens: 3,
                 total_tokens: 10
-            }
+            },
+            ..
         }
-    );
+    ));
     let (_, cancelled) = turn(&runtime, "original", "wait").await;
     assert!(matches!(
         cancelled,
@@ -535,7 +536,25 @@ async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
             RuntimeEvent::Extension { payload, .. } if payload["kind"] == "reasoning_delta" => {
                 thought.push_str(payload["delta"].as_str().unwrap());
             }
-            RuntimeEvent::Completed { .. } => break,
+            RuntimeEvent::Completed { trace, .. } => {
+                let trace = trace.expect("ACP trace");
+                assert_eq!(trace.coverage, RuntimeTraceCoverage::Partial);
+                let excerpts: Vec<_> = trace
+                    .steps
+                    .iter()
+                    .filter_map(|step| step.text_excerpt.as_deref())
+                    .collect();
+                assert_eq!(
+                    excerpts,
+                    [
+                        "answer ",
+                        "thought ",
+                        "[redacted] answer-end",
+                        "[redacted] thought-end"
+                    ]
+                );
+                break;
+            }
             event => panic!("unexpected event {event:?}"),
         }
     }

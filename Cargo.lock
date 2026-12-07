@@ -1173,6 +1173,7 @@ name = "orchestration-contract"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "platform-contracts-agent",
  "schemars",
  "serde",
  "serde_json",

@@ -210,6 +210,7 @@ impl AgentRuntime for CompletingRuntime {
         tx.send(RuntimeEvent::Completed {
             outcome: platform_contracts_agent::RuntimeTurnOutcome::Complete,
             usage: platform_contracts_agent::RuntimeUsage::default(),
+            trace: None,
         })
         .await
         .unwrap();

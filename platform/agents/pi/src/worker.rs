@@ -8,6 +8,7 @@ use platform_agent_support::{
         ControlledChild, ProcessGroup,
     },
     redact::{read_stderr, StreamingRedactor},
+    trace::TurnTraceCapture,
     RuntimeHostError,
 };
 use platform_contracts_agent::{
@@ -15,7 +16,7 @@ use platform_contracts_agent::{
     WorkerResponse,
 };
 use platform_contracts_agent::{
-    RuntimeInteractionOption, RuntimeToolActivityPhase, RuntimeToolActivityStatus,
+    RuntimeInteractionOption, RuntimeStepKind, RuntimeToolActivityPhase, RuntimeToolActivityStatus,
     RuntimeTurnOutcome, RuntimeUsage,
 };
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,7 @@ struct ActiveTurn {
     pending_interactions: HashMap<String, String>,
     output_sequence: u64,
     output: [StreamingRedactor; 2],
+    trace: TurnTraceCapture,
     usage: RuntimeUsage,
     usage_observed: bool,
     usage_incomplete: bool,
@@ -737,6 +739,7 @@ async fn handle_worker_request(
                     max_turns: false,
                     pending_interactions: HashMap::new(),
                     output_sequence: 0,
+                    trace: TurnTraceCapture::default(),
                     output: [native.credentials.redactor(), native.credentials.redactor()],
                     usage: RuntimeUsage::default(),
                     usage_observed: false,
@@ -1023,6 +1026,7 @@ async fn handle_response(native: &NativePi, message: &Value) {
                     details: message.clone(),
                 },
                 usage: RuntimeUsage::default(),
+                trace: None,
             },
         );
     }
@@ -1080,6 +1084,14 @@ async fn handle_message_update(native: &NativePi, message: &Value) {
     let mut active = native.active_turn.lock().await;
     let Some(turn) = active.as_mut() else { return };
     let thought = kind == "thinking_delta";
+    turn.trace.text(
+        if thought {
+            RuntimeStepKind::Thought
+        } else {
+            RuntimeStepKind::Reply
+        },
+        delta,
+    );
     let bytes = turn.output[usize::from(thought)].push(delta.as_bytes());
     emit_text(native, turn, thought, bytes);
 }
@@ -1088,9 +1100,11 @@ async fn handle_tool_start(native: &NativePi, message: &Value) {
     let Some(activity_id) = message.get("toolCallId").and_then(Value::as_str) else {
         return;
     };
-    if native.active_turn.lock().await.is_none() {
-        return;
-    }
+    let mut active = native.active_turn.lock().await;
+    let Some(turn) = active.as_mut() else { return };
+    let name = message["toolName"].as_str();
+    let args = tool_excerpt(message, "args");
+    turn.trace.start_tool(activity_id, name, args);
     emit_event(
         native,
         RuntimeEvent::ToolActivity {
@@ -1112,9 +1126,23 @@ async fn handle_tool_end(native: &NativePi, message: &Value) {
     let Some(activity_id) = message.get("toolCallId").and_then(Value::as_str) else {
         return;
     };
-    if native.active_turn.lock().await.is_none() {
-        return;
-    }
+    let mut active = native.active_turn.lock().await;
+    let Some(turn) = active.as_mut() else { return };
+    let name = message["toolName"].as_str();
+    let status = message["isError"].as_bool().map(|is_error| {
+        if is_error {
+            RuntimeToolActivityStatus::Failed
+        } else {
+            RuntimeToolActivityStatus::Succeeded
+        }
+    });
+    turn.trace.finish_tool(
+        activity_id,
+        name,
+        status,
+        tool_excerpt(message, "args"),
+        tool_excerpt(message, "result"),
+    );
     emit_event(
         native,
         RuntimeEvent::ToolActivity {
@@ -1138,6 +1166,13 @@ async fn handle_tool_end(native: &NativePi, message: &Value) {
             ext: Default::default(),
         },
     );
+}
+
+fn tool_excerpt(message: &Value, field: &str) -> Option<String> {
+    message
+        .get(field)
+        .filter(|value| !value.is_null())
+        .map(Value::to_string)
 }
 
 async fn handle_interaction(native: &NativePi, message: &Value) {
@@ -1245,7 +1280,7 @@ async fn handle_settled(native: &NativePi, message: &Value) {
         .or(model_error)
         .filter(|_| !turn.aborted && !turn.max_turns);
     let complete = turn.usage_observed && !turn.usage_incomplete;
-    if error.is_some() || !complete {
+    let mut event = if error.is_some() || !complete {
         let (code, reason) = match (turn.aborted, error.as_ref()) {
             (true, _) => (
                 "cancelled",
@@ -1270,35 +1305,33 @@ async fn handle_settled(native: &NativePi, message: &Value) {
                 details["observed_usage"] = json!(usage);
             }
         }
-        emit_event(
-            native,
-            RuntimeEvent::Failed {
-                error: RuntimeFailure {
-                    code: code.into(),
-                    message: reason,
-                    retryable: false,
-                    details,
-                },
-                usage,
+        RuntimeEvent::Failed {
+            error: RuntimeFailure {
+                code: code.into(),
+                message: reason,
+                retryable: false,
+                details,
             },
-        );
+            usage,
+            trace: None,
+        }
     } else {
-        emit_event(
-            native,
-            RuntimeEvent::Completed {
-                outcome: if turn.aborted {
-                    RuntimeTurnOutcome::Cancelled
-                } else if turn.max_turns {
-                    RuntimeTurnOutcome::MaxTurns
-                } else if turn.model_output_limited {
-                    RuntimeTurnOutcome::ModelOutputLimit
-                } else {
-                    RuntimeTurnOutcome::Complete
-                },
-                usage,
+        RuntimeEvent::Completed {
+            outcome: if turn.aborted {
+                RuntimeTurnOutcome::Cancelled
+            } else if turn.max_turns {
+                RuntimeTurnOutcome::MaxTurns
+            } else if turn.model_output_limited {
+                RuntimeTurnOutcome::ModelOutputLimit
+            } else {
+                RuntimeTurnOutcome::Complete
             },
-        );
-    }
+            usage,
+            trace: None,
+        }
+    };
+    event.set_trace(turn.trace.finish(true));
+    emit_event(native, event);
 }
 
 /// Use the same Pi provider implementation as real turns, without loading

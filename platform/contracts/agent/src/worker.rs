@@ -50,6 +50,7 @@ pub fn worker_error_event(error: RuntimeError) -> RuntimeEvent {
             details: Value::Null,
         },
         usage: RuntimeUsage::default(),
+        trace: None,
     }
 }
 

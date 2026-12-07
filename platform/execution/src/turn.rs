@@ -413,19 +413,24 @@ pub fn event_stream_closed(retryable: bool, details: serde_json::Value) -> Runti
             details,
         },
         usage: Default::default(),
+        trace: None,
     }
 }
 
-fn timeout_terminal(event: RuntimeEvent) -> RuntimeEvent {
+fn timeout_terminal(mut event: RuntimeEvent) -> RuntimeEvent {
+    let trace = event.take_trace();
     let (usage, details) = match event {
         RuntimeEvent::Failed { ref error, .. } if error.code == "operation_result_unknown" => {
+            if let Some(trace) = trace {
+                event.set_trace(trace);
+            }
             return event;
         }
-        RuntimeEvent::Failed { error, usage } => (usage, error.details),
+        RuntimeEvent::Failed { error, usage, .. } => (usage, error.details),
         RuntimeEvent::Completed { usage, .. } => (usage, serde_json::Value::Null),
         _ => unreachable!("checked terminal event"),
     };
-    RuntimeEvent::Failed {
+    let mut terminal = RuntimeEvent::Failed {
         error: RuntimeFailure {
             code: "deadline_exceeded".into(),
             message: "Agent deadline expired".into(),
@@ -433,7 +438,12 @@ fn timeout_terminal(event: RuntimeEvent) -> RuntimeEvent {
             details,
         },
         usage,
+        trace: None,
+    };
+    if let Some(trace) = trace {
+        terminal.set_trace(trace);
     }
+    terminal
 }
 
 #[cfg(test)]
@@ -454,6 +464,7 @@ mod tests {
             .send(RuntimeEvent::Completed {
                 outcome: RuntimeTurnOutcome::Complete,
                 usage: Default::default(),
+                trace: None,
             })
             .await
             .unwrap();
@@ -501,6 +512,7 @@ mod tests {
                     .send(RuntimeEvent::Completed {
                         outcome: RuntimeTurnOutcome::Complete,
                         usage: Default::default(),
+                        trace: None,
                     })
                     .await
                     .unwrap();

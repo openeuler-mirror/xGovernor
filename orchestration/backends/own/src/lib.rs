@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::{
-    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
-    RuntimeTurnRequest, RuntimeUsage,
+    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTraceCoverage,
+    RuntimeTurnOutcome, RuntimeTurnRequest, RuntimeTurnTrace, RuntimeUsage,
 };
 use platform_contracts_operation::{
     capability::{
@@ -187,6 +187,7 @@ struct Inner {
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<BranchLock>>>,
     turns: TurnGate,
+    turn_traces: Mutex<HashMap<String, RuntimeTurnTrace>>,
     snapshots: SnapshotAccess,
     run_gate: Arc<RwLock<()>>,
     reclaim_gate: AsyncMutex<()>,
@@ -407,6 +408,7 @@ impl OwnBackend {
                 bootstrap,
                 store,
                 locks: Mutex::new(HashMap::new()),
+                turn_traces: Mutex::new(HashMap::new()),
                 turns: TurnGate::default(),
                 snapshots: SnapshotAccess::default(),
                 run_gate: Arc::new(RwLock::new(())),
@@ -439,6 +441,16 @@ impl OwnBackend {
         self.branch_lock(branch)
             .try_lock_owned()
             .map_err(|_| error(ErrorCode::BranchBusy, "branch has an active mutation"))
+    }
+
+    fn with_turn_trace(&self, job: &str, mut state: JobState) -> JobState {
+        let trace = match &mut state {
+            JobState::Completed(result) => &mut result.trace,
+            JobState::Failed(result) => &mut result.trace,
+            _ => return state,
+        };
+        *trace = self.0.turn_traces.lock().unwrap().remove(job);
+        state
     }
 
     fn branch_lock(&self, branch: &str) -> Arc<BranchLock> {
@@ -1260,15 +1272,15 @@ impl ExecutionBackend for OwnBackend {
         loop {
             let record = self.job(job)?;
             if matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
-                return Ok(record.state);
+                return Ok(self.with_turn_trace(job, record.state));
             }
             if let Some(pending) = record.pending {
-                return Ok(pending.state);
+                return Ok(self.with_turn_trace(job, pending.state));
             }
             if let Ok(guard) = self.branch_lock(&record.branch).try_lock() {
                 if let Some((pending_job, pending)) = guard.as_ref() {
                     if pending_job == job {
-                        return Ok(pending.state.clone());
+                        return Ok(self.with_turn_trace(job, pending.state.clone()));
                     }
                 }
             }
@@ -1398,6 +1410,7 @@ impl ExecutionBackend for OwnBackend {
                         match result {
                             Ok(result) if !result.timed_out && result.exit_code.is_some() => {
                                 JobState::Completed(JobCompleted {
+                                    trace: None,
                                     output: format!(
                                         "{}{}",
                                         String::from_utf8_lossy(&result.stdout),
@@ -1502,7 +1515,7 @@ impl ExecutionBackend for OwnBackend {
                     std::future::pending::<()>(),
                 );
                 tokio::pin!(deadline);
-                let (state, cleanup_pending) = loop {
+                let (state, cleanup_pending, trace) = loop {
                     tokio::select! {
                         _ = &mut deadline, if !expired => {
                             expired = true;
@@ -1516,7 +1529,7 @@ impl ExecutionBackend for OwnBackend {
                             {
                                 usage_incomplete = true;
                             }
-                            Some(RuntimeEvent::Completed { outcome, usage }) => {
+                            Some(RuntimeEvent::Completed { outcome, usage, trace }) => {
                                 let usage = if usage_incomplete {
                                     usage_counts(usage).into_iter()
                                         .map(|(key, count)| (format!("observed_{key}"), count)).collect()
@@ -1530,9 +1543,9 @@ impl ExecutionBackend for OwnBackend {
                                 } else {
                                     completed_turn(outcome, usage, output)
                                 };
-                                break (state, false);
+                                break (state, false, trace);
                             }
-                            Some(RuntimeEvent::Failed { error, usage }) => {
+                            Some(RuntimeEvent::Failed { error, usage, trace }) => {
                                 let cleanup_pending = error.code == "operation_result_unknown";
                                 let observed = cleanup_pending.then(|| {
                                     serde_json::from_value::<RuntimeTurnOutcome>(
@@ -1548,19 +1561,25 @@ impl ExecutionBackend for OwnBackend {
                                         completed_turn(outcome, failure.usage, output),
                                     (_, state) => failure_with_output(state, Some(output)),
                                 };
-                                break (state, cleanup_pending);
+                                break (state, cleanup_pending, trace);
                             }
                             None => {
                                 let state = failure_with_output(
                                     failed("operation_result_unknown", "Agent event stream ended before a terminal", BTreeMap::new()),
                                     Some(output),
                                 );
-                                break (state, true);
+                                break (state, true, None);
                             }
                             _ => {}
                         }
                     }
                 };
+                if let Some(mut trace) = trace {
+                    if matches!(&state, JobState::Failed(_)) {
+                        trace.coverage = RuntimeTraceCoverage::Partial;
+                    }
+                    worker.0.turn_traces.lock().unwrap().insert(job_id.clone(), trace);
+                }
                 if !cleanup_pending {
                     worker.0.turns.release(&request.branch_id, &job_id);
                 }
@@ -1590,6 +1609,7 @@ fn completed_turn(
         _ => None,
     };
     JobState::Completed(JobCompleted {
+        trace: None,
         output,
         usage,
         exit_code: None,
@@ -1600,6 +1620,7 @@ fn completed_turn(
 
 fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
     JobState::Failed(JobFailed {
+        trace: None,
         failure: Failure {
             code: code.into(),
             message: message.into(),

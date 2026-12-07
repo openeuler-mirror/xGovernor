@@ -11,6 +11,7 @@ use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::{display::Settings, follow::Follow};
+use platform_contracts_agent::RuntimeTurnTrace;
 use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -909,6 +910,51 @@ impl RunManager {
             return Err("lifecycle events are reserved for run management".into());
         }
         self.record_worker_event(run_id, source, event, false)
+    }
+
+    pub(crate) fn record_turn_trace(
+        &self,
+        run_id: &str,
+        job: &str,
+        trace: Option<RuntimeTurnTrace>,
+    ) -> Result<()> {
+        let source = format!("agent.turn_trace:{job}");
+        self.update(run_id, |tx, record| {
+            require_owner(record)?;
+            let append = |name: &str, source_sequence, data| {
+                let mut event = crate::redaction::payload(EventPayload::Extension {
+                    namespace: "agent".into(),
+                    name: name.into(),
+                    version: "1".into(),
+                    schema: "urn:xgovernor:agent:turn-trace:1".into(),
+                    data,
+                }, &self.secrets)?;
+                crate::redaction::excerpt(&mut event);
+                append_event(tx, run_id, EventSource { source: source.clone(), source_sequence }, event)
+            };
+            if let Some(trace) = trace {
+                append("turn_trace", 0, serde_json::json!({
+                    "job_id": job, "availability": trace.coverage,
+                }))?;
+                for step in trace.steps {
+                    let mut data = serde_json::to_value(&step)?;
+                    data["job_id"] = serde_json::json!(job);
+                    append("turn_step", step.seq, data)?;
+                }
+            } else {
+                let recorded: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND source=?2 AND source_sequence=0)",
+                    params![run_id, source],
+                    |row| row.get(0),
+                )?;
+                if !recorded {
+                    append("turn_trace", 0, serde_json::json!({
+                        "job_id": job, "availability": "unavailable",
+                    }))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn record_algorithm_stderr(
