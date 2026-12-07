@@ -15,6 +15,7 @@ use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
 use platform_contracts_agent::ResolvedModel;
 use platform_deployment::model::resolve_model;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use platform_deployment::model::ModelEntry as ModelDescriptor;
 
@@ -25,6 +26,8 @@ use crate::Result;
 pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
     #[serde(default)]

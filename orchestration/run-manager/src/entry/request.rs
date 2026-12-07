@@ -1,6 +1,7 @@
 use orchestration_contract::execution::Isolation;
 use orchestration_contract::run::{CodeSource, RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 use crate::config::{task_registration, Configuration, TaskRegistration};
 
@@ -94,21 +95,31 @@ pub fn normalize_start_request(
         }
     } else {
         let name = name.unwrap_or("mcts");
-        let mut defaults = if name == "mcts" { defaults } else { Map::new() };
-        defaults.extend(parameters.into_iter().flatten());
         config.insert(
             "algorithm".into(),
             json!({
                 "namespace": name,
                 "version": "1",
                 "schema": format!("urn:xgovernor:{name}:run-config:1"),
-                "parameters": defaults,
+                "parameters": parameters.unwrap_or_default(),
             }),
         );
     }
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
     let algorithm = &mut request.config.algorithm;
+    let mut effective = BTreeMap::new();
+    if algorithm.namespace == "mcts" {
+        effective.extend(defaults);
+    }
+    if let Some(configured) =
+        deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace))
+    {
+        effective.extend(configured.clone());
+    }
+    effective.append(&mut algorithm.parameters);
+    algorithm.parameters = effective;
+
     if algorithm.namespace == "mcts" {
         let parameters = &mut algorithm.parameters;
         if let (CodeSource::Task { reference, .. }, "sweverified") =
@@ -146,9 +157,9 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
         spec["arguments"] = json!({(argument): reference});
     }
     Map::from_iter([
-        ("max_iters".into(), json!(1)),
-        ("branching".into(), json!(2)),
-        ("max_concurrent".into(), json!(1)),
+        ("max_iters".into(), json!(3)),
+        ("branching".into(), json!(3)),
+        ("max_concurrent".into(), json!(3)),
         ("task".into(), spec),
     ])
 }
@@ -157,6 +168,120 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
 mod tests {
     use super::*;
     use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn write_algorithm_parameter_config(root: &Path, parameters: Value) -> PathBuf {
+        let path = root.join("config.json");
+        let config = json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
+            "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON")
+                .unwrap_or_else(|_| "python3".into()),
+            "algorithm_parameters":parameters,
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn configured_algorithm_defaults_are_between_built_in_and_run_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Configuration::load(&write_algorithm_parameter_config(
+            root.path(),
+            json!({
+                "mcts":{"branching":5,"max_concurrent":4},
+                "unused":{"max_iters":0},
+            }),
+        ))
+        .unwrap();
+        let mut raw = json!({
+            "start_key":"key", "goal":"fix", "content":"",
+            "code_source":{"kind":"local_repository","path":"."},
+            "config":{}, "approval":{},
+        });
+        let overrides = json!({"max_concurrent":2});
+        let request = normalize_start_request(
+            raw.clone(),
+            None,
+            overrides.as_object().cloned(),
+            Some(&config),
+        )
+        .unwrap();
+        let parameters = &request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 5);
+        assert_eq!(parameters["max_concurrent"], 2);
+
+        raw["algorithm_parameters"] = overrides.clone();
+        assert_eq!(
+            normalize_start_request(raw.clone(), None, None, Some(&config)).unwrap(),
+            request
+        );
+        raw.as_object_mut().unwrap().remove("algorithm_parameters");
+        raw["config"]["algorithm"] = json!({
+            "namespace":"mcts", "version":"1", "schema":"urn:xgovernor:mcts:run-config:1",
+            "parameters":overrides,
+        });
+        assert_eq!(
+            normalize_start_request(raw, None, None, Some(&config)).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn invalid_configured_algorithm_defaults_are_rejected_at_algorithm_start() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write_algorithm_parameter_config(root.path(), json!({"mcts":{"max_iters":0}}));
+        let config = Configuration::load(&path).unwrap();
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            Some(&config),
+        )
+        .unwrap();
+        let runtime = root.path().join("runtime.json");
+        std::fs::write(&runtime, json!({"request":request}).to_string()).unwrap();
+        let output = Command::new(&config.python_executable)
+            .args([
+                "-B",
+                "-c",
+                "from xgovernor_mcts.bridge.managed import main; main()",
+            ])
+            .current_dir(root.path())
+            .env("XGOVERNOR_TASK_RUNTIME", runtime)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "MCTS accepted max_iters=0");
+        assert!(
+            error.contains("ValidationError") && error.contains("max_iters"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn omitted_mcts_parameters_use_the_default_search_scale() {
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let parameters = request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 3);
+        assert_eq!(parameters["max_concurrent"], 3);
+    }
 
     #[test]
     fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
