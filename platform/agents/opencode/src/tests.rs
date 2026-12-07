@@ -344,9 +344,13 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
     let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE").unwrap());
     let mut instances = vec![source.clone()];
     let mut checkpoint = None;
+    let context = |operation_backend| RuntimeExecutionContext {
+        operation_backend,
+        network_policy: AgentNetworkPolicy::Offline,
+    };
     let result=std::panic::AssertUnwindSafe(async {
         let backend=provider.attach(&source).await?;
-        checked(runtime.start(request("source",None),RuntimeExecutionContext{operation_backend:backend.clone()}).await)?;
+        checked(runtime.start(request("source", None), context(backend.clone())).await)?;
         println!("controlled runtime ready: {MIN_OPENCODE_VERSION}");
         let s=checked(runtime.session("source").await)?;
         // This marker exists only in the adapter's host directory.
@@ -392,7 +396,12 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
         let (a,b)=tokio::join!(load(),load());
         for item in [a,b] {instances.push(item?);}
         let a=provider.attach(&instances[1]).await?;let b=provider.attach(&instances[2]).await?;
-        let (ra,rb)=tokio::join!(runtime.start(request("a",Some(state.clone())),RuntimeExecutionContext{operation_backend:a}),runtime.start(request("b",Some(state.clone())),RuntimeExecutionContext{operation_backend:b}));checked(ra)?;checked(rb)?;
+        let (ra, rb) = tokio::join!(
+            runtime.start(request("a", Some(state.clone())), context(a)),
+            runtime.start(request("b", Some(state.clone())), context(b)),
+        );
+        checked(ra)?;
+        checked(rb)?;
         let (a,b)=tokio::join!(runtime.export_state("a"),runtime.export_state("b"));let a=checked(a)?;let b=checked(b)?;
         assert_eq!(a.state["export"]["messages"],state.state["export"]["messages"]);
         assert_eq!(b.state["export"]["messages"],state.state["export"]["messages"]);
@@ -482,19 +491,7 @@ async fn offline_hides_native_web_tools() -> TestResult {
 }
 
 async fn check_web_tools(policy: AgentNetworkPolicy) -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
-    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
-    let prepared = checked(OpenCodeStart::prepare(
-        &request("web-tools", None),
-        None,
-        AgentLimits::default(),
-    ))?;
-    let session = checked(
-        runtime
-            .launch_prepared(prepared, backend, PLUGIN, policy)
-            .await,
-    )?;
+    let (runtime, session, _dir) = controlled_session(policy).await?;
     let allow_web = policy == AgentNetworkPolicy::AllowInternet;
     let result = async {
         let inventory = checked(session.api.get("/api/plugin").await)?;
@@ -524,11 +521,11 @@ async fn check_web_tools(policy: AgentNetworkPolicy) -> TestResult {
         Ok(())
     }
     .await;
-    session.child.lock().await.terminate().await;
+    checked(runtime.stop("boundary").await)?;
     result
 }
 
-async fn controlled_session() -> TestResultSession {
+async fn controlled_session(policy: AgentNetworkPolicy) -> TestResultSession {
     let dir = tempfile::tempdir()?;
     let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
     let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
@@ -538,6 +535,7 @@ async fn controlled_session() -> TestResultSession {
                 request("boundary", None),
                 RuntimeExecutionContext {
                     operation_backend: backend,
+                    network_policy: policy,
                 },
             )
             .await,
@@ -551,7 +549,7 @@ type TestResultSession =
 #[tokio::test]
 #[ignore = "requires OpenCode 2.3.0 and the configured real model"]
 async fn controlled_active_plugins() -> TestResult {
-    let (runtime, s, _dir) = controlled_session().await?;
+    let (runtime, s, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let inventory = checked(s.api.get("/api/plugin").await)?;
     assert!(checked(plugins_ready(
         &inventory,
@@ -600,7 +598,7 @@ async fn controlled_active_plugins() -> TestResult {
 #[tokio::test]
 #[ignore = "requires OpenCode 2.3.0"]
 async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
-    let (runtime, s, _dir) = controlled_session().await?;
+    let (runtime, s, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let info = checked(s.api.get("/api/info").await)?;
     checked(s.validate_info(&info).await)?;
     assert!(checked(plugins_ready(
@@ -940,6 +938,7 @@ async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
                 start,
                 RuntimeExecutionContext {
                     operation_backend: backend,
+                    network_policy: AgentNetworkPolicy::Offline,
                 },
             )
             .await,
@@ -983,7 +982,7 @@ async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
 #[tokio::test]
 #[ignore = "requires OpenCode 2.3.0 and the configured real model"]
 async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResult {
-    let (runtime, source, _dir) = controlled_session().await?;
+    let (runtime, source, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let snapshot = checked(runtime.export_state("boundary").await)?;
     checked(runtime.stop("boundary").await)?;
     let dir = tempfile::tempdir()?;

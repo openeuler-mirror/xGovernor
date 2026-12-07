@@ -1,4 +1,6 @@
-use platform_contracts_agent::{AgentRuntime, RuntimeError, RuntimeStateSnapshot};
+use platform_contracts_agent::{
+    AgentNetworkPolicy, AgentRuntime, RuntimeError, RuntimeStateSnapshot,
+};
 use platform_contracts_sandbox::{ProviderControlError, ProviderSnapshot};
 use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use std::future::Future;
@@ -268,6 +270,7 @@ pub async fn restore_instance(
     owner_ref: String,
     snapshot_id: ProviderSnapshotId,
     provider_options: serde_json::Value,
+    network_policy: AgentNetworkPolicy,
     request: RuntimeStartRequest,
 ) -> Result<AcquiredInstance, RestoreInstanceError> {
     use crate::{start_instance, StartupTarget};
@@ -275,6 +278,7 @@ pub async fn restore_instance(
         backend_id,
         provider_options,
         platform_contracts_agent::AdmissionPurpose::Restore,
+        network_policy,
         Instant::now() + Duration::from_secs(120),
     );
     target.source = Some(snapshot_id);

@@ -362,9 +362,9 @@ impl OwnBackend {
             self.backend_id(),
             options,
             AdmissionPurpose::NewRoot,
+            self.agent_network_policy(),
             deadline,
-        )
-        .with_agent_network_policy(self.agent_network_policy());
+        );
         match execution::start_instance(
             self.0.runtime.as_ref(),
             &self.0.manager,
@@ -614,9 +614,13 @@ impl OwnBackend {
         request.state = history;
         let options = self.provider_options(&workspace.root, &json!({}))?;
         let _branch = self.branch_lock(branch).lock_owned().await;
-        let mut target =
-            execution::StartupTarget::new(self.backend_id(), options, purpose, deadline)
-                .with_agent_network_policy(self.agent_network_policy());
+        let mut target = execution::StartupTarget::new(
+            self.backend_id(),
+            options,
+            purpose,
+            self.agent_network_policy(),
+            deadline,
+        );
         target.source = Some(manifest.snapshot_id);
         match execution::start_instance(
             self.0.runtime.as_ref(),

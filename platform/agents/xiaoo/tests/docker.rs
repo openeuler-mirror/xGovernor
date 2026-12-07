@@ -156,7 +156,10 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     start_runtime(
         &runtime,
         start("original", model_config.clone(), None),
-        original.clone(),
+        RuntimeExecutionContext {
+            operation_backend: original.clone(),
+            network_policy: AgentNetworkPolicy::Offline,
+        },
         serde_json::Value::Null,
         std::time::Instant::now() + Duration::from_secs(120),
     )
@@ -270,6 +273,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
             owner.into(),
             snapshot.snapshot_id.clone(),
             options.clone(),
+            AgentNetworkPolicy::Offline,
             start(id, model_config.clone(), Some(saved.clone())),
         )
         .await
