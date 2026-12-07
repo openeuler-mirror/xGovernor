@@ -1,8 +1,8 @@
 //! Platform execution and run-private resource settlement.
 use super::*;
 use platform_contracts_agent::{
-    AdmissionPurpose, DeploymentBinding, RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot,
-    RuntimeWorkspace, RuntimeWorkspaceAccess,
+    AdmissionPurpose, AgentNetworkPolicy, DeploymentBinding, RuntimeError, RuntimeStartRequest,
+    RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
 };
 use platform_contracts_operation::{
     capability::path::{ResolveBase, ResolvePathRequest},
@@ -229,6 +229,13 @@ impl OwnBackend {
         )
     }
 
+    fn agent_network_policy(&self) -> AgentNetworkPolicy {
+        match self.0.policy {
+            NetworkPolicy::Offline => AgentNetworkPolicy::Offline,
+            NetworkPolicy::AllowInternet => AgentNetworkPolicy::AllowInternet,
+        }
+    }
+
     fn branch_start(
         &self,
         branch: &str,
@@ -355,6 +362,7 @@ impl OwnBackend {
             self.backend_id(),
             options,
             AdmissionPurpose::NewRoot,
+            self.agent_network_policy(),
             deadline,
         );
         match execution::start_instance(
@@ -606,8 +614,13 @@ impl OwnBackend {
         request.state = history;
         let options = self.provider_options(&workspace.root, &json!({}))?;
         let _branch = self.branch_lock(branch).lock_owned().await;
-        let mut target =
-            execution::StartupTarget::new(self.backend_id(), options, purpose, deadline);
+        let mut target = execution::StartupTarget::new(
+            self.backend_id(),
+            options,
+            purpose,
+            self.agent_network_policy(),
+            deadline,
+        );
         target.source = Some(manifest.snapshot_id);
         match execution::start_instance(
             self.0.runtime.as_ref(),

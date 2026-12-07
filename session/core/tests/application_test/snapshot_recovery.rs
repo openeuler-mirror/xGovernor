@@ -461,6 +461,7 @@ async fn rejected_restore_keeps_the_original_session_and_provider() {
         service_ctx().owner_ref(),
         platform_contracts_sandbox::ProviderSnapshotId("source".into()),
         serde_json::Value::Null,
+        AgentNetworkPolicy::Offline,
         RuntimeStartRequest {
             runtime_id: original.runtime_id,
             conversation_id: "original".into(),

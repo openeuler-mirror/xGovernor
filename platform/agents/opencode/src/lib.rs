@@ -1,7 +1,7 @@
 mod bridge;
 
 use async_trait::async_trait;
-use bridge::{Bridge, TOOLS};
+use bridge::{Bridge, TOOLS, WEB_TOOLS};
 use futures_util::StreamExt;
 use platform_agent_support::{
     process::{
@@ -62,8 +62,6 @@ const ACTIVE_PLUGINS: &[&str] = &[
 ];
 const DISABLED_PLUGINS: &[&str] = &[
     "opencode.mcp.codemode.defaults",
-    "opencode.tool.webfetch",
-    "opencode.tool.websearch",
     "opencode.tool.patch",
     "opencode.tool.subagent",
     "opencode.tool.skill",
@@ -83,6 +81,17 @@ const DISABLED_PLUGINS: &[&str] = &[
     "opencode.config.instruction",
     "opencode.config.reference",
 ];
+const WEB_PLUGINS: &[&str] = &[
+    "opencode.tool.webfetch",
+    "opencode.tool.websearch",
+    "opencode.config.websearch",
+    "opencode.websearch.exa",
+    "opencode.websearch.firecrawl",
+    "opencode.websearch.parallel",
+    "opencode.websearch.tavily",
+    "opencode.websearch.tinyfish",
+];
+const SEARCH_INTEGRATIONS: &[&str] = &["exa", "firecrawl", "parallel", "tavily", "tinyfish"];
 const STATE_VERSION: u32 = 2;
 const PLUGIN: &str = include_str!("../plugin/bridge.js");
 
@@ -186,7 +195,17 @@ fn scan_credentials(window: &mut Vec<u8>, chunk: &[u8], secrets: &[&str]) -> boo
     found
 }
 
-fn plugins_ready(value: &Value, provider_plugin: &str) -> Result<bool, RuntimeError> {
+fn active_plugins(allow_web: bool) -> impl Iterator<Item = &'static &'static str> {
+    ACTIVE_PLUGINS
+        .iter()
+        .chain(allow_web.then_some(WEB_PLUGINS).into_iter().flatten())
+}
+
+fn plugins_ready(
+    value: &Value,
+    provider_plugin: &str,
+    allow_web: bool,
+) -> Result<bool, RuntimeError> {
     let plugins = value["data"]
         .as_array()
         .ok_or_else(|| failure("OpenCode omitted plugin inventory"))?;
@@ -196,7 +215,7 @@ fn plugins_ready(value: &Value, provider_plugin: &str) -> Result<bool, RuntimeEr
             let id = plugin["id"]
                 .as_str()
                 .ok_or_else(|| failure("Invalid plugin identity"))?;
-            if !ACTIVE_PLUGINS.contains(&id) && id != provider_plugin {
+            if id != provider_plugin && !active_plugins(allow_web).any(|allowed| *allowed == id) {
                 return Err(invalid("Unexpected active OpenCode plugin"));
             }
             active.insert(id);
@@ -204,7 +223,7 @@ fn plugins_ready(value: &Value, provider_plugin: &str) -> Result<bool, RuntimeEr
             return Err(failure("OpenCode plugin activation failed"));
         }
     }
-    Ok(ACTIVE_PLUGINS.iter().all(|id| active.contains(id)))
+    Ok(active_plugins(allow_web).all(|id| active.contains(id)))
 }
 #[derive(Clone)]
 struct Api {
@@ -621,6 +640,7 @@ impl OpenCodeRuntime {
         prepared: OpenCodeStart,
         backend: Arc<dyn platform_contracts_operation::OperationBackend>,
         plugin_source: &str,
+        network_policy: AgentNetworkPolicy,
     ) -> Result<Arc<Session>, RuntimeError> {
         let control_client = opencode_control_client()
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
@@ -641,7 +661,10 @@ impl OpenCodeRuntime {
         .map_err(|_| failure("Cannot prepare bundled plugin"))?;
         let password = uuid::Uuid::new_v4().to_string();
         let limits = prepared.limits;
-        let bridge = Bridge::new(backend, password.clone(), limits);
+        // Native web tools use the OpenCode host's network, independently of the sandbox.
+        let allow_web = network_policy == AgentNetworkPolicy::AllowInternet;
+        let web_tools = if allow_web { WEB_TOOLS } else { &[] };
+        let bridge = Bridge::new(backend, password.clone(), limits, web_tools);
         let (bridge_url, bridge_task) = bridge
             .listen()
             .await
@@ -652,6 +675,7 @@ impl OpenCodeRuntime {
             &provider,
             &provider_plugin,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
+            allow_web,
         );
         let mut command = private_opencode_command(&self.executable, root.path());
         command
@@ -665,7 +689,8 @@ impl OpenCodeRuntime {
             .env("OPENCODE_FILEWATCHER_DISABLE", "1")
             .env("OPENCODE_FLAGS", "-all")
             .env("XG_OPERATION_URL", &bridge_url)
-            .env("XG_OPERATION_TOKEN", &bridge.token);
+            .env("XG_OPERATION_TOKEN", &bridge.token)
+            .env("XG_OPERATION_WEB_TOOLS", json!(web_tools).to_string());
         let mut child = match ControlledChild::spawn(&mut command, ProcessGroup::Own) {
             Ok(c) => c,
             Err(_) => {
@@ -833,16 +858,48 @@ impl OpenCodeStart {
     }
 }
 
-fn controlled_config(provider: &str, provider_plugin: &str, plugin: &str) -> Value {
+fn controlled_config(
+    provider: &str,
+    provider_plugin: &str,
+    plugin: &str,
+    allow_web: bool,
+) -> Value {
     let mut permissions = vec![json!({"action":"*","resource":"*","effect":"deny"})];
-    for t in TOOLS {
+    let web_tools = if allow_web { WEB_TOOLS } else { &[] };
+    for t in TOOLS.iter().chain(web_tools) {
         permissions.push(json!({"action":t,"resource":"*","effect":"allow"}));
     }
+    let mut policies = vec![
+        json!({"action":"plugin.use","resource":"*","effect":"deny"}),
+        json!({"action":"plugin.use","resource":plugin,"effect":"allow"}),
+        json!({"action":"mcp.use","resource":"*","effect":"deny"}),
+        json!({"action":"skill.use","resource":"*","effect":"deny"}),
+        json!({"action":"integration.connect","resource":"*","effect":"deny"}),
+        json!({"action":"integration.use","resource":"*","effect":"deny"}),
+        json!({"action":"integration.use","resource":provider,"effect":"allow"}),
+    ];
+    if allow_web {
+        policies.extend(
+            SEARCH_INTEGRATIONS
+                .iter()
+                .map(|id| json!({"action":"integration.use","resource":id,"effect":"allow"})),
+        );
+    } else {
+        policies.push(json!({"action":"websearch.use","resource":"*","effect":"deny"}));
+    }
+    let disabled = DISABLED_PLUGINS
+        .iter()
+        .chain((!allow_web).then_some(WEB_PLUGINS).into_iter().flatten());
+    let plugins = std::iter::once("-*".to_owned())
+        .chain(disabled.map(|id| format!("-{id}")))
+        .chain(active_plugins(allow_web).map(|id| id.to_string()))
+        .chain([provider_plugin.to_owned()])
+        .collect::<Vec<_>>();
     let agent = json!({"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."});
     json!({"update":"disable","share":"disabled","snapshots":false,"lsp":false,"formatter":false,"warming":false,
         "permissions":permissions,
-        "plugins":std::iter::once("-*".to_owned()).chain(DISABLED_PLUGINS.iter().map(|id|format!("-{id}"))).chain(ACTIVE_PLUGINS.iter().map(|id|id.to_string())).chain([provider_plugin.to_owned()]).collect::<Vec<_>>(),
-        "policies":[{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":plugin,"effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":provider,"effect":"allow"},{"action":"websearch.use","resource":"*","effect":"deny"}],
+        "plugins":plugins,
+        "policies":policies,
         "default_agent":"build","agents":{"build":agent}})
 }
 impl Session {
@@ -856,7 +913,7 @@ impl Session {
                     let version = self.validate_info(&info).await?;
                     // /ready is sent inside setup; inventory is published only after setup returns.
                     let plugins = self.api.get("/api/plugin").await?;
-                    if plugins_ready(&plugins, &self.provider_plugin)? && self.bridge.ready.load(Ordering::Acquire) {
+                    if plugins_ready(&plugins, &self.provider_plugin, !self.bridge.web_tools.is_empty())? && self.bridge.ready.load(Ordering::Acquire) {
                         return Ok(version);
                     }
                 }
@@ -1199,7 +1256,12 @@ impl AgentDriver for OpenCodeDriver<'_> {
         }
         let session = self
             .0
-            .launch_prepared(*prepared, context.operation_backend, PLUGIN)
+            .launch_prepared(
+                *prepared,
+                context.operation_backend,
+                PLUGIN,
+                context.network_policy,
+            )
             .await?;
         self.0.sessions.write().await.insert(id, session);
         Ok(())

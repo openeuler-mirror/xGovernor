@@ -27,8 +27,10 @@ recorded terminal is immutable. Cleanup status describes actual knowledge and
 is separate from execution status.
 
 Backend registrations contain actual capabilities supplied by each configured
-backend. Auto selection uses ThinkProcess, E2B, Docker, worktree order, chooses
-the first configured backend and then checks admission. Failed admission never
+backend. Auto selection uses worktree for local Git repositories when running
+xg-go locally with worktree configured. For other runs it chooses the
+first configured backend in ThinkProcess, E2B, Docker, worktree order
+and then checks admission. Failed admission never
 falls through to another backend. Local workspace uploads require the selected
 backend to declare `PrepareWorkspacePackage`.
 

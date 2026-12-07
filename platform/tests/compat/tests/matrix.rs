@@ -367,6 +367,7 @@ impl Fixture {
             BackendId("local".into()),
             self.options(),
             purpose,
+            AgentNetworkPolicy::Offline,
             Instant::now() + budget,
         );
         if purpose == AdmissionPurpose::Restore {
@@ -677,7 +678,10 @@ async fn startup_compensation_is_scoped_to_the_failed_acquisition() {
             let cold = start_runtime(
                 fixture.runtime.as_ref(),
                 fixture.request("existing", &auth),
-                existing.clone(),
+                RuntimeExecutionContext {
+                    operation_backend: existing.clone(),
+                    network_policy: AgentNetworkPolicy::Offline,
+                },
                 fixture.options(),
                 Instant::now() + Duration::from_secs(12),
             )

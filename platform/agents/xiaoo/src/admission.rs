@@ -274,6 +274,7 @@ impl AgentDriver for XiaooDriver<'_> {
             runtime_id,
             RuntimeExecutionContext {
                 operation_backend: context.operation_backend,
+                network_policy: context.network_policy,
             },
         )
         .await

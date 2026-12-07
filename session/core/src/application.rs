@@ -5,14 +5,14 @@ use crate::provider_options::{
 use crate::runtime_types::{project_runtime_event, runtime_answer};
 use crate::{
     project_session, project_session_summary, CheckpointLineage, EffectiveCapabilities,
-    IsolationFacts, LeaseCheckFailure, OpaqueRuntimeState, RuntimeCapability, SecurityContext,
-    SessionDomainError, SessionLease, SessionLeaseTable, SessionRecord, SessionStatus,
-    WorkspaceFacts,
+    IsolationFacts, LeaseCheckFailure, NetworkIsolation, OpaqueRuntimeState, RuntimeCapability,
+    SecurityContext, SessionDomainError, SessionLease, SessionLeaseTable, SessionRecord,
+    SessionStatus, WorkspaceFacts,
 };
 use base64::Engine;
 use platform_contracts_agent::{
-    AdmissionPurpose, AgentRuntime, DeploymentBinding, ResolvedModel, RuntimeEntryContext,
-    RuntimeError, RuntimeEvent, RuntimeExecutionContext, RuntimeFailure,
+    AdmissionPurpose, AgentNetworkPolicy, AgentRuntime, DeploymentBinding, ResolvedModel,
+    RuntimeEntryContext, RuntimeError, RuntimeEvent, RuntimeExecutionContext, RuntimeFailure,
     RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
     RuntimeTurnRequest as RuntimeTurnInput,
 };
@@ -247,6 +247,13 @@ fn provider_options(
         }
     }
     options
+}
+
+fn agent_network_policy(isolation: &IsolationFacts) -> AgentNetworkPolicy {
+    match isolation.network {
+        NetworkIsolation::None => AgentNetworkPolicy::AllowInternet,
+        NetworkIsolation::Restricted | NetworkIsolation::Isolated => AgentNetworkPolicy::Offline,
+    }
 }
 
 pub struct SessionSubmission {
@@ -1073,6 +1080,7 @@ impl SessionApplication {
             platform_contracts_sandbox::BackendId(provider_id.clone()),
             options,
             AdmissionPurpose::SessionOpen,
+            agent_network_policy(&normalized.isolation),
             deadline,
         )
         .with_overall_deadline();
@@ -2806,6 +2814,7 @@ impl SessionApplication {
             platform_contracts_sandbox::BackendId(provider_id),
             isolation_options,
             AdmissionPurpose::Restore,
+            agent_network_policy(&checkpoint.isolation),
             deadline,
         )
         .with_overall_deadline();
@@ -3250,6 +3259,7 @@ impl SessionApplication {
             platform_contracts_sandbox::BackendId(provider_id.clone()),
             options,
             AdmissionPurpose::Restore,
+            agent_network_policy(&parent.isolation),
             deadline,
         )
         .with_overall_deadline();
@@ -3541,7 +3551,10 @@ impl SessionApplication {
                 return Err(error);
             }
         };
-        let context = RuntimeExecutionContext { operation_backend };
+        let context = RuntimeExecutionContext {
+            operation_backend,
+            network_policy: agent_network_policy(&record.isolation),
+        };
         match runtime
             .attach(&record.runtime_id, context.clone())
             .await
@@ -3578,7 +3591,7 @@ impl SessionApplication {
                 binding,
                 ext: Default::default(),
             },
-            context.operation_backend.clone(),
+            context.clone(),
             record.isolation.metadata["provider_options"].clone(),
             deadline,
         )

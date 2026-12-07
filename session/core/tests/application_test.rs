@@ -4,9 +4,10 @@ use std::sync::Arc;
 use ::session_contract::*;
 use async_trait::async_trait;
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeEventReceiver,
-    RuntimeExecutionContext, RuntimeInteractionRequest as RuntimeInteractionInput,
-    RuntimeStartRequest, RuntimeTurnOutcome, RuntimeTurnRequest as RuntimeTurnInput, RuntimeUsage,
+    AgentNetworkPolicy, AgentRuntime, RuntimeCancelRequest, RuntimeError, RuntimeEvent,
+    RuntimeEventReceiver, RuntimeExecutionContext,
+    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
+    RuntimeTurnRequest as RuntimeTurnInput, RuntimeUsage,
 };
 use platform_sandbox::quota::InstanceManager;
 use session_core::*;
@@ -978,7 +979,7 @@ async fn turn_entry_is_projected_to_the_runtime_adapter() {
 /// stubbing out the entire adapter surface.
 #[derive(Default)]
 struct ForkableRuntime {
-    started: Mutex<Option<RuntimeStartRequest>>,
+    started: Mutex<Option<(RuntimeStartRequest, AgentNetworkPolicy)>>,
     close_parent_on_start: Option<Arc<MemoryRepository>>,
     stopped: Mutex<Option<String>>,
 }
@@ -998,9 +999,9 @@ impl AgentRuntime for ForkableRuntime {
     async fn start(
         &self,
         request: RuntimeStartRequest,
-        _context: RuntimeExecutionContext,
+        context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        *self.started.lock().await = Some(request);
+        *self.started.lock().await = Some((request, context.network_policy));
         if let Some(repository) = &self.close_parent_on_start {
             repository.0.lock().await.as_mut().unwrap().status = SessionStatus::Closed;
         }
@@ -1600,8 +1601,9 @@ async fn fork_starts_a_new_runtime_from_the_parents_exported_state() {
     );
     assert_eq!(stored.runtime.state, serde_json::json!({"turns": 3}));
 
-    let started = runtime.started.lock().await.clone().unwrap();
+    let (started, network_policy) = runtime.started.lock().await.clone().unwrap();
     assert_eq!(started.runtime_id, "runtime-fixed");
+    assert_eq!(network_policy, AgentNetworkPolicy::AllowInternet);
     assert_eq!(
         started.state.unwrap().state,
         serde_json::json!({"turns": 3})

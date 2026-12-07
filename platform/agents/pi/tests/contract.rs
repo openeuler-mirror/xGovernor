@@ -24,8 +24,8 @@ mod version;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
-    AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel, RuntimeCancelRequest,
-    RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
+    AgentNetworkPolicy, AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel,
+    RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
     RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
     RuntimeTurnRequest as RuntimeTurnInput,
 };
@@ -764,6 +764,7 @@ async fn cleanup_deadline_fences_the_workspace_without_blocking_cancel() {
             },
             platform_contracts_agent::RuntimeExecutionContext {
                 operation_backend: backend.clone(),
+                network_policy: AgentNetworkPolicy::Offline,
             },
         )
         .await

@@ -1,9 +1,9 @@
 use platform_contracts_agent::{
-    AdmissionPurpose, AdmissionRequest, AgentDriver, CheckpointCapability, DeploymentBinding,
-    DriverExecutionContext, ExecutableIdentity, ExecutableProbe, ExecutionFailure,
-    ExecutionFailureKind as FailureKind, LlmApi, ModelProbeKey, ModelProbeResult, ModelProbeTarget,
-    PreparedAgentStart, ProbeRejection, ProbeTransient, ProtocolCode, RestoreMode,
-    RuntimeCapabilities, RuntimeCapability, RuntimeError, StartCredential,
+    AdmissionPurpose, AdmissionRequest, AgentDriver, AgentNetworkPolicy, CheckpointCapability,
+    DeploymentBinding, DriverExecutionContext, ExecutableIdentity, ExecutableProbe,
+    ExecutionFailure, ExecutionFailureKind as FailureKind, LlmApi, ModelProbeKey, ModelProbeResult,
+    ModelProbeTarget, PreparedAgentStart, ProbeRejection, ProbeTransient, ProtocolCode,
+    RestoreMode, RuntimeCapabilities, RuntimeCapability, RuntimeError, StartCredential,
 };
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
@@ -296,6 +296,7 @@ pub struct InstanceAdmission<'a, Expected = &'a ExecutableIdentity> {
     pub required_capabilities: &'a BTreeSet<RuntimeCapability>,
     pub provider: AdmissionProvider,
     pub binding: &'a DeploymentBinding,
+    pub agent_network_policy: AgentNetworkPolicy,
     pub restore_source: Option<ProviderSnapshotId>,
     /// An explicit installation pin, or None for a driver that checks its own installed pin.
     pub expected_installation: Expected,
@@ -355,6 +356,7 @@ pub struct AdmittedStart<'a> {
     pub deadline: Option<Instant>,
     pub effective_capabilities: RuntimeCapabilities,
     pub probe_proof: Option<ModelProbeProof>,
+    agent_network_policy: AgentNetworkPolicy,
     reservation: StartReservation,
     driver: &'a dyn AgentDriver,
 }
@@ -540,6 +542,7 @@ pub async fn admit_instance<'a, 'r>(
         deadline: admission.deadline,
         effective_capabilities: effective,
         probe_proof,
+        agent_network_policy: admission.agent_network_policy,
         reservation,
         driver,
     })
@@ -583,6 +586,7 @@ impl AdmittedStart<'_> {
                     self.material,
                     DriverExecutionContext {
                         operation_backend: backend,
+                        network_policy: self.agent_network_policy,
                         startup_deadline: self.deadline,
                         generation: self.reservation.generation(),
                         credential: self.reservation.credential()?,
