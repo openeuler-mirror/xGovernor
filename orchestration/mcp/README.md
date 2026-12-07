@@ -17,8 +17,8 @@ text and `structuredContent.result`; application failures set `isError: true`.
 The application must enforce workspace confirmations and admission, deduplicate
 start keys, persist acceptance before returning the run ID, own background
 execution, confirm cancellation, and return summaries with controlled artifact
-references. Closing MCP input only stops this adapter. It does not cancel runs.
-There is no production run client in this package; callers supply one. The test
+references. The local `xg-go mcp` entry cancels runs started on the connection
+when the stdio transport closes. Callers supply the run client. The test
 client records calls and returns receipts without executing a task.
 
 User-facing tools, algorithm selection and approval workflows are described

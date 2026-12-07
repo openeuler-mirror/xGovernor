@@ -100,6 +100,10 @@ worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新�
 
 ## 取消与清理
 
+- 停止跟随只脱离观察，可用原运行 ID 继续跟随。
+- 经本机 stdio 发起的运行在发起 Agent 退出且 MCP 连接关闭后自动取消并回收资源。
+- 从终端或远程入口发起的运行在发起方退出后继续在后台运行。
+
 `xg-go cancel RUN_ID` 后，用 `status` 等到运行结束，并查看结束行的清理状态。回收未完成时，再运行一次 `xg-go reap`，期间保留运行目录和后端配置。
 
 SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docker ps -a --filter name=sweb.eval.` 检查，确认不属于其他评测后用 `docker rm -f` 删除。

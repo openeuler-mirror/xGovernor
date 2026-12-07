@@ -24,8 +24,12 @@ On other hosts, use the live follow tool if available. For hosts with only MCP t
 `{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show its text now, and repeat with the returned
 `next_sequence` as `after_sequence` until terminal. The first text line reports `next_sequence` and `terminal`. If it
 is the only line, continue from that sequence without showing the user an empty update.
-Stop the tool or stop requesting updates to detach. Reattach using the same run ID. A request to follow
-or detach an existing run never starts or cancels a run. Acceptance means the background run was received; it does not mean the task is solved. The run uses its own model configuration and continues after the entry session closes.
+Stopping follow only detaches observation. Stop the tool or stop requesting updates.
+Reattach using the same run ID.
+When the Agent that started a run through local stdio exits and closes its MCP connection, xg-go cancels that run.
+Runs started from a terminal or a remote entry continue in the background after the caller exits.
+
+Acceptance means the run has been received. The run uses its own model configuration.
 
 For a bound xGovernor session, use the already prepared workspace with
 `code_source: {"kind":"snapshot","state_id":"session_workspace"}`. The service
