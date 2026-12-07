@@ -99,6 +99,9 @@ def opencode():
                            "info": {"model": {"providerID": "fixture", "model": "test"},
                                     "providers": {"fixture": {"settings": {"apiKey": "fixture-key"}}}}}]))
         return
+    if sys.argv[1:3] == ["auth", "list"]:
+        print("[]")
+        return
     if sys.argv[1:3] == ["auth", "export"]:
         print("[]")
         return
