@@ -33,7 +33,9 @@ class InstallTest(unittest.TestCase):
             completion = bundle / "share/bash-completion/xg-go"
             completion.parent.mkdir()
             completion.touch()
-            (bundle / "bin/xg-go").touch()
+            binary = bundle / "bin/xg-go"
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/plugin-args"\n')
+            binary.chmod(0o755)
             (bundle / "examples/config.json").write_text(
                 '{"models": {}, "backends": []}'
             )
@@ -110,6 +112,51 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
             self.assertNotIn("Upgrading", repeated.stdout)
             self.assertEqual(config.read_text(), custom_config)
+
+            with self.subTest(scenario="same release with missing payload"):
+                native = manifest.parent / "bin/xg-go-native"
+                native.unlink()
+                repaired = subprocess.run(
+                    command, check=False, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertTrue(native.is_file())
+                self.assertEqual(config.read_text(), custom_config)
+
+            with self.subTest(scenario="deployment with custom configuration"):
+                custom_home = root / "custom-home"
+                custom_home.mkdir()
+                custom = custom_home / "custom-config.json"
+                custom_env = dict(
+                    env,
+                    HOME=str(custom_home),
+                    XDG_DATA_HOME=str(custom_home / ".local/share"),
+                    PATH=f'{custom_home / ".local/bin"}:{os.environ["PATH"]}',
+                )
+                subprocess.run(
+                    [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
+                    check=True, env=custom_env, capture_output=True,
+                )
+                saved_config = custom.read_bytes()
+                rerun = subprocess.run(
+                    [*command[:-1], "--plugin", "xiaoo"],
+                    check=False, env=custom_env, capture_output=True, text=True,
+                )
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertIn(f"Configuration: {custom}", rerun.stdout)
+                self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
+                                 ["--config", str(custom), "install", "--target", "xiaoo"])
+                self.assertEqual(custom.read_bytes(), saved_config)
+
+            with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
+                uninstaller = manifest.parent / "uninstall.py"
+                rejected = subprocess.run(
+                    [sys.executable, str(uninstaller), "--upgrade"],
+                    check=False, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("python3 install.py --upgrade from the extracted new bundle",
+                              rejected.stderr)
 
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):

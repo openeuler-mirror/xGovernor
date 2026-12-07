@@ -523,6 +523,12 @@ def main(*, upgrade_existing=False):
     source = Path(__file__).resolve().parent
     try:
         bundled = Path(__file__).name != "uninstall.py"
+        if not bundled and not args.uninstall:
+            command = shlex.join(["python3", str(source / "uninstall.py"), "--uninstall"])
+            parser.error(
+                f"To uninstall, run {command}. To upgrade, run "
+                "python3 install.py --upgrade from the extracted new bundle."
+            )
         if args.uninstall and args.config is not None:
             parser.error("--uninstall reads paths from the deployment manifest")
         distribution = json.loads((source / DISTRIBUTION).read_bytes()) if bundled and not args.uninstall else None
@@ -566,12 +572,19 @@ def main(*, upgrade_existing=False):
             if deployment is not None:
                 if deployment["name"] != name:
                     raise ValueError(f"Expected a {name} installation")
-                if upgrade_existing and deployment["commit"] != distribution["commit"]:
-                    upgrade = True
-                    print(
-                        f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
-                        f"{distribution['version']}/{distribution['commit']}"
-                    )
+                different_commit = deployment["commit"] != distribution["commit"]
+                missing_files = any(
+                    not os.path.lexists(payload_path(prefix, path))
+                    for path in deployment["files"]
+                )
+                if upgrade_existing:
+                    config = deployment["paths"].get("config")
+                    upgrade = different_commit or missing_files
+                    if different_commit:
+                        print(
+                            f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
+                            f"{distribution['version']}/{distribution['commit']}"
+                        )
             if name == "xg-go" and config is None and not upgrade:
                 config = configuration_path(
                     Path.home() / ".config/xg-go/config.json", prefix
@@ -591,10 +604,7 @@ def main(*, upgrade_existing=False):
                     str(config) if config is not None else None,
                 ):
                     raise ValueError(f"A different deployment exists; run {command}")
-                if any(
-                    not os.path.lexists(payload_path(prefix, path))
-                    for path in deployment["files"]
-                ):
+                if missing_files:
                     raise ValueError(
                         f"The deployment has missing files; run {command} to reinstall"
                     )
