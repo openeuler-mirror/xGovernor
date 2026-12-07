@@ -146,9 +146,9 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
         spec["arguments"] = json!({(argument): reference});
     }
     Map::from_iter([
-        ("max_iters".into(), json!(1)),
-        ("branching".into(), json!(2)),
-        ("max_concurrent".into(), json!(1)),
+        ("max_iters".into(), json!(3)),
+        ("branching".into(), json!(3)),
+        ("max_concurrent".into(), json!(3)),
         ("task".into(), spec),
     ])
 }
@@ -157,6 +157,25 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
 mod tests {
     use super::*;
     use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
+
+    #[test]
+    fn omitted_mcts_parameters_use_the_default_search_scale() {
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let parameters = request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 3);
+        assert_eq!(parameters["max_concurrent"], 3);
+    }
 
     #[test]
     fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
