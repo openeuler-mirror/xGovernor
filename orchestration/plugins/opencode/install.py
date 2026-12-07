@@ -13,12 +13,14 @@ from install_support import Installation, STATE, command_file, launch_args, laun
 COMMAND = "commands/xg-go.md"
 REMOTE = "xg-go-remote.py"
 PANEL = "plugins/xg-go-view/tui.tsx"
+REPLAY = "plugins/xg-go-view/replay.mjs"
 FILES = {
     "plugins/xg-go.js": HERE / "xg-go.js",
     "skills/xg-go/SKILL.md": HERE.parents[1] / "skills/xg-go/SKILL.md",
     PANEL: HERE / "tui.tsx",
     COMMAND: HERE / COMMAND,
     REMOTE: HERE.parent / "remote.py",
+    REPLAY: HERE.parents[1] / "viewer/static/replay.js",
 }
 
 
@@ -28,7 +30,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     root = (config_dir or default).expanduser().absolute()
     sources = {root / name: source for name, source in FILES.items()}
     installation = Installation(root, "opencode", sources, uninstall=uninstall,
-                                added_paths=(root / COMMAND, root / REMOTE, root / PANEL), dynamic=lambda p: command_file(root / "commands", p))
+                                added_paths=(root / COMMAND, root / REMOTE, root / PANEL, root / REPLAY), dynamic=lambda p: command_file(root / "commands", p))
     if not installation.active:
         return
     targets = installation.owned_paths if uninstall else sources
@@ -39,6 +41,15 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
         return
 
     contents = {path: source.read_bytes() for path, source in sources.items()}
+    # The viewer ships a browser/CommonJS module. OpenCode's TUI loader imports ESM.
+    if root / REPLAY in contents:
+        contents[root / REPLAY] = (b"export default (() => {\nconst module = { exports: {} };\n"
+                                   + contents[root / REPLAY] + b"\nreturn module.exports;\n})();\n")
+    if root / PANEL in contents:
+        cli = [launch_command(), *launch_args(config)[:-1]]
+        contents[root / PANEL] = contents[root / PANEL].replace(
+            b'const cli = ["xg-go"]', f"const cli = {json.dumps(cli)}".encode(), 1,
+        )
     skill = root / "skills/xg-go/SKILL.md"
     contents[skill] = render_skill(sources[skill], algorithms)
     plugin = root / "plugins/xg-go.js"

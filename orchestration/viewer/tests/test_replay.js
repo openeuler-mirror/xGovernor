@@ -35,6 +35,14 @@ test("projects the state at a sequence", () => {
   assert.equal(full.status, "completed");
 });
 
+test("projecting successive pages preserves the same tree as replaying the complete record", () => {
+  const state = R.project({ events: [] });
+  R.projectEvents(state, events.slice(0, 4));
+  assert.deepEqual(state, R.project(record, 4));
+  R.projectEvents(state, events.slice(4));
+  assert.deepEqual(state, R.project(record));
+});
+
 test("keeps every parent and highlights all ancestors of the selection", () => {
   const state = R.project(record);
   const { edges } = R.layout(state);

@@ -102,7 +102,7 @@ async function follow(args, context) {
     for await (const page of pages) {
       cursor = page.next_sequence;
       await context.progress({
-        title: page.state, output: page.frame, next_sequence: cursor,
+        run_id: args.run_id, title: page.state, output: page.frame, next_sequence: cursor,
         rows: page.rows, height: page.height, width: page.width,
       });
       if (page.terminal) return { content: `${page.finished}\nnext_sequence=${cursor}` };

@@ -338,7 +338,6 @@
   };
 
   function project(record, upto) {
-    const limit = upto === undefined ? Infinity : upto;
     const state = {
       sequence: 0, status: null, summary: null, cleanup: null, nodes: new Map(), order: [], selection: null,
       algorithm: null, authorRounds: [], revision: null, round: null, official: null, currentEvent: null,
@@ -346,7 +345,11 @@
       firstTimestamp: null, lastTimestamp: null, lastEvent: null,
       epochs: [], challenges: [], choices: [],
     };
-    for (const event of record.events) {
+    return projectEvents(state, record.events, upto);
+  }
+
+  function projectEvents(state, events, limit = Infinity) {
+    for (const event of events) {
       const sequence = Number(event.sequence) || 0;
       if (sequence > limit) break;
       state.sequence = sequence;
@@ -633,7 +636,7 @@
 
   const api = {
     FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
-    fromFiles, normalize, merge, lastSequence, project, layout, selectedPath, nodeScore, primaryScore,
+    fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
   };
   if (typeof module === "object" && module.exports) module.exports = api;

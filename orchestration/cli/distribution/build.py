@@ -141,6 +141,9 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
         shutil.copytree(source / 'orchestration/cli/examples', package / 'examples')
         for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
             shutil.copytree(source / 'orchestration' / directory, package / directory)
+        replay = Path('viewer/static/replay.js')
+        (package / replay).parent.mkdir(parents=True)
+        shutil.copy2(source / 'orchestration' / replay, package / replay)
         for name in ('install_support.py', 'remote.py'):
             shutil.copy2(source / 'orchestration/plugins' / name, package / 'plugins')
         python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
