@@ -571,14 +571,14 @@ def main():
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Installed {name} {distribution['version']} into {prefix}")
+    if config is not None:
+        print(f"Configuration: {config}")
     if name == "xg-go":
         link, on_path = command_link()
         if not on_path:
-            print(f"To use xg-go, start a new login session or add {link.parent} to PATH.")
+            print(f"To use xg-go, add {link.parent} to PATH.")
     else:
         print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
-    if config is not None:
-        print(f"Configuration: {config}")
 
 
 if __name__ == "__main__":

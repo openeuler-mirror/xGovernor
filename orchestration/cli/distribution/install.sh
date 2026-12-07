@@ -246,4 +246,7 @@ done
 config="$HOME/.config/xg-go/config.json"
 printf 'Configuration: %s\n' "$config"
 printf 'For OpenCode, sign in with /connect and set "model": "<provider>/<model>" in ~/.config/opencode/opencode.json for the account running xg-go.\n'
-sed -n '/^Skipping existing file: /p; /^To use xg-go, /p; /^Add to your shell: /p' "$log"
+case "$packages" in
+    *xg-server*) printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"' ;;
+esac
+sed -n '/^Skipping existing file: /p; /^To use xg-go, /p' "$log"
