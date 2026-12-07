@@ -82,7 +82,7 @@ async fn observe(
     let mut wrapped = 0;
     let mut last_width = None;
     let mut scroll = 0usize;
-    let mut follow = Follow::default();
+    let mut follow = Follow::terminal();
     loop {
         if interactive {
             tokio::task::yield_now().await;
@@ -155,7 +155,6 @@ async fn observe(
             output.flush()?;
             drop(output);
             if page.terminal {
-                history.extend(page.finished);
                 return Ok(Some(follow.elapsed(true)));
             }
             if !event::poll(until.saturating_duration_since(Instant::now()))? {

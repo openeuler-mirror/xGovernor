@@ -21,6 +21,8 @@ pub struct Follow {
     last: Option<i64>,
     #[serde(skip)]
     tail: VecDeque<EventLine>,
+    #[serde(skip)]
+    compact: bool,
     active: BTreeMap<String, String>,
     scores: BTreeMap<String, (String, f64)>,
     revision: Option<i64>,
@@ -32,13 +34,26 @@ struct EventLine {
     sequence: u64,
     text: String,
     failed: bool,
+    terminal_text: TerminalText,
+}
+
+#[derive(Clone)]
+enum TerminalText {
+    Same,
+    Short(String),
+    InResult,
 }
 
 impl EventLine {
-    fn render(&self, reason: Option<&str>) -> String {
+    fn render(&self, reason: Option<&str>, compact: bool) -> Option<String> {
+        let text = match (&self.terminal_text, compact) {
+            (TerminalText::Short(text), true) => text,
+            (TerminalText::InResult, true) => return None,
+            _ => &self.text,
+        };
         match reason.filter(|_| self.failed) {
-            Some(reason) => format!("#{} Failed: {reason}", self.sequence),
-            None => format!("#{} {}", self.sequence, self.text),
+            Some(reason) => Some(format!("#{} Failed: {reason}", self.sequence)),
+            None => Some(format!("#{} {text}", self.sequence)),
         }
     }
 }
@@ -186,8 +201,16 @@ fn extension(name: &str, data: &Value) -> Option<String> {
 }
 
 impl Follow {
+    pub fn terminal() -> Self {
+        Self {
+            compact: true,
+            ..Self::default()
+        }
+    }
+
     pub fn consume(&mut self, row: RunEvent) -> Option<String> {
-        self.event_line(row).map(|line| line.render(None))
+        self.event_line(row)
+            .and_then(|line| line.render(None, false))
     }
 
     fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
@@ -203,12 +226,26 @@ impl Follow {
                 ..
             }
         );
+        let mut terminal_text = TerminalText::Same;
         let text = match row.event {
             EventPayload::Lifecycle {
                 status, summary, ..
             } => {
                 self.phase = Some(status);
-                format!("{status:?}: {}", first_line(&summary))
+                let summary = first_line(&summary);
+                let label = format!("{status:?}");
+                terminal_text = match (status, summary.as_str()) {
+                    (RunStatus::Completed, _) => TerminalText::InResult,
+                    (RunStatus::Accepted, "accepted; awaiting worker") => {
+                        TerminalText::Short("Accepted, waiting for worker".into())
+                    }
+                    (RunStatus::Running, "worker running") => TerminalText::Short(label.clone()),
+                    (_, summary) if summary.is_empty() || summary.eq_ignore_ascii_case(&label) => {
+                        TerminalText::Short(label.clone())
+                    }
+                    _ => TerminalText::Same,
+                };
+                format!("{label}: {summary}")
             }
             EventPayload::Node {
                 node_id, status, ..
@@ -243,6 +280,7 @@ impl Follow {
             }
             EventPayload::Selection { candidate_ids, .. } => {
                 self.selected = candidate_ids;
+                terminal_text = TerminalText::InResult;
                 format!("Selected {}", self.selected.join(", "))
             }
             EventPayload::Extension {
@@ -293,6 +331,7 @@ impl Follow {
             sequence: row.sequence,
             text: first_line(&text),
             failed,
+            terminal_text,
         })
     }
 
@@ -320,17 +359,23 @@ impl Follow {
             .map(|phase| format!("{phase:?}"))
             .unwrap_or_else(|| "—".into());
         let elapsed = self.elapsed(page.has_more || terminal);
-        format!(
-            "Phase {phase} · Round {} · Active {} · Oracle {} · Best {best} · Elapsed {elapsed} · Tokens {}",
-            self.round.map(|r| r.to_string()).unwrap_or_else(|| "—".into()),
-            if terminal || active.is_empty() {
-                "none".into()
+        let active = if terminal || active.is_empty() {
+            if self.compact {
+                String::new()
             } else {
-                active.join(", ")
-            },
-            self.revision
-                .map(|v| format!("v{v}"))
-                .unwrap_or_else(|| "—".into()),
+                " · Active none".into()
+            }
+        } else {
+            format!(" · Active {}", active.join(", "))
+        };
+        let oracle = match self.revision {
+            Some(revision) => format!(" · Oracle v{revision}"),
+            None if self.compact => String::new(),
+            None => " · Oracle —".into(),
+        };
+        format!(
+            "Phase {phase} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {}",
+            self.round.map(|r| r.to_string()).unwrap_or_else(|| "—".into()),
             self.tokens.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
         )
     }
@@ -390,15 +435,20 @@ impl Follow {
             None
         };
         let reason = reason.as_deref();
-        let details: Vec<_> = details.iter().map(|line| line.render(reason)).collect();
+        let details: Vec<_> = details
+            .iter()
+            .filter_map(|line| line.render(reason, self.compact))
+            .collect();
         let mut tail: VecDeque<_> = self
             .tail
             .iter()
-            .flat_map(|line| settings.rows(&line.render(reason)))
+            .filter_map(|line| line.render(reason, self.compact))
+            .flat_map(|line| settings.rows(&line))
             .collect();
         tail.drain(..tail.len().saturating_sub(settings.height));
         let state = printable(&self.current(page, terminal)).replace('\n', " ");
-        let finished = terminal.then(|| printable(&finish(page, &self.selected, reason)));
+        let finished =
+            (terminal && !self.compact).then(|| printable(&finish(page, &self.selected, reason)));
         let frame = settings.frame(&state, &tail);
         let mut lines = Vec::new();
         if after.is_none() || !details.is_empty() || terminal {
@@ -449,7 +499,8 @@ impl Follow {
         settings: &Settings,
     ) -> Result<(), String> {
         if self.cursor == 0 && after >= u64::from(MAX_PAGE_SIZE) {
-            if let Some(state) = client.follow_checkpoint(run, after, settings).await? {
+            if let Some(mut state) = client.follow_checkpoint(run, after, settings).await? {
+                state.compact = self.compact;
                 *self = state;
             }
         }

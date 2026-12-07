@@ -36,6 +36,9 @@ for key in (b"q", b"\x1b", b"\x03"):
                 break
         assert leave_screen in output, output
         tail = output.split(leave_screen, 1)[1]
+        assert b"#1 Accepted, waiting for worker\r\n" in tail, output
+        assert b"#2 Running\r\n" in tail, output
+        assert "Oracle —".encode() not in output, output
         assert observed in tail, output
         assert f"Detached. Resume with: xg-go status {run}".encode() in tail, output
     finally:
@@ -46,4 +49,8 @@ for key in (b"q", b"\x1b", b"\x03"):
 
 for flags in ([], ["--json"]):
     snapshot = subprocess.check_output([cli, "--config", config, "status", run, *flags], timeout=5)
-    assert json.loads(snapshot)["run"]["status"] == "running"
+    value = json.loads(snapshot)
+    assert value["run"]["status"] == "running"
+    assert "#1 Accepted: accepted; awaiting worker" in value["display"]
+    assert "#2 Running: worker running" in value["display"]
+    assert "Oracle —" in value["display"]

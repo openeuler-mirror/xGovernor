@@ -65,7 +65,52 @@ pub fn run(value: &Value) {
 }
 
 fn summary(run: &RunSummary, detail: &str) -> String {
-    format!("{} · {:?} · {}", run.run_id, run.status, first_line(detail))
+    let status = format!("{:?}", run.status);
+    let detail = first_line(detail);
+    if detail.is_empty() || detail.eq_ignore_ascii_case(&status) {
+        format!("{} · {status}", run.run_id)
+    } else {
+        format!("{} · {status} · {detail}", run.run_id)
+    }
+}
+
+fn solution_summary(answer: &str) -> String {
+    const MAX_LINES: usize = 3;
+    let mut lines = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut truncated = false;
+    for line in solution(answer).lines().map(str::trim) {
+        if let Some((marker, length)) = fence {
+            let count = line.bytes().take_while(|&b| b == marker).count();
+            if count >= length && line[count..].is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = line.as_bytes()[0];
+            let length = line.bytes().take_while(|&b| b == marker).count();
+            fence = Some((marker, length));
+            truncated = true;
+        } else if !line.is_empty() {
+            if lines.len() == MAX_LINES {
+                truncated = true;
+                break;
+            }
+            lines.push(line.replace('`', ""));
+        }
+    }
+    let mut summary = first_line(&lines.join(" "));
+    if truncated && !summary.ends_with('…') {
+        if !summary.is_empty() {
+            summary.push(' ');
+        }
+        summary.push('…');
+    }
+    if summary.is_empty() {
+        summary.push('—');
+    }
+    summary
 }
 
 pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> Result<()> {
@@ -102,15 +147,7 @@ pub async fn result(
         "Selected: {}",
         result.selected_candidate_id.as_deref().unwrap_or("none")
     );
-    for (index, line) in solution(&result.answer)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(3)
-        .enumerate()
-    {
-        let label = if index == 0 { "Solution: " } else { "  " };
-        println!("{label}{}", first_line(line));
-    }
+    println!("Solution: {}", solution_summary(&result.answer));
     let elapsed = match elapsed {
         Some(elapsed) => elapsed,
         None => {
@@ -143,4 +180,22 @@ pub async fn result(
         PatchView::Damaged => println!("Patch: damaged"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solution_summary;
+
+    #[test]
+    fn solution_preview_skips_fenced_code_and_joins_prose() {
+        let answer = concat!(
+            "Details outside the solution.\n<solution>Fixed `greet`.\n",
+            "```python\ndef greet():\n    pass\n```\n",
+            "Tests pass.\n~~~python\nassert greet()\n~~~\n</solution>",
+        );
+        assert_eq!(solution_summary(answer), "Fixed greet. Tests pass. …");
+        assert_eq!(solution_summary("One\nTwo\nThree\nFour"), "One Two Three …");
+        assert_eq!(solution_summary("```python\npass"), "…");
+        assert_eq!(solution_summary(&"界".repeat(161)), "界".repeat(160) + "…");
+    }
 }
