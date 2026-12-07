@@ -84,10 +84,20 @@ async fn observe(
     let mut scroll = 0usize;
     let mut follow = Follow::terminal();
     loop {
-        if interactive {
+        let history_settings = if interactive {
             tokio::task::yield_now().await;
-        }
-        let page = follow.read_page(client, run, after, limit).await?;
+            let (_, height) = terminal::size()?;
+            // Keep history unwrapped so the terminal can reflow it on resize.
+            Some(Settings {
+                height: height.into(),
+                width: usize::MAX,
+            })
+        } else {
+            None
+        };
+        let page = follow
+            .read_page_with_settings(client, run, after, limit, history_settings)
+            .await?;
         after = Some(page.next_sequence);
         let delay = if page.has_more {
             Duration::ZERO
@@ -118,13 +128,13 @@ async fn observe(
         let until = Instant::now() + delay;
         loop {
             let (width, height) = terminal::size()?;
-            let mut layout = Settings::from_env()?;
-            layout.width = layout.width.min(usize::from(width)).max(1);
+            let mut layout = Settings {
+                width: usize::from(width).max(1),
+                height: usize::from(height),
+            };
             let header = layout.rows(&page.state);
-            let header = &header[..header.len().min(usize::from(height).saturating_sub(2))];
-            layout.height = layout
-                .height
-                .min(usize::from(height).saturating_sub(header.len() + 1));
+            let header = &header[..header.len().min(layout.height.saturating_sub(2))];
+            layout.height = layout.height.saturating_sub(header.len() + 1);
             if last_width != Some(layout.width) {
                 last_width = Some(layout.width);
                 physical.clear();

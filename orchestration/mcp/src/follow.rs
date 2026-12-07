@@ -523,8 +523,23 @@ impl Follow {
         after: Option<u64>,
         limit: u32,
     ) -> Result<Update, String> {
+        self.read_page_with_settings(client, run, after, limit, None)
+            .await
+    }
+
+    pub async fn read_page_with_settings(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        after: Option<u64>,
+        limit: u32,
+        settings: Option<Settings>,
+    ) -> Result<Update, String> {
         crate::validate_page_size(limit).map_err(|error| error.json())?;
-        let settings = Settings::from_env()?;
+        let settings = match settings {
+            Some(settings) => settings,
+            None => Settings::from_env()?,
+        };
         self.resume(client, run, after.unwrap_or(u64::MAX), &settings)
             .await?;
         let attached = self.cursor != 0;
