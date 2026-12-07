@@ -14,6 +14,70 @@ fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+#[tokio::test]
+async fn imports_login_or_resolved_config_key_into_private_home() -> TestResult {
+    let account = tempfile::tempdir()?;
+    let executable = account.path().join("opencode");
+    fake_opencode(
+        &executable,
+        r#"exec python3 -I -B -c '
+import json, os, sys
+from pathlib import Path
+
+account = Path(sys.argv[1])
+args = sys.argv[2:]
+source = (account / "source").read_text()
+if args == ["api", "GET", "/api/config", "--standalone"]:
+    key = {
+        "login": "unused-config-key",
+        "file": (account / "secret").read_text(),
+        "env": os.environ["PATH"],
+        "missing": "",
+    }[source]
+    print(json.dumps([{"path": str(account / "opencode.json"), "info": {
+        "model": {"providerID": "test", "model": "model"},
+        "providers": {"test": {"settings": {"apiKey": key}}},
+    }}]))
+elif args == ["auth", "export", "test", "--standalone"]:
+    login = {"id": "cred_account", "integrationID": "test", "label": "account",
+             "active": True, "value": {"type": "key", "key": "login-key"}}
+    print(json.dumps([login] if source == "login" else []))
+elif args == ["auth", "import", "--standalone"]:
+    (Path.home() / "imported.json").write_text(sys.stdin.read())
+else:
+    sys.exit(1)
+' "${0%/*}" "$@"
+"#,
+    )?;
+    std::fs::write(account.path().join("secret"), "file-key")?;
+    for (source, expected) in [
+        ("login", "login-key".to_owned()),
+        ("file", "file-key".to_owned()),
+        ("env", std::env::var("PATH")?),
+    ] {
+        std::fs::write(account.path().join("source"), source)?;
+        let root = checked(private_runtime_directory(None).await)?;
+        let (config, provider) = checked(import_credentials(&executable, root.path()).await)?;
+        assert_eq!(config, account.path().join("opencode.json"));
+        assert_eq!(provider, "test");
+        let data: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("home/imported.json"))?)?;
+        assert_eq!(data[0]["integrationID"], "test");
+        assert_eq!(data[0]["value"]["key"], expected);
+    }
+    std::fs::write(account.path().join("source"), "missing")?;
+    let root = checked(private_runtime_directory(None).await)?;
+    let RuntimeError::InvalidRequest { message, .. } = import_credentials(&executable, root.path())
+        .await
+        .unwrap_err()
+    else {
+        panic!("missing credentials should fail admission");
+    };
+    assert!(message.contains("provider test") && message.contains("/connect"));
+    assert!(!root.path().join("home/imported.json").exists());
+    Ok(())
+}
+
 #[test]
 fn turn_usage_counts_all_native_tokens_for_new_assistant_messages() {
     let history = json!({"id":"history","type":"assistant","tokens":{"input":100}});

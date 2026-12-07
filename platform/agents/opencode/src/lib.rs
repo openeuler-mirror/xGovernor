@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     process::Command,
     sync::{mpsc, watch, Mutex, RwLock},
 };
@@ -281,26 +281,26 @@ fn private_opencode_command(executable: &Path, root: &Path) -> Command {
     command
 }
 
-async fn import_login(executable: &Path, root: &Path) -> Result<(PathBuf, String), RuntimeError> {
+async fn import_credentials(
+    executable: &Path,
+    root: &Path,
+) -> Result<(PathBuf, String), RuntimeError> {
     let user_command = || {
-        let mut command = private_opencode_command(executable, root);
-        for name in [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "OPENCODE_CONFIG",
-            "OPENCODE_CONFIG_DIR",
-        ] {
-            command.env_remove(name);
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
+        // OpenCode expands configuration references with the caller's HOME and environment.
+        let mut command = Command::new(executable);
+        command
+            .current_dir(root.join("workspace"))
+            .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("TMPDIR", root.join("tmp"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         command
     };
     let config = user_command()
-        .args(["debug", "config", "--standalone"])
+        .args(["api", "GET", "/api/config", "--standalone"])
         .output()
         .await
         .ok()
@@ -319,23 +319,76 @@ async fn import_login(executable: &Path, root: &Path) -> Result<(PathBuf, String
         })
         .ok_or_else(|| invalid("OpenCode has no default model configured"))?;
 
-    let transfer_error = || failure("Cannot import OpenCode login credentials");
-    let (reader, writer) = std::io::pipe().map_err(|_| transfer_error())?;
+    let export_error = || {
+        failure(&format!(
+            "Cannot read OpenCode credentials for provider {provider}"
+        ))
+    };
     let mut export = ControlledChild::spawn(
         user_command()
             .args(["auth", "export", &provider, "--standalone"])
-            .stdout(Stdio::from(writer))
+            .stdout(Stdio::piped()),
+        ProcessGroup::Own,
+    )
+    .map_err(|_| export_error())?;
+    let mut login = Vec::new();
+    export
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut login)
+        .await
+        .map_err(|_| export_error())?;
+    if !export.wait().await.is_ok_and(|status| status.success()) {
+        return Err(export_error());
+    }
+    let credentials: Vec<Value> = serde_json::from_slice(&login).map_err(|_| export_error())?;
+    let payload = if credentials.is_empty() {
+        let key = sources
+            .iter()
+            .rev()
+            .find_map(|source| source["info"]["providers"][&provider]["settings"]["apiKey"].as_str())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "OpenCode has no credentials for provider {provider}. Sign in with /connect or set its apiKey in the OpenCode global configuration."
+                ))
+            })?;
+        json!([{
+            "id": format!("cred_{}", uuid::Uuid::new_v4().simple()),
+            "integrationID": provider,
+            "label": "OpenCode configuration",
+            "active": true,
+            "value": {"type": "key", "key": key},
+        }])
+        .to_string()
+        .into_bytes()
+    } else {
+        login
+    };
+
+    let transfer_error = || {
+        failure(&format!(
+            "Cannot import OpenCode credentials for provider {provider}"
+        ))
+    };
+    let mut import = ControlledChild::spawn(
+        private_opencode_command(executable, root)
+            .args(["auth", "import", "--standalone"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::null()),
         ProcessGroup::Own,
     )
     .map_err(|_| transfer_error())?;
-    let import = private_opencode_command(executable, root)
-        .args(["auth", "import", "--standalone"])
-        .stdin(Stdio::from(reader))
-        .output()
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&payload)
         .await
         .map_err(|_| transfer_error())?;
-    if !export.wait().await.is_ok_and(|status| status.success()) || !import.status.success() {
+    if !import.wait().await.is_ok_and(|status| status.success()) {
         return Err(transfer_error());
     }
     Ok((config, provider))
@@ -645,7 +698,7 @@ impl OpenCodeRuntime {
         let control_client = opencode_control_client()
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
         let root = private_runtime_directory(self.run_directory.as_deref()).await?;
-        let (user_config, provider) = import_login(&self.executable, root.path()).await?;
+        let (user_config, provider) = import_credentials(&self.executable, root.path()).await?;
         let config_dir = root.path().join("config");
         create_private_dir(&config_dir)
             .await
