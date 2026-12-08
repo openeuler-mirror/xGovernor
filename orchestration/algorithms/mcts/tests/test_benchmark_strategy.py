@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from xgovernor_sdk.host_api import RunContext
+from xgovernor_sdk.protocol import ProtocolError
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from mock_host import FakeHostCapabilities
@@ -109,6 +110,47 @@ class ExecutorStub:
 
 
 class BenchmarkStrategyTests(unittest.TestCase):
+    def test_checks_shell_oracle_before_publication_and_distinguishes_revision_outcomes(self):
+        class ShellExecutor(ExecutorStub):
+            script = b"if true; then\n"
+
+            def wait_job(self, receipt):
+                job = super().wait_job(receipt)
+                _, branch, _, profile = self.host.job_data[receipt["job_id"]]
+                if profile in {"author-init", "author-step"}:
+                    self.host.files[(branch, "/home/user/workspace/repo/verify.sh")] = self.script
+                return job
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False), \
+             patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=0):
+            task = Task(Path(tmp) / "verify.sh")
+            task.spec = Spec("verify.sh")
+            host = ScriptedHost()
+            executor = ShellExecutor(host)
+            strategy = BenchmarkStrategy(task)
+            with self.assertRaisesRegex(RuntimeError, "did not create valid oracle"):
+                strategy.initialize(executor)
+            self.assertIsNone(strategy.author_state_id)
+
+            executor.script = b"#!/bin/bash\necho PASS\n"
+            strategy = BenchmarkStrategy(task)
+            strategy.initialize(executor)
+            original = task.oracle_host_path.read_bytes()
+            self.assertTrue(strategy._sync_author(executor, "same script"))
+            executor.script = b"if true; then\n"
+            self.assertFalse(strategy._sync_author(executor, "invalid script"))
+            self.assertEqual(task.oracle_host_path.read_bytes(), original)
+            with patch.object(host, "agent_turn", side_effect=ProtocolError("host RPC host.agent_turn failed: -32603 rejected")):
+                self.assertFalse(strategy._sync_author(executor, "rejected revision"))
+            self.assertEqual(strategy.oracle_version, 0)
+            executor.script = b"#!/bin/bash\necho PASS changed\n"
+            self.assertTrue(strategy._sync_author(executor, "updated script"))
+            self.assertEqual(strategy.oracle_version, 1)
+            self.assertIn(b"PASS changed", task.oracle_host_path.read_bytes())
+            phases = [data["phase"] for name, data in executor.events if name == "author_round"]
+            self.assertEqual(phases[1::2], ["failed", "completed", "unchanged", "failed", "failed", "completed"])
+
     def test_invalid_author_reply_reaches_recording_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
             task = Task(Path(tmp) / "testcases.py")

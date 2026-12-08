@@ -121,6 +121,10 @@ def _read_artifact(node, task, host, wait_job, *, emit=None, check=None):
         return material
 
 
+def candidate_rank(node: Any) -> tuple[int, bool, int]:
+    return node.depth, not node.children, node.progress_sequence
+
+
 def candidate_eligible(node: Any, required_revision: int | None = None) -> bool:
     if getattr(node, "failed", False):
         return False
@@ -158,11 +162,15 @@ def collect_candidates(
             report(f"Candidate {node.node_id} excluded: artifact {exc}")
             continue
         digest = identity[0] if identity else hashlib.sha256(artifact.encode()).hexdigest()
-        if digest in unique:
-            report(f"Candidate {node.node_id} duplicates {unique[digest].node.node_id}")
-        else:
+        previous = unique.get(digest)
+        if previous is None:
             unique[digest] = Candidate(f"candidate_{len(unique) + 1:02d}", node, digest,
                                        status, artifact)
+        elif (_node_score(node), candidate_rank(node)) > (_node_score(previous.node), candidate_rank(previous.node)):
+            report(f"Candidate {previous.node.node_id} duplicates {node.node_id}")
+            unique[digest] = Candidate(previous.label, node, digest, status, artifact)
+        else:
+            report(f"Candidate {node.node_id} duplicates {previous.node.node_id}")
     return list(unique.values())
 
 
@@ -250,7 +258,9 @@ def select_node(
     if not candidates:
         raise RuntimeError("No eligible candidate material could be read: " + "; ".join(notes))
     if len(candidates) == 1:
-        return fallback
+        return candidates[0].node
+    if not any(candidate.node is fallback for candidate in candidates):
+        fallback = max((candidate.node for candidate in candidates), key=candidate_rank)
     try:
         if on_event:
             on_event("plugin.progress", {

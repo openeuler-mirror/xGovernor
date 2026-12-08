@@ -7,6 +7,7 @@ import difflib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -34,7 +35,7 @@ from xgovernor_mcts.engine.mcts_coordinator import (
 from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.mcts_protocol import host_rpc_rejected
 from xgovernor_mcts.engine.retest_gate import RetestGate, retest_gate_enabled
-from xgovernor_mcts.engine.submission_selector import candidate_eligible, select_node
+from xgovernor_mcts.engine.submission_selector import candidate_eligible, candidate_rank, select_node
 from xgovernor_tasks.common.patch_export import excluded_oracle, filter_workspace_patch
 from xgovernor_mcts.memory import MemoryPool
 from xgovernor_mcts.roles.task_prompts import prompts_for
@@ -145,9 +146,20 @@ def _oracle_kind(task) -> str:
 
 
 def _oracle_is_valid(task, data: bytes) -> bool:
+    if not data.strip():
+        return False
     if _oracle_kind(task) == "python":
-        return _is_valid_python_source(data)
-    return bool(data.strip())
+        try:
+            compile(data, "<oracle>", "exec")
+        except SyntaxError:
+            return False
+        return True
+    env = os.environ.copy()
+    env.pop("BASH_ENV", None)
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-n"], input=data, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode == 0
 
 
 def _extract_python_source(text: str) -> str | None:
@@ -376,7 +388,7 @@ class BenchmarkStrategy:
                 generated = None
                 if _oracle_kind(self.task) == "python":
                     generated = _extract_python_source(author_output)
-                if generated and _is_valid_python_source(generated.encode("utf-8")):
+                if generated and _oracle_is_valid(self.task, generated.encode("utf-8")):
                     data = generated.encode("utf-8")
                     host.file_write(
                         branch_id,
@@ -456,7 +468,7 @@ class BenchmarkStrategy:
             return False
         except Exception as exc:
             if any(host_rpc_rejected(exc, method) for method in (
-                "host.fork", "host.agent_turn", "host.file_read",
+                "host.fork", "host.agent_turn", "host.file_read", "host.file_write", "host.snapshot",
             )):
                 return False
             raise
@@ -484,14 +496,22 @@ class BenchmarkStrategy:
                 if reason := _turn_stop(job):
                     raise ExpansionStopped(f"Author revision stopped: {reason}")
                 updated = host.file_read(branch_id, repo_path, timeout_ms=executor.operation_timeout_ms())
-                if _oracle_is_valid(self.task, updated) and strip_testcases_version(updated) != strip_testcases_version(original):
+                if not _oracle_is_valid(self.task, updated):
+                    raise ExpansionFailed(f"Author revision produced an invalid oracle: {repo_path}")
+                if strip_testcases_version(updated) != strip_testcases_version(original):
                     revision = version + 1
                     path = self.task.oracle_host_path
-                    path.write_bytes(updated)
-                    stamp_testcases_version(path, revision)
-                    published = path.read_bytes()
-                    host.file_write(branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:oracle:v{revision}")
-                    next_state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:snapshot")["state_id"]
+                    # Keep the scorer's file unchanged until the new snapshot exists.
+                    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+                        staged = Path(staging) / path.name
+                        staged.write_bytes(updated)
+                        stamp_testcases_version(staged, revision)
+                        published = staged.read_bytes()
+                        host.file_write(branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(),
+                                        idempotency_key=f"{scope}:oracle:v{revision}")
+                        next_state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
+                                                   idempotency_key=f"{scope}:snapshot")["state_id"]
+                        staged.replace(path)
                     self._published_oracle = (revision, published, next_state)
                     executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
                     executor.extension("oracle", node_id="author", revision=revision)
@@ -1512,14 +1532,7 @@ class RunExecutor:
             tied = [n for n in nodes if n.score == best_score]
             # Deterministic tie-break: prefer the deepest frontier candidate
             # (depth, then leaves, then latest progress) before any LLM review.
-            fallback = max(
-                tied,
-                key=lambda n: (
-                    n.depth,
-                    1 if not n.children else 0,
-                    n.progress_sequence,
-                ),
-            )
+            fallback = max(tied, key=candidate_rank)
             task = getattr(self.strategy, "task", None)
             selected = fallback
             selection_reason = "highest score; stable tie-break"

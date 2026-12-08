@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -252,6 +253,38 @@ class RunChallengeTests(unittest.TestCase):
         self.assertEqual(passed, [])
         self.assertFalse(coordinator.challenge_satisfied)
 
+    def test_rejected_author_snapshot_leaves_challenge_incomplete_and_preserves_oracle(self):
+        coordinator, root = make_coord(challenge=True)
+        root.children = [Node("root/c0", parent=root, batch_id=7, score=1.0, state_id="s0")]
+        strategy = self._strategy()
+        strategy.author_round = 2
+        strategy._challenge_evidence = Mock(return_value="evidence")
+        strategy._rescore_all = Mock()
+        executor = self._executor(coordinator, strategy)
+        host = executor.host = Mock()
+        executor.context = SimpleNamespace(run_id="run")
+        executor.operation_timeout_ms = lambda: None
+        executor.wait_job = lambda _: {"output": "revised"}
+        host.fork.return_value = {"branch_id": "revision"}
+        host.agent_turn.return_value = {"job_id": "author-job"}
+        host.file_read.return_value = b"#!/bin/sh\nexit 1\n"
+        host.snapshot.side_effect = ProtocolError("host RPC host.snapshot failed: -32603 snapshot rejected")
+        with tempfile.TemporaryDirectory() as tmp:
+            oracle = strategy.task.oracle_host_path = Path(tmp) / "verify.sh"
+            oracle.write_bytes(strategy.oracle_bytes)
+            self.assertEqual(strategy.run_challenge(executor, 7), (False, []))
+            self.assertEqual(oracle.read_bytes(), b"verify")
+            host.release.assert_called_once()
+            host.snapshot.side_effect = ProtocolError("invalid snapshot result")
+            with self.assertRaisesRegex(ProtocolError, "invalid snapshot result"):
+                strategy.run_challenge(executor, 7)
+        self.assertEqual(strategy._published_oracle, (0, b"verify", "state-author"))
+        self.assertFalse(coordinator.challenge_satisfied)
+        strategy._rescore_all.assert_not_called()
+        self.assertIn(("challenge_result", {
+            "parent_id": "root", "success": False, "mode": "any_pass", "passed_nodes": [],
+            "reason": "author_revision_failed",
+        }), executor.events)
 
 
 if __name__ == "__main__":
