@@ -1,6 +1,6 @@
 # OpenCode runtime
 
-This crate implements `platform_contracts_agent::AgentRuntime` for **OpenCode 2.3.0 or later**. Supply an absolute executable path to `OpenCodeRuntime::new` and the sandbox's operation backend in `RuntimeExecutionContext`. Set the default model in OpenCode and sign in with `/connect` or configure the provider's `apiKey`.
+This crate implements `platform_contracts_agent::AgentRuntime` for **OpenCode 2.2.6 or later**. Supply an absolute executable path to `OpenCodeRuntime::new` and the sandbox's operation backend in `RuntimeExecutionContext`. Set the default model in OpenCode and sign in with `/connect` or configure the provider's `apiKey`.
 
 Each runtime session owns a loopback HTTP server, private configuration and database. The bundled V2 plugin redirects `shell`, `read`, `write`, `edit`, `glob` and `grep` to the supplied operation backend. Commands run in the sandbox; file paths resolve there. Background shell calls, other tools, project configuration, MCP, skills, browser, LSP, formatters and unapproved plugins are disabled. Hosts with `/etc/opencode` are rejected because the CLI cannot disable that configuration source. Install the official executable and its built-in provider support before starting sessions; the adapter does not install packages.
 

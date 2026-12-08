@@ -64,7 +64,7 @@ class InstallTest(unittest.TestCase):
                 .read_text()
                 .replace("@XG_VERSION@", "0.1.0")
             )
-            archive = release / f"xg-go-0.1.0-linux-{os.uname().machine}.tar.gz"
+            archive = release / f"xg-go-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
             config = home / ".config/xg-go/config.json"
             env = dict(
                 os.environ,
@@ -81,6 +81,7 @@ class InstallTest(unittest.TestCase):
                             "name": "xg-go",
                             "version": "0.1.0",
                             "commit": commit,
+                            "platform": sys.platform,
                             "machine": os.uname().machine,
                             "python": list(sys.version_info[:2]),
                             "files": install.inventory(bundle),
@@ -251,6 +252,9 @@ class InstallTest(unittest.TestCase):
             (bootstrap / 'bootstrap.py').write_text('# distribution initializer')
             (bootstrap / 'helper.py').write_text('# distribution helper')
             (bootstrap / 'command_tree.py').write_text('# distribution command supervisor')
+            replay = Path('viewer/static/replay.js')
+            (bundle / replay).parent.mkdir(parents=True)
+            (bundle / replay).write_text('module.exports = {}')
             (bundle / 'bin/xg-go').touch()
             script = bundle / 'share/bash-completion/xg-go'
             script.parent.mkdir()
@@ -289,6 +293,7 @@ class InstallTest(unittest.TestCase):
                     for path in (link, completion):
                         self.assertIn(f'Skipping existing file: {path}', output.getvalue())
                         self.assertEqual(path.read_text(), 'user file')
+                self.assertEqual((prefix / replay).read_bytes(), (bundle / replay).read_bytes())
                 installed = prefix / 'share/xgovernor/docker-bootstrap'
                 for helper in bootstrap.iterdir():
                     self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())

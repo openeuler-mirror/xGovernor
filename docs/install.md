@@ -4,8 +4,8 @@
 
 ## 准备
 
-- x86_64 或 aarch64 的 Linux 主机，Python 3.11–3.14。
-- OpenCode 2.3.0 或更高版本（xg-go 默认使用 OpenCode 解题），安装方法见[准备入口 Agent](#准备入口-agent)。
+- Linux 或 macOS 主机（x86_64 或 ARM64），Python 3.11–3.14。
+- OpenCode 2.2.6 或更高版本（xg-go 默认使用 OpenCode 解题），安装方法见[准备入口 Agent](#准备入口-agent)。
 
 如需在 xiaoO 或 dsh 中使用 xg-go，还需安装相应的 Agent，见同一节。
 
@@ -13,7 +13,7 @@
 
 Linux v0.1.0 安装包在[发布页](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
 
-macOS 可按[从源码构建](build.md)生成本机安装包，然后使用下方离线安装命令。Apple Silicon 对应 `darwin-arm64`，Intel Mac 对应 `darwin-x86_64`。请使用同一批构建输出中的 `install.sh`、归档和校验文件。macOS 上的 CLI 可使用 E2B，worktree 后端的宿主进程监管仍要求 Linux。
+macOS 可按[从源码构建](build.md)生成本机安装包，然后使用下方离线安装命令。Apple Silicon 对应 `darwin-arm64`，Intel Mac 对应 `darwin-x86_64`。请使用同一批构建输出中的 `install.sh`、归档和校验文件。macOS 与 Linux 上的本机 Git 仓库默认使用 worktree。升级会保留旧配置，如果之前只配置了 E2B，可按[后端配置](configuration.md#后端)加入 worktree。
 
 ### 在线安装
 
@@ -133,7 +133,7 @@ OpenCode 与 dsh 通过 npm 安装，需要 Node.js（OpenCode 需 22.19 或更�
 
 | Agent | 安装 | 说明 |
 | --- | --- | --- |
-| OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 支持 2.3.0 及以上。按[配置](#配置)登录服务商并设置默认模型 |
+| OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 求解器支持 2.2.6 及以上，已有兼容版本可直接使用。按[配置](#配置)登录服务商并设置默认模型 |
 | dsh | `npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1` | 运行 `dsh web --host 127.0.0.1 --no-open`，在打开的本机页面中设置模型。执行 shell 工具需要 Bubblewrap（`bwrap`）或 Landlock |
 | xiaoO | 在 xiaoO 源码目录执行 `cargo install --path apps/endside`（需要 Rust），详见 xiaoO 项目说明 | 需为 v0.2.0 或更高版本。在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中配置模型，密钥通过 `api_key_env` 指定的环境变量传入。用 xiaoO 解题或托管 xiaoO 会话时，需使用 [ACP 预览构建](build.md#准备-xiaoo-预览构建) |
 

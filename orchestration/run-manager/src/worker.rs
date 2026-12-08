@@ -2327,7 +2327,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         Ok(())
     }
 
-    #[cfg(target_os = "linux")] // Uses the Linux-only worktree backend.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn stopped_adapter_turns_reach_search_and_require_a_scored_artifact() -> Result<()> {
         use platform_contracts_agent::*;

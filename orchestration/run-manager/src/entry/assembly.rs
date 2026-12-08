@@ -43,7 +43,7 @@ pub(super) async fn assemble(
             e2b.model.as_str()
         }
         (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
-        (BackendKind::Worktree, None, None) if local.is_some() && cfg!(target_os = "linux") => {
+        (BackendKind::Worktree, None, None) if local.is_some() => {
             if policy == NetworkPolicy::Offline {
                 return Err(RunError::new(
                     RunErrorCode::CapabilityMismatch,
@@ -56,7 +56,7 @@ pub(super) async fn assemble(
         (BackendKind::Worktree, None, None) => {
             return Err(RunError::new(
                 RunErrorCode::BackendUnavailable,
-                "worktree requires a local Git checkout on Linux",
+                "worktree requires a local Git checkout",
             )
             .into());
         }

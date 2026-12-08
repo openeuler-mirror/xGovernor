@@ -15,13 +15,14 @@ the available backends.
 ## Requirements and limits
 
 The xg-go installer enables worktree by default for local Git repositories.
-Use a Linux host with Git and a locally
+Use a Linux or macOS host with Git and a locally
 accessible source repository. The run directory must be outside the source
 checkout and its Git directory. Commands start in the branch checkout with
 the host user's permissions, network and home directory, and a private
 temporary directory. Worktree rejects offline requests. File operations
 resolve relative paths against the checkout and are limited to the checkout.
-Worktree provides no per-branch resource limits.
+Worktree provides no per-branch resource limits. On macOS each command runs in a
+per-user launchd job so cancellation can also reach detached processes.
 
 A branch must be idle to take a snapshot. The worktree snapshot only
 contains content Git can record. Untracked files that Git ignores, such as

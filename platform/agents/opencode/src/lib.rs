@@ -32,7 +32,8 @@ use tokio::{
     sync::{mpsc, watch, Mutex, RwLock},
 };
 
-pub const MIN_OPENCODE_VERSION: &str = "2.3.0";
+// The controlled runtime requires the websearch.use policy in addition to plugin and MCP policies.
+pub const MIN_OPENCODE_VERSION: &str = "2.2.6";
 
 fn supports_version(version: &str) -> bool {
     VersionRequirement::AtLeast(MIN_OPENCODE_VERSION.into()).satisfied_by(version)

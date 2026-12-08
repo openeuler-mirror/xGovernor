@@ -91,7 +91,7 @@ case "$os/$arch" in
 esac
 : "${HOME:?Set HOME to your home directory}"
 work=$(mktemp -d) || fail "cannot create a temporary directory"
-log=$(mktemp "${TMPDIR:-/tmp}/xg-install.XXXXXXXX.log") || {
+log=$(mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX") || {
     rm -rf -- "$work"
     fail "cannot create an installation log"
 }
@@ -160,7 +160,7 @@ step() {
 
 verify_package() {
     name=$1
-    archive="$name-$version-linux-$arch.tar.gz"
+    archive="$name-$version-$platform-$arch.tar.gz"
     fetch "$archive" || fail "could not obtain $archive"
     fetch "$archive.sha256" || fail "could not obtain $archive.sha256"
     checksum=$(cat "$work/$archive.sha256") || fail "could not read $archive.sha256"
@@ -207,7 +207,7 @@ if (info["name"], info["version"], info["machine"], info.get("platform", "linux"
 PY
 }
 
-printf 'Installing xg-go %s (linux-%s)\n' "$version" "$arch"
+printf 'Installing xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
 # Verify and extract every selected package before making any installation changes.
 for name in $packages; do
     step "Verifying $name package" verify_package "$name"

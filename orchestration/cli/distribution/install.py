@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 DEPLOYMENT = "deployment.json"
 DISTRIBUTION = "distribution.json"
 PACKAGE_DIRS = {
-    "xg-go": ("bin", "examples", "plugins", "share", "skills", "wheelhouse"),
+    "xg-go": ("bin", "examples", "plugins", "share", "skills", "viewer", "wheelhouse"),
     "xg-server": ("bin", "share"),
 }
 PLAN = "plan.json"
