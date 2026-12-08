@@ -67,11 +67,12 @@ MCTS expansion, oracle revisions and stop details use version 1 of the
 notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
-A failed host job during an Author or Solver turn is recorded as a failed node
-with a `turn_failed` extension event. Failed expansion paths have no candidate
-state or score and are not expanded again; other paths continue. A failed Author
-revision retains the previous oracle. If the initial Author cannot produce an
-oracle, Solver paths cannot be evaluated. Finishing selects only evaluated
-candidates and uses the usual export and official evaluation steps. With none,
-the result completes with `stop_reason=no_candidates`, an empty candidate list,
-and the failure reasons; it does not invent a solution or test score.
+Failed Solver paths are excluded from expansion and selection. Other paths
+continue, including when the host rejects a search branch fork. A failed Author
+revision retains the previous oracle. Failure to publish the initial oracle
+stops the search and cancels active Solver jobs.
+
+When the search finishes with an eligible candidate, it uses the usual export
+and official evaluation steps. If no candidate is eligible, the run ends in
+`failed`. When a node failed, the failure message identifies the first failure
+observed by the search and includes the first line of its cause.

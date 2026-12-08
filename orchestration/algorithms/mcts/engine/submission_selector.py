@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from xgovernor_mcts import limits
 from xgovernor_mcts.bridge.launch_spec import LaunchSpecError, resolve_profile_source
+from xgovernor_mcts.engine.branch_release import BranchReleaseFailed, release_branch
 from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key
@@ -100,14 +101,17 @@ def _dimensions(task: Any = None) -> list[tuple[str, float]]:
     return dims or _DEFAULT_DIMENSIONS
 
 
-def _read_artifact(node, task, host, wait_job, report=None):
+def _read_artifact(node, task, host, wait_job, *, emit=None, check=None):
     try:
         branch = host.fork(node.state_id, timeout_ms=limits.host_operation_ms(),
                            idempotency_key=f"selector:{node.node_id}:artifact-fork")
     except Exception as exc:
         raise RuntimeError(f"fork: {exc}") from exc
     branch_id = branch["branch_id"]
-    try:
+    with release_branch(
+        host, branch_id, timeout_ms=limits.host_operation_ms(),
+        idempotency_key=f"selector:{node.node_id}:artifact-release", emit=emit, check=check,
+    ):
         material = task_ops.export(
             task, node.node_id, host=host, branch_id=branch_id, wait_job=wait_job,
             with_identity=True,
@@ -115,38 +119,41 @@ def _read_artifact(node, task, host, wait_job, report=None):
         if not material[1].strip():
             raise RuntimeError("empty artifact")
         return material
-    finally:
-        try:
-            host.release(branch_id, timeout_ms=limits.host_operation_ms(),
-                         idempotency_key=f"selector:{node.node_id}:artifact-release")
-        except Exception as exc:
-            if report:
-                report(f"Candidate {node.node_id}: cleanup failed: {exc}")
-            else:
-                raise
 
 
-def candidate_eligible(node: Any) -> bool:
+def candidate_eligible(node: Any, required_revision: int | None = None) -> bool:
+    if getattr(node, "failed", False):
+        return False
+    failures = getattr(node, "retest_failures", {})
+    if required_revision is not None:
+        if required_revision not in node.evaluations or required_revision in failures:
+            return False
+    elif failures and (node.oracle_version is None or max(failures) >= node.oracle_version):
+        return False
     if not getattr(node, "stop_reason", None):
         return True
-    evaluation = node.evaluations.get(node.oracle_version)
+    version = node.oracle_version if required_revision is None else required_revision
+    evaluation = node.evaluations.get(version)
     return evaluation is not None and evaluation[2] is True
 
 
 def collect_candidates(
     root: Any, task: Any, *, min_score: float = 1.0, host=None, wait_job=None,
-    on_exclusion=None,
+    on_exclusion=None, required_revision: int | None = None, emit=None, check=None,
 ) -> list[Candidate]:
     report = on_exclusion or (lambda _: None)
     unique: dict[str, Candidate] = {}
     for node in _iter_tree(root):
-        if node is root or not node.state_id or not candidate_eligible(node) or _node_score(node) < min_score:
+        if (node is root or not node.state_id or not candidate_eligible(node, required_revision)
+                or _node_score(node) < min_score):
             continue
         if len(unique) >= MAX_CANDIDATES:
             report(f"Candidate {node.node_id}: candidate count reached ({MAX_CANDIDATES})")
             continue
         try:
-            status, artifact, *identity = _read_artifact(node, task, host, wait_job, report)
+            status, artifact, *identity = _read_artifact(node, task, host, wait_job, emit=emit, check=check)
+        except BranchReleaseFailed:
+            raise
         except Exception as exc:
             report(f"Candidate {node.node_id} excluded: artifact {exc}")
             continue
@@ -225,6 +232,8 @@ def select_node(
     on_exclusion: Callable[[str], None] | None = None,
     selector_parent_state_id: str | None = None,
     selector_inherit_history: bool | None = None,
+    required_revision: int | None = None,
+    check=None,
 ) -> Any:
     """Choose from verified material, with the passed deterministic fallback."""
     if host is None or wait_job is None:
@@ -233,6 +242,7 @@ def select_node(
     notes = []
     candidates = collect_candidates(
         root, task, min_score=gate, host=host, wait_job=wait_job, on_exclusion=notes.append,
+        required_revision=required_revision, emit=on_event, check=check,
     )
     if on_exclusion:
         for note in notes:
@@ -265,7 +275,11 @@ def select_node(
             idempotency_key=operation_key(fork_state_id, "selector:fork", prompt),
             **fresh_session,
         )
-        try:
+        with release_branch(
+            host, branch["branch_id"], timeout_ms=limits.host_operation_ms(),
+            idempotency_key=operation_key(branch["branch_id"], "selector:release"),
+            emit=on_event, check=check,
+        ):
             receipt = host.agent_turn(branch["branch_id"], prompt, profile=PROFILE_ID,
                                       timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:turn", prompt))
             completed = wait_job(receipt)
@@ -292,11 +306,6 @@ def select_node(
                 completed = wait_job(receipt)
                 raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
                 winner = _parse_selection(raw, labels, task=task)
-        finally:
-            try:
-                host.release(branch["branch_id"], timeout_ms=limits.host_operation_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:release"))
-            except Exception:
-                pass
         selected = next(c for c in candidates if c.label == winner).node
         if on_event:
             on_event("plugin.progress", {
@@ -306,6 +315,8 @@ def select_node(
                 ),
             })
         return selected
+    except BranchReleaseFailed:
+        raise
     except Exception as exc:
         if on_event:
             on_event("plugin.progress", {
