@@ -62,7 +62,8 @@ class GenericPathsTest(unittest.TestCase):
     def test_repository_artifact_preserves_whitespace_paths(self):
         with tempfile.TemporaryDirectory() as work:
             repository = Path(work)
-            name = " answer\nfile.py "
+            # A long name also exercises base64 encoders that wrap at 76 columns.
+            name = " answer\n" + "long-name-" * 6 + "file.py "
             (repository / name).write_text("answer = 42\n")
             host = CommandWorkspace(repository, WORKTREE_PATHS)
             task = GenericTask(MODES.get("generic"), task_id="artifact", paths=WORKTREE_PATHS)
