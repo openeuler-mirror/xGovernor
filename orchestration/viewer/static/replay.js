@@ -189,19 +189,37 @@
 
   const detailLabels = {
     author_round: "出题轮次", branch_message: "分支对话", parent_choice: "选父",
-    node_stage: "阶段", retry: "重试", evaluation: "评分反馈", official_evaluation: "官方评测",
+    node_stage: "阶段", retry: "重试", evaluation: "评分反馈", evaluation_failed: "复评失败", official_evaluation: "官方评测",
   };
 
   function uctText(value) {
     return typeof value === "number" ? formatNumber(value) : "未访问";
   }
 
+  function failedAuthorRound(version) {
+    return version == null ? "未产出" : `失败，沿用 v${version}`;
+  }
+
+  function challengeText(result) {
+    if (!result) return "挑战中";
+    if (result.reason === "author_revision_failed") return "挑战未完成";
+    return result.success ? "挑战达成" : "挑战未通过";
+  }
+
   function detailText(name, d) {
     switch (name) {
-      case "author_round": return `第 ${(d.round ?? 0) + 1} 轮 · ${label(PHASE_TEXT, d.phase)} · ${d.trigger_nodes?.length ? "由 " + d.trigger_nodes.join("、") + " 触发" : "初稿"}${d.revision == null ? "" : " · v" + d.revision}${d.reason ? " · " + d.reason : ""}`;
+      case "author_round": {
+        const retained = d.revision ?? d.base_revision;
+        const status = d.phase === "failed" && retained != null ? failedAuthorRound(retained)
+          : label(PHASE_TEXT, d.phase) + (d.revision == null ? "" : " · v" + d.revision);
+        const trigger = d.trigger_nodes?.length ? "由 " + d.trigger_nodes.join("、") + " 触发" : "初稿";
+        return [`第 ${(d.round ?? 0) + 1} 轮`, status, trigger, d.reason].filter(Boolean).join(" · ");
+      }
       case "branch_message": return [d.attempt ? `补救 #${d.attempt}` : null, firstLine(d.summary), d.tools?.length ? "工具 " + d.tools.join(" → ") : null].filter(Boolean).join(" · ");
       case "parent_choice": return `第 ${d.round} 轮选父 · 访问 ${d.visits ?? 0} · UCT ${uctText(d.uct)}${d.candidates?.length > 1 ? ` · 候选 ${d.candidates.length} 个` : ""}`;
-      case "node_stage": return [label(STAGE_TEXT, d.stage), d.fork_source ? "由 " + d.fork_source + " 触发补出" : null, d.error_class].filter(Boolean).join(" · ");
+      case "node_stage": return [label(STAGE_TEXT, d.stage), d.failed_stage && label(STAGE_TEXT, d.failed_stage),
+        d.fork_source ? "由 " + d.fork_source + " 触发补出" : null, d.reason || d.error_class].filter(Boolean).join(" · ");
+      case "evaluation_failed": return [label(PURPOSE_TEXT, d.purpose), `v${d.revision}`, d.reason].filter(Boolean).join(" · ");
       case "retry": return `第 ${d.attempt} 次补救 · ${d.reason}`;
       case "evaluation": return `${label(PURPOSE_TEXT, d.purpose)} · v${d.revision ?? "?"} · ${formatNumber(d.score)}${d.checks?.length ? ` · ${d.checks.filter((c) => c.result === "pass").length}/${d.checks.length} 项通过` : ""}`;
       case "official_evaluation": return [d.status, d.reason].filter(Boolean).join(" · ");
@@ -234,7 +252,11 @@
     else {
       round.end = event.timestamp;
       round.failed = data.phase === "failed";
-      round.version = data.revision ?? null;
+      round.version = round.failed ? null : data.revision ?? null;
+      if (round.failed) {
+        round.retainedVersion = data.revision ?? data.base_revision ?? null;
+        round.failureReason = data.reason ?? null;
+      }
       round.diff = data.revision_diff ?? null;
     }
   }
@@ -258,7 +280,8 @@
         }
         challenge.sequences.push(sequence);
         if (name === "challenge_result") {
-          challenge.result = { success: data.success === true, mode: data.mode ?? null, passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], sequence };
+          challenge.result = { success: data.success === true, mode: data.mode ?? null,
+            passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], reason: data.reason ?? null, sequence };
         }
         if (parent) nodeOf(state, parent, sequence).sequences.push(sequence);
         return true;
@@ -270,7 +293,8 @@
         if (name === "author_round") {
           recordRound(state, event, data);
           node.role = "author";
-          node.status = data.phase === "started" ? "running" : data.phase;
+          if (data.base_revision == null) node.status = data.phase === "started" ? "running" : data.phase;
+          else node.status ??= "completed";
           if (data.revision != null) state.revision = data.revision;
         } else if (name === "node_stage") {
           if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
@@ -513,6 +537,13 @@
     return `${seconds} 秒`;
   }
 
+  function failureMessage(detail) {
+    const prefix = "algorithm failed: ";
+    if (typeof detail !== "string" || !detail.startsWith(prefix)) return detail;
+    const failure = parseJson(detail.slice(prefix.length));
+    return failure?.code === "NoCandidates" && typeof failure.message === "string" ? failure.message : detail;
+  }
+
   function summarize(record, state, atEnd) {
     const request = record.request || {};
     const run = record.run || {};
@@ -543,7 +574,9 @@
       cleanup: atEnd ? ((record.run && record.run.cleanup) || state.cleanup) : state.cleanup,
       official: atEnd ? officialEvaluation(record) : null,
       failure: atEnd ? (record.failure || null) : null,
-      challenge: challenge ? { text: challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未通过") : "挑战中", success: challenge.result ? challenge.result.success : null } : null,
+      failureReason: atEnd && status === "failed" ? failureMessage(record.failure?.message) : null,
+      challenge: challenge ? { text: challengeText(challenge.result), success: challenge.result?.success ?? null,
+        incomplete: challenge.result?.reason === "author_revision_failed" } : null,
       epochs: state.epochs.length,
     };
   }
@@ -567,20 +600,23 @@
           : "出题者开始编写评分脚本。";
         if (d.phase === "completed") return d.revision == null ? "出题者本轮未改动评分脚本。"
           : `出题者发布评分脚本 v${d.revision}${d.trigger_nodes?.length ? `（由 ${d.trigger_nodes.join("、")} 触发）` : ""}。`;
+        if (d.phase === "failed" && (d.revision ?? d.base_revision) != null) {
+          return `出题者第 ${(d.round ?? 0) + 1} 轮${failedAuthorRound(d.revision ?? d.base_revision)}。`;
+        }
         return `出题者第 ${(d.round ?? 0) + 1} 轮${label(PHASE_TEXT, d.phase)}。`;
       case "parent_choice": return `第 ${d.round} 轮：从 ${d.node_id} 扩展${d.candidates?.length > 1 ? `（${d.candidates.length} 个候选中 UCT 最高）` : ""}。`;
       case "node_stage":
         if (d.stage === "forking") return `${d.node_id} 从 ${d.parent_id || "父节点"} 分叉${d.fork_source ? `（由 ${d.fork_source} 触发补出）` : ""}。`;
         if (d.stage === "solving") return `${d.node_id} 开始解题。`;
         if (d.stage === "pending_score") return `${d.node_id} 解题完成，等待评分。`;
-        if (d.stage === "scoring") return `${d.node_id} 正在评分。`;
+          if (d.stage === "scoring") return `${d.node_id} 正在评分。`;
         return `${d.node_id} ${label(STAGE_TEXT, d.stage)}${d.error_class ? "：" + d.error_class : ""}。`;
       case "evaluation": return `${d.node_id} ${label(PURPOSE_TEXT, d.purpose)}：v${d.revision} 得分 ${formatNumber(d.score)}。`;
       case "branch_message": return `${d.node_id} 回复：${firstLine(d.summary) || "（无可见回复）"}`;
       case "retry": return `${d.node_id} 第 ${d.attempt} 次补救：${d.reason}。`;
       case "epoch": return `评分脚本更新到 v${d.revision}，整树重测 ${d.node_count} 个节点。`;
       case "challenge_started": return `${d.parent_id} 下的候选在 v${d.revision} 全部满分，发起满分挑战。`;
-      case "challenge_result": return d.success
+      case "challenge_result": return d.reason === "author_revision_failed" ? "挑战未完成：评分脚本修订失败。" : d.success
         ? `挑战达成：${(d.passed_nodes || []).join("、")} 通过新版评分脚本（${label(MODE_TEXT, d.mode)}）。`
         : `挑战未通过（${label(MODE_TEXT, d.mode)}）。`;
       case "search_stopped": return `停止搜索：${STOP_TEXT[d.reason] || d.reason || "—"}。`;
@@ -617,7 +653,9 @@
             case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}` };
             case "epoch": return { kind: "extension", label: "整树重测", text: `v${data.revision ?? "—"} · ${data.node_count ?? "—"} 个节点${typeof data.rescore_ms === "number" ? " · " + formatNumber(data.rescore_ms / 1000) + " 秒" : ""}` };
             case "challenge_started": return { kind: "extension", label: "满分挑战", text: `${data.parent_id ?? "—"} · v${data.revision ?? "—"} 全部满分`, node: data.parent_id };
-            case "challenge_result": return { kind: "extension", label: "挑战结果", text: `${data.success ? "达成" : "未通过"} · ${label(MODE_TEXT, data.mode)}${data.passed_nodes?.length ? " · 通过 " + data.passed_nodes.join("、") : ""}`, node: data.parent_id };
+            case "challenge_result": return { kind: "extension", label: "挑战结果", node: data.parent_id,
+              text: data.reason === "author_revision_failed" ? "未完成 · 评分脚本修订失败"
+                : `${data.success ? "达成" : "未通过"} · ${label(MODE_TEXT, data.mode)}${data.passed_nodes?.length ? " · 通过 " + data.passed_nodes.join("、") : ""}` };
             default:
               if (typeof data.summary === "string") return { kind: "extension", label: "进度", text: data.summary };
               if (payload.name === "plugin.completed") return { kind: "extension", label: "算法完成", text: data.result?.summary ?? "" };
@@ -638,6 +676,8 @@
     FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
     fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
+    failedAuthorRound,
+    failureMessage,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Replay = api;
