@@ -1215,6 +1215,7 @@ dependencies = [
  "platform-sandbox",
  "platform-storage",
  "rusqlite",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",
@@ -1229,6 +1230,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",

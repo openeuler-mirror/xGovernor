@@ -40,6 +40,7 @@ struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
+    #[cfg(not(target_os = "macos"))]
     fn read(pid: u32) -> Result<Self> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
         // The command name may contain spaces and parentheses.
@@ -55,6 +56,50 @@ impl ProcessIdentity {
                 .get(19)
                 .ok_or("missing process start time")?
                 .to_string(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read(pid: u32) -> Result<Self> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // proc_pidinfo fills the whole structure on success.
+        let count = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if count != size {
+            return Err("could not read process identity".into());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pid != pid || info.pbi_status == libc::SZOMB {
+            return Err("process has exited".into());
+        }
+        let mut boot = [0u8; 64];
+        let mut len = boot.len();
+        if unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                boot.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            pid,
+            boot_id: std::ffi::CStr::from_bytes_until_nul(&boot[..len])?
+                .to_str()?
+                .into(),
+            start_ticks: format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec),
         })
     }
 

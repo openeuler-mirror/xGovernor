@@ -71,8 +71,8 @@ impl WorktreeProvider {
     }
 
     pub fn open(mut config: WorktreeConfig) -> Result<Self> {
-        if !cfg!(target_os = "linux") {
-            return Err(unsupported("host process supervision requires Linux"));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(unsupported("host process supervision requires Linux or macOS"));
         }
         if !config.state_dir.is_absolute() || !config.source_repository.is_absolute() {
             return Err(invalid("state and source paths must be absolute"));

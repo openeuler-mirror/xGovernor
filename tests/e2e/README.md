@@ -2,7 +2,7 @@
 
 These two opt-in tests require a production bundle installed into a private
 `XG_GO_E2E_HOME`, an E2B template for each task, host Docker instance images,
-OpenCode 2.3.0, a model credential in the environment and a configured host
+OpenCode 2.2.6 or later, a model credential in the environment and a configured host
 `swebench_python`. They never substitute a backend, algorithm or OpenCode.
 Missing explicit inputs skip both scenarios with a reason.
 

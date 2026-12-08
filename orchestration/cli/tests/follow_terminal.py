@@ -21,7 +21,7 @@ for key in (b"q", b"\x1b", b"\x03"):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
     child = subprocess.Popen([cli, "--config", config, "status", run, "--after-sequence", "0"],
                              stdin=slave, stdout=slave, stderr=slave)
-    os.close(slave)
+    # Keep the slave open while draining final output on macOS.
     try:
         output = b""
         deadline = time.monotonic() + 5
@@ -47,6 +47,7 @@ for key in (b"q", b"\x1b", b"\x03"):
         if child.poll() is None:
             child.kill()
             child.wait()
+        os.close(slave)
         os.close(terminal)
 
 for flags in ([], ["--json"]):

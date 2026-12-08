@@ -511,7 +511,7 @@ fn request(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0, E2B and the configured real model"]
+#[ignore = "requires OpenCode 2.2.6+, E2B and the configured real model"]
 async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
     let provider = E2bProvider::new();
     let owner = format!("opencode-test-{}", uuid::Uuid::new_v4());
@@ -655,13 +655,13 @@ async fn operation_binding_rejects_stale_and_cross_session_requests() {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and a configured login"]
+#[ignore = "requires OpenCode 2.2.6+ and a configured login"]
 async fn online_exposes_native_web_tools() -> TestResult {
     check_web_tools(AgentNetworkPolicy::AllowInternet).await
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and a configured login"]
+#[ignore = "requires OpenCode 2.2.6+ and a configured login"]
 async fn offline_hides_native_web_tools() -> TestResult {
     check_web_tools(AgentNetworkPolicy::Offline).await
 }
@@ -717,7 +717,7 @@ type TestResultSession =
     Result<(OpenCodeRuntime, Arc<Session>, tempfile::TempDir), Box<dyn std::error::Error>>;
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
+#[ignore = "requires OpenCode 2.2.6+ and the configured real model"]
 async fn controlled_active_plugins() -> TestResult {
     let (runtime, s, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let inventory = checked(s.api.get("/api/plugin").await)?;
@@ -762,7 +762,7 @@ async fn controlled_active_plugins() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0"]
+#[ignore = "requires OpenCode 2.2.6+"]
 async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
     let (runtime, s, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let info = checked(s.api.get("/api/info").await)?;
@@ -805,7 +805,7 @@ async fn turn_timeout_reports_deadline_failure() -> TestResult {
     });
     let bridge = Bridge::new(backend, "control".into(), AgentLimits::default(), &[]);
     *bridge.session.write().await = "native".into();
-    let mut command = private_opencode_command(Path::new("/usr/bin/sleep"), root.path());
+    let mut command = private_opencode_command(Path::new("sleep"), root.path());
     let child = ControlledChild::spawn(command.arg("60"), ProcessGroup::Own)?;
     let session = Session {
         child: Mutex::new(child),
@@ -991,7 +991,7 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let mut command = private_opencode_command(Path::new("/usr/bin/sleep"), root.path());
+    let mut command = private_opencode_command(Path::new("sleep"), root.path());
     let runtime = OpenCodeRuntime::new("/unused");
     let session = Arc::new(Session {
         child: Mutex::new(ControlledChild::spawn(
@@ -1090,7 +1090,7 @@ async fn complete_turn_with_partial_usage(fail_cleanup: bool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for three minutes"]
+#[ignore = "requires OpenCode 2.2.6+ and the configured real model; runs for three minutes"]
 async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
     let dir = tempfile::tempdir()?;
     let backend = platform_sandbox::local::local_backend(dir.path().into(), None, None, None)?;
@@ -1147,7 +1147,7 @@ async fn turn_timeout_keeps_candidate_state_and_usage() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
+#[ignore = "requires OpenCode 2.2.6+ and the configured real model"]
 async fn restored_session_waits_for_plugin_activation_before_turn() -> TestResult {
     let (runtime, source, _dir) = controlled_session(AgentNetworkPolicy::Offline).await?;
     let snapshot = checked(runtime.export_state("boundary").await)?;

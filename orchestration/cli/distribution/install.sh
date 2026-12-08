@@ -82,15 +82,16 @@ esac
 case "$version" in
     ''|*[!a-zA-Z0-9.+-]*) fail "use install.sh from a built release" ;;
 esac
-[ "$(uname -s)" = Linux ] || fail "Linux is required"
+os=$(uname -s)
 arch=$(uname -m)
-case "$arch" in
-    aarch64|x86_64) ;;
-    *) fail "unsupported architecture: $arch" ;;
+case "$os/$arch" in
+    Linux/aarch64|Linux/x86_64) platform=linux ;;
+    Darwin/arm64|Darwin/x86_64) platform=darwin ;;
+    *) fail "unsupported host: $os $arch" ;;
 esac
 : "${HOME:?Set HOME to your home directory}"
 work=$(mktemp -d) || fail "cannot create a temporary directory"
-log=$(mktemp "${TMPDIR:-/tmp}/xg-install.XXXXXXXX.log") || {
+log=$(mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX") || {
     rm -rf -- "$work"
     fail "cannot create an installation log"
 }
@@ -159,22 +160,26 @@ step() {
 
 verify_package() {
     name=$1
-    archive="$name-$version-linux-$arch.tar.gz"
+    archive="$name-$version-$platform-$arch.tar.gz"
     fetch "$archive" || fail "could not obtain $archive"
     fetch "$archive.sha256" || fail "could not obtain $archive.sha256"
     checksum=$(cat "$work/$archive.sha256") || fail "could not read $archive.sha256"
     digest=${checksum%% *}
     [ "$checksum" = "$digest  $archive" ] || fail "invalid checksum file for $archive"
-    (cd "$work" && printf '%s\n' "$checksum" | sha256sum --check --strict -) ||
-        fail "checksum verification failed for $archive"
-    python3 -I - "$work" "$archive" "$name" "$version" "$arch" <<'PY' || fail "could not unpack or identify $archive"
+    python3 -I - "$work" "$archive" "$name" "$version" "$arch" "$platform" "$digest" <<'PY' || fail "could not verify or unpack $archive"
+import hashlib
 import json
 from pathlib import Path
 import sys
 import tarfile
 
-root, filename, name, version, arch = sys.argv[1:]
+root, filename, name, version, arch, platform, digest = sys.argv[1:]
 root = Path(root)
+if not (3, 11) <= sys.version_info[:2] <= (3, 14):
+    sys.exit("Use Python 3.11–3.14 matching the bundle")
+with (root / filename).open("rb") as stream:
+    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+        sys.exit("Checksum verification failed")
 with tarfile.open(root / filename, "r:gz") as archive:
     members = archive.getmembers()
     if any(Path(member.name).parts[:1] != (name,) for member in members):
@@ -197,12 +202,12 @@ with tarfile.open(root / filename, "r:gz") as archive:
             member.mode &= 0o755
         archive.extractall(root, members=members)
 info = json.loads((root / name / "distribution.json").read_bytes())
-if (info["name"], info["version"], info["machine"]) != (name, version, arch):
+if (info["name"], info["version"], info["machine"], info.get("platform", "linux")) != (name, version, arch, platform):
     sys.exit("Archive identity does not match the release")
 PY
 }
 
-printf 'Installing xg-go %s (linux-%s)\n' "$version" "$arch"
+printf 'Installing xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
 # Verify and extract every selected package before making any installation changes.
 for name in $packages; do
     step "Verifying $name package" verify_package "$name"

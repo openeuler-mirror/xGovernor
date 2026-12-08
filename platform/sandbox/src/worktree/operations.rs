@@ -162,12 +162,19 @@ impl OperationExec for WorktreeOperations {
         let mut args = vec![
             "-I".into(),
             "-c".into(),
+            #[cfg(not(target_os = "macos"))]
             concat!(
                 include_str!("../docker/image/command_tree.py"),
                 "\n",
                 include_str!("guard.py")
             )
             .into(),
+            #[cfg(target_os = "macos")]
+            include_str!("launch_macos.py").into(),
+            #[cfg(target_os = "macos")]
+            include_str!("guard_macos.py").into(),
+            #[cfg(target_os = "macos")]
+            std::process::id().to_string(),
             self.scratch
                 .join("execution.lock")
                 .to_string_lossy()
@@ -452,9 +459,10 @@ mod receipt_tests {
     #[tokio::test]
     async fn unknown_cleanup_fences_direct_workspace_access() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("target");
-        let backend = WorktreeOperations::new(dir.path().into(), dir.path().into()).unwrap();
-        let source = dir.path().join("export");
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("target");
+        let backend = WorktreeOperations::new(root.clone(), root.clone()).unwrap();
+        let source = root.join("export");
         std::fs::write(&source, b"source").unwrap();
         let handle = backend
             .export()

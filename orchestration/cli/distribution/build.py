@@ -182,8 +182,12 @@ def main():
     parser.add_argument('--target', choices=TARGETS, help='Rust target with a configured toolchain and linker')
     parser.add_argument('--profile', choices=['dev', 'release'], default='release')
     args = parser.parse_args()
-    if sys.platform != 'linux' or os.uname().machine not in ('aarch64', 'x86_64'):
-        parser.error('build on Linux aarch64 or x86_64')
+    host_machine = os.uname().machine
+    supported = {'linux': ('aarch64', 'x86_64'), 'darwin': ('arm64', 'x86_64')}
+    if host_machine not in supported.get(sys.platform, ()):
+        parser.error('build on Linux or macOS with a supported 64-bit CPU')
+    if args.target and sys.platform != 'linux':
+        parser.error('--target is for Linux cross-builds; build natively on macOS')
     if not (3, 11) <= sys.version_info[:2] <= (3, 14) or sys.implementation.name != 'cpython':
         parser.error('CPython 3.11–3.14 is required by the wheel lock')
     root = Path(__file__).resolve().parents[3]
@@ -194,10 +198,9 @@ def main():
     commit = git('rev-parse', '--verify', '--end-of-options', f'{args.commit}^{{commit}}')
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    host_machine = os.uname().machine
     machine, npm_cpu = TARGETS[args.target] if args.target else (host_machine, None)
     wheel_platform = f'manylinux2014_{machine}' if machine != host_machine else None
-    metadata = {'commit': commit, 'machine': machine, 'python': list(sys.version_info[:2])}
+    metadata = {'commit': commit, 'platform': sys.platform, 'machine': machine, 'python': list(sys.version_info[:2])}
     with tempfile.TemporaryDirectory(prefix='.xgovernor-build-', dir=output) as temporary:
         work = Path(temporary)
         source = args.source_dir.resolve() if args.source_dir else work / 'source'
@@ -205,7 +208,7 @@ def main():
             workspace = tomllib.loads((source / 'Cargo.toml').read_text(encoding='utf-8'))
             version = workspace['workspace']['package']['version']
             names = ('xg-go', 'xg-server')
-            archives = [work / f'{name}-{version}-linux-{metadata["machine"]}.tar.gz' for name in names]
+            archives = [work / f'{name}-{version}-{sys.platform}-{metadata["machine"]}.tar.gz' for name in names]
             launcher = work / 'install.sh'
             outputs = [p for archive in archives for p in (archive, archive.with_name(archive.name + '.sha256'))]
             outputs.append(launcher)

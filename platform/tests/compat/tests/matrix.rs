@@ -438,10 +438,10 @@ async fn probe_keys_are_stable_and_credential_sensitive() {
 #[tokio::test]
 async fn opencode_admission_checks_the_version_floor() {
     for (version, accepted) in [
-        (MIN_OPENCODE_VERSION, true),
+        ("2.2.6", true),
         ("2.4.0", true),
         ("2.4.0-rc.1", false),
-        ("2.2.9", false),
+        ("2.2.5", false),
         ("invalid", false),
     ] {
         let fixture = Fixture::new(Adapter::OpenCode, false);

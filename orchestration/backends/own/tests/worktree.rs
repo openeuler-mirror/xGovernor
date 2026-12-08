@@ -1,5 +1,5 @@
 //! Execution contract coverage with real Git worktrees and a deterministic Agent.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
     collections::BTreeSet,
@@ -165,7 +165,7 @@ impl TestDirectory {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("worktree-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(path.canonicalize().unwrap())
     }
 }
 
@@ -1015,14 +1015,16 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
         })
         .await
         .unwrap();
-    request.context.timeout_ms = Some(3_000);
+    // Starting the real process supervisor and restoring Git files can take
+    // several seconds. Check release latency only after the stop gate is entered.
+    request.context.timeout_ms = Some(15_000);
     gate.active.store(true, Ordering::SeqCst);
     let call = request.context.clone();
     let task = tokio::spawn({
         let backend = backend.clone();
         async move { backend.diff(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+    tokio::time::timeout(Duration::from_secs(12), gate.entered.notified())
         .await
         .unwrap();
     let patch = tokio::time::timeout(Duration::from_secs(1), task)

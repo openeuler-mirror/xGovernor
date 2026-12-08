@@ -64,7 +64,7 @@ class InstallTest(unittest.TestCase):
                 .read_text()
                 .replace("@XG_VERSION@", "0.1.0")
             )
-            archive = release / f"xg-go-0.1.0-linux-{os.uname().machine}.tar.gz"
+            archive = release / f"xg-go-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
             config = home / ".config/xg-go/config.json"
             env = dict(
                 os.environ,
@@ -81,6 +81,7 @@ class InstallTest(unittest.TestCase):
                             "name": "xg-go",
                             "version": "0.1.0",
                             "commit": commit,
+                            "platform": sys.platform,
                             "machine": os.uname().machine,
                             "python": list(sys.version_info[:2]),
                             "files": install.inventory(bundle),
@@ -251,6 +252,9 @@ class InstallTest(unittest.TestCase):
             (bootstrap / 'bootstrap.py').write_text('# distribution initializer')
             (bootstrap / 'helper.py').write_text('# distribution helper')
             (bootstrap / 'command_tree.py').write_text('# distribution command supervisor')
+            replay = Path('viewer/static/replay.js')
+            (bundle / replay).parent.mkdir(parents=True)
+            (bundle / replay).write_text('module.exports = {}')
             (bundle / 'bin/xg-go').touch()
             script = bundle / 'share/bash-completion/xg-go'
             script.parent.mkdir()
@@ -264,7 +268,7 @@ class InstallTest(unittest.TestCase):
 
             (bundle / 'distribution.json').write_text(json.dumps({
                 'name': 'xg-go', 'version': '0.1.0', 'commit': 'test-commit',
-                'python': list(sys.version_info[:2]), 'machine': os.uname().machine,
+                'python': list(sys.version_info[:2]), 'platform': sys.platform, 'machine': os.uname().machine,
                 'files': install.inventory(bundle),
             }))
             keys = []
@@ -289,6 +293,7 @@ class InstallTest(unittest.TestCase):
                     for path in (link, completion):
                         self.assertIn(f'Skipping existing file: {path}', output.getvalue())
                         self.assertEqual(path.read_text(), 'user file')
+                self.assertEqual((prefix / replay).read_bytes(), (bundle / replay).read_bytes())
                 installed = prefix / 'share/xgovernor/docker-bootstrap'
                 for helper in bootstrap.iterdir():
                     self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())
@@ -385,7 +390,7 @@ class InstallTest(unittest.TestCase):
             config = root / 'settings/credentials'
             (bundle / install.DISTRIBUTION).write_text(json.dumps({
                 'name': 'xg-go', 'python': list(sys.version_info[:2]),
-                'machine': os.uname().machine, 'files': {},
+                'platform': sys.platform, 'machine': os.uname().machine, 'files': {},
             }))
             with (
                 patch.dict(os.environ, {'HOME': str(root)}),
@@ -409,7 +414,7 @@ class InstallTest(unittest.TestCase):
             for entry in ('bin/xg-server', 'install.py', install.DISTRIBUTION):
                 (source / entry).touch()
             distribution = {'name': 'xg-server', 'version': '0.1.0', 'commit': 'test'}
-            with patch.object(os, 'setxattr', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+            with patch.object(os, 'setxattr', create=True, side_effect=OSError(errno.ENOTSUP, 'unsupported')):
                 install.install(source, prefix, None, distribution, False, journal, retired, -1)
             user = prefix / 'share/user-file'
             user.write_text('user data')

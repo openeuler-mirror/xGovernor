@@ -31,7 +31,7 @@ pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<TempDir> 
         &mut budget,
     )?;
     for entry in entries(&git)? {
-        let name = entry?.file_name();
+        let name = entry?;
         if name.to_str().is_some_and(|name| {
             name.strip_prefix("sharedindex.").is_some_and(|sha| {
                 sha.len() == hash_len && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -127,7 +127,7 @@ fn mirror(
         "workspace directory depth limit exceeded"
     );
     for entry in entries(directory_fd)? {
-        let name = entry?.file_name();
+        let name = entry?;
         if name == ".git" {
             continue;
         }
