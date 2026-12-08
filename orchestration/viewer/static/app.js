@@ -627,6 +627,66 @@
     return parts;
   }
 
+  const STEP_KIND_TEXT = { reply: "回复", thought: "思考", tool: "工具" };
+  const AVAILABILITY_TEXT = { complete: "完整", partial: "部分", unavailable: "未采集" };
+  const TOOL_STATUS_TEXT = { completed: "完成", error: "出错", failed: "失败", running: "进行中", pending: "等待", cancelled: "已取消" };
+
+  function stepDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+    return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+  }
+
+  // One step of an agent turn: time, kind, what it did, then its excerpts.
+  function traceStep(step, start) {
+    const observed = step.timing_source === "observed";
+    const at = typeof step.at === "number" && typeof start === "number"
+      ? (observed ? "≈" : "") + "+" + stepDuration(step.at - start)
+      : "";
+    const head = el("div", { class: "trace-head" },
+      el("span", { class: "trace-at mono", text: at || "—" }),
+      el("span", { class: "trace-kind " + (step.kind || "other"), text: STEP_KIND_TEXT[step.kind] || step.kind || "步骤" }));
+    if (step.kind === "tool") {
+      head.append(el("span", { class: "mono", text: String(step.tool || "—") }));
+      if (step.status) head.append(el("span", { class: "pill" + (/error|fail/.test(step.status) ? " bad" : ""), text: TOOL_STATUS_TEXT[step.status] || step.status }));
+    }
+    const duration = stepDuration(step.duration_ms);
+    if (duration) head.append(el("span", { class: "muted", text: (observed ? "约 " : "") + duration }));
+    const item = el("li", { class: "trace-step" }, head);
+    const cut = step.truncated ? "（已截断）" : "";
+    if (step.kind === "tool") {
+      if (step.args_excerpt) item.append(el("div", { class: "trace-args mono", text: String(step.args_excerpt) }));
+      if (step.output_excerpt) item.append(collapsible("输出" + cut, String(step.output_excerpt), false));
+    } else if (step.text_excerpt) {
+      item.append(el("div", { class: "prose trace-text" + (step.kind === "thought" ? " muted" : ""), text: String(step.text_excerpt) + (cut ? "\n" + cut : "") }));
+    }
+    return item;
+  }
+
+  // Agent turns bound to this node, read up to the replay cursor.
+  function nodeTraces(state, node) {
+    const traces = window.XGTurnTraces
+      ? window.XGTurnTraces.readTurnTraces(ui.record, { node_id: node.id, through_seq: currentSequence() })
+      : [];
+    if (!traces.length) return [];
+    const parts = [el("h2", { text: "执行轨迹" })];
+    traces.forEach((trace, index) => {
+      const tools = trace.steps.filter((step) => step.kind === "tool").length;
+      const title = [`第 ${index + 1} 回合`, trace.attempt ? `补救 #${trace.attempt}` : null,
+        `${trace.steps.length} 步` + (tools ? `（工具 ${tools}）` : ""),
+        AVAILABILITY_TEXT[trace.availability] || trace.availability].filter(Boolean).join(" · ");
+      let content;
+      if (!trace.steps.length) {
+        content = el("p", { class: "none", text: trace.availability === "unavailable" ? "该 Agent 没有提供这一回合的步骤。" : "这一回合没有步骤。" });
+      } else {
+        const start = trace.steps.map((step) => step.at).find((at) => typeof at === "number");
+        content = el("ol", { class: "trace" }, trace.steps.map((step) => traceStep(step, start)));
+        if (trace.availability === "partial") content = el("div", {}, el("p", { class: "muted", text: "Agent 只提供了部分字段，缺少的内容不显示。" }), content);
+      }
+      parts.push(collapsible(title, content, index === traces.length - 1));
+    });
+    return parts;
+  }
+
   // Author node: one entry per draft or revision, with its trigger and script diff.
   function authorRounds(state) {
     if (!state.authorRounds.length) return [];
@@ -670,7 +730,7 @@
     if (node.failure !== null) mcts.push(["回合失败", el("span", { class: "prose", text: node.failure || "（无原因）" })]);
     if (mcts.length) parts.push(el("h2", { text: "MCTS" }), fields(mcts));
     if (node.role === "author") parts.push(...authorRounds(state));
-    parts.push(...nodeStages(state, node), ...nodeEvaluations(state, node), ...nodeMessages(state, node));
+    parts.push(...nodeStages(state, node), ...nodeEvaluations(state, node), ...nodeMessages(state, node), ...nodeTraces(state, node));
     for (const challenge of state.challenges.filter((item) => item.parent === node.id)) {
       const result = challenge.result;
       parts.push(el("h2", { text: "满分挑战" }), fields([
