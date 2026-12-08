@@ -109,8 +109,21 @@ class PluginOwnershipTest(unittest.TestCase):
                     self.assertIn("`xg_go_command`", generic)
                     self.assertNotIn("--algorithm", generic)
                     install(root, algorithms=("mcts", "xg-go"))
+                    skill_root = home / ".xiaoo" if platform == "xiaoo" else root
+                    skill = (skill_root / "skills/xg-go/SKILL.md").read_text()
+                    _, description, body = skill.split("---", 2)
+                    for text in (description, body):
+                        self.assertIn("a goal that clearly needs no code changes", text)
+                        self.assertIn("explain in one line why search is unnecessary and answer directly", text)
+                        self.assertIn("only if the user explicitly asks again in a later turn", text)
                     self.assertEqual(prompt("xg-go"), generic)
-                    self.assertIn("--algorithm mcts", prompt("mcts"))
+                    mcts = prompt("mcts")
+                    self.assertIn('Pass "mcts" as the algorithm by prepending "--algorithm mcts"', mcts)
+                    for installed_prompt in (generic, mcts):
+                        self.assertIn("Search is unnecessary for this request because it needs no code changes.",
+                                      installed_prompt)
+                        self.assertIn("Do not call any xg-go tool on that turn", installed_prompt)
+                        self.assertIn("If the user explicitly asks again in a later turn", installed_prompt)
                     install(root)
                     self.assertEqual(prompt("xg-go"), generic)
                     self.assertIsNone(prompt("mcts"))

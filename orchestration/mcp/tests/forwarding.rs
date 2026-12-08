@@ -190,12 +190,8 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
         assert_eq!(responses.len(), 3);
         assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "xg-go");
-        let names: Vec<_> = responses[1]["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["name"].as_str().unwrap())
-            .collect();
+        let tools = responses[1]["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools.iter().map(|v| v["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
             [
@@ -208,6 +204,16 @@ async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply
                 "run_follow"
             ]
         );
+        for name in ["run_start", "xg_go_command"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("a goal that clearly needs no code changes"));
+            assert!(description
+                .contains("explain in one line why search is unnecessary and answer directly"));
+            assert!(description.contains("only if the user explicitly asks again in a later turn"));
+            assert!(description
+                .contains("Runs usually take several minutes and start multiple Agent sessions."));
+        }
         let mut conflicting = arguments.clone();
         conflicting["algorithm"] = json!("other");
         let rejection = server

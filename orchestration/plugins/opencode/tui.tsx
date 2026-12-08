@@ -199,14 +199,23 @@ function startReceipt(state) {
 // Work backwards within this session. A new /mcts submission supersedes its
 // predecessor immediately, including the interval before the host assigns an ID.
 function sessionTree(messages) {
+  let turnEnded = false
+  let calledXgGo = false
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
-    if (message.type === "user" && isNewMctsCommand(message.text))
+    if (message.type === "idle") {
+      turnEnded = true
+      calledXgGo = false
+    }
+    if (message.type === "user" && isNewMctsCommand(message.text)) {
+      if (turnEnded && !calledXgGo) return
       return { pending: "等待任务受理…" }
+    }
     if (message.type !== "assistant") continue
     for (let j = message.content.length - 1; j >= 0; j--) {
       const part = message.content[j]
       if (part.type !== "tool") continue
+      if (part.name.startsWith("xg-go_") || part.name === "xg_go_live_follow") calledXgGo = true
       const state = part.state
       const args = state.input ?? part.input ?? {}
       if (part.name === "xg_go_live_follow" || part.name === "xg-go_run_follow") {
