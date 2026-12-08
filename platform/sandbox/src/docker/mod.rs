@@ -1075,7 +1075,7 @@ esac
     async fn docker_search_and_cancelled_read_leave_the_container_available() {
         use platform_contracts_operation::{
             capability::{exec::ExecRequest, search::GlobRequest},
-            BackendPath, OperationError,
+            BackendPath, ExecutionState, OperationContext, OperationError,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -1168,6 +1168,30 @@ print(json.dumps(dict(ok=True, value=helper.handle(request))))
         assert_eq!(output.exit_code, Some(128 + libc::SIGTERM));
         assert_eq!(output.stdout, b"done");
         assert!(!output.timed_out);
+
+        let request = ExecRequest {
+            command: dir.join("missing-command").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let invalid_context = OperationContext {
+            turn_id: "stale".into(),
+            operation_id: "tool".into(),
+        };
+        let rejected = crate::execution::OPERATION_CONTEXT
+            .scope(invalid_context, backend.exec().exec(request.clone()))
+            .await
+            .unwrap_err();
+        let unlaunched = backend.exec().exec(request).await.unwrap_err();
+        for error in [rejected, unlaunched] {
+            assert!(matches!(
+                error,
+                OperationError::ExecutionInterrupted {
+                    state: ExecutionState::NotStarted,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(control.state().unwrap(), "ready");
     }
 
     #[test]

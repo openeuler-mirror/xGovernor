@@ -1,6 +1,6 @@
 //! Ownership and admission for supervised commands on one backend.
 use crate::execution::OPERATION_CONTEXT;
-use platform_contracts_operation::{OperationContext, OperationError};
+use platform_contracts_operation::{ExecutionState, OperationContext, OperationError};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -62,6 +62,28 @@ impl Flight {
 fn failure(message: impl Into<String>) -> OperationError {
     OperationError::Transport {
         message: message.into(),
+    }
+}
+
+pub(crate) fn not_started(message: impl ToString) -> OperationError {
+    not_started_with_stderr(message, Vec::new())
+}
+
+pub(crate) fn not_started_with_stderr(message: impl ToString, stderr: Vec<u8>) -> OperationError {
+    OperationError::ExecutionInterrupted {
+        message: message.to_string(),
+        stdout: Vec::new(),
+        stderr,
+        state: ExecutionState::NotStarted,
+        exit_code: None,
+        timed_out: None,
+    }
+}
+
+pub(crate) fn classify_before_dispatch(error: OperationError) -> OperationError {
+    match error {
+        OperationError::Transport { message } => not_started(message),
+        error => error,
     }
 }
 
@@ -131,9 +153,9 @@ impl CommandControl {
         exclusive: bool,
     ) -> Result<Arc<Flight>, OperationError> {
         let mut state = self.state.lock().unwrap();
-        Self::check(&state, context.as_ref())?;
+        Self::check(&state, context.as_ref()).map_err(classify_before_dispatch)?;
         if exclusive && !state.flights.is_empty() {
-            return Err(failure("another worktree command is active"));
+            return Err(not_started("another worktree command is active"));
         }
         let flight = Flight::new(context.unwrap_or_else(|| OperationContext {
             turn_id: String::new(),

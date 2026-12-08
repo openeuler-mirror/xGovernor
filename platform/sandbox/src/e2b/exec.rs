@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use super::backend::{E2bBackendState, DEFAULT_SHELL};
 use super::error::E2bFailure;
-use crate::exec_control::Flight;
+use crate::exec_control::{classify_before_dispatch, Flight};
 use crate::execution::OPERATION_CONTEXT;
 
 pub(super) const PROCESS_GUARD: &str = concat!(
@@ -164,8 +164,7 @@ impl E2bExecFailure {
     }
 
     fn definitely_not_started(&self) -> bool {
-        use super::error::E2bFailureKind::*;
-        matches!(self.failure.kind, Dns | Connect | Tls)
+        self.execution_state == Some(ExecutionState::NotStarted)
             || matches!(
                 self.operation_error,
                 Some(OperationError::NotFound { .. } | OperationError::PermissionDenied { .. })
@@ -224,9 +223,12 @@ pub(crate) async fn start_process(
     state: &E2bBackendState,
     request: E2bStartProcess,
 ) -> Result<E2bExecOutput, E2bExecFailure> {
-    state.ensure_active().map_err(|error| {
-        E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error)
-    })?;
+    state
+        .ensure_active()
+        .map_err(classify_before_dispatch)
+        .map_err(|error| {
+            E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error)
+        })?;
     let context = OPERATION_CONTEXT.try_with(Clone::clone).ok();
     let flight = state
         .execution
@@ -348,6 +350,14 @@ async fn supervise_flight(
                                 output.stdout.truncate(pos);
                                 output.exit_code = exit_code;
                                 output.timed_out = timed_out;
+                                if complete && pos == 0 && exit_code.is_none() && !timed_out {
+                                    let mut error = E2bExecFailure::transport(E2bFailure::protocol(
+                                        "E2B command rejected before launch",
+                                    ));
+                                    error.execution_state = Some(ExecutionState::NotStarted);
+                                    error.stderr = output.stderr;
+                                    break 'flight (Err(error), true);
+                                }
                                 if complete && !signal_sent && !stopped && exit_code.is_some() {
                                     break 'flight (Ok(output), true);
                                 }
@@ -549,6 +559,7 @@ async fn open_process_response(
             })?
     }
     .map_err(|error| {
+        use super::error::E2bFailureKind::{Connect, Dns, Tls};
         let failure = E2bFailure::from_reqwest("failed to observe e2b process", error);
         failure.log(
             "start_process",
@@ -556,7 +567,11 @@ async fn open_process_response(
             None,
             started_at.elapsed().as_millis(),
         );
-        E2bExecFailure::transport(failure)
+        let mut error = E2bExecFailure::transport(failure);
+        if start && matches!(error.failure.kind, Dns | Connect | Tls) {
+            error.execution_state = Some(ExecutionState::NotStarted);
+        }
+        error
     })?;
 
     if !response.status().is_success() {

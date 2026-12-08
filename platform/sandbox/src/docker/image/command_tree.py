@@ -70,9 +70,9 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True,
         )
-    except OSError as error:
+    except (OSError, ValueError) as error:
         output("stderr", str(error).encode())
-        return 127, False
+        return None, False
     deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else None
     streams = (child.stdout, child.stderr)
     with child.stdout, child.stderr, selectors.DefaultSelector() as selector:

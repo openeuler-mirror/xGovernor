@@ -1,5 +1,6 @@
 use super::HELPER_PROTOCOL;
 use super::{args, control::Control, DockerConfig};
+use crate::exec_control::{not_started, not_started_with_stderr};
 use crate::execution::OPERATION_CONTEXT;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -79,14 +80,14 @@ impl DockerBackend {
             .expires_at_ms
             .is_some_and(|expiry| super::now_ms() >= expiry)
         {
-            return Err(failure("Docker environment has expired"));
+            return Err(not_started("Docker environment has expired"));
         }
         if (framed || !writes)
             && stop.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         {
-            return Err(failure("Docker command cancelled before dispatch"));
+            return Err(not_started("Docker command cancelled before dispatch"));
         }
-        let changed = self.control.watch_generation(epoch).map_err(failure)?;
+        let changed = self.control.watch_generation(epoch).map_err(not_started)?;
         tokio::pin!(changed);
         if let Some(context) = context {
             let turn = self.control.turn.lock().unwrap();
@@ -94,13 +95,13 @@ impl DockerBackend {
                 .as_ref()
                 .is_some_and(|(id, cancelled)| id == &context.turn_id && !cancelled)
             {
-                return Err(failure("stale or cancelled tool context"));
+                return Err(not_started("stale or cancelled tool context"));
             }
             request["operation_id"] = json!(context.operation_id);
             request["turn_id"] = json!(context.turn_id);
         }
-        if self.control.state().map_err(failure)? != "ready" {
-            return Err(failure(
+        if self.control.state().map_err(not_started)? != "ready" {
+            return Err(not_started(
                 "container unavailable: cleanup or resource protection pending",
             ));
         }
@@ -111,11 +112,11 @@ impl DockerBackend {
         request["protocol"] = json!(HELPER_PROTOCOL);
         request["termination_grace_ms"] =
             json!(crate::process_group::TERMINATION_GRACE.as_millis() as u64);
+        let input = Some(serde_json::to_vec(&request).map_err(not_started)?);
         if writes {
-            self.control.set("executing").map_err(failure)?;
+            self.control.set("executing").map_err(not_started)?;
         }
         let argv = self.helper_args();
-        let input = Some(serde_json::to_vec(&request).map_err(failure)?);
         let output = if framed {
             let stopped = async {
                 tokio::select! { _ = &mut stop => {}, _ = &mut changed => {} }
@@ -347,6 +348,9 @@ impl OperationExec for DockerBackend {
         }
         let timeout =
             platform_deployment::limits::min_limit(timeout, self.config.limits.max_timeout_ms);
+        if request.shell.is_some() && !request.args.is_empty() {
+            return Err(not_started("shell execution does not support args"));
+        }
         let env: std::collections::BTreeMap<_, _> =
             request.env.unwrap_or_default().into_iter().collect();
         let value = self.call(json!({"op":"exec", "command":request.command,"args":request.args,"shell":request.shell,
@@ -357,6 +361,15 @@ impl OperationExec for DockerBackend {
             .as_i64()
             .and_then(|code| i32::try_from(code).ok());
         let Some(exit_code) = exit_code else {
+            if value.get("exit_code").is_some_and(Value::is_null)
+                && value["timed_out"] == false
+                && stdout.is_empty()
+            {
+                return Err(not_started_with_stderr(
+                    "Docker command rejected before launch",
+                    stderr,
+                ));
+            }
             return Err(interrupted(
                 "Docker helper did not report a command exit code".into(),
                 stdout,

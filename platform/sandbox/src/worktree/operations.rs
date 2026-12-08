@@ -17,14 +17,16 @@ use platform_contracts_operation::{
         OperationExec, OperationExport, OperationFileSystem, OperationPathResolver,
         OperationSearch,
     },
-    BackendPath, ExportedFileHandle, ExportedFileMeta, ExportedFileReader, OperationBackend,
-    OperationBackendCapabilities, OperationError, OperationExecutionControl, PathStat,
-    SharedExportedFileHandle,
+    BackendPath, ExecutionState, ExportedFileHandle, ExportedFileMeta, ExportedFileReader,
+    OperationBackend, OperationBackendCapabilities, OperationError, OperationExecutionControl,
+    PathStat, SharedExportedFileHandle,
 };
 use tokio::io::AsyncWriteExt;
 
 use super::{io, KIND};
-use crate::exec_control::CommandControl;
+use crate::exec_control::{
+    classify_before_dispatch, not_started, not_started_with_stderr, CommandControl,
+};
 use crate::execution::OPERATION_CONTEXT;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -154,7 +156,7 @@ impl OperationExec for WorktreeOperations {
         let cwd = request.cwd.unwrap_or_else(|| self.workspace_root().clone());
         let command = match request.shell {
             Some(shell) if request.args.is_empty() => vec![shell, "-c".into(), request.command],
-            Some(_) => return Err(execution_error("shell execution does not support args")),
+            Some(_) => return Err(not_started("shell execution does not support args")),
             None => std::iter::once(request.command)
                 .chain(request.args)
                 .collect(),
@@ -187,13 +189,16 @@ impl OperationExec for WorktreeOperations {
                 .to_string(),
         ];
         args.extend(command);
-        let env = serde_json::to_vec(&env).map_err(execution_error)?;
-        let mut helper = self.local.prepare_command(&ExecRequest {
-            command: "python3".into(),
-            args,
-            cwd: Some(self.path(&cwd)?),
-            ..Default::default()
-        })?;
+        let env = serde_json::to_vec(&env).map_err(not_started)?;
+        let mut helper = self
+            .local
+            .prepare_command(&ExecRequest {
+                command: "python3".into(),
+                args,
+                cwd: Some(self.path(&cwd).map_err(classify_before_dispatch)?),
+                ..Default::default()
+            })
+            .map_err(classify_before_dispatch)?;
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
         let flight = control.register_exclusive(context)?;
@@ -202,7 +207,7 @@ impl OperationExec for WorktreeOperations {
                 Ok(child) => child,
                 Err(error) => {
                     control.complete(&flight, true);
-                    return Err(execution_error(error));
+                    return Err(not_started(error));
                 }
             };
             let mut stdin = child.stdin.take().expect("piped worktree input");
@@ -245,7 +250,15 @@ impl OperationExec for WorktreeOperations {
             }.await;
             let _ = std::fs::remove_file(marker);
             let _ = std::fs::remove_file(receipt);
-            control.complete(&flight, result.is_ok());
+            let settled = result.is_ok()
+                || matches!(
+                    result,
+                    Err(OperationError::ExecutionInterrupted {
+                        state: ExecutionState::NotStarted,
+                        ..
+                    })
+                );
+            control.complete(&flight, settled);
             result
         })
         .await
@@ -261,6 +274,10 @@ fn read_command_receipt(
         serde_json::from_slice::<(Option<i32>, bool)>(&bytes).map_err(std::io::Error::from)
     });
     match receipt {
+        Ok((None, false)) if output.stdout.is_empty() => Err(not_started_with_stderr(
+            "worktree command rejected before launch",
+            output.stderr,
+        )),
         Ok((exit_code, timed_out)) => Ok(ExecResult {
             stdout: output.stdout,
             stderr: output.stderr,
@@ -455,6 +472,67 @@ impl OperationBackend for WorktreeOperations {
 mod receipt_tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[tokio::test]
+    async fn concurrent_worktree_command_is_rejected_without_adding_a_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root).unwrap();
+        let running = backend.control.register_exclusive(None).unwrap();
+
+        let error = OperationBackend::exec(&backend)
+            .exec(ExecRequest {
+                command: "false".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OperationError::ExecutionInterrupted {
+            state: ExecutionState::NotStarted, message, ..
+        } if message == "another worktree command is active"));
+
+        backend.control.complete(&running, true);
+        backend.begin_turn("next").await.unwrap();
+        backend.finish_turn("next").await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worktree_guard_reports_lock_rejection_and_releases_its_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root.clone()).unwrap();
+        let lease = branch_lease(&root).unwrap();
+
+        let error = OperationBackend::exec(&backend)
+            .exec(ExecRequest {
+                command: "false".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            }
+        ));
+
+        drop(lease);
+        let error = OperationBackend::exec(&backend)
+            .exec(ExecRequest {
+                command: root.join("missing-command").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OperationError::ExecutionInterrupted {
+            state: ExecutionState::NotStarted, stderr, ..
+        } if !stderr.is_empty()));
+        backend.begin_turn("next").await.unwrap();
+        backend.finish_turn("next").await.unwrap();
+    }
 
     #[tokio::test]
     async fn unknown_cleanup_fences_direct_workspace_access() {
