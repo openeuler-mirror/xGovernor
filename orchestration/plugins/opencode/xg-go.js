@@ -116,13 +116,17 @@ async function follow(args, context) {
 export default {
   id: "xg-go",
   async setup(ctx) {
-    await ctx.tool.transform((editor) => editor.add({
+    await ctx.tool.transform((editor) => {
+      // The live tool consumes MCP pages internally and streams them in one tool call.
+      if (editor.list().some(tool => tool.id === "xg-go_run_follow")) editor.remove("xg-go_run_follow");
+      editor.add({
         name: "xg_go_live_follow",
         options: { codemode: false },
-        description: "Show live progress for an accepted run. Interrupt to detach.",
+        description: "Follow a run in one call. Progress streams until the run ends or you interrupt to detach.",
         input: { type: "object", properties: { run_id: { type: "string" }, after_sequence: { type: "integer", minimum: 0 } }, required: ["run_id"], additionalProperties: false },
         execute: follow,
-      }));
+      });
+    });
     await ctx.mcp.transform((editor) => {
       if (editor.get("xg-go")) throw new Error("MCP server xg-go is already configured");
       editor.set("xg-go", { ...connection(), codemode: false });

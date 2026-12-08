@@ -14,7 +14,8 @@ Show the `confirmation_required` receipt verbatim. On approval, append
 Repeat pending receipts according to the Skill. On acceptance, show the run ID and
 immediately follow an accepted MCTS run unless the user requested detach. For another algorithm, follow only on explicit request.
 For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
-In OpenCode, call `xg_go_live_follow` through the available tool interface. When it is listed under `execute`, run `return await tools.xg_go_live_follow({ run_id, after_sequence })` there with the accepted ID and cursor. Otherwise call `run_follow` with the run ID,
-show each new event once in the conversation with the single current status line, then repeat with the returned `next_sequence` as
-`after_sequence` until terminal or the user detaches. Stop observing on detach.
+In OpenCode, call `xg_go_live_follow` once. If exposed through `execute`, await
+`tools.xg_go_live_follow({ run_id, after_sequence })` there. The call displays progress until
+the run ends or the user detaches. If the tool is unavailable or fails, report the error with the run ID.
+On other hosts, follow the progress instructions in the xg-go Skill.
 Present the terminal summary, including the patch location and application outcome from xg-go. Ask before applying a delivered patch manually.

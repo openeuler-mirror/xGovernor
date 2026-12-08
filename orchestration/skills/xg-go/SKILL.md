@@ -18,7 +18,9 @@ For structured API calls, use the following tools.
 
 Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Reuse that key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
 For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
-Use `xg_go_live_follow` if the host offers it. OpenCode can expose it inside the `execute` tool as `tools.xg_go_live_follow`. Otherwise call `run_follow` with
+In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
+It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
+On other hosts, use the live follow tool if available. For hosts with only MCP tools, call `run_follow` with
 `{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show its text now, and repeat with the returned
 `next_sequence` as `after_sequence` until terminal. The first text line reports `next_sequence` and `terminal`. If it
 is the only line, continue from that sequence without showing the user an empty update.
