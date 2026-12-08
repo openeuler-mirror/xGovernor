@@ -583,7 +583,11 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         } else {
             None
         };
-        let script = include_str!("workspace_tar.py");
+        let script = concat!(
+            include_str!("../../../tasks/common/workspace_paths.py"),
+            "\n",
+            include_str!("workspace_tar.py"),
+        );
         let result = backend
             .exec()
             .exec(OperationExecRequest {

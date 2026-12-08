@@ -13,6 +13,10 @@ the orchestrator's verification output.
 - Read the parent `<solution>` and the verification output, then trace to the root
   cause. Make the smallest complete product-code change.
 - Never edit the Author's verification checker or any other file the Author owns.
+- Keep debug logs, scratch tests, and other temporary files outside the repository.
+  Create a private directory with `mktemp -d "${TMPDIR:-/tmp}/mcts-solver.XXXXXX"`
+  and remove it when finished. Before returning, clean up temporary files your
+  tools created in the repository so the snapshot contains only product changes.
 
 # Probe (optional but encouraged)
 

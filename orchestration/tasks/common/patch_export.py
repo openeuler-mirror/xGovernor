@@ -4,10 +4,7 @@ import re
 import sys
 from pathlib import PurePosixPath
 
-SKIP_DIRS = (
-    ".git", "node_modules", ".venv", "venv", "__pycache__",
-    "target", "dist", "build", ".mypy_cache", ".pytest_cache",
-)
+from .workspace_paths import ORACLE_DIRECTORY, exclude_workspace_path
 
 _QUOTED = r'(?:[^"\\\n]|\\.)+'
 _GIT_PATH = rf'(?:"{_QUOTED}"|[ab]/[^ \n]+)'
@@ -35,6 +32,8 @@ _GIT_ESCAPE = re.compile(rb'\\([0-7]{3}|["\\])')
 
 def excluded_oracle(spec) -> str | None:
     if getattr(spec, "exclude_oracle_from_patch", False):
+        if getattr(spec, "id", None) in {"generic", "opencode-generic"}:
+            return f"{ORACLE_DIRECTORY}/"
         return spec.oracle_rel_path
     return None
 
@@ -73,17 +72,26 @@ def filter_workspace_patch(
     patch: str, *, oracle: str | None = None, reject_binary: bool = False,
     skip_new_in_cache: bool = True,
 ) -> str:
+    """Filter file sections. An oracle path ending in '/' reserves a directory."""
     if not patch:
         return ""
     sections = list(_SECTION.finditer(patch))
     if not sections or sections[0].start() != 0:
         raise ValueError("backend workspace diff is not a unified patch")
     ends = [section.start() for section in sections[1:]] + [len(patch)]
+    oracle_path = PurePosixPath(oracle) if oracle else None
+    oracle_is_directory = bool(oracle and oracle.endswith("/"))
+    product_only = oracle == f"{ORACLE_DIRECTORY}/"
     product = []
     for section, end in zip(sections, ends):
         path, added, binary = _section_file(section)
-        if str(path) == oracle or (
-            skip_new_in_cache and added and any(part in SKIP_DIRS for part in path.parts[:-1])
+        if not product_only and (
+            path == oracle_path or (oracle_is_directory and oracle_path in path.parents)
+        ):
+            continue
+        skip_cache = product_only or (skip_new_in_cache and added)
+        if exclude_workspace_path(
+            path, include_vcs=not skip_cache, exclude_caches=skip_cache, exclude_private=product_only,
         ):
             continue
         content = patch[section.start():end]

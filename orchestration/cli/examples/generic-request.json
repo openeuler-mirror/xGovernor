@@ -1,6 +1,6 @@
 {
   "start_key": "greeting-cli",
-  "goal": "Fix greeting.py so greet(name) returns 'Hello, NAME!' with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. For the verification script verify.sh, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure.",
+  "goal": "Fix greeting.py so greet(name) returns 'Hello, NAME!' with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. In the verification script, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure.",
   "content": "",
   "code_source": {
     "kind": "local_repository",

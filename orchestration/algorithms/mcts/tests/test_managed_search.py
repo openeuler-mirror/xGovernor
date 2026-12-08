@@ -18,7 +18,6 @@ from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
 from xgovernor_sdk.protocol import notification, request, result
 from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_tasks.common.benchmark_util import Evaluation
-from xgovernor_tasks.common.paths import SANDBOX_PATHS
 
 
 class ManagedSearchTests(unittest.TestCase):
@@ -100,8 +99,7 @@ class ManagedSearchTests(unittest.TestCase):
         params = _params()
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
         params["search"]["branching"] = 1
-        repo = SANDBOX_PATHS.repository
-        answer_file = f"{repo}/answer.py"
+        answer_file = "./answer.py"
         product = "answer = 42\n"
         solver_turns = 0
         stopped = None
@@ -184,8 +182,10 @@ class ManagedSearchTests(unittest.TestCase):
                                 else {"total_tokens": 3}
                             )
                         else:
-                            listing = payload["argv"][-1] == "-print0"
-                            output = base64.b64encode(f"{answer_file}\0".encode()).decode() if listing else "PASS checked"
+                            listing = payload["idempotency_key"].startswith(
+                                ("artifact:list:", "artifact-files:list:")
+                            )
+                            output = base64.b64encode(b"answer.py\0").decode() if listing else "PASS checked"
                             outcome["exit_code"] = int(listing and broken_material)
                         response = {"job_id": f"job-{serial}", "status": "accepted"}
                     else:
