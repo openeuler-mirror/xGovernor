@@ -17,6 +17,7 @@ fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
 #[tokio::test]
 async fn imports_login_or_resolved_config_key_into_private_home() -> TestResult {
     let account = tempfile::tempdir()?;
+    let data_dir = xg_go_data_dir(None, Some(account.path())).unwrap();
     let executable = account.path().join("opencode");
     fake_opencode(
         &executable,
@@ -35,6 +36,9 @@ if args == ["api", "GET", "/api/config", "--standalone"]:
         "missing": "",
         "search": "file-key",
         "disabled-search": "file-key",
+        "missing-integration": "file-key",
+        "standalone-not-ready": "file-key",
+        "credential-in-stderr": "file-key",
     }[source]
     info = {
         "model": {"providerID": "test", "model": "model"},
@@ -48,6 +52,14 @@ elif args == ["auth", "list", "--format", "json", "--standalone"]:
     print(json.dumps([{"id": "tavily", "connections": [connection]}]
                      if source in ("search", "disabled-search") else []))
 elif args == ["auth", "export", "test", "--standalone"]:
+    errors = {
+        "missing-integration": "Integration not found: test",
+        "standalone-not-ready": "Standalone server exited before reporting readiness",
+        "credential-in-stderr": (account / "secret").read_text(),
+    }
+    if source in errors:
+        print(errors[source], "login-key", sep="\n", file=sys.stderr)
+        sys.exit(1)
     login = {"id": "cred_account", "integrationID": "test", "label": "account",
              "active": True, "value": {"type": "key", "key": "login-key"}}
     print(json.dumps([login] if source == "login" else []))
@@ -72,7 +84,7 @@ else:
         std::fs::write(account.path().join("source"), source)?;
         let root = checked(private_runtime_directory(None).await)?;
         let (config, provider, search) =
-            checked(import_credentials(&executable, root.path(), true).await)?;
+            checked(import_credentials(&executable, root.path(), &data_dir, true).await)?;
         assert_eq!(config, account.path().join("opencode.json"));
         assert_eq!(provider, "test");
         let data: Value =
@@ -90,7 +102,7 @@ else:
     std::fs::write(account.path().join("source"), "missing")?;
     let root = checked(private_runtime_directory(None).await)?;
     let RuntimeError::InvalidRequest { message, .. } =
-        import_credentials(&executable, root.path(), false)
+        import_credentials(&executable, root.path(), &data_dir, false)
             .await
             .unwrap_err()
     else {
@@ -98,6 +110,81 @@ else:
     };
     assert!(message.contains("provider test") && message.contains("/connect"));
     assert!(!root.path().join("home/imported.json").exists());
+    for (source, diagnostic) in [
+        ("missing-integration", "Integration not found: test"),
+        (
+            "standalone-not-ready",
+            "Standalone server exited before reporting readiness",
+        ),
+        ("credential-in-stderr", "[redacted]"),
+    ] {
+        std::fs::write(account.path().join("source"), source)?;
+        let error = import_credentials(&executable, root.path(), &data_dir, false)
+            .await
+            .unwrap_err();
+        let RuntimeError::WorkerUnavailable { message, .. } = error else {
+            panic!("failed credential export must fail admission");
+        };
+        assert_eq!(
+            message,
+            format!("Cannot read OpenCode credentials for provider test: {diagnostic}")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn serializes_user_opencode_reads_in_the_same_xdg_data_home() -> TestResult {
+    let account = tempfile::tempdir()?;
+    let xdg = account.path().join("custom-data");
+    let first_home = account.path().join("first-home");
+    let second_home = account.path().join("second-home");
+    let first_data = xg_go_data_dir(Some(&xdg), Some(&first_home)).unwrap();
+    let second_data = xg_go_data_dir(Some(&xdg), Some(&second_home)).unwrap();
+    assert_eq!(first_data, xdg.join("xg-go"));
+    assert_eq!(second_data, first_data);
+    let executable = account.path().join("opencode");
+    fake_opencode(
+        &executable,
+        r#"
+case "$*" in
+    'auth import --standalone')
+        cat >/dev/null
+        exit
+        ;;
+esac
+account="${0%/*}"
+python3 -IB - "$account/custom-data/xg-go/opencode/auth.lock" <<'PY'
+import fcntl
+import sys
+
+with open(sys.argv[1], "rb") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+sys.exit("OpenCode state is unlocked")
+PY
+mkdir "$account/reading"
+trap 'rmdir "$account/reading"' EXIT
+sleep 0.1
+case "$*" in
+    'api GET /api/config --standalone')
+        printf '%s\n' '[{"path":"global.jsonc","info":{"model":{"providerID":"test"},"providers":{"test":{"settings":{"apiKey":"test-key"}}}}}]'
+        ;;
+    'auth export test --standalone') printf '[]\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    let first = checked(private_runtime_directory(None).await)?;
+    let second = checked(private_runtime_directory(None).await)?;
+    let (first, second) = tokio::join!(
+        import_credentials(&executable, first.path(), &first_data, false),
+        import_credentials(&executable, second.path(), &second_data, false),
+    );
+    checked(first)?;
+    checked(second)?;
     Ok(())
 }
 

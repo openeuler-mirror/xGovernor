@@ -8,19 +8,20 @@ use platform_agent_support::{
         create_private_dir, isolated_command, private_tempdir, run_probe, write_private_file,
         ControlledChild, ProcessGroup,
     },
-    redact::StreamingRedactor,
+    redact::{read_stderr, StreamingRedactor},
     OperationExecutionExt,
 };
 use platform_contracts_agent::*;
 use platform_contracts_operation::OperationError;
-use platform_deployment::limits::AgentLimits;
+use platform_deployment::{limits::AgentLimits, paths::xg_go_data_dir};
 use platform_execution::{compare_versions, VersionRequirement};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
     error::Error,
+    fs::{DirBuilder, File, OpenOptions},
     io::SeekFrom,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{atomic::Ordering, Arc},
@@ -295,20 +296,65 @@ fn private_opencode_command(executable: &Path, root: &Path) -> Command {
     command
 }
 
-async fn export_login(mut command: Command, provider: &str) -> Option<Vec<Value>> {
+async fn lock_user_opencode(data_dir: &Path) -> Result<File, RuntimeError> {
+    let directory = data_dir.join("opencode");
+    let lock_error = || failure("Cannot lock user OpenCode configuration and credentials");
+    tokio::task::spawn_blocking(move || {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(directory.join("auth.lock"))?;
+        lock.lock()?;
+        Ok::<_, std::io::Error>(lock)
+    })
+    .await
+    .map_err(|_| lock_error())?
+    .map_err(|_| lock_error())
+}
+
+async fn export_login(mut command: Command, provider: &str) -> Result<Vec<Value>, RuntimeError> {
+    let message = format!("Cannot read OpenCode credentials for provider {provider}");
+    let export_error = || failure(&message);
     let mut child = ControlledChild::spawn(
         command
             .args(["auth", "export", provider, "--standalone"])
-            .stdout(Stdio::piped()),
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
         ProcessGroup::Own,
     )
-    .ok()?;
+    .map_err(|_| export_error())?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
     let mut output = Vec::new();
-    child.stdout.take()?.read_to_end(&mut output).await.ok()?;
-    if !child.wait().await.ok()?.success() {
-        return None;
+    let (status, _, stderr) = tokio::try_join!(
+        child.wait(),
+        stdout.read_to_end(&mut output),
+        read_stderr(stderr, &[]),
+    )
+    .map_err(|_| export_error())?;
+    if !status.success() {
+        let line = stderr.lines().next().unwrap_or_default().trim();
+        if line.is_empty() {
+            return Err(export_error());
+        }
+        // Export can fail before returning the login values needed to redact stderr.
+        let missing_integration = format!("Integration not found: {provider}");
+        let diagnostic = if line == missing_integration
+            || line == "Standalone server exited before reporting readiness"
+        {
+            line
+        } else {
+            "[redacted]"
+        };
+        return Err(failure(&format!("{message}: {diagnostic}")));
     }
-    serde_json::from_slice(&output).ok()
+    serde_json::from_slice(&output).map_err(|_| export_error())
 }
 
 fn key_credential(provider: &str, key: &str) -> Value {
@@ -354,6 +400,7 @@ async fn connected_search(
             Some("credential") if connection["method"] == "key" => {
                 export_login(user_command(), provider)
                     .await
+                    .ok()
                     .and_then(|entries| {
                         entries.into_iter().find(|entry| {
                             entry["id"] == connection["id"] && entry["value"]["type"] == "key"
@@ -383,6 +430,7 @@ async fn connected_search(
 async fn import_credentials(
     executable: &Path,
     root: &Path,
+    data_dir: &Path,
     allow_web: bool,
 ) -> Result<(PathBuf, String, Option<&'static str>), RuntimeError> {
     let user_command = || {
@@ -399,6 +447,8 @@ async fn import_credentials(
             .kill_on_drop(true);
         command
     };
+    // Standalone reads share the user's OpenCode state across branches and xg-go workers.
+    let account_lock = lock_user_opencode(data_dir).await?;
     let config = user_command()
         .args(["api", "GET", "/api/config", "--standalone"])
         .output()
@@ -419,13 +469,7 @@ async fn import_credentials(
         })
         .ok_or_else(|| invalid("OpenCode has no default model configured"))?;
 
-    let mut credentials = export_login(user_command(), &provider)
-        .await
-        .ok_or_else(|| {
-            failure(&format!(
-                "Cannot read OpenCode credentials for provider {provider}"
-            ))
-        })?;
+    let mut credentials = export_login(user_command(), &provider).await?;
     if credentials.is_empty() {
         let key = sources
             .iter()
@@ -455,6 +499,7 @@ async fn import_credentials(
             search_provider = Some(id);
         }
     }
+    drop(account_lock);
     let payload = Value::Array(credentials).to_string();
 
     let transfer_error = || {
@@ -789,8 +834,14 @@ impl OpenCodeRuntime {
             .map_err(|_| failure("Cannot initialize OpenCode control client"))?;
         let root = private_runtime_directory(self.run_directory.as_deref()).await?;
         let allow_web = network_policy == AgentNetworkPolicy::AllowInternet;
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+        let data_dir = xg_go_data_dir(
+            xdg_data_home.as_deref().map(Path::new),
+            std::env::home_dir().as_deref(),
+        )
+        .ok_or_else(|| failure("Cannot locate user data directory for the OpenCode lock"))?;
         let (user_config, provider, search_provider) =
-            import_credentials(&self.executable, root.path(), allow_web).await?;
+            import_credentials(&self.executable, root.path(), &data_dir, allow_web).await?;
         let config_dir = root.path().join("config");
         create_private_dir(&config_dir)
             .await

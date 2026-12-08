@@ -1,6 +1,7 @@
 """Tests for the native bundle installer."""
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -12,7 +13,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -279,6 +282,55 @@ esac
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("python3 install.py --upgrade from the extracted new bundle",
                               rejected.stderr)
+
+    def test_opencode_model_probe_waits_for_adapter_lock(self):
+        plugins = Path(__file__).resolve().parents[2] / "plugins"
+        with patch.object(sys, "path", [*sys.path, str(plugins)]):
+            import setup
+
+        flock = fcntl.flock
+        waiting = threading.Event()
+
+        def wait_for_adapter(lock, flags):
+            with self.assertRaises(BlockingIOError):
+                flock(lock, flags | fcntl.LOCK_NB)
+            waiting.set()
+            flock(lock, flags)
+
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "custom-data"
+            lock_path = data / "xg-go/opencode/auth.lock"
+            lock_path.parent.mkdir(parents=True)
+            event = {"type": "text", "sessionID": "session", "part": {"text": "OK"}}
+            config = [{"info": {"model": {"model": "fixture"}}}]
+            replies = iter([(0, json.dumps(event), ""), (1, "", ""), (0, json.dumps(config), "")])
+
+            def probe(*_):
+                with lock_path.open("rb") as contender:
+                    with self.assertRaises(BlockingIOError):
+                        flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return next(replies)
+
+            with (
+                lock_path.open("wb") as adapter,
+                ThreadPoolExecutor(max_workers=1) as workers,
+                patch.dict(
+                    os.environ, HOME=str(Path(temp) / "other-home"), XDG_DATA_HOME=str(data)
+                ),
+                patch.object(setup.fcntl, "flock", side_effect=wait_for_adapter),
+                patch.object(setup, "run_probe", side_effect=probe) as run_probe,
+            ):
+                flock(adapter, fcntl.LOCK_EX)
+                try:
+                    result = workers.submit(setup.agent_reply, "opencode", ["opencode"])
+                    self.assertTrue(
+                        waiting.wait(5), "setup did not wait for the adapter lock"
+                    )
+                    run_probe.assert_not_called()
+                finally:
+                    flock(adapter, fcntl.LOCK_UN)
+                self.assertEqual(result.result(5), (True, "fixture"))
+                self.assertEqual(run_probe.call_count, 3)
 
     def test_viewer_service_lifecycle_and_missing_user_manager(self):
         with tempfile.TemporaryDirectory() as temp:
