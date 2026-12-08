@@ -1,4 +1,5 @@
 mod follow;
+mod output;
 mod start;
 use std::io::IsTerminal;
 
@@ -13,109 +14,62 @@ use orchestration_run_manager::{
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(
-    name = "xg-go",
-    bin_name = "xg-go",
-    about = "Run algorithms in durable background workers"
-)]
-struct Arguments {
-    /// Explicit unified configuration; no legacy environment fallback.
-    #[arg(long)]
-    config: Option<PathBuf>,
-    #[command(subcommand)]
-    action: Action,
+include!("arguments.rs");
+
+impl Arguments {
+    fn normalize_output_flags(&mut self) {
+        let words = match &mut self.action {
+            Action::Run { direct, detach, .. } => {
+                *detach |= take_flag(direct, "--detach");
+                direct
+            }
+            Action::Result(query) => &mut query.words,
+            Action::List { ids, query } => {
+                *ids |= take_flag(&mut query.words, "--ids");
+                &mut query.words
+            }
+            _ => return,
+        };
+        self.json |= take_flag(words, "--json");
+    }
 }
 
-#[derive(Subcommand)]
-enum Action {
-    /// Start a background run from flags or a JSON request.
-    Run {
-        #[arg(long, conflicts_with = "direct")]
-        request: Option<PathBuf>,
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "GOAL AND OPTIONS"
-        )]
-        direct: Vec<String>,
-        /// Installed algorithm name. Defaults to mcts when the request omits it.
-        #[arg(short, long)]
-        algorithm: Option<String>,
-        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
-        #[arg(long, requires = "request")]
-        confirm_workspace: Option<String>,
-    },
-    /// Print live run progress. Ctrl-C detaches the observer.
-    Follow {
-        run_id: String,
-        #[arg(long, alias = "from")]
-        after_sequence: Option<u64>,
-        /// Emit one JSON progress view per update for plugin hosts.
-        #[arg(long)]
-        frames: bool,
-    },
-    Status(Query),
-    Cancel(Query),
-    Result(Query),
-    /// Write a portable JSON run record to a new file.
-    Export {
-        run_id: String,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Serve the local run viewer in the foreground.
-    View {
-        #[arg(long)]
-        port: Option<u16>,
-    },
-    List(Query),
-    Mcp,
-    /// List the installed algorithms.
-    Algorithms,
-    /// Settle expired own E2B resources from durable run journals.
-    Reap,
-    /// Reconcile the recorded model usage of an interrupted run.
-    ReconcileUsage {
-        run_id: String,
-    },
-    Install {
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        config_dir: Option<PathBuf>,
-        #[arg(long)]
-        uninstall: bool,
-    },
-    #[command(hide = true)]
-    Worker {
-        #[arg(long, hide = true)]
-        supervise: bool,
-        run_id: String,
-    },
-}
-
-#[derive(clap::Args)]
-struct Query {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    words: Vec<String>,
+fn take_flag(words: &mut Vec<String>, flag: &str) -> bool {
+    let mut options = true;
+    let mut found = false;
+    words.retain(|word| {
+        options &= word != "--";
+        let matched = options && word == flag;
+        found |= matched;
+        !matched
+    });
+    found
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(error) = run().await {
+    let mut args = Arguments::parse();
+    args.normalize_output_flags();
+    let human = !args.json && std::io::stdout().is_terminal();
+    if let Err(error) = run(args, human).await {
         eprintln!(
             "{}",
-            error
-                .downcast_ref::<RunError>()
-                .map_or_else(|| error.to_string(), RunError::json)
+            error.downcast_ref::<RunError>().map_or_else(
+                || error.to_string(),
+                |error| {
+                    if human {
+                        output::first_line(&error.message)
+                    } else {
+                        error.json()
+                    }
+                }
+            )
         );
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let args = Arguments::parse();
+async fn run(args: Arguments, human: bool) -> Result<()> {
     let path = match args.config {
         Some(path) => path,
         None => {
@@ -166,22 +120,46 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
-    if let Action::View { port } = args.action {
+    if let Action::View {
+        runs_dir,
+        port,
+        listen,
+        token_file,
+        public_host,
+        show_share_link,
+    } = args.action
+    {
+        let runs_dir = runs_dir
+            .map(std::path::absolute)
+            .transpose()?
+            .unwrap_or(config.runs_dir);
         let mut command = std::process::Command::new(&config.python_executable);
         command
             .args(["-I", "-m", "xgovernor_viewer", "serve", "--runs-dir"])
-            .arg(&config.runs_dir)
+            .arg(runs_dir)
             .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin");
         if let Some(port) = port {
             command.arg("--port").arg(port.to_string());
         }
+        if let Some(address) = listen {
+            command.arg("--listen").arg(address);
+        }
+        if let Some(path) = token_file {
+            command.arg("--token-file").arg(std::path::absolute(path)?);
+        }
+        if let Some(host) = public_host {
+            command.arg("--public-host").arg(host);
+        }
+        if show_share_link {
+            command.arg("--show-share-link");
+        }
         return Err(command.exec().into());
     }
     if let Action::Export { run_id, output } = args.action {
         RunManager::open_read_only(&config.runs_dir)?
-            .with_configuration(&config)
+            .with_run_configuration(&config, &run_id)?
             .export_run(&run_id, &output, config.export_max_bytes)?;
         return Ok(());
     }
@@ -199,7 +177,7 @@ async fn run() -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status(_) | Action::Result(_) | Action::List(_) | Action::Follow { .. }
+        Action::Status { .. } | Action::Result(_) | Action::List { .. }
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -211,20 +189,23 @@ async fn run() -> Result<()> {
         configuration: config_path,
         executable: std::env::current_exe()?,
     };
+    let ids = matches!(args.action, Action::List { ids: true, .. });
     let query_verb = match &args.action {
-        Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
-        _ => "list",
+        Action::List { .. } => "list",
+        _ => "",
     };
     let value = match args.action {
         Action::Run {
             request,
+            detach,
             direct,
             algorithm,
             confirm_workspace,
         } => {
-            if let Some(path) = request {
+            let client = start::McpEntry { service, config };
+            let value = if let Some(path) = request {
                 let wire =
                     serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?
                         .0;
@@ -232,37 +213,76 @@ async fn run() -> Result<()> {
                     wire,
                     algorithm.as_deref(),
                     None,
-                    Some(&config),
+                    Some(&client.config),
                 )?;
-                start::run(&service, &config, request, confirm_workspace).await?
+                start::run(
+                    &client.service,
+                    &client.config,
+                    request,
+                    confirm_workspace,
+                    !args.json,
+                )
+                .await?
             } else {
                 start::command(
-                    &start::McpEntry { service, config },
+                    &client,
                     Command::words(direct, true)?,
                     algorithm.as_deref(),
                     true,
+                    !args.json,
                 )
                 .await?
+            };
+            if human {
+                output::run(&value);
+                if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
+                    follow::run(&client, run, None, None).await?;
+                }
+                return Ok(());
             }
+            value
         }
-        Action::Status(query)
-        | Action::Cancel(query)
-        | Action::Result(query)
-        | Action::List(query) => {
+        Action::Status {
+            run_id,
+            after_sequence,
+            limit,
+        } => {
+            let client = start::McpEntry { service, config };
+            if human {
+                return follow::run(&client, &run_id, after_sequence, limit).await;
+            }
+            let mut words = vec!["status".to_owned()];
+            if let Some(after) = after_sequence {
+                words.extend(["--after-sequence".into(), after.to_string()]);
+            }
+            if let Some(limit) = limit {
+                words.extend(["--limit".into(), limit.to_string()]);
+            }
+            words.extend(["--".into(), run_id]);
+            Command::words(words, false)?.query(&client, None).await?
+        }
+        Action::Cancel(query) | Action::Result(query) | Action::List { query, .. } => {
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
-            Command::words(words, false)?
-                .query(&start::McpEntry { service, config }, None)
-                .await?
-        }
-        Action::Follow {
-            run_id,
-            after_sequence,
-            frames,
-        } => {
             let client = start::McpEntry { service, config };
-            return follow::run(&client, &run_id, after_sequence, frames).await;
+            let command = Command::words(words, false)?;
+            if ids {
+                let request = command.list_request()?;
+                let page = client.service.manager.list_recent_runs(request)?;
+                for run in page.runs {
+                    println!("{}", run.run_id);
+                }
+                return Ok(());
+            }
+            let value = command.query(&client, None).await?;
+            match (human, query_verb) {
+                (true, "result") => {
+                    return output::result(&client, serde_json::from_value(value)?, None).await
+                }
+                (true, "list") => return output::list(&client, value).await,
+                _ => value,
+            }
         }
         Action::Mcp => {
             orchestration_mcp::McpServer::new(start::McpEntry { service, config })
@@ -294,12 +314,6 @@ async fn run() -> Result<()> {
             unreachable!()
         }
     };
-    if std::io::stdout().is_terminal() && query_verb == "status" {
-        if let Some(display) = value["display"].as_str() {
-            println!("{display}");
-            return Ok(());
-        }
-    }
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
@@ -311,9 +325,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn run_output_flags_leave_positional_arguments_after_the_separator() {
+        let mut args = Arguments::try_parse_from([
+            "xg-go", "run", "repair", "--detach", "--json", "--", "--detach",
+        ])
+        .unwrap();
+        args.normalize_output_flags();
+        let Action::Run { detach, direct, .. } = args.action else {
+            unreachable!();
+        };
+        assert!(args.json && detach);
+        assert_eq!(direct, ["repair", "--", "--detach"]);
+    }
+
+    #[test]
     fn direct_flags_build_the_same_request_as_json() {
         let flags = concat!(
-            "--goal repair --repo repo --max-tokens 1 --max-time-ms 1000 ",
+            "--goal repair --repo repo ",
             "-a mcts --param branching=1 --param label=fast",
         );
         let text = flags.strip_prefix("--goal ").unwrap();
@@ -334,7 +362,6 @@ mod tests {
         };
         let config = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
-            "defaults":{"budget":{"max_tokens":5,"max_time_ms":3000}},
         }))
         .unwrap();
         let direct = Command::words(direct, true)
@@ -348,11 +375,10 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(direct, parsed);
-        let budget = json!({"max_tokens":1,"max_time_ms":1000});
         let wire = json!({
             "start_key":direct.start_key, "goal":"repair", "content":"",
             "code_source":{"kind":"local_repository","path":std::path::absolute("repo").unwrap()},
-            "config":{"budget":budget},"approval":{"budget":budget},
+            "config":{},"approval":{},
             "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
         });
         assert_eq!(direct.config.algorithm.parameters["branching"], 1);
@@ -367,27 +393,5 @@ mod tests {
                 .chain(flags.split_whitespace())
         )
         .is_err());
-        let args = Arguments::try_parse_from([
-            "xg-go",
-            "run",
-            "repair",
-            "--repo",
-            "repo",
-            "--max-minutes",
-            "2",
-        ])
-        .unwrap();
-        let Action::Run { direct, .. } = args.action else {
-            unreachable!()
-        };
-        let request = Command::words(direct, true)
-            .unwrap()
-            .request(&config, CommandSource::Local, None)
-            .unwrap()
-            .0;
-        let raw = serde_json::to_value(request).unwrap();
-        assert_eq!(raw["config"]["budget"], raw["approval"]["budget"]);
-        assert_eq!(raw["config"]["budget"]["max_tokens"], 5);
-        assert_eq!(raw["config"]["budget"]["max_time_ms"], 120_000);
     }
 }

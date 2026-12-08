@@ -238,7 +238,7 @@
       },
       "uniqueItems": true
     },
-    "budget": {
+    "search": {
       "type": "object",
       "properties": {
         "max_iters": {
@@ -246,12 +246,6 @@
         },
         "branching": {
           "$ref": "#/$defs/positiveInteger"
-        },
-        "max_time_ms": {
-          "$ref": "#/$defs/nonNegativeInteger"
-        },
-        "max_tokens": {
-          "$ref": "#/$defs/nonNegativeInteger"
         }
       },
       "required": [
@@ -504,7 +498,7 @@
       "type": "object",
       "properties": {
         "api_version": {
-          "enum": ["mcts.rpc.v1", "mcts.rpc.v1.1"]
+          "enum": ["mcts.rpc.v1"]
         },
         "plugin_version": {
           "$ref": "#/$defs/nonEmptyString"
@@ -548,8 +542,8 @@
         "content": {
           "type": "string"
         },
-        "budget": {
-          "$ref": "#/$defs/budget"
+        "search": {
+          "$ref": "#/$defs/search"
         },
         "granted_capabilities": {
           "$ref": "#/$defs/capabilities"
@@ -563,7 +557,7 @@
         "root_state_id",
         "goal",
         "content",
-        "budget",
+        "search",
         "granted_capabilities"
       ],
       "additionalProperties": false
@@ -1478,7 +1472,7 @@
           "type": "boolean"
         },
         "outcome": {
-          "enum": ["budget_exhausted", "max_turns", "model_output_limit"]
+          "enum": ["max_turns", "model_output_limit"]
         },
         "token_usage_incomplete": {
           "const": true

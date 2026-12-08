@@ -1,8 +1,8 @@
 //! Platform execution and run-private resource settlement.
 use super::*;
 use platform_contracts_agent::{
-    AdmissionPurpose, DeploymentBinding, RuntimeError, RuntimeStartRequest, RuntimeStateSnapshot,
-    RuntimeWorkspace, RuntimeWorkspaceAccess,
+    AdmissionPurpose, AgentNetworkPolicy, DeploymentBinding, RuntimeError, RuntimeStartRequest,
+    RuntimeStateSnapshot, RuntimeWorkspace, RuntimeWorkspaceAccess,
 };
 use platform_contracts_operation::{
     capability::path::{ResolveBase, ResolvePathRequest},
@@ -193,7 +193,7 @@ impl OwnBackend {
             match (self.0.environment, key.as_str()) {
                 (Environment::E2b, "template_id")
                 | (Environment::Docker, "image" | "bootstrap")
-                | (Environment::Worktree(_), "commit") => {
+                | (Environment::Worktree, "commit") => {
                     options[key] = value.clone();
                 }
                 _ => {
@@ -204,7 +204,9 @@ impl OwnBackend {
                 }
             }
         }
-        options["workspace_root"] = json!(root);
+        if self.0.environment != Environment::Worktree {
+            options["workspace_root"] = json!(root);
+        }
         let network = self.0.environment.network_options(self.0.policy);
         for (key, value) in network
             .as_object()
@@ -225,6 +227,13 @@ impl OwnBackend {
                 "network_policy": self.0.policy,
             }),
         )
+    }
+
+    fn agent_network_policy(&self) -> AgentNetworkPolicy {
+        match self.0.policy {
+            NetworkPolicy::Offline => AgentNetworkPolicy::Offline,
+            NetworkPolicy::AllowInternet => AgentNetworkPolicy::AllowInternet,
+        }
     }
 
     fn branch_start(
@@ -353,6 +362,7 @@ impl OwnBackend {
             self.backend_id(),
             options,
             AdmissionPurpose::NewRoot,
+            self.agent_network_policy(),
             deadline,
         );
         match execution::start_instance(
@@ -495,25 +505,14 @@ impl OwnBackend {
         };
         intent.snapshot = Some(snapshot.snapshot_id.clone());
         self.0.store.put("capture", &state_id, &intent)?;
-        let provider_expiry = snapshot.metadata["expires_at_ms"]
-            .as_i64()
-            .and_then(chrono::DateTime::from_timestamp_millis);
         let manifest =
             SnapshotManifest::new(self.backend_id(), snapshot.snapshot_id, workspace, state)
                 .map_err(runtime_failure)?;
-        let ttl_start = if self.0.environment == Environment::Docker {
-            started
-        } else {
-            chrono::Utc::now()
-        };
         let expires_at = match self.0.environment {
-            Environment::E2b => self.run_lease_expiry()?,
+            Environment::E2b | Environment::Worktree => self.run_lease_expiry()?,
             Environment::Docker => {
-                (ttl_start + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
+                (started + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
             }
-            Environment::Worktree(_) => provider_expiry
-                .ok_or_else(|| internal("worktree checkpoint expiry missing"))?
-                .to_rfc3339(),
         };
         self.0.store.insert(
             "state",
@@ -615,8 +614,13 @@ impl OwnBackend {
         request.state = history;
         let options = self.provider_options(&workspace.root, &json!({}))?;
         let _branch = self.branch_lock(branch).lock_owned().await;
-        let mut target =
-            execution::StartupTarget::new(self.backend_id(), options, purpose, deadline);
+        let mut target = execution::StartupTarget::new(
+            self.backend_id(),
+            options,
+            purpose,
+            self.agent_network_policy(),
+            deadline,
+        );
         target.source = Some(manifest.snapshot_id);
         match execution::start_instance(
             self.0.runtime.as_ref(),
@@ -813,7 +817,7 @@ impl OwnBackend {
                         Environment::E2b => {
                             &instance.metadata["platform_metadata"]["xgovernor_owner_ref"]
                         }
-                        Environment::Docker | Environment::Worktree(_) => {
+                        Environment::Docker | Environment::Worktree => {
                             &instance.metadata["owner_ref"]
                         }
                     };
@@ -832,7 +836,7 @@ impl OwnBackend {
                         .reclaim_unrecorded(self.backend_id(), instance.instance_id)
                         .await
                         .map_err(internal)?;
-                } else if !matches!(self.0.environment, Environment::Worktree(_))
+                } else if !matches!(self.0.environment, Environment::Worktree)
                     && !absence_confirmed(absence_start, &mut intent.absent_since_ms)
                 {
                     // Worktree inventory and provisioning hold the same
@@ -1033,7 +1037,7 @@ impl OwnBackend {
     }
 
     pub(super) async fn expire_snapshots(&self, blocked: &[String]) -> BackendResult<()> {
-        if self.0.environment == Environment::E2b {
+        if self.0.environment != Environment::Docker {
             return Ok(());
         }
         let mut first = None;

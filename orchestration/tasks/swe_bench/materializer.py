@@ -1,4 +1,4 @@
-"""Prepare the SWE-bench workspace in an offline instance root."""
+"""Prepare the SWE-bench workspace in an instance root."""
 
 from __future__ import annotations
 

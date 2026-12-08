@@ -269,6 +269,7 @@ async fn turn(runtime: &XiaooRuntime, id: &str, input: &str) -> (String, Runtime
 async fn stdio_turn_cancel_and_independent_restores() {
     let dir = tempfile::tempdir().unwrap();
     let context = || RuntimeExecutionContext {
+        network_policy: AgentNetworkPolicy::Offline,
         operation_backend: platform_sandbox::local::local_backend(
             dir.path().into(),
             None,
@@ -292,7 +293,7 @@ async fn stdio_turn_cancel_and_independent_restores() {
         .await
         .unwrap();
     let (_, terminal) = turn(&runtime, "original", "original history").await;
-    assert_eq!(
+    assert!(matches!(
         terminal,
         RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Complete,
@@ -300,9 +301,10 @@ async fn stdio_turn_cancel_and_independent_restores() {
                 input_tokens: 7,
                 output_tokens: 3,
                 total_tokens: 10
-            }
+            },
+            ..
         }
-    );
+    ));
     let (_, cancelled) = turn(&runtime, "original", "wait").await;
     assert!(matches!(
         cancelled,
@@ -387,6 +389,7 @@ async fn caller_deadline_stops_the_native_turn() {
     let mut pending = Vec::new();
     for (id, runtime) in [("solver", &solver), ("session", session.as_ref())] {
         let context = RuntimeExecutionContext {
+            network_policy: AgentNetworkPolicy::Offline,
             operation_backend: platform_sandbox::local::local_backend(
                 dir.path().into(),
                 None,
@@ -482,7 +485,10 @@ async fn rejects_old_build_even_with_the_current_preview_version() {
     let result = runtime
         .start(
             start("old-build", None),
-            RuntimeExecutionContext { operation_backend },
+            RuntimeExecutionContext {
+                operation_backend,
+                network_policy: AgentNetworkPolicy::Offline,
+            },
         )
         .await;
     assert!(
@@ -503,6 +509,7 @@ async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
         .start(
             start("split", None),
             RuntimeExecutionContext {
+                network_policy: AgentNetworkPolicy::Offline,
                 operation_backend: backend,
             },
         )
@@ -529,7 +536,25 @@ async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
             RuntimeEvent::Extension { payload, .. } if payload["kind"] == "reasoning_delta" => {
                 thought.push_str(payload["delta"].as_str().unwrap());
             }
-            RuntimeEvent::Completed { .. } => break,
+            RuntimeEvent::Completed { trace, .. } => {
+                let trace = trace.expect("ACP trace");
+                assert_eq!(trace.coverage, RuntimeTraceCoverage::Partial);
+                let excerpts: Vec<_> = trace
+                    .steps
+                    .iter()
+                    .filter_map(|step| step.text_excerpt.as_deref())
+                    .collect();
+                assert_eq!(
+                    excerpts,
+                    [
+                        "answer ",
+                        "thought ",
+                        "[redacted] answer-end",
+                        "[redacted] thought-end"
+                    ]
+                );
+                break;
+            }
             event => panic!("unexpected event {event:?}"),
         }
     }
@@ -603,6 +628,7 @@ impl OperationBackend for CodingFixture {
 
 fn coding_fixture(root: &Path) -> RuntimeExecutionContext {
     RuntimeExecutionContext {
+        network_policy: AgentNetworkPolicy::Offline,
         operation_backend: Arc::new(CodingFixture(
             platform_sandbox::local::local_backend(root.into(), None, None, None).unwrap(),
         )),
@@ -798,6 +824,7 @@ async fn selected_model_and_turn_reasoning_follow_the_approved_profile_across_re
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
     let runtime = XiaooRuntime::with_executable(binary);
     let context = || RuntimeExecutionContext {
+        network_policy: AgentNetworkPolicy::Offline,
         operation_backend: platform_sandbox::local::local_backend(
             dir.path().into(),
             None,
@@ -855,6 +882,7 @@ async fn deployment_model_switch_imports_history_with_one_credential() {
     fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
     let runtime = XiaooRuntime::with_executable(binary);
     let context = || RuntimeExecutionContext {
+        network_policy: AgentNetworkPolicy::Offline,
         operation_backend: platform_sandbox::local::local_backend(
             dir.path().into(),
             None,

@@ -4,6 +4,7 @@ pub mod git;
 pub mod process;
 pub mod redact;
 pub mod tool_output;
+pub mod trace;
 
 pub use error::RuntimeHostError;
 
@@ -39,6 +40,7 @@ pub async fn start_prepared_compat(
             material,
             DriverExecutionContext {
                 operation_backend: context.operation_backend,
+                network_policy: context.network_policy,
                 startup_deadline: Some(deadline),
                 generation: reservation.generation(),
                 credential: reservation.credential().map_err(conflict)?,

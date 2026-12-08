@@ -9,16 +9,24 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     let db = rusqlite::Connection::open(runs.join("runs.sqlite")).unwrap();
     let record = json!({
         "request": {"start_key":"key","goal":"goal","content":"", "code_source":{"kind":"snapshot","state_id":"state"},
-            "config":{"budget":{"max_tokens":1,"max_time_ms":1000},"network_policy":"offline","backend":{"selection":"auto"},
+            "config":{"network_policy":"offline","backend":{"selection":"auto"},
                 "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":1,"max_time_ms":1000}}},
+            "approval":{}},
         "summary":{"run_id":"run","status":"completed","summary":"done","backend":"e2b","cleanup":"complete"},
         "owner":null,"accepted_ms":0,"started_ms":null,"usage":{"tokens":0,"cost_microunits":0},"result":null
     });
     db.execute(
         "INSERT INTO runs VALUES('run','key',?1)",
         [record.to_string()],
+    )
+    .unwrap();
+    let mut second = record;
+    second["summary"]["run_id"] = json!("z-new");
+    second["summary"]["source_session"] = json!({"session_id": "scope"});
+    db.execute(
+        "INSERT INTO runs VALUES('z-new','second',?1)",
+        [second.to_string()],
     )
     .unwrap();
     let config = root.path().join("config.json");
@@ -29,13 +37,14 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
         .to_string(),
     )
     .unwrap();
-    db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted';")
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted' WHERE id='run';")
         .unwrap();
     for args in [vec!["status", "run"], vec!["result", "run"], vec!["list"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .arg("--config")
             .arg(&config)
             .args(args)
+            .arg("--json")
             .output()
             .unwrap();
         assert!(
@@ -49,6 +58,24 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
             "completed"
         );
     }
+    let ids = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&config)
+            .arg("list")
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let recent = ids(&["--ids"]);
+    assert!(recent.status.success(), "{:?}", recent.stderr);
+    assert_eq!(recent.stdout, b"z-new\nrun\n");
+    assert_eq!(ids(&["--limit", "1", "--ids"]).stdout, b"z-new\n");
+    assert_eq!(
+        ids(&["--ids", "--source-session-id", "scope"]).stdout,
+        b"z-new\n"
+    );
+    assert!(!ids(&["--ids", "--cursor", "run"]).status.success());
     assert!(
         !runs.join("run/state.json").exists(),
         "queries must not write projections"

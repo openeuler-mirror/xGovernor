@@ -12,8 +12,8 @@ import tty
 from pathlib import Path
 import sys
 from threading import Event, Thread
-from time import monotonic, sleep
-from urllib.error import HTTPError, URLError
+from time import sleep
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
@@ -83,7 +83,7 @@ class Server:
             with error:
                 try:
                     details = error_details(json.load(error))
-                except ValueError:
+                except (OSError, IncompleteRead, ValueError):
                     details = ""
             message = f"POST {path}: HTTP {error.code}"
             raise RuntimeError(f"{message}: {details}" if details else message) from None
@@ -173,7 +173,7 @@ def live_display():
                 print(last["finished"], flush=True)
 
 
-def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=False, cursor=0):
+def wait_for_result(call, receipt, heartbeat=lambda: None, session=False, cursor=0):
     run_id = receipt.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         details = error_details(receipt) or f"status={receipt['status']}"
@@ -194,11 +194,11 @@ def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=Fal
             sleep(2)
             continue
         with live_display() as show:
-            while session or monotonic() < deadline:
+            while True:
                 heartbeat()
                 try:
                     page = call("run_follow", run_id=run_id, after_sequence=cursor)
-                except (OSError, URLError, IncompleteRead, ValueError):
+                except (OSError, IncompleteRead):
                     if not session:
                         raise
                     sleep(2)
@@ -207,26 +207,22 @@ def wait_for_result(call, receipt, deadline, heartbeat=lambda: None, session=Fal
                 cursor = page["next_sequence"]
                 if page["terminal"]:
                     break
-            else:
-                break
         status = call("run_result", run_id=run_id)["run"]["status"]
-    raise RuntimeError(f"Timed out waiting for run {run_id}.")
 
 
-def run_mcp(server, request, wait_seconds):
+def run_mcp(server, request):
     call = server.mcp("/mcp")
     request["approval"].pop("workspace", None)
     preview = call("run_start", **request)
     if preview["status"] != "workspace_confirmation_required":
         raise RuntimeError(f"Expected an upload preview, received {preview['status']}.")
-    confirm("Approve this workspace upload and budget?", {
+    confirm("Approve this workspace upload?", {
         "manifest": preview["manifest"],
         "workspace_approval": preview["workspace_approval"],
-        "budget": preview["budget"],
     })
     request["approval"]["workspace"] = preview["workspace_approval"]
     receipt = call("run_start", **request)
-    status = wait_for_result(call, receipt, monotonic() + wait_seconds)
+    status = wait_for_result(call, receipt)
     if status != "completed":
         raise RuntimeError(f"Run {receipt['run_id']} ended with status={status}.")
 
@@ -263,7 +259,7 @@ def keep_lease(server, claim):
         thread.join()
 
 
-def run_session(server, request, model_profile, template, wait_seconds, runtime="pi"):
+def run_session(server, request, model_profile, template, runtime="pi"):
     client_id = request["start_key"]
     lease = {"client_id": client_id}
     opened = server.post("/sessions/open", {
@@ -287,11 +283,10 @@ def run_session(server, request, model_profile, template, wait_seconds, runtime=
             }
             preview = server.post("/sessions/turns", turn)
             if preview["status"] != "confirmation_required" or not preview.get("confirm_token"):
-                raise RuntimeError(f"Expected a budget preview, received {preview['status']}.")
-            confirm("Approve this run budget?", preview["budget"])
+                raise RuntimeError(f"Expected a run preview, received {preview['status']}.")
+            confirm("Approve this run?", {key: preview[key] for key in ("goal", "algorithm", "parameters")})
             heartbeat()
-            turn["ext"]["xg_go"]["approval"] = {"budget": preview["budget"]}
-            deadline = monotonic() + wait_seconds
+            turn["ext"]["xg_go"]["approval"] = {}
             receipt = None
             cursor = 0
             terminal = False
@@ -307,31 +302,26 @@ def run_session(server, request, model_profile, template, wait_seconds, runtime=
                 def progress(page):
                     nonlocal terminal, cursor
                     heartbeat()
-                    if monotonic() >= deadline:
-                        raise TimeoutError("Session follow timed out.")
                     show(page)
                     cursor = page["next_sequence"]
                     terminal = page["terminal"]
 
-                while not (receipt and receipt.get("run_id")) and monotonic() < deadline:
+                while True:
                     heartbeat()
                     try:
                         value = server.post("/sessions/turns", turn, on_progress=progress, on_receipt=received)
-                        if value is not receipt:
-                            received(value)
-                    except (OSError, URLError, IncompleteRead, RuntimeError, ValueError):
+                    except (OSError, IncompleteRead):
                         if receipt and receipt.get("run_id"):
                             break
-                        if monotonic() >= deadline:
-                            raise
-                    if not (receipt and receipt.get("run_id")):
                         sleep(2)
-            if not (receipt and receipt.get("run_id")):
-                raise RuntimeError("Timed out waiting for the original run receipt.")
+                        continue
+                    if value is not receipt:
+                        received(value)
+                    break
             call = server.mcp(f"/sessions/{runtime_id}/mcp", client_id)
             if terminal:
                 receipt["status"] = call("run_result", run_id=receipt["run_id"])["run"]["status"]
-            status = wait_for_result(call, receipt, deadline, heartbeat, session=True, cursor=cursor)
+            status = wait_for_result(call, receipt, heartbeat, session=True, cursor=cursor)
             should_close = True
             if status != "completed":
                 raise RuntimeError(f"Run {receipt['run_id']} ended with status={status}.")
@@ -361,13 +351,11 @@ def main():
         parser.error("Use HTTP on loopback or HTTPS for XG_SERVER_URL.")
     request = json.loads(args.request.read_text())
     request["start_key"] = "greeting-" + uuid4().hex
-    max_time_ms = request["config"].get("budget", {}).get("max_time_ms")
-    wait_seconds = max_time_ms / 1000 + 300 if max_time_ms is not None else float("inf")
     server = Server(url, token)
     if args.entry == "mcp":
-        run_mcp(server, request, wait_seconds)
+        run_mcp(server, request)
     else:
-        run_session(server, request, args.model_profile, args.template, wait_seconds, args.runtime)
+        run_session(server, request, args.model_profile, args.template, args.runtime)
 
 
 if __name__ == "__main__":

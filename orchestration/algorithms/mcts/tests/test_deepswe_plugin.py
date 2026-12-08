@@ -30,15 +30,36 @@ class DeepSWEPluginTests(unittest.TestCase):
             permissions = {rule["action"]: rule["effect"] for rule in sessions.sessions[session_id].permissions}
             self.assertEqual(permissions["bash"], "allow")
             self.assertEqual(permissions["external_directory"], "allow")
-            turns = {"solver-init": prompts_for(task).init_solver(), "solver-step": prompts_for(task).step_solver({"feedback": "previous"})}
-            for profile, text in turns.items():
-                with self.subTest(profile=profile):
-                    receipt = adapter.agent_turn(branch, text, timeout_ms=1_000, idempotency_key=profile, profile=profile)
-                    waiter.wait_job(receipt)
-                    prompt = [payload for method, payload in sessions.calls if method == "prompt"][-1]
-                    self.assertEqual(prompt["text"], goal)
-                    self.assertEqual(prompt["metadata"], {"mcts_deepswe_solver": True})
-                    self.assertIsNone(generic_profiles[profile].prompt_metadata)
+            init_text = prompts_for(task).init_solver()
+            step_text = prompts_for(task).step_solver(
+                {"feedback": "1", "pytest_output": "1 passed in 0.01s"})
+
+            receipt = adapter.agent_turn(
+                branch, init_text, timeout_ms=1_000,
+                idempotency_key="solver-init", profile="solver-init")
+            waiter.wait_job(receipt)
+            prompt = [payload for method, payload in sessions.calls
+                      if method == "prompt"][-1]
+            self.assertEqual(prompt["text"], goal)
+            self.assertEqual(prompt["metadata"], {"mcts_deepswe_solver": True})
+            self.assertIsNone(generic_profiles["solver-init"].prompt_metadata)
+
+            # Deeper layers include the parent verification result.
+            self.assertIn(goal.strip(), step_text)
+            self.assertIn("score=1", step_text)
+            self.assertIn("1 passed in 0.01s", step_text)
+
+            receipt = adapter.agent_turn(
+                branch, step_text, timeout_ms=1_000,
+                idempotency_key="solver-step", profile="solver-step")
+            waiter.wait_job(receipt)
+            prompt = [payload for method, payload in sessions.calls
+                      if method == "prompt"][-1]
+            self.assertIn(goal.strip(), prompt["text"])
+            self.assertIn("score=1", prompt["text"])
+            self.assertIn("1 passed in 0.01s", prompt["text"])
+            self.assertEqual(prompt["metadata"], {"mcts_deepswe_solver": True})
+            self.assertIsNone(generic_profiles["solver-step"].prompt_metadata)
 
     def test_submodules_are_restored_and_patch_omits_oracle(self):
         spec = MODES.get("deepswe")

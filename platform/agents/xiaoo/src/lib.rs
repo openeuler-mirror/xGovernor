@@ -673,9 +673,6 @@ impl AgentRuntime for XiaooRuntime {
         &self,
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
-        if request.ext.contains_key("xgovernor.turn_token_budget") {
-            return Err(unsupported("turn_token_budget"));
-        }
         let session = self.session(&request.runtime_id).await?;
         let gate = session.claim()?;
         verify_binding(Some(&session.binding), &request.binding)
@@ -743,7 +740,8 @@ impl AgentRuntime for XiaooRuntime {
             let Connection {
                 wire, credentials, ..
             } = &mut *connection;
-            let (terminal, poisoned) = turn::run(
+            let mut trace = platform_agent_support::trace::TurnTraceCapture::default();
+            let (mut terminal, poisoned) = turn::run(
                 wire,
                 &id,
                 &request,
@@ -755,8 +753,10 @@ impl AgentRuntime for XiaooRuntime {
                 tools,
                 configured,
                 time_limit,
+                &mut trace,
             )
             .await;
+            terminal.set_trace(trace.finish(true));
             if poisoned {
                 session.poisoned.store(true, Ordering::Release);
                 connection.wire.terminate().await;

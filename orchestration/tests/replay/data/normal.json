@@ -213,8 +213,7 @@
         "base_state_id": "state-1",
         "branch_id": "branch-2",
         "plugin_id": "replay-sample",
-        "run_id": "run",
-        "timeout_ms": 1
+        "run_id": "run"
       },
       "response": {
         "Ok": {
@@ -238,8 +237,7 @@
         "source": {
           "id": "branch-2",
           "kind": "branch"
-        },
-        "timeout_ms": 1
+        }
       },
       "response": {
         "Ok": {

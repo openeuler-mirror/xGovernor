@@ -1,22 +1,244 @@
 """Tests for the native bundle installer."""
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
-from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import install
 
 
 class InstallTest(unittest.TestCase):
+    def test_one_command_install_upgrades_and_preserves_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "xg-go"
+            release = root / "release"
+            home = root / "home"
+            release.mkdir()
+            home.mkdir()
+            systemctl = root / "systemctl"
+            systemctl.write_text("#!/bin/sh\nexit 1\n")
+            systemctl.chmod(0o755)
+            for directory in install.PACKAGE_DIRS["xg-go"]:
+                (bundle / directory).mkdir(parents=True)
+            completion = bundle / "share/bash-completion/xg-go"
+            completion.parent.mkdir()
+            completion.touch()
+            binary = bundle / "bin/xg-go"
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/plugin-args"\n')
+            binary.chmod(0o755)
+            (bundle / "examples/config.json").write_text(
+                '{"models": {}, "backends": []}'
+            )
+            shutil.copy2(install.__file__, bundle / "install.py")
+            with ZipFile(
+                bundle / "wheelhouse/fixture-1-py3-none-any.whl", "w"
+            ) as wheel:
+                wheel.writestr(
+                    "fixture-1.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: fixture\nVersion: 1\n",
+                )
+                wheel.writestr(
+                    "fixture-1.dist-info/WHEEL",
+                    "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                )
+                wheel.writestr("fixture-1.dist-info/RECORD", "")
+
+            launcher = release / "install.sh"
+            launcher.write_text(
+                Path(install.__file__)
+                .with_name("install.sh")
+                .read_text()
+                .replace("@XG_VERSION@", "0.1.0")
+            )
+            archive = release / f"xg-go-0.1.0-linux-{os.uname().machine}.tar.gz"
+            config = home / ".config/xg-go/config.json"
+            env = dict(
+                os.environ,
+                HOME=str(home),
+                XDG_DATA_HOME=str(home / ".local/share"),
+                TMPDIR=str(root),
+                PATH=f"{home / '.local/bin'}:{root}:{os.environ['PATH']}",
+            )
+            command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
+            for commit in ("old-commit", "new-commit"):
+                (bundle / install.DISTRIBUTION).write_text(
+                    json.dumps(
+                        {
+                            "name": "xg-go",
+                            "version": "0.1.0",
+                            "commit": commit,
+                            "machine": os.uname().machine,
+                            "python": list(sys.version_info[:2]),
+                            "files": install.inventory(bundle),
+                        }
+                    )
+                )
+                with tarfile.open(archive, "w:gz") as package:
+                    package.add(bundle, arcname=bundle.name)
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                archive.with_suffix(".gz.sha256").write_text(
+                    f"{digest}  {archive.name}\n"
+                )
+                result = subprocess.run(
+                    command, check=False, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if commit == "old-commit":
+                    settings = json.loads(config.read_bytes())
+                    settings["export_max_bytes"] = 42
+                    expected_configuration = settings.copy()
+                    settings["defaults"] = {"budget": {"max_tokens": 300_000}}
+                    old_configuration = json.dumps(settings)
+                    config.write_text(old_configuration)
+                    config.chmod(0o640)
+
+            self.assertIn(
+                "Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", result.stdout
+            )
+            self.assertIn("Start the viewer with: xg-go view", result.stdout.splitlines())
+            self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+            backups = list(config.parent.glob("config.json.*.bak"))
+            self.assertEqual(len(backups), 1)
+            backup = backups[0]
+            self.assertEqual(backup.read_text(), old_configuration)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertIn(
+                f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
+                result.stdout,
+            )
+            custom_config = config.read_text()
+            manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
+            self.assertEqual(json.loads(manifest.read_bytes())["commit"], "new-commit")
+
+            repeated = subprocess.run(
+                command, check=False, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+            self.assertNotIn("Upgrading", repeated.stdout)
+            self.assertEqual(config.read_text(), custom_config)
+            self.assertEqual(list(config.parent.glob("config.json.*.bak")), backups)
+
+            with self.subTest(scenario="same release with missing payload"):
+                native = manifest.parent / "bin/xg-go-native"
+                native.unlink()
+                repaired = subprocess.run(
+                    command, check=False, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertTrue(native.is_file())
+                self.assertEqual(config.read_text(), custom_config)
+
+            with self.subTest(scenario="deployment with custom configuration"):
+                custom_home = root / "custom-home"
+                custom_home.mkdir()
+                custom = custom_home / "custom-config.json"
+                custom_env = dict(
+                    env,
+                    HOME=str(custom_home),
+                    XDG_DATA_HOME=str(custom_home / ".local/share"),
+                    PATH=f'{custom_home / ".local/bin"}:{root}:{os.environ["PATH"]}',
+                )
+                subprocess.run(
+                    [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
+                    check=True, env=custom_env, capture_output=True,
+                )
+                saved_config = custom.read_bytes()
+                rerun = subprocess.run(
+                    [*command[:-1], "--plugin", "xiaoo"],
+                    check=False, env=custom_env, capture_output=True, text=True,
+                )
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertIn(f"Configuration: {custom}", rerun.stdout)
+                self.assertIn(
+                    f"Start the viewer with: xg-go --config {shlex.quote(str(custom))} view",
+                    rerun.stdout.splitlines(),
+                )
+                self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
+                                 ["--config", str(custom), "install", "--target", "xiaoo"])
+                self.assertEqual(custom.read_bytes(), saved_config)
+
+            with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
+                uninstaller = manifest.parent / "uninstall.py"
+                rejected = subprocess.run(
+                    [sys.executable, str(uninstaller), "--upgrade"],
+                    check=False, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("python3 install.py --upgrade from the extracted new bundle",
+                              rejected.stderr)
+
+    def test_viewer_service_lifecycle_and_missing_user_manager(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix = root / "xg-go % build"
+            config = root / "$profile.json"
+            unit = root / "config/systemd/user/xg-go-viewer.service"
+            invocation = "1234" * 8
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(args)
+                if args[0] == "journalctl":
+                    self.assertEqual(args[-1], f"_SYSTEMD_INVOCATION_ID={invocation}")
+                    return subprocess.CompletedProcess(args, 0, "http://127.0.0.1:38766/\n")
+                if "--property=InvocationID" in args:
+                    return subprocess.CompletedProcess(args, 0, invocation + "\n")
+                return subprocess.CompletedProcess(args, 0, "")
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", side_effect=run),
+            ):
+                self.assertEqual(install.viewer_service(prefix, config), "Replay viewer: http://127.0.0.1:38766/")
+                self.assertIn(f'"{root}/xg-go %% build/bin/xg-go" "--config" "{root}/$$profile.json" "view"',
+                              unit.read_text())
+                self.assertIn(["systemctl", "--user", "enable", "--now", unit.name], calls)
+                install.viewer_service(prefix, config, remove=True)
+                self.assertIn(["systemctl", "--user", "disable", "--now", unit.name], calls)
+                self.assertFalse(unit.exists())
+
+            with (
+                patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "config")),
+                patch.object(install.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run,
+            ):
+                message = install.viewer_service(prefix, config)
+                self.assertEqual(
+                    message, f"Start the viewer with: xg-go --config {shlex.quote(str(config))} view",
+                )
+                run.assert_called_once_with(["systemctl", "--user", "show-environment"],
+                                            capture_output=True, text=True)
+                self.assertFalse(unit.exists())
+
+    def test_command_link_selects_path_or_falls_back(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
+            home = Path(temp)
+            local_bin = home / '.local/bin'
+            for path, uid, expected in [
+                (f'{home / "bin"}:{local_bin}:/usr/bin', 0, (local_bin / 'xg-go', True)),
+                ('/usr/local/bin:/usr/bin', 0, (Path('/usr/local/bin/xg-go'), True)),
+                ('/usr/bin', 1000, (local_bin / 'xg-go', False)),
+            ]:
+                with self.subTest(path=path, uid=uid), patch.dict(os.environ, HOME=temp, PATH=path):
+                    with patch.object(os, 'geteuid', return_value=uid):
+                        self.assertEqual(install.command_link(), expected)
+
     def test_custom_deployment_uninstalls_using_manifest_without_credentials(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -30,6 +252,11 @@ class InstallTest(unittest.TestCase):
             (bootstrap / 'helper.py').write_text('# distribution helper')
             (bootstrap / 'command_tree.py').write_text('# distribution command supervisor')
             (bundle / 'bin/xg-go').touch()
+            script = bundle / 'share/bash-completion/xg-go'
+            script.parent.mkdir()
+            script.write_text('# xg-go Bash completion')
+            link = root / '.local/bin/xg-go'
+            completion = root / 'xdg/bash-completion/completions/xg-go'
             shutil.copy2(install.__file__, bundle / 'install.py')
             (bundle / 'examples/config.json').write_text(json.dumps({
                 'models': {'solver': {'credential_ref': 'file:solver.key'}}, 'backends': [],
@@ -45,20 +272,27 @@ class InstallTest(unittest.TestCase):
                 prefix = root / f'install{index}'
                 config = root / f'config{index}' / 'config.json'
                 with (
-                    patch.dict(os.environ, {'HOME': str(root)}),
+                    patch.dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / 'xdg'),
+                               PATH=f'{link.parent}:{os.environ["PATH"]}'),
                     patch.object(install, '__file__', str(bundle / 'install.py')),
                     patch.object(sys, 'argv', ['install.py', '--prefix', str(prefix), '--config', str(config)]),
                     patch.object(install.subprocess, 'run'),
                     patch.object(install, 'relocate_venv'),
                     patch.object(install.shutil, 'which', return_value='/usr/bin/opencode'),
-                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
                 ):
                     install.main()
+                if index == 0:
+                    self.assertEqual(link.readlink(), prefix / 'bin/xg-go')
+                    self.assertEqual(completion.read_text(), script.read_text())
+                else:
+                    for path in (link, completion):
+                        self.assertIn(f'Skipping existing file: {path}', output.getvalue())
+                        self.assertEqual(path.read_text(), 'user file')
                 installed = prefix / 'share/xgovernor/docker-bootstrap'
                 for helper in bootstrap.iterdir():
                     self.assertEqual((installed / helper.name).read_bytes(), helper.read_bytes())
                 settings = json.loads(config.read_text())
-                self.assertNotIn("budget", settings.get("defaults", {}))
                 key = Path(settings['workspace_approval_key_ref'].removeprefix('file:'))
                 self.assertEqual(key.parent, config.parent / 'credentials')
                 self.assertEqual(stat.S_IMODE(key.parent.stat().st_mode), 0o700)
@@ -80,6 +314,13 @@ class InstallTest(unittest.TestCase):
                                env=dict(os.environ, HOME=str(root)))
                 self.assertFalse(prefix.exists())
                 self.assertFalse(config.parent.exists())
+                for path in (link, completion):
+                    if index == 0:
+                        self.assertFalse(os.path.lexists(path))
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('user file')
+                    else:
+                        self.assertEqual(path.read_text(), 'user file')
             self.assertTrue(all(len(key) == 32 for key in keys))
             self.assertNotEqual(*keys)
 

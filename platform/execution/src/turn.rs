@@ -1,8 +1,8 @@
 use crate::turn_backlog::TurnBacklog;
 use crate::turn_timing::{interaction_conflict, TurnTiming};
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeCancelRequest, RuntimeCapability, RuntimeError, RuntimeEvent,
-    RuntimeEventReceiver, RuntimeFailure, RuntimeInteractionRequest, RuntimeTurnRequest,
+    AgentRuntime, RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeEventReceiver,
+    RuntimeFailure, RuntimeInteractionRequest, RuntimeTurnRequest,
 };
 use platform_contracts_operation::{
     capability::exec::ExecResult, OperationBackend, OperationContext, OperationError,
@@ -16,7 +16,6 @@ use std::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-const TURN_TOKEN_BUDGET: &str = "xgovernor.turn_token_budget";
 
 /// One active operation or turn per execution instance.
 #[derive(Default)]
@@ -200,34 +199,6 @@ pub async fn submit_turn(
     runtime: &dyn AgentRuntime,
     request: RuntimeTurnRequest,
 ) -> Result<RuntimeEventReceiver, SubmitTurnError> {
-    submit_turn_with_budget(gate, runtime, request, None).await
-}
-
-pub fn supports_turn_token_budget(runtime: &dyn AgentRuntime) -> bool {
-    runtime
-        .capabilities()
-        .contains(&RuntimeCapability::HardTurnTokenBudget)
-}
-
-pub async fn submit_turn_with_budget(
-    gate: &TurnGate,
-    runtime: &dyn AgentRuntime,
-    mut request: RuntimeTurnRequest,
-    budget: Option<std::num::NonZeroU64>,
-) -> Result<RuntimeEventReceiver, SubmitTurnError> {
-    request.ext.remove(TURN_TOKEN_BUDGET);
-    if let Some(budget) = budget {
-        if !supports_turn_token_budget(runtime) {
-            return Err(SubmitTurnError::Runtime(
-                RuntimeError::UnsupportedCapability {
-                    capability: "turn_token_budget".into(),
-                },
-            ));
-        }
-        request
-            .ext
-            .insert(TURN_TOKEN_BUDGET.into(), budget.get().into());
-    }
     let runtime_id = request.runtime_id.clone();
     let turn_id = request.turn_id.clone();
     gate.claim(&runtime_id, &turn_id)
@@ -442,19 +413,24 @@ pub fn event_stream_closed(retryable: bool, details: serde_json::Value) -> Runti
             details,
         },
         usage: Default::default(),
+        trace: None,
     }
 }
 
-fn timeout_terminal(event: RuntimeEvent) -> RuntimeEvent {
+fn timeout_terminal(mut event: RuntimeEvent) -> RuntimeEvent {
+    let trace = event.take_trace();
     let (usage, details) = match event {
         RuntimeEvent::Failed { ref error, .. } if error.code == "operation_result_unknown" => {
+            if let Some(trace) = trace {
+                event.set_trace(trace);
+            }
             return event;
         }
-        RuntimeEvent::Failed { error, usage } => (usage, error.details),
+        RuntimeEvent::Failed { error, usage, .. } => (usage, error.details),
         RuntimeEvent::Completed { usage, .. } => (usage, serde_json::Value::Null),
         _ => unreachable!("checked terminal event"),
     };
-    RuntimeEvent::Failed {
+    let mut terminal = RuntimeEvent::Failed {
         error: RuntimeFailure {
             code: "deadline_exceeded".into(),
             message: "Agent deadline expired".into(),
@@ -462,7 +438,12 @@ fn timeout_terminal(event: RuntimeEvent) -> RuntimeEvent {
             details,
         },
         usage,
+        trace: None,
+    };
+    if let Some(trace) = trace {
+        terminal.set_trace(trace);
     }
+    terminal
 }
 
 #[cfg(test)]
@@ -483,6 +464,7 @@ mod tests {
             .send(RuntimeEvent::Completed {
                 outcome: RuntimeTurnOutcome::Complete,
                 usage: Default::default(),
+                trace: None,
             })
             .await
             .unwrap();
@@ -530,6 +512,7 @@ mod tests {
                     .send(RuntimeEvent::Completed {
                         outcome: RuntimeTurnOutcome::Complete,
                         usage: Default::default(),
+                        trace: None,
                     })
                     .await
                     .unwrap();

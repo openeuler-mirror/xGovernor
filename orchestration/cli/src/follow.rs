@@ -4,16 +4,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{output, start::McpEntry};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyModifiers},
     execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use orchestration_contract::run::ResultRequest;
 use orchestration_mcp::{
     display::Settings,
     follow::{Follow, REFRESH},
-    RunClient,
+    RunClient, MAX_PAGE_SIZE,
 };
 use orchestration_run_manager::Result;
 
@@ -34,38 +36,68 @@ impl Drop for Screen {
 }
 
 pub async fn run(
-    client: &impl RunClient,
+    client: &McpEntry,
     run: &str,
     after: Option<u64>,
-    frames: bool,
+    limit: Option<u32>,
 ) -> Result<()> {
-    let screen = (io::stdout().is_terminal() && io::stdin().is_terminal() && !frames)
-        .then(Screen::open)
-        .transpose()?;
+    let screen = io::stdin().is_terminal().then(Screen::open).transpose()?;
     let mut history = Vec::new();
-    let result = observe(client, run, after, frames, screen.is_some(), &mut history).await;
+    let observation = observe(
+        client,
+        run,
+        after,
+        limit.unwrap_or(MAX_PAGE_SIZE),
+        screen.is_some(),
+        &mut history,
+    );
+    let result = tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => signal.map(|()| None).map_err(Into::into),
+        result = observation => result,
+    };
     drop(screen);
     if !history.is_empty() {
         println!("{}", history.join("\n"));
     }
-    result
+    match result? {
+        Some(elapsed) => {
+            let result = client.result(ResultRequest { run_id: run.into() }).await?;
+            output::result(client, result, Some(elapsed)).await?;
+        }
+        None => println!("Detached. Resume with: xg-go status {run}"),
+    }
+    Ok(())
 }
 
 async fn observe(
     client: &impl RunClient,
     run: &str,
     mut after: Option<u64>,
-    frames: bool,
+    limit: u32,
     interactive: bool,
     history: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let mut physical = VecDeque::new();
     let mut wrapped = 0;
     let mut last_width = None;
     let mut scroll = 0usize;
-    let mut follow = Follow::default();
+    let mut follow = Follow::terminal();
     loop {
-        let page = follow.read(client, run, after).await?;
+        let history_settings = if interactive {
+            tokio::task::yield_now().await;
+            let (_, height) = terminal::size()?;
+            // Keep history unwrapped so the terminal can reflow it on resize.
+            Some(Settings {
+                height: height.into(),
+                width: usize::MAX,
+            })
+        } else {
+            None
+        };
+        let page = follow
+            .read_page_with_settings(client, run, after, limit, history_settings)
+            .await?;
         after = Some(page.next_sequence);
         let delay = if page.has_more {
             Duration::ZERO
@@ -73,13 +105,11 @@ async fn observe(
             REFRESH
         };
         if !interactive {
-            if frames {
-                println!("{}", serde_json::to_string(&page)?);
-            } else if !page.text.is_empty() {
+            if !page.text.is_empty() {
                 println!("{}", page.text);
             }
             if page.terminal {
-                return Ok(());
+                return Ok(Some(follow.elapsed(true)));
             }
             tokio::time::sleep(delay).await;
             continue;
@@ -98,13 +128,13 @@ async fn observe(
         let until = Instant::now() + delay;
         loop {
             let (width, height) = terminal::size()?;
-            let mut layout = Settings::from_env()?;
-            layout.width = layout.width.min(usize::from(width)).max(1);
+            let mut layout = Settings {
+                width: usize::from(width).max(1),
+                height: usize::from(height),
+            };
             let header = layout.rows(&page.state);
-            let header = &header[..header.len().min(usize::from(height).saturating_sub(2))];
-            layout.height = layout
-                .height
-                .min(usize::from(height).saturating_sub(header.len() + 1));
+            let header = &header[..header.len().min(layout.height.saturating_sub(2))];
+            layout.height = layout.height.saturating_sub(header.len() + 1);
             if last_width != Some(layout.width) {
                 last_width = Some(layout.width);
                 physical.clear();
@@ -131,21 +161,20 @@ async fn observe(
                 write!(output, "{line}")?;
             }
             queue!(output, MoveTo(0, height.saturating_sub(1)))?;
-            write!(output, "↑↓ / PgUp PgDn · End 跟随 · q 脱离")?;
+            write!(output, "↑↓ / PgUp PgDn · End latest · q quit")?;
             output.flush()?;
             drop(output);
             if page.terminal {
-                history.extend(page.finished);
-                return Ok(());
+                return Ok(Some(follow.elapsed(true)));
             }
             if !event::poll(until.saturating_duration_since(Instant::now()))? {
                 break;
             }
             if let Event::Key(key) = event::read()? {
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(())
+                        return Ok(None);
                     }
                     KeyCode::Up => scroll = scroll.saturating_add(1),
                     KeyCode::Down => scroll = scroll.saturating_sub(1),

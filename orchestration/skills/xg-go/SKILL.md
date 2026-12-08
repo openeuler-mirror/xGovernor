@@ -6,17 +6,17 @@ description: Use xg-go to explore alternative solutions to a difficult coding ta
 Use xg-go when several solution paths are worth comparing and the task has executable tests or another explicit scoring method. For a small, direct edit, use ordinary editing tools.
 
 Pass the user's command to `xg_go_command` as `{"command":"..."}`.
-Use `GOAL [--algorithm NAME] [--param KEY=VALUE]... [--max-tokens N] [--max-minutes M]`.
+Use `GOAL [--algorithm NAME] [--param KEY=VALUE]...`.
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH` or `--task NAME --ref REF`. Bound sessions supply the workspace.
-Show the confirmation details, rendering unset token and time limits as “不限”. Append `--confirm TOKEN` after user approval. Retry while `preparing`.
+Show the confirmation details. Append `--confirm TOKEN` after user approval. Retry while `preparing`.
 Query with `status [RUN_ID] [--after N] [--limit N]`, `result [RUN_ID]`,
 `cancel [RUN_ID] [--reason TEXT]`, or `list [--limit N] [--cursor C]`. Only bound sessions can omit the run ID.
 
 For structured API calls, use the following tools.
 
-Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Put agreed limits in both `config.budget` and `approval.budget`. An omitted or null limit is unlimited. Reuse that key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
+Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Reuse that key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
 For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
 Use `xg_go_live_follow` if the host offers it. OpenCode can expose it inside the `execute` tool as `tools.xg_go_live_follow`. Otherwise call `run_follow` with
 `{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show its text now, and repeat with the returned

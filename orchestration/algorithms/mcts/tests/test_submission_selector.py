@@ -4,27 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from xgovernor_mcts.engine.submission_selector import Candidate, _build_prompt, _parse_winner
-
-
-def _payload(winner: str) -> str:
-    labels = ["candidate_01", "candidate_02"]
-    evaluations = [
-        {
-            "candidate": label,
-            "eligible": True,
-            "coverage": [],
-            "task_alignment": 34 if label == winner else 20,
-            "root_cause": 24 if label == winner else 15,
-            "regression_safety": 24 if label == winner else 15,
-            "implementation_quality": 14 if label == winner else 10,
-            "fatal_flaws": [],
-            "reason": "ok",
-        }
-        for label in labels
-    ]
-    import json
-    return json.dumps({"requirements": [], "evaluations": evaluations})
+from xgovernor_mcts.engine.submission_selector import Candidate, _build_prompt, _parse_selection
 
 
 class SubmissionSelectorParsingTests(unittest.TestCase):
@@ -42,23 +22,18 @@ class SubmissionSelectorParsingTests(unittest.TestCase):
         self.assertEqual(len(material), 35)
         self.assertTrue(material.endswith("\n... (material limit reached)"))
 
-    def test_parses_plain_json(self) -> None:
-        winner = _parse_winner(_payload("candidate_02"), {"candidate_01", "candidate_02"})
+    def test_parses_plain_selection(self) -> None:
+        winner = _parse_selection("SELECTED: candidate_02", {"candidate_01", "candidate_02"})
         self.assertEqual(winner, "candidate_02")
 
-    def test_parses_fenced_json(self) -> None:
-        raw = "```json\n" + _payload("candidate_01") + "\n```"
-        winner = _parse_winner(raw, {"candidate_01", "candidate_02"})
-        self.assertEqual(winner, "candidate_01")
-
-    def test_ignores_braces_in_reasoning_before_final_json(self) -> None:
-        raw = (
-            "Let me analyze.\n"
-            'static const char *OPTIONS[] = {"listening_ports", "8081"};\n'
-            + _payload("candidate_02")
-        )
-        winner = _parse_winner(raw, {"candidate_01", "candidate_02"})
+    def test_parses_last_selection_line(self) -> None:
+        raw = "reasoning...\nSELECTED: candidate_01\nbut reconsider\nSELECTED: candidate_02"
+        winner = _parse_selection(raw, {"candidate_01", "candidate_02"})
         self.assertEqual(winner, "candidate_02")
+
+    def test_rejects_missing_selection(self) -> None:
+        with self.assertRaises(ValueError):
+            _parse_selection("no selection here", {"candidate_01", "candidate_02"})
 
 
 if __name__ == "__main__":

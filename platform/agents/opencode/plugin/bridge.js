@@ -6,8 +6,11 @@ export default {
     const bindings = new Map();
     const url = process.env.XG_OPERATION_URL;
     const token = process.env.XG_OPERATION_TOKEN;
+    const webTools = JSON.parse(process.env.XG_OPERATION_WEB_TOOLS ?? "[]");
+    const visible = (id) => tools.includes(id) || webTools.includes(id);
     delete process.env.XG_OPERATION_TOKEN;
     delete process.env.XG_OPERATION_URL;
+    delete process.env.XG_OPERATION_WEB_TOOLS;
     delete process.env.OPENCODE_PASSWORD;
     const call = async (path, body, signal) => {
       const response = await fetch(`${url}${path}`, {
@@ -29,23 +32,20 @@ export default {
         throw new Error("Only text prompts are supported");
       }
     });
-    await ctx.session.hook("http.request", (event) => {
-      if (!event.request.url.startsWith(`${url}/model/`)) throw new Error("Model endpoint is disabled");
-      event.request.headers.set("authorization", `Bearer ${token}`);
-    });
     await ctx.session.hook("title", (event) => { event.result = "Workspace session"; });
     await ctx.session.hook("context", (event) => {
       for (const id of Object.keys(event.tools)) {
-        if (!tools.includes(id)) delete event.tools[id];
+        if (!visible(id)) delete event.tools[id];
       }
     });
     await ctx.tool.hook("execute.before", (event) => {
-      if (!tools.includes(event.tool) || !bindings.has(event.sessionID)) {
+      if (!visible(event.tool) || !bindings.has(event.sessionID)) {
         throw new Error("Tool is disabled in controlled mode");
       }
     });
     await ctx.tool.transform((editor) => {
       for (const tool of editor.list()) {
+        if (webTools.includes(tool.id)) continue;
         if (!tools.includes(tool.id)) { editor.remove(tool.id); continue; }
         editor.update(tool.id, (entry) => {
           entry.output = undefined;

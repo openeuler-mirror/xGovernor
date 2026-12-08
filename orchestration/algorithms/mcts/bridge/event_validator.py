@@ -10,11 +10,16 @@ import jsonschema
 from xgovernor_sdk.stdio_transport import receive
 
 
-def main():
+def load_validator():
     schema = json.loads((Path(__file__).resolve().parents[1] /
                          "resources" / "events-v1.schema.json").read_text())
     validator = jsonschema.Draft202012Validator(schema)
     validator.check_schema(schema)
+    return validator
+
+
+def main():
+    validator = load_validator()
     while (line := receive(sys.stdin.buffer)) is not None:
         try:
             validator.validate(json.loads(line))

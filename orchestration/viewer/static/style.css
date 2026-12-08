@@ -202,6 +202,18 @@ pre.diff .del { color: var(--bad); }
 pre.diff .hunk { color: var(--accent); }
 pre.diff .meta { color: var(--muted); }
 .prose { white-space: pre-wrap; overflow-wrap: anywhere; }
+button.link { border: 0; padding: 0; background: none; color: var(--accent, inherit); cursor: pointer; text-decoration: underline; font: inherit; }
+table.list tr.bad td { color: var(--bad); }
+.tab-body h3 { margin: 12px 0 4px; font-size: 13px; }
+.caption-meta { margin-right: 8px; font-variant-numeric: tabular-nums; }
+.caption-gap { margin-right: 8px; }
+.caption-text { color: var(--text, inherit); }
+/* Presentation: the tree and caption take the screen; side panel and replay controls fold away. */
+body.present .side { display: none; }
+body.present .workspace { grid-template-columns: minmax(0, 1fr); }
+body.present .caption { font-size: 18px; min-height: 48px; padding: 12px 20px; white-space: normal; }
+body.present .replay { opacity: 0.25; transition: opacity 0.2s; }
+body.present .replay:hover, body.present .replay:focus-within { opacity: 1; }
 details { border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; }
 details > summary { cursor: pointer; padding: 6px 10px; }
 details > pre.block { border: 0; border-top: 1px solid var(--border); border-radius: 0 0 6px 6px; }
@@ -244,3 +256,16 @@ body.dragging .drop { border-color: var(--accent); }
   .event-row { grid-template-columns: 36px 56px minmax(0, 1fr); }
   .event-row .time { display: none; }
 }
+
+/* Agent turn trace */
+ol.trace { list-style: none; margin: 0; padding: 6px 10px; border-top: 1px solid var(--border); }
+.trace-step { padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.trace-step:last-child { border-bottom: 0; }
+.trace-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.trace-at { min-width: 64px; color: var(--muted); font-size: 12px; }
+.trace-kind { font-size: 12px; padding: 0 6px; border-radius: 4px; background: var(--surface-2); }
+.trace-kind.tool { background: var(--ok-soft); color: var(--ok); }
+.trace-kind.thought { color: var(--muted); }
+.trace-args { margin: 4px 0 0 72px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.trace-text { margin: 4px 0 0 72px; }
+.trace-step details { margin-left: 72px; }

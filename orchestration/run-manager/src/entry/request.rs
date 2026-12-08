@@ -1,5 +1,7 @@
+use orchestration_contract::execution::Isolation;
 use orchestration_contract::run::{CodeSource, RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 use crate::config::{task_registration, Configuration, TaskRegistration};
 
@@ -20,12 +22,6 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
         if task_registration(task).is_none())
     {
         return Err(invalid_start("unknown task name"));
-    }
-    if request.config.budget != request.approval.budget {
-        return Err(RunError::new(
-            RunErrorCode::BudgetApprovalMismatch,
-            "budget approval does not match requested limits",
-        ));
     }
     Ok(())
 }
@@ -59,25 +55,6 @@ pub fn normalize_start_request(
         })
         .transpose()?
         .or(parameters);
-    if let Some(defaults) = deployment
-        .and_then(|d| d.defaults.as_ref())
-        .and_then(|d| d.budget.as_ref())
-    {
-        let defaults = json!(defaults);
-        for section in ["config", "approval"] {
-            if let Some(fields) = value.get_mut(section).and_then(Value::as_object_mut) {
-                if let Some(budget) = fields
-                    .entry("budget")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                {
-                    for (key, default) in defaults.as_object().expect("budget object") {
-                        budget.entry(key).or_insert_with(|| default.clone());
-                    }
-                }
-            }
-        }
-    }
     let task = value["code_source"]["task"].as_str().unwrap_or("generic");
     let registration = task_registration(task).ok_or_else(|| invalid_start("unknown task name"))?;
     let network = deployment
@@ -85,6 +62,11 @@ pub fn normalize_start_request(
         .map(|task| task.network)
         .unwrap_or(registration.network);
     let defaults = mcts_parameters(registration, &value["code_source"]["reference"]);
+    let isolation = if value["code_source"]["kind"] == "local_repository" {
+        Isolation::Workspace
+    } else {
+        Isolation::Sandbox
+    };
     let config = value
         .get_mut("config")
         .and_then(Value::as_object_mut)
@@ -97,7 +79,7 @@ pub fn normalize_start_request(
         .or_insert_with(|| json!(network));
     config
         .entry("requirements")
-        .or_insert_with(|| json!(registration.requirements()));
+        .or_insert_with(|| json!(registration.requirements(isolation)));
     if let Some(algorithm) = config.get("algorithm") {
         if name.is_some_and(|name| algorithm["namespace"].as_str() != Some(name)) {
             return Err(invalid_start(
@@ -113,21 +95,31 @@ pub fn normalize_start_request(
         }
     } else {
         let name = name.unwrap_or("mcts");
-        let mut defaults = if name == "mcts" { defaults } else { Map::new() };
-        defaults.extend(parameters.into_iter().flatten());
         config.insert(
             "algorithm".into(),
             json!({
                 "namespace": name,
                 "version": "1",
                 "schema": format!("urn:xgovernor:{name}:run-config:1"),
-                "parameters": defaults,
+                "parameters": parameters.unwrap_or_default(),
             }),
         );
     }
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
     let algorithm = &mut request.config.algorithm;
+    let mut effective = BTreeMap::new();
+    if algorithm.namespace == "mcts" {
+        effective.extend(defaults);
+    }
+    if let Some(configured) =
+        deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace))
+    {
+        effective.extend(configured.clone());
+    }
+    effective.append(&mut algorithm.parameters);
+    algorithm.parameters = effective;
+
     if algorithm.namespace == "mcts" {
         let parameters = &mut algorithm.parameters;
         if let (CodeSource::Task { reference, .. }, "sweverified") =
@@ -165,9 +157,9 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
         spec["arguments"] = json!({(argument): reference});
     }
     Map::from_iter([
-        ("max_iters".into(), json!(1)),
-        ("branching".into(), json!(2)),
-        ("max_concurrent".into(), json!(1)),
+        ("max_iters".into(), json!(3)),
+        ("branching".into(), json!(3)),
+        ("max_concurrent".into(), json!(3)),
         ("task".into(), spec),
     ])
 }
@@ -176,14 +168,127 @@ fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Va
 mod tests {
     use super::*;
     use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn write_algorithm_parameter_config(root: &Path, parameters: Value) -> PathBuf {
+        let path = root.join("config.json");
+        let config = json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
+            "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON")
+                .unwrap_or_else(|_| "python3".into()),
+            "algorithm_parameters":parameters,
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn configured_algorithm_defaults_are_between_built_in_and_run_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Configuration::load(&write_algorithm_parameter_config(
+            root.path(),
+            json!({
+                "mcts":{"branching":5,"max_concurrent":4},
+                "unused":{"max_iters":0},
+            }),
+        ))
+        .unwrap();
+        let mut raw = json!({
+            "start_key":"key", "goal":"fix", "content":"",
+            "code_source":{"kind":"local_repository","path":"."},
+            "config":{}, "approval":{},
+        });
+        let overrides = json!({"max_concurrent":2});
+        let request = normalize_start_request(
+            raw.clone(),
+            None,
+            overrides.as_object().cloned(),
+            Some(&config),
+        )
+        .unwrap();
+        let parameters = &request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 5);
+        assert_eq!(parameters["max_concurrent"], 2);
+
+        raw["algorithm_parameters"] = overrides.clone();
+        assert_eq!(
+            normalize_start_request(raw.clone(), None, None, Some(&config)).unwrap(),
+            request
+        );
+        raw.as_object_mut().unwrap().remove("algorithm_parameters");
+        raw["config"]["algorithm"] = json!({
+            "namespace":"mcts", "version":"1", "schema":"urn:xgovernor:mcts:run-config:1",
+            "parameters":overrides,
+        });
+        assert_eq!(
+            normalize_start_request(raw, None, None, Some(&config)).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn invalid_configured_algorithm_defaults_are_rejected_at_algorithm_start() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write_algorithm_parameter_config(root.path(), json!({"mcts":{"max_iters":0}}));
+        let config = Configuration::load(&path).unwrap();
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            Some(&config),
+        )
+        .unwrap();
+        let runtime = root.path().join("runtime.json");
+        std::fs::write(&runtime, json!({"request":request}).to_string()).unwrap();
+        let output = Command::new(&config.python_executable)
+            .args([
+                "-B",
+                "-c",
+                "from xgovernor_mcts.bridge.managed import main; main()",
+            ])
+            .current_dir(root.path())
+            .env("XGOVERNOR_TASK_RUNTIME", runtime)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "MCTS accepted max_iters=0");
+        assert!(
+            error.contains("ValidationError") && error.contains("max_iters"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn omitted_mcts_parameters_use_the_default_search_scale() {
+        let request = normalize_start_request(
+            json!({
+                "start_key":"key", "goal":"fix", "content":"",
+                "code_source":{"kind":"local_repository","path":"."},
+                "config":{}, "approval":{},
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let parameters = request.config.algorithm.parameters;
+        assert_eq!(parameters["max_iters"], 3);
+        assert_eq!(parameters["branching"], 3);
+        assert_eq!(parameters["max_concurrent"], 3);
+    }
 
     #[test]
     fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
-        let budget = json!({"max_tokens":100,"max_time_ms":1000});
         let raw = json!({
             "start_key":"key", "goal":"fix", "content":"",
             "code_source":{"kind":"task","task":"swe-bench","reference":"dataset__repo-1"},
-            "config":{"budget":budget}, "approval":{"budget":budget},
+            "config":{}, "approval":{},
         });
         let mut deployment: Configuration = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
@@ -192,11 +297,6 @@ mod tests {
         fn normalize(raw: Value, deployment: &Configuration) -> Result<StartRequest, RunError> {
             normalize_start_request(raw, None, None, Some(deployment))
         }
-        let mut unlimited = raw.clone();
-        unlimited["config"] = json!({"budget":{"max_tokens":null}});
-        unlimited["approval"] = json!({});
-        let unlimited = normalize(unlimited, &deployment).unwrap();
-        assert_eq!(unlimited.config.budget, Default::default());
         let request = normalize(raw.clone(), &deployment).unwrap();
         assert_eq!(request.config.backend, BackendSelection::Auto);
         assert_eq!(request.config.algorithm.namespace, "mcts");
@@ -204,14 +304,24 @@ mod tests {
             request.config.algorithm.parameters["task"]["mode"],
             "sweverified"
         );
-        assert_eq!(request.config.network_policy, NetworkPolicy::Offline);
-        deployment.tasks.get_mut("swe_bench").unwrap().network = NetworkPolicy::AllowInternet;
+        assert_eq!(request.config.network_policy, NetworkPolicy::AllowInternet);
+        let mut generic = raw.clone();
+        generic["code_source"] = json!({"kind":"local_repository","path":"."});
         assert_eq!(
-            normalize(raw.clone(), &deployment)
+            normalize(generic, &deployment)
                 .unwrap()
                 .config
                 .network_policy,
             NetworkPolicy::AllowInternet
+        );
+        let mut explicit = raw.clone();
+        explicit["config"]["network_policy"] = json!("offline");
+        assert_eq!(
+            normalize(explicit, &deployment)
+                .unwrap()
+                .config
+                .network_policy,
+            NetworkPolicy::Offline
         );
 
         assert!(normalize(
@@ -248,37 +358,11 @@ mod tests {
                 RunErrorCode::InvalidRequest
             );
         }
-        deployment.defaults =
-            serde_json::from_value(json!({"budget":{"max_tokens":200,"max_time_ms":3000}}))
-                .unwrap();
-        let mut partial = raw.clone();
-        partial["config"] = json!({"budget":{"max_tokens":0}});
-        partial["approval"] = partial["config"].clone();
-        let effective = normalize(partial, &deployment).unwrap().config.budget;
-        assert_eq!(effective.max_tokens, Some(0));
-        assert_eq!(effective.max_time_ms, Some(3000));
-        let mut omitted = raw.clone();
-        omitted["config"] = json!({});
-        omitted["approval"] = json!({});
-        assert_eq!(
-            normalize(omitted, &deployment)
-                .unwrap()
-                .config
-                .budget
-                .max_tokens,
-            Some(200)
-        );
         let mut unknown = raw.clone();
         unknown["code_source"]["task"] = json!("unregistered");
         assert_eq!(
             normalize(unknown, &deployment).unwrap_err().code,
             RunErrorCode::InvalidRequest
-        );
-        let mut invalid = raw;
-        invalid["approval"]["budget"]["max_tokens"] = json!(99);
-        assert_eq!(
-            normalize(invalid, &deployment).unwrap_err().code,
-            RunErrorCode::BudgetApprovalMismatch
         );
     }
 }

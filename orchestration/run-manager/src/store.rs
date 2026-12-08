@@ -11,6 +11,7 @@ use orchestration_contract::execution::{Capability, ForkRequest};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::{display::Settings, follow::Follow};
+use platform_contracts_agent::RuntimeTurnTrace;
 use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -115,10 +116,7 @@ struct Record {
     solver_agent: Option<SolverIdentity>,
     owner: Option<ProcessIdentity>,
     accepted_ms: u64,
-    started_ms: Option<u64>,
     usage: Usage,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pending_token_turns: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     accounted_jobs: BTreeSet<String>,
     result: Option<RunResult>,
@@ -167,13 +165,6 @@ impl Record {
         }
         Ok(event)
     }
-
-    fn projected_usage(&self) -> Usage {
-        // Pending usage is a lower bound even before a vanished owner is observed.
-        let mut usage = self.usage.clone();
-        usage.token_usage_incomplete |= !self.pending_token_turns.is_empty();
-        usage
-    }
 }
 
 fn run_not_found() -> RunError {
@@ -189,11 +180,26 @@ pub struct RunManager {
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
+    pub(crate) local_entry: bool,
 }
 
 impl RunManager {
     pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
-        self.with_secrets(crate::worker::configured_secrets(config))
+        Self {
+            local_entry: true,
+            ..self.with_secrets(crate::worker::configured_secrets(config, false))
+        }
+    }
+
+    pub fn with_run_configuration(
+        &self,
+        config: &crate::config::Configuration,
+        run_id: &str,
+    ) -> Result<Self> {
+        let with_model = self
+            .solver_identity(run_id)?
+            .is_some_and(|solver| solver.kind.uses_deployment_model());
+        Ok(self.with_secrets(crate::worker::configured_secrets(config, with_model)))
     }
 
     pub(crate) fn with_secrets(&self, secrets: Vec<String>) -> Self {
@@ -212,6 +218,7 @@ impl RunManager {
             backends,
             secrets: Default::default(),
             admitted_solver: None,
+            local_entry: false,
         };
         manager.connection()?.execute_batch(
             "CREATE TABLE IF NOT EXISTS runs (
@@ -278,6 +285,7 @@ impl RunManager {
             backends: Vec::new(),
             secrets: Default::default(),
             admitted_solver: None,
+            local_entry: false,
         };
         manager.reader_if_present()?;
         Ok(manager)
@@ -388,17 +396,27 @@ impl RunManager {
             )
             .into());
         }
+        let worktree = request.config.backend == BackendSelection::Explicit(BackendKind::Worktree);
         let local_repository = matches!(&request.code_source, CodeSource::LocalRepository { .. });
         if let CodeSource::LocalRepository { path } = &request.code_source {
+            if worktree && !path.is_absolute() {
+                return Err(RunError::new(
+                    RunErrorCode::InvalidRequest,
+                    "worktree repository path must be absolute",
+                )
+                .into());
+            }
             let is_digest = |value: &str| {
                 value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
             };
-            if !path.is_absolute()
-                || !request.approval.workspace.as_ref().is_some_and(|approval| {
-                    is_digest(&approval.digest)
-                        && is_digest(&approval.manifest_ref)
-                        && request.config.backend == BackendSelection::Explicit(approval.backend)
-                })
+            if !worktree
+                && (!path.is_absolute()
+                    || !request.approval.workspace.as_ref().is_some_and(|approval| {
+                        is_digest(&approval.digest)
+                            && is_digest(&approval.manifest_ref)
+                            && request.config.backend
+                                == BackendSelection::Explicit(approval.backend)
+                    }))
             {
                 return Err(RunError::new(
                     RunErrorCode::WorkspaceApprovalMismatch,
@@ -434,13 +452,12 @@ impl RunManager {
                 return Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
-                    budget: record.request.config.budget,
                 });
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(error) => return Err(error.into()),
         }
-        let backend = if local_repository {
+        let backend = if local_repository && !worktree {
             self.workspace_backend(&request)?
         } else {
             select_backend(&request, &self.backends)?
@@ -461,9 +478,7 @@ impl RunManager {
             request,
             owner: None,
             accepted_ms: now_ms(),
-            started_ms: None,
             usage: Usage::default(),
-            pending_token_turns: BTreeSet::new(),
             accounted_jobs: BTreeSet::new(),
             result: None,
             failure: None,
@@ -489,7 +504,6 @@ impl RunManager {
         Ok(StartResponse {
             run_id: record.summary.run_id,
             status: RunStatus::Accepted,
-            budget: record.request.config.budget,
         })
     }
 
@@ -512,7 +526,6 @@ impl RunManager {
                 return Ok(None);
             }
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
-            record.started_ms = Some(now_ms());
             if record.summary.status != RunStatus::Cancelling {
                 record.summary.status = RunStatus::Running;
             }
@@ -597,7 +610,7 @@ impl RunManager {
         request: CancelRequest,
         config: &crate::config::Configuration,
     ) -> Result<CancelResponse> {
-        self.with_secrets(crate::worker::configured_secrets(config))
+        self.with_run_configuration(config, &request.run_id)?
             .cancel_run(request)
     }
 
@@ -658,6 +671,24 @@ impl RunManager {
                 result
             };
             let result = result.map(|mut result| {
+                if result
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.artifact_id == "selected.patch")
+                {
+                    if let (
+                        RunStatus::Completed,
+                        Some(BackendKind::Worktree),
+                        CodeSource::LocalRepository { path },
+                    ) = (status, record.summary.backend, &record.request.code_source)
+                    {
+                        let patch = self.root.join(run_id).join("selected.patch");
+                        if let Some(message) = crate::application::apply(path, &patch) {
+                            result.summary.push('\n');
+                            result.summary.push_str(&message);
+                        }
+                    }
+                }
                 crate::redaction::result_fields(&mut result, &self.secrets);
                 if result
                     .artifacts
@@ -816,7 +847,7 @@ impl RunManager {
                 "exported_at": utc_timestamp(tx)?,
                 "run": record.summary,
                 "request": self.public_request(record)?,
-                "usage": record.projected_usage(),
+                "usage": record.usage.clone(),
                 "result": self.result_payload(record)?,
                 "failure": record.failure,
                 "events": events,
@@ -853,7 +884,24 @@ impl RunManager {
     pub fn list_runs_scoped(
         &self,
         request: ListRequest,
+        allowed: impl FnMut(&RunSummary) -> Result<bool>,
+    ) -> Result<ListResponse> {
+        self.list_runs_ordered(request, allowed, false)
+    }
+
+    pub fn list_recent_runs(&self, request: ListRequest) -> Result<ListResponse> {
+        if request.cursor.is_some() {
+            let message = "--ids does not support --cursor";
+            return Err(RunError::new(RunErrorCode::InvalidRequest, message).into());
+        }
+        self.list_runs_ordered(request, |_| Ok(true), true)
+    }
+
+    fn list_runs_ordered(
+        &self,
+        request: ListRequest,
         mut allowed: impl FnMut(&RunSummary) -> Result<bool>,
+        recent: bool,
     ) -> Result<ListResponse> {
         orchestration_mcp::validate_page_size(request.limit)?;
         let Some(connection) = self.reader_if_present()? else {
@@ -862,16 +910,18 @@ impl RunManager {
                 next_cursor: None,
             });
         };
-        let mut query = connection.prepare("SELECT id FROM runs WHERE id>?1 ORDER BY id")?;
-        let ids = query
-            .query_map([request.cursor.as_deref().unwrap_or("")], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut query = connection.prepare(if recent {
+            "SELECT id FROM runs WHERE id>?1 ORDER BY rowid DESC"
+        } else {
+            "SELECT id FROM runs WHERE id>?1 ORDER BY id"
+        })?;
+        let ids = query.query_map([request.cursor.as_deref().unwrap_or("")], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut runs = Vec::new();
         let mut cursor = None;
         for id in ids {
-            let run = self.read(&id, |_, record| Ok(record.summary.clone()))?;
+            let run = self.read(&id?, |_, record| Ok(record.summary.clone()))?;
             if request.source_session_id.as_ref().is_some_and(|filter| {
                 run.source_session.as_ref().map(|s| &s.session_id) != Some(filter)
             }) {
@@ -885,6 +935,9 @@ impl RunManager {
                 break;
             }
             runs.push(run);
+            if recent && runs.len() == request.limit as usize {
+                break;
+            }
         }
         Ok(ListResponse {
             runs,
@@ -902,6 +955,51 @@ impl RunManager {
             return Err("lifecycle events are reserved for run management".into());
         }
         self.record_worker_event(run_id, source, event, false)
+    }
+
+    pub(crate) fn record_turn_trace(
+        &self,
+        run_id: &str,
+        job: &str,
+        trace: Option<RuntimeTurnTrace>,
+    ) -> Result<()> {
+        let source = format!("agent.turn_trace:{job}");
+        self.update(run_id, |tx, record| {
+            require_owner(record)?;
+            let append = |name: &str, source_sequence, data| {
+                let mut event = crate::redaction::payload(EventPayload::Extension {
+                    namespace: "agent".into(),
+                    name: name.into(),
+                    version: "1".into(),
+                    schema: "urn:xgovernor:agent:turn-trace:1".into(),
+                    data,
+                }, &self.secrets)?;
+                crate::redaction::excerpt(&mut event);
+                append_event(tx, run_id, EventSource { source: source.clone(), source_sequence }, event)
+            };
+            if let Some(trace) = trace {
+                append("turn_trace", 0, serde_json::json!({
+                    "job_id": job, "availability": trace.coverage,
+                }))?;
+                for step in trace.steps {
+                    let mut data = serde_json::to_value(&step)?;
+                    data["job_id"] = serde_json::json!(job);
+                    append("turn_step", step.seq, data)?;
+                }
+            } else {
+                let recorded: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND source=?2 AND source_sequence=0)",
+                    params![run_id, source],
+                    |row| row.get(0),
+                )?;
+                if !recorded {
+                    append("turn_trace", 0, serde_json::json!({
+                        "job_id": job, "availability": "unavailable",
+                    }))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn record_algorithm_stderr(
@@ -934,57 +1032,14 @@ impl RunManager {
         event: EventPayload,
         after_terminal: bool,
     ) -> Result<()> {
-        let event = crate::redaction::payload(event, &self.secrets)?;
+        let mut event = crate::redaction::payload(event, &self.secrets)?;
+        crate::redaction::excerpt(&mut event);
         self.update(run_id, |tx, record| {
             require_owner(record)?;
             if terminal(record.summary.status) && !after_terminal {
                 return Err("run has terminated".into());
             }
             append_event(tx, run_id, source, event)
-        })
-    }
-
-    /// Cumulative, monotonic accounting avoids double counting repeated job
-    /// notifications. In-flight tail usage remains recorded even beyond a limit.
-    /// False means do not admit more work; the algorithm may still select/export.
-    pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<bool> {
-        let available = |record: &Record| {
-            let budget = &record.request.config.budget;
-            record.summary.status == RunStatus::Running
-                && budget.max_tokens.is_none_or(|limit| {
-                    !record.usage.token_usage_incomplete && record.usage.tokens < limit
-                })
-                && budget.max_time_ms.is_none_or(|limit| {
-                    now_ms().saturating_sub(record.started_ms.unwrap_or(record.accepted_ms)) < limit
-                })
-                && budget
-                    .max_cost_microunits
-                    .is_none_or(|limit| record.usage.cost_microunits < limit)
-        };
-        if let Some(allowed) = self.read(run_id, |_, record| {
-            require_owner(record)?;
-            Ok((record.usage == usage).then(|| available(record)))
-        })? {
-            return Ok(allowed);
-        }
-        self.update(run_id, |_, record| {
-            require_owner(record)?;
-            if usage.tokens < record.usage.tokens
-                || usage.cost_microunits < record.usage.cost_microunits
-                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
-            {
-                return Err("usage cannot decrease".into());
-            }
-            record.usage = usage;
-            Ok(available(record))
-        })
-    }
-
-    pub(crate) fn reserve_token_turn(&self, run_id: &str, key: &str) -> Result<()> {
-        self.update(run_id, |_, record| {
-            require_owner(record)?;
-            record.pending_token_turns.insert(key.into());
-            Ok(())
         })
     }
 
@@ -997,28 +1052,10 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn confirm_rejected_turn(&self, run_id: &str, key: &str) -> Result<Usage> {
+    pub(crate) fn account_job_usage(&self, run_id: &str, job: &str, delta: Usage) -> Result<Usage> {
         self.update(run_id, |_, record| {
             require_accountant(record)?;
-            settle_token_turn(record, key);
-            Ok(record.usage.clone())
-        })
-    }
-
-    pub(crate) fn account_job_usage(
-        &self,
-        run_id: &str,
-        job: &str,
-        delta: Usage,
-        turn: Option<(&str, bool)>,
-    ) -> Result<Usage> {
-        self.update(run_id, |_, record| {
-            require_accountant(record)?;
-            // A missing pending key can also be a settled turn written by a
-            // worker predating per-job deduplication.
-            let already_settled =
-                turn.is_some_and(|(key, _)| !record.pending_token_turns.contains(key));
-            if record.accounted_jobs.insert(job.into()) && !already_settled {
+            if record.accounted_jobs.insert(job.into()) {
                 record.usage.token_usage_incomplete |= delta.token_usage_incomplete;
                 record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
                 record.usage.cost_microunits = record
@@ -1026,14 +1063,21 @@ impl RunManager {
                     .cost_microunits
                     .saturating_add(delta.cost_microunits);
             }
-            if let Some((key, known)) = turn {
-                if known {
-                    settle_token_turn(record, key);
-                } else if !already_settled {
-                    record.usage.token_usage_incomplete = true;
-                }
-            }
             Ok(record.usage.clone())
+        })
+    }
+
+    pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<()> {
+        self.update(run_id, |_, record| {
+            require_owner(record)?;
+            if usage.tokens < record.usage.tokens
+                || usage.cost_microunits < record.usage.cost_microunits
+                || (record.usage.token_usage_incomplete && !usage.token_usage_incomplete)
+            {
+                return Err("usage cannot decrease".into());
+            }
+            record.usage = usage;
+            Ok(())
         })
     }
 
@@ -1073,7 +1117,6 @@ impl RunManager {
                 Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
-                    budget: record.request.config.budget,
                 })
             })
             .transpose()
@@ -1191,7 +1234,7 @@ impl RunManager {
             let request = self.public_request(&record)?;
             atomic_json(&config_path, &request)?;
         }
-        let usage = serde_json::to_value(record.projected_usage())?;
+        let usage = serde_json::to_value(&record.usage)?;
         let result = serde_json::to_value(&record.result)?;
         let failure = serde_json::to_value(&record.failure)?;
         for (key, file, value) in [
@@ -1236,7 +1279,7 @@ impl RunManager {
         let mut state = serde_json::to_value(&record.summary)?;
         state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
         state["record"] = serde_json::json!({
-            "usage": record.projected_usage(),
+            "usage": record.usage.clone(),
             "result": record.result,
             "failure": record.failure,
             "last_sequence": last_sequence,
@@ -1289,7 +1332,6 @@ fn mark_interrupted(record: &mut Record) {
     record.summary.status = RunStatus::Interrupted;
     record.summary.cleanup = CleanupStatus::Unknown;
     record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
-    record.usage.token_usage_incomplete |= !record.pending_token_turns.is_empty();
 }
 
 fn require_owner(record: &Record) -> Result<()> {
@@ -1304,15 +1346,6 @@ fn require_accountant(record: &Record) -> Result<()> {
         Ok(())
     } else {
         require_owner(record)
-    }
-}
-
-fn settle_token_turn(record: &mut Record, key: &str) {
-    if record.pending_token_turns.remove(key)
-        && record.pending_token_turns.is_empty()
-        && record.summary.status == RunStatus::Interrupted
-    {
-        record.usage.token_usage_incomplete = false;
     }
 }
 
@@ -1502,13 +1535,12 @@ mod tests {
     fn authorization_is_applied_before_the_page_boundary() -> Result<()> {
         let root = tempfile::tempdir()?;
         let manager = RunManager::open(root.path(), vec![])?;
-        let budget = serde_json::json!({"max_tokens":100,"max_time_ms":1000});
         for id in ["a", "b", "c"] {
             let request = crate::entry::normalize_start_request(
                 serde_json::json!({
                     "start_key":id, "goal":"fix", "content":"",
                     "code_source":{"kind":"snapshot","state_id":"root"},
-                    "config":{"budget":budget}, "approval":{"budget":budget},
+                    "config":{}, "approval":{},
                 }),
                 None,
                 None,
@@ -1525,13 +1557,11 @@ mod tests {
                 },
                 request,
                 accepted_ms: 0,
-                started_ms: None,
                 owner: None,
                 result: None,
                 failure: None,
                 solver_agent: None,
                 usage: Usage::default(),
-                pending_token_turns: Default::default(),
                 accounted_jobs: Default::default(),
             };
             manager.connection()?.execute(

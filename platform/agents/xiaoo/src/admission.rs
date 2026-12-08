@@ -59,17 +59,8 @@ impl XiaooStart {
             options.interactive,
             limits,
         )?;
-        let (probe_config, _) = model::launch_config(
-            &model,
-            &options.reasoning,
-            None,
-            false,
-            false,
-            AgentLimits {
-                steps: None,
-                ..limits
-            },
-        )?;
+        let (probe_config, _) =
+            model::launch_config(&model, &options.reasoning, None, false, false, limits)?;
         if snapshot
             .as_ref()
             .is_some_and(|state| model::protected(&state.conversation, &credentials))
@@ -283,6 +274,7 @@ impl AgentDriver for XiaooDriver<'_> {
             runtime_id,
             RuntimeExecutionContext {
                 operation_backend: context.operation_backend,
+                network_policy: context.network_policy,
             },
         )
         .await
@@ -391,7 +383,6 @@ mod tests {
             &request,
             None,
             AgentLimits {
-                steps: Some(5),
                 model_timeout_s: Some(10),
                 command_timeout_s: Some(20),
                 transient_retries: Some(0),
@@ -401,7 +392,7 @@ mod tests {
         .unwrap();
         let config: Value = toml::from_str(&prepared.config).unwrap();
         assert_eq!(config["models"]["active"]["max_tokens"], 4096);
-        assert_eq!(config["roles"]["session"]["max_turns"], 5);
+        assert_eq!(config["roles"]["session"]["max_turns"], 8);
         assert_eq!(prepared.options.role.unwrap().max_turns, Some(8));
         assert_eq!(
             config["limits"],

@@ -155,5 +155,5 @@ python3 -m pip install ./orchestration/sdk ./orchestration/tasks 'e2b==2.64.0'
 python3 tools/swebench/build_e2b_template.py --image IMAGE --name TEMPLATE_NAME
 ```
 
-Use the returned template ID in the provider's image mapping and set the
-run's network policy to offline.
+Use the returned template ID in the provider's image mapping. Runs default
+to internet access. Select an offline network policy when needed.

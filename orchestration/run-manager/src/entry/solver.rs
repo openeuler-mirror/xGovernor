@@ -1,6 +1,11 @@
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
-use orchestration_contract::run::{RunError, RunErrorCode};
+use orchestration_contract::run::{BackendKind, RunError, RunErrorCode};
 use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_xiaoo::{XiaooRuntime, SUPPORTED_BUILD_COMMIT, SUPPORTED_VERSION};
 use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeExtensions};
@@ -12,7 +17,7 @@ use serde_json::json;
 
 use crate::{config::*, Result};
 
-fn configured_solver(
+pub(super) fn configured_solver(
     backend: &BackendDescriptor,
     legacy: bool,
 ) -> Result<(SolverAgentKind, &Path)> {
@@ -27,11 +32,34 @@ fn configured_solver(
     })
 }
 
+fn local_opencode() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("opencode"))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| {
+            RunError::new(
+                RunErrorCode::BackendUnavailable,
+                "install OpenCode and add it to PATH",
+            )
+            .into()
+        })
+}
+
 pub(super) async fn admit(backend: &BackendDescriptor) -> Result<SolverIdentity> {
-    let (kind, path) = configured_solver(backend, false)?;
+    let (kind, executable) = if backend.kind == BackendKind::Worktree {
+        (SolverAgentKind::Opencode, local_opencode()?)
+    } else {
+        let (kind, path) = configured_solver(backend, false)?;
+        (kind, path.into())
+    };
     let mut identity = SolverIdentity {
         kind,
-        executable: path.into(),
+        executable,
         version: None,
         build_commit: None,
     };

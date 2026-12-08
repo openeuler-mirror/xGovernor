@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+platform-contracts-agent = { path = "../../platform/contracts/agent" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

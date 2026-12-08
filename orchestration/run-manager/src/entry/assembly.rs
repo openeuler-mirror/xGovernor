@@ -15,6 +15,7 @@ use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{
     docker::{DockerConfig, DockerProvider},
     e2b::E2bProvider,
+    worktree::{WorktreeConfig, WorktreeProvider},
     SqliteProviderInstanceLedger,
 };
 use serde_json::json;
@@ -29,6 +30,7 @@ pub(super) async fn assemble(
     resolve_files: bool,
     borrowed: Option<orchestration_backend_own::BorrowedRoot>,
     upload: Option<&super::workspace::Upload>,
+    local: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
@@ -38,18 +40,36 @@ pub(super) async fn assemble(
             if e2b.timeout_secs == 0 {
                 return Err("E2B timeout must be positive".into());
             }
-            &e2b.model
+            e2b.model.as_str()
         }
-        (BackendKind::Docker, None, Some(docker)) => &docker.model,
-        _ => return Err("own backend requires matching E2B or Docker configuration".into()),
+        (BackendKind::Docker, None, Some(docker)) => docker.model.as_str(),
+        (BackendKind::Worktree, None, None) if local.is_some() && cfg!(target_os = "linux") => {
+            if policy == NetworkPolicy::Offline {
+                return Err(RunError::new(
+                    RunErrorCode::CapabilityMismatch,
+                    "worktree does not support offline execution",
+                )
+                .into());
+            }
+            ""
+        }
+        (BackendKind::Worktree, None, None) => {
+            return Err(RunError::new(
+                RunErrorCode::BackendUnavailable,
+                "worktree requires a local Git checkout on Linux",
+            )
+            .into());
+        }
+        _ => return Err("own backend requires matching configuration".into()),
     };
-    let llm = config.resolve_model(model_name).map_err(|error| {
+    let llm = (identity.kind.uses_deployment_model()).then(|| config.resolve_model(model_name));
+    let llm = llm.transpose().map_err(|error| {
         RunError::new(
             RunErrorCode::BackendUnavailable,
             format!("selected backend model is unavailable: {error}"),
         )
     })?;
-    let llm = resolve_files.then_some(llm);
+    let llm = llm.filter(|_| resolve_files);
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
         &deployment_db(),
@@ -57,7 +77,8 @@ pub(super) async fn assemble(
     )?);
     let runtime = solver::runtime(
         identity,
-        (resolve_files && descriptor.kind == BackendKind::E2b).then_some(directory),
+        (resolve_files && matches!(descriptor.kind, BackendKind::E2b | BackendKind::Worktree))
+            .then_some(directory),
         &config.limits,
     );
     let bootstrap = solver::bootstrap(identity.kind);
@@ -96,6 +117,32 @@ pub(super) async fn assemble(
         for (image, template) in &e2b.image_templates {
             own.register_image_template(image, template)?;
         }
+        (own, manager)
+    } else if let Some(source) = local {
+        let provider = Arc::new(WorktreeProvider::open(WorktreeConfig {
+            state_dir: directory.into(),
+            source_repository: source.into(),
+        })?);
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            ledger,
+            platform_contracts_sandbox::ProviderKind("worktree".into()),
+            InstanceManagerConfig::from_env(i64::MAX as usize)?,
+        ));
+        let own = OwnBackend::open_worktree(
+            &store,
+            runtime,
+            manager.clone(),
+            owner,
+            context,
+            grants(false),
+            policy,
+            None,
+            bootstrap,
+            provider,
+            source.to_str().ok_or("worktree path must be UTF-8")?.into(),
+        )?;
         (own, manager)
     } else {
         let settings = descriptor
@@ -245,17 +292,6 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 continue;
             }
             let path = directory.path();
-            match OwnBackend::reap_expired_worktree(&path, id, OWN_BACKEND_OWNER).await {
-                Ok(Some(reaped)) if reaped > 0 => {
-                    results.push(json!({"run_id": id, "backend": "worktree", "reaped": reaped}));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    results.push(
-                        json!({"run_id": id, "backend": "worktree", "error": error.to_string()}),
-                    );
-                }
-            }
             let recorded = match manager
                 .as_ref()
                 .map(|manager| manager.recorded_solver(id))
@@ -272,6 +308,23 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     results.push(json!({"run_id": id, "error": error.to_string()}));
                     continue;
                 }
+            }
+            let local_solver = recorded
+                .as_ref()
+                .and_then(|(_, identity)| identity.as_ref())
+                .cloned()
+                .unwrap_or_else(|| solver::legacy_opencode(Path::new("opencode")));
+            match OwnBackend::reap_local_run(
+                &path,
+                id,
+                OWN_BACKEND_OWNER,
+                solver::runtime(&local_solver, Some(&path), &config.limits),
+            )
+            .await
+            {
+                Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                Ok(None) => {}
+                Err(error) => results.push(json!({"run_id": id, "error": error.to_string()})),
             }
             if let Some((Some(BackendKind::E2b), identity)) = &recorded {
                 if identity
@@ -449,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reap_removes_expired_worktree_left_with_its_git_link() {
+    async fn reap_retries_worktree_cleanup_left_with_its_git_link() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -482,10 +535,6 @@ mod tests {
         let provider = WorktreeProvider::open(WorktreeConfig {
             state_dir: run.clone(),
             source_repository: source.clone(),
-            instance_ttl: Duration::from_secs(60),
-            snapshot_ttl: Duration::from_secs(60),
-            deployment: Default::default(),
-            path_isolation: None,
         })
         .unwrap();
         let instance = provider
@@ -516,7 +565,6 @@ mod tests {
             .unwrap();
         let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
         record["phase"] = json!("Creating");
-        record["expires_at_ms"] = json!(0);
         db.execute("UPDATE resources SET body = ?1", [record.to_string()])
             .unwrap();
         drop(db);
@@ -538,6 +586,7 @@ mod tests {
             .contains("ledger is missing"));
         assert!(workspace.join(".git").is_file());
 
+        SqliteProviderInstanceLedger::open(&run.join("platform.sqlite")).unwrap();
         let store = rusqlite::Connection::open(run.join("backend.sqlite")).unwrap();
         store.execute_batch(
             "CREATE TABLE own_objects (kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(kind,id));",
@@ -548,6 +597,7 @@ mod tests {
                 [json!({
                     "run": id.to_string(), "plugin": "fixture", "owner": OWN_BACKEND_OWNER,
                     "grants": [], "network_policy": "allow_internet", "environment": "worktree",
+                    "execution_version": 1, "worktree": {"repository": "https://example.invalid/fixture.git"},
                 })
                 .to_string()],
             )
@@ -563,7 +613,7 @@ mod tests {
         store
             .execute(
                 "UPDATE own_objects SET body=?1 WHERE kind='lease'",
-                [json!({"expires_at": "2000-01-01T00:00:00Z", "reclaiming": false}).to_string()],
+                [json!({"expires_at": "2099-01-01T00:00:00Z", "reclaiming": true}).to_string()],
             )
             .unwrap();
 
@@ -583,15 +633,17 @@ mod tests {
             .execute("UPDATE resources SET body=?1", [record.to_string()])
             .unwrap();
 
+        fs::write(run.join("selected.patch"), b"result").unwrap();
         assert_eq!(
             reap(&config).await.unwrap(),
             json!({"runs": [{
-                "run_id": id, "backend": "worktree", "reaped": 1,
+                "run_id": id, "cleanup": {"status": "complete", "remaining": [], "message": ""},
             }]})
         );
         assert!(!workspace.exists());
         assert!(!gitdir.exists());
-        assert!(git(&private_git, &["for-each-ref", "refs/xgovernor"]).is_empty());
+        assert!(!private_git.exists());
+        assert_eq!(fs::read(run.join("selected.patch")).unwrap(), b"result");
         assert_eq!(reap(&config).await.unwrap(), json!({"runs": []}));
     }
 }

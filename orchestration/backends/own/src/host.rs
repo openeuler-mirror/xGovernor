@@ -206,8 +206,10 @@ impl OwnBackend {
                             return Err(error(ErrorCode::CapabilityDenied, "requested repository differs from the configured worktree source").into());
                         }
                     }
-                    execution::validate_git_workspace(repository, None)
-                        .map_err(|_| error(ErrorCode::InvalidParams, "HTTPS repository required"))?;
+                    if b.0.worktree.is_none() || !Path::new(repository).is_absolute() {
+                        execution::validate_git_workspace(repository, None)
+                            .map_err(|_| error(ErrorCode::InvalidParams, "HTTPS repository required"))?;
+                    }
                     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
@@ -226,8 +228,15 @@ impl OwnBackend {
                             // The provider resolves the image from host configuration.
                             options["bootstrap"] = json!(true);
                         }
-                        Environment::Worktree(_) => {
-                            options["commit"] = json!(commit);
+                        Environment::Worktree => {
+                            let source = b.0.worktree.as_ref().expect("worktree source");
+                            let start = if Path::new(repository).is_absolute() {
+                                source.provider.snapshot_checkout(commit.clone()).await
+                                    .map_err(internal)?
+                            } else {
+                                commit.clone()
+                            };
+                            options["commit"] = json!(start);
                         }
                     }
                     b.provision_root_inner(
@@ -268,7 +277,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             Ok(MutationResult::PrepareRoot(snapshot))
         }).await? { MutationResult::PrepareRoot(v) => Ok(v), _ => Err(internal("invalid prepared root result")) }
     }
-    async fn remaining_resources(&self) -> BackendResult<Vec<ResourceIdentity>> {
+    pub(super) async fn remaining_resources(&self) -> BackendResult<Vec<ResourceIdentity>> {
         let mut remaining = Vec::new();
         let protect = |kind, ids: Vec<String>| {
             ids.into_iter().map(move |id| ResourceIdentity {
@@ -465,6 +474,13 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         }
         let mut remaining = self.remaining_resources().await?;
         remaining.extend(retained());
+        if self.0.environment == Environment::Worktree && !cleanup_confirmed && remaining.is_empty()
+        {
+            remaining.push(ResourceIdentity {
+                kind: "worktree".into(),
+                id: self.0.context.run_id.clone(),
+            });
+        }
         Ok(RunReclaimed {
             status: if remaining.is_empty() {
                 ReclaimStatus::Complete
@@ -549,12 +565,30 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         request: &ExportWorkspaceRequest,
     ) -> BackendResult<WorkspaceExported> {
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
+        let archive = if let Some(source) = &self.0.worktree {
+            let instance = self
+                .0
+                .manager
+                .recorded_instance(branch)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("worktree archive instance is missing"))?;
+            let directory = source
+                .provider
+                .temporary_directory(&instance.instance_id)
+                .map_err(internal)?;
+            Some(LocalArchive::new(
+                directory.join(format!("workspace-{}.tar", id())),
+            )?)
+        } else {
+            None
+        };
         let script = include_str!("workspace_tar.py");
         let result = backend
             .exec()
             .exec(OperationExecRequest {
                 command: "python3".into(),
-                args: vec![
+                args: [
                     "-I".into(),
                     "-B".into(),
                     "-c".into(),
@@ -564,7 +598,14 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                         .map(|limit| limit.to_string())
                         .unwrap_or_default(),
                     request.include_vcs_metadata.to_string(),
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    archive
+                        .as_ref()
+                        .map(|archive| archive.path.to_string_lossy().into_owned()),
+                )
+                .collect(),
                 cwd: Some(backend.paths().workspace_root().clone()),
                 timeout_ms: request.context.call.timeout_ms,
                 ..Default::default()
@@ -586,15 +627,22 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             .as_str()
             .ok_or_else(|| internal("missing archive path"))?;
         let result = async {
-            let handle = backend
-                .export()
-                .export_file(ExportFileRequest {
-                    path: BackendPath(path.into()),
-                    preferred_name: None,
-                })
-                .await
-                .map_err(internal)?;
-            let mut reader = handle.open_read().await.map_err(internal)?;
+            let mut reader: platform_contracts_operation::ExportedFileReader =
+                if let Some(archive) = &archive {
+                    Box::new(tokio::fs::File::from_std(
+                        archive.file.try_clone().map_err(internal)?,
+                    ))
+                } else {
+                    let handle = backend
+                        .export()
+                        .export_file(ExportFileRequest {
+                            path: BackendPath(path.into()),
+                            preferred_name: None,
+                        })
+                        .await
+                        .map_err(internal)?;
+                    handle.open_read().await.map_err(internal)?
+                };
             let mut destination =
                 Destination::new(Path::new(&request.run_directory), Path::new(&request.path))?;
             let mut size = 0;
@@ -632,16 +680,43 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             })
         }
         .await;
-        let _ = backend
-            .exec()
-            .exec(OperationExecRequest {
-                command: "rm".into(),
-                args: vec!["-f".into(), "--".into(), path.into()],
-                timeout_ms: Some(10000),
-                ..Default::default()
-            })
-            .await;
+        if archive.is_none() {
+            let _ = backend
+                .exec()
+                .exec(OperationExecRequest {
+                    command: "rm".into(),
+                    args: vec!["-f".into(), "--".into(), path.into()],
+                    timeout_ms: Some(10000),
+                    ..Default::default()
+                })
+                .await;
+        }
         result
+    }
+}
+
+struct LocalArchive {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl LocalArchive {
+    fn new(path: std::path::PathBuf) -> BackendResult<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(internal)?;
+        Ok(Self { path, file })
+    }
+}
+
+impl Drop for LocalArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

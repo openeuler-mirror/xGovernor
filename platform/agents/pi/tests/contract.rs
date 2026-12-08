@@ -24,8 +24,8 @@ mod version;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
-    AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel, RuntimeCancelRequest,
-    RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
+    AgentNetworkPolicy, AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel,
+    RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
     RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
     RuntimeTurnRequest as RuntimeTurnInput,
 };
@@ -471,14 +471,26 @@ async fn submit_turn_returns_without_waiting_for_the_turn_to_finish() {
          finishing"
     );
 
-    while let Some(event) = events.recv().await {
-        if matches!(
-            event,
-            RuntimeEvent::Completed { .. } | RuntimeEvent::Failed { .. }
-        ) {
-            break;
+    let trace = loop {
+        match events.recv().await.expect("terminal event") {
+            RuntimeEvent::Completed { trace, .. } => break trace.expect("Pi trace"),
+            RuntimeEvent::Failed { error, .. } => panic!("turn failed: {error:?}"),
+            _ => {}
         }
-    }
+    };
+    let tool = trace
+        .steps
+        .iter()
+        .find(|step| step.tool.as_deref() == Some("noop"))
+        .unwrap();
+    assert!(tool.at.is_some());
+    assert!(tool.duration_ms.is_some());
+    assert!(tool.args_excerpt.is_some());
+    assert!(tool.output_excerpt.is_some());
+    assert_eq!(
+        trace.coverage,
+        platform_contracts_agent::RuntimeTraceCoverage::Partial
+    );
     runtime.stop("runtime-1").await.ok();
 }
 
@@ -764,6 +776,7 @@ async fn cleanup_deadline_fences_the_workspace_without_blocking_cancel() {
             },
             platform_contracts_agent::RuntimeExecutionContext {
                 operation_backend: backend.clone(),
+                network_policy: AgentNetworkPolicy::Offline,
             },
         )
         .await

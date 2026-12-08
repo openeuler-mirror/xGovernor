@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -14,6 +15,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import UTC, datetime
 
 
 DEPLOYMENT = "deployment.json"
@@ -25,6 +28,8 @@ PACKAGE_DIRS = {
 PLAN = "plan.json"
 JOURNAL_MARK = ".xgovernor-install"
 JOURNAL_VERSION = b"1"
+VIEWER_UNIT = "xg-go-viewer.service"
+DEFAULT_CONFIG = Path(".config/xg-go/config.json")
 
 
 def inventory(root):
@@ -100,6 +105,48 @@ def read_deployment(prefix):
     return deployment
 
 
+def command_link():
+    path = os.environ.get("PATH", "").split(os.pathsep)
+    local_bin = Path.home() / ".local/bin"
+    for directory in (local_bin, Path.home() / "bin"):
+        if str(directory) in path:
+            return directory / "xg-go", True
+    system_bin = Path("/usr/local/bin")
+    if os.geteuid() == 0 and os.access(system_bin, os.W_OK):
+        return system_bin / "xg-go", True
+    return local_bin / "xg-go", False
+
+
+def owned_integration_files(deployment):
+    owned = set()
+    for entry, state in deployment.get("integration_files", {}).items():
+        try:
+            if file_state(Path(entry)) == state:
+                owned.add(entry)
+        except ValueError:
+            pass
+    return owned
+
+
+def stage_integration(staged, prefix, owned):
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    completion = data.resolve() / "bash-completion/completions/xg-go"
+    link, _ = command_link()
+    target = prefix / "bin/xg-go"
+    writes = {}
+    for path, source in ((completion, staged / "share/bash-completion/xg-go"),
+                         (link, staged.parent / "command-link")):
+        if path == target:
+            continue
+        if os.path.lexists(path) and str(path) not in owned:
+            print(f"Skipping existing file: {path}")
+            continue
+        if path == link:
+            source.symlink_to(target)
+        writes[str(path)] = str(source.relative_to(staged.parent))
+    return writes
+
+
 def external_files(deployment):
     paths = deployment["paths"]
     if deployment["name"] == "xg-server":
@@ -135,6 +182,7 @@ def deployment_dirs(prefix, deployment):
     if deployment["name"] == "xg-go":
         config = Path(paths["config"])
         allowed.update((*config.parents, Path(paths["credentials"])))
+        allowed.update(parent for entry in deployment.get("integration_files", {}) for parent in Path(entry).parents)
     directories = [Path(path) for path in deployment["created_dirs"]]
     for path in directories:
         if path in (Path("/"), Path.home()) or (path not in allowed and not path.is_relative_to(prefix)):
@@ -143,13 +191,86 @@ def deployment_dirs(prefix, deployment):
     return directories
 
 
+def viewer_address(unit):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        show = subprocess.run(
+            ["systemctl", "--user", "show", "--property=InvocationID", "--value", unit],
+            capture_output=True, text=True,
+        )
+        invocation = show.stdout.strip()
+        if show.returncode == 0 and re.fullmatch(r"[0-9a-f]{32}", invocation) and invocation.strip("0"):
+            journal = subprocess.run(
+                ["journalctl", "--quiet", "--no-pager", "--output=cat", f"_SYSTEMD_INVOCATION_ID={invocation}"],
+                capture_output=True, text=True,
+            )
+            if journal.returncode == 0 and (address := re.search(
+                r"^http://127\.0\.0\.1:[0-9]+/$", journal.stdout, re.MULTILINE,
+            )):
+                return f"Replay viewer: {address[0]}"
+        time.sleep(0.2)
+    return f"Find the replay viewer address with journalctl --user-unit {unit}."
+
+
+def viewer_service(prefix, config, *, remove=False):
+    args = [str(prefix / "bin/xg-go"), "--config", str(config), "view"]
+    manual_args = ["xg-go"]
+    if Path(config) != Path.home() / DEFAULT_CONFIG:
+        manual_args.extend(("--config", str(config)))
+    manual_args.append("view")
+    manual = f"Start the viewer with: {shlex.join(manual_args)}"
+    command = " ".join(json.dumps(arg.replace("%", "%%"), ensure_ascii=False)
+                       for arg in (args[0], "--config", args[2].replace("$", "$$"), "view"))
+    content = ("[Unit]\nDescription=xGovernor replay viewer\n"
+               f"[Service]\nType=simple\nExecStart={command}\nStandardOutput=journal\n"
+               "[Install]\nWantedBy=default.target\n")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").absolute()
+    unit = config_home / "systemd/user" / VIEWER_UNIT
+    owned = not unit.is_symlink() and unit.is_file() and unit.read_text() == content
+    if remove and not owned:
+        return None
+    ctl = ["systemctl", "--user"]
+
+    def query(*options):
+        return subprocess.run([*ctl, *options], capture_output=True, text=True)
+
+    available = shutil.which("systemctl") and query("show-environment").returncode == 0
+    if remove:
+        owned_path(unit, stat.S_ISREG)
+        if available:
+            subprocess.run([*ctl, "disable", "--now", unit.name], check=True, stdout=sys.stderr)
+        link = unit.parent / "default.target.wants" / unit.name
+        if link.is_symlink() and link.resolve() == unit:
+            link.unlink()
+        unit.unlink()
+        if available:
+            subprocess.run([*ctl, "daemon-reload"], check=True, stdout=sys.stderr)
+        return None
+    if not available:
+        return manual
+    fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
+    if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
+        return f"A different viewer service is already registered. {manual}"
+    owned_path(unit, stat.S_ISREG)
+    if not owned:
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=unit.parent) as staged:
+            staged.write(content.encode())
+            staged.flush()
+            os.link(staged.name, unit)
+    subprocess.run([*ctl, "enable", "--now", unit.name], check=True, stdout=sys.stderr)
+    return viewer_address(unit.name)
+
+
 def uninstall(prefix):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
-    files += external_files(deployment)
+    files += external_files(deployment) + list(map(Path, owned_integration_files(deployment)))
     for path in files:
         validate_file(path)
+    if deployment["name"] == "xg-go":
+        viewer_service(prefix, deployment["paths"]["config"], remove=True)
     for path in files:
         path.unlink(missing_ok=True)
     (prefix / DEPLOYMENT).unlink()
@@ -180,7 +301,7 @@ def install_payload(source, prefix, destination, name, lock):
     launcher = prefix / "bin/xg-go"
     launcher.rename(prefix / "bin/xg-go-native")
     launcher.write_text(
-        '#!/bin/sh\nbin=$(CDPATH="" cd -P -- "$(dirname -- "$0")" && pwd) || exit 1\n'
+        '#!/bin/sh\nlauncher=$(readlink -f -- "$0") || exit 1\nbin=${launcher%/*}\n'
         'export PATH="$bin/../python/bin:$PATH"\nexec "$bin/xg-go-native" "$@"\n'
     )
     launcher.chmod(0o755)
@@ -219,7 +340,7 @@ def configure_go(source, prefix, config, journal):
                 backend["e2b"]["opencode_executable"] = str(Path(opencode).absolute())
     approval_key = credentials / "workspace-approval.key"
     configuration["workspace_approval_key_ref"] = f"file:{approval_key}"
-    settings = [*configuration["models"].values(),
+    settings = [*configuration.get("models", {}).values(),
                 *(backend["e2b"] for backend in configuration["backends"] if "e2b" in backend)]
     keys = {approval_key: secrets.token_bytes(32)}
     for item in settings:
@@ -235,12 +356,6 @@ def configure_go(source, prefix, config, journal):
         with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(contents)
         files[str(path)] = staged.name
-    if not opencode:
-        print("Set the OpenCode executable path in the configuration if you use OpenCode.")
-    print("Fill the credential files you use with one API key per file (reviewer.key is optional):")
-    for path in keys:
-        if path != approval_key:
-            print(f"  {path}")
     paths = dict(config=str(config), credentials=str(credentials), runs=str(runs))
     return paths, [f"file:{path}" for path in keys], files
 
@@ -250,6 +365,37 @@ def write_json(path, data):
     temporary.write_text(json.dumps(data, indent=2) + "\n")
     temporary.chmod(0o600)
     temporary.replace(path)
+
+
+def stage_budget_removal(config, journal):
+    try:
+        with config.open("rb") as stream:
+            original = stream.read()
+            mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+    except FileNotFoundError:
+        return {}, {}, None
+    settings = json.loads(original)
+    defaults = settings.get("defaults") if isinstance(settings, dict) else None
+    if not isinstance(defaults, dict) or "budget" not in defaults:
+        return {}, {}, None
+
+    del defaults["budget"]
+    if not defaults:
+        del settings["defaults"]
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    backup = config.with_name(f"{config.name}.{timestamp}.bak")
+    staged_backup = journal / "config-backup"
+    staged_backup.write_bytes(original)
+    staged_backup.chmod(0o600)
+    staged_config = journal / "config-migrated.json"
+    write_json(staged_config, settings)
+    staged_config.chmod(mode)
+    writes = {str(backup): staged_backup.name, str(config): staged_config.name}
+    before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": mode}
+    prior_states = {str(backup): None, str(config): before}
+    notice = f"Removed deprecated field defaults.budget from {config} (backup: {backup})"
+    return writes, prior_states, notice
 
 
 def journal_paths(prefix):
@@ -337,6 +483,7 @@ def apply_plan(journal, plan):
         if staged.is_symlink():
             temporary.symlink_to(os.readlink(staged))
         else:
+            os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             shutil.copy2(staged, temporary)
         temporary.replace(path)
     for entry in plan["remove"]:
@@ -354,6 +501,8 @@ def apply_plan(journal, plan):
     temporary.unlink(missing_ok=True)
     shutil.copy2(journal / DEPLOYMENT, temporary)
     temporary.replace(destination)
+    if notice := plan.get("configuration_notice"):
+        print(notice)
 
 
 def recover(journal, retired):
@@ -390,17 +539,25 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         old_dirs = []
         old_files = set()
 
+    owned = owned_integration_files(deployment)
     create_journal(journal)
     staged = journal / "payload"
     staged.mkdir()
     install_payload(source, staged, prefix, name, lock)
     external = {}
+    configuration_states = {}
+    configuration_notice = None
     directories = {prefix}
-    if not upgrade and name == "xg-go":
-        paths, references, external = configure_go(source, prefix, config, journal)
-        deployment["paths"].update(paths)
-        deployment["credential_refs"] = references
-        directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
+    if name == "xg-go":
+        if upgrade:
+            external, configuration_states, configuration_notice = stage_budget_removal(
+                Path(deployment["paths"]["config"]), journal
+            )
+        else:
+            paths, references, external = configure_go(source, prefix, config, journal)
+            deployment["paths"].update(paths)
+            deployment["credential_refs"] = references
+            directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
 
     writes = {}
     for path in sorted(staged.rglob("*")):
@@ -413,6 +570,14 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
             if os.path.lexists(destination) and relative.as_posix() not in old_files:
                 raise ValueError(f"Bundle file would replace an unowned file: {destination}")
             writes[str(destination)] = str(path.relative_to(journal))
+
+    if name == "xg-go":
+        integration = stage_integration(staged, prefix, owned)
+        deployment["integration_files"] = {
+            path: file_state(journal / source) for path, source in integration.items()
+        }
+        external.update(integration)
+        directories.update(Path(path).parent for path in integration)
 
     destination = prefix / DEPLOYMENT
     sources = {**writes, **external, str(destination): DEPLOYMENT}
@@ -430,11 +595,14 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     deployment.update(version=distribution["version"], commit=distribution["commit"], files=files,
                       created_dirs=[str(path) for path in sorted(created & keep)])
     obsolete = [payload_path(prefix, entry) for entry in sorted(old_files - set(files))]
+    obsolete.extend(Path(path) for path in sorted(owned - external.keys()))
     check_targets(set(obsolete) | {Path(path) for path in sources}, directories | set(prune))
     write_json(journal / DEPLOYMENT, deployment)
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
               for path, staged_file in sources.items()}
     states.update({str(path): [file_state(path), None] for path in obsolete})
+    for path, before in configuration_states.items():
+        states[path][0] = before
     plan = {
         "states": states,
         "mkdir": list(map(str, append_dirs)),
@@ -444,16 +612,32 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         "deployment": str(destination),
         "temporary": f".xg-install-{secrets.token_hex(16)}",
     }
+    if configuration_notice:
+        plan["configuration_notice"] = configuration_notice
     write_json(journal / PLAN, plan)
     apply_plan(journal, plan)
     retire(journal, retired)
     return deployment["paths"].get("config")
 
 
-def main():
+def configuration_path(config, prefix):
+    config = config.expanduser().absolute()
+    owned_path(config, stat.S_ISREG)
+    check_targets({config}, {prefix, config.parent / "credentials"})
+    if config.is_relative_to(prefix) or prefix.is_relative_to(
+        config.parent / "credentials"
+    ):
+        raise ValueError(
+            "Configuration and credentials must be outside the installation prefix"
+        )
+    return config
+
+
+def main(*, upgrade_existing=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
+    parser.add_argument("--no-viewer", action="store_true", help="disable the xg-go replay viewer user service")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--upgrade", action="store_true", help="replace the package and keep deployment state")
     action.add_argument("--uninstall", action="store_true")
@@ -463,6 +647,12 @@ def main():
     source = Path(__file__).resolve().parent
     try:
         bundled = Path(__file__).name != "uninstall.py"
+        if not bundled and not args.uninstall:
+            command = shlex.join(["python3", str(source / "uninstall.py"), "--uninstall"])
+            parser.error(
+                f"To uninstall, run {command}. To upgrade, run "
+                "python3 install.py --upgrade from the extracted new bundle."
+            )
         if args.uninstall and args.config is not None:
             parser.error("--uninstall reads paths from the deployment manifest")
         distribution = json.loads((source / DISTRIBUTION).read_bytes()) if bundled and not args.uninstall else None
@@ -485,16 +675,11 @@ def main():
                 parser.error("Bundle contents do not match the distribution manifest")
             if name == "xg-server" and config is not None:
                 parser.error("--config is only supported by xg-go")
-            if name == "xg-go" and not args.upgrade and config is None:
-                config = Path.home() / ".config/xg-go/config.json"
             if config is not None:
-                config = config.expanduser().absolute()
-                owned_path(config, stat.S_ISREG)
-                check_targets({config}, {prefix, config.parent / "credentials"})
-                if config.is_relative_to(prefix) or prefix.is_relative_to(config.parent / "credentials"):
-                    parser.error("Configuration and credentials must be outside the installation prefix")
+                config = configuration_path(config, prefix)
         owned_path(prefix, stat.S_ISDIR)
         journal, retired = journal_paths(prefix)
+        viewer = None
         descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -503,30 +688,85 @@ def main():
                 if not recovering or (prefix / DEPLOYMENT).is_file():
                     uninstall(prefix)
                 return
-            if not args.upgrade and (prefix / DEPLOYMENT).is_file():
-                deployment = read_deployment(prefix)
-                if (deployment["name"], deployment["commit"], deployment["paths"].get("config")) != (
-                    name, distribution["commit"], str(config) if config is not None else None
+            upgrade = args.upgrade
+            deployment = (
+                read_deployment(prefix)
+                if not upgrade and (prefix / DEPLOYMENT).is_file()
+                else None
+            )
+            if deployment is not None:
+                if deployment["name"] != name:
+                    raise ValueError(f"Expected a {name} installation")
+                different_commit = deployment["commit"] != distribution["commit"]
+                missing_files = any(
+                    not os.path.lexists(payload_path(prefix, path))
+                    for path in deployment["files"]
+                )
+                if upgrade_existing:
+                    config = deployment["paths"].get("config")
+                    upgrade = different_commit or missing_files
+                    if different_commit:
+                        print(
+                            f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
+                            f"{distribution['version']}/{distribution['commit']}"
+                        )
+            if name == "xg-go" and config is None and not upgrade:
+                config = configuration_path(
+                    Path.home() / DEFAULT_CONFIG, prefix
+                )
+            if deployment is not None and not upgrade:
+                command = shlex.join(
+                    [
+                        "python3",
+                        str(source / "install.py"),
+                        "--upgrade",
+                        "--prefix",
+                        str(prefix),
+                    ]
+                )
+                if (deployment["commit"], deployment["paths"].get("config")) != (
+                    distribution["commit"],
+                    str(config) if config is not None else None,
                 ):
-                    raise ValueError("A different deployment exists; use its configuration and --upgrade")
-                if any(not os.path.lexists(payload_path(prefix, path)) for path in deployment["files"]):
-                    raise ValueError("The deployment has missing files; use --upgrade to reinstall")
+                    raise ValueError(f"A different deployment exists; run {command}")
+                if missing_files:
+                    raise ValueError(
+                        f"The deployment has missing files; run {command} to reinstall"
+                    )
                 config = deployment["paths"].get("config")
             else:
                 try:
-                    config = install(source, prefix, config, distribution, args.upgrade, journal, retired, descriptor)
+                    config = install(
+                        source,
+                        prefix,
+                        config,
+                        distribution,
+                        upgrade,
+                        journal,
+                        retired,
+                        descriptor,
+                    )
                 except Exception:
                     if journal.exists() and not (journal / PLAN).is_file():
                         retire(journal, retired)
                     raise
+            if name == "xg-go":
+                viewer = viewer_service(prefix, config, remove=args.no_viewer)
         finally:
             os.close(descriptor)
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Installed {name} {distribution['version']} into {prefix}")
-    print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
     if config is not None:
         print(f"Configuration: {config}")
+    if name == "xg-go":
+        link, on_path = command_link()
+        if not on_path:
+            print(f"To use xg-go, add {link.parent} to PATH.")
+    else:
+        print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
+    if viewer:
+        print(viewer)
 
 
 if __name__ == "__main__":

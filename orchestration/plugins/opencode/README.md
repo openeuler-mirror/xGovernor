@@ -5,7 +5,7 @@ See the [installation guide](../../../docs/install.md#安装平台插件) and
 
 The installer owns the plugin, `commands/xg-go.md`, and Skill files recorded in
 its manifest. Enter `/xg-go <goal>` in OpenCode to start the Skill workflow.
-Confirm the goal, code source, and budget before the Agent submits the run.
+Confirm the goal and code source before the Agent submits the run.
 
 The plugin supports the V1 config hook and the V2 MCP transform API. Local mode
 launches `xg-go --config /absolute/path/config.json mcp` using the configuration

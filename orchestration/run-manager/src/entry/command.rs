@@ -58,8 +58,8 @@ impl Command {
             "list" => json!({"limit":100,"cursor":null,"source_session_id":null}),
             "cancel" => json!({"reason":"user requested cancellation"}),
             "result" => json!({}),
-            _ => json!({"algorithm":null,"repo":null,"task":null,"ref":null,"max_tokens":null,
-                "max_minutes":null,"max_time_ms":null,"confirm":null,"goal":null,"content":null}),
+            _ => json!({"algorithm":null,"repo":null,"task":null,"ref":null,
+                "confirm":null,"goal":null,"content":null}),
         };
         let (mut options, mut parameters, mut text) = (Map::new(), Map::new(), Vec::new());
         let mut words = words.into_iter();
@@ -117,7 +117,7 @@ impl Command {
                 return Err(invalid(format!("unknown or repeated option {word}")));
             }
             let value = match key.as_str() {
-                "after_sequence" | "limit" | "max_tokens" | "max_minutes" | "max_time_ms" => {
+                "after_sequence" | "limit" => {
                     json!(value
                         .parse::<u64>()
                         .map_err(|_| invalid(format!("invalid {word}")))?)
@@ -145,13 +145,25 @@ impl Command {
         ) && self.text.is_empty()
     }
 
+    fn validate_query_limit(&self) -> Result<()> {
+        let limit = self.options["limit"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        Ok(validate_page_size(limit)?)
+    }
+
+    pub fn list_request(self) -> Result<ListRequest> {
+        self.validate_query_limit()?;
+        if !self.text.is_empty() {
+            return Err(invalid("list does not take a run ID"));
+        }
+        Ok(serde_json::from_value(Value::Object(self.options))?)
+    }
+
     pub async fn query(mut self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
         if matches!(self.verb.as_str(), "list" | "status") {
-            let limit = self.options["limit"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(0);
-            validate_page_size(limit)?;
+            self.validate_query_limit()?;
         }
         if self.verb != "list" {
             let run_id = if self.text.is_empty() {
@@ -236,28 +248,9 @@ impl Command {
         if matches!((hint, algorithm), (Some(a), Some(b)) if a != b) {
             return Err(invalid("--algorithm conflicts with algorithm"));
         }
-        let time = match (
-            options["max_time_ms"].as_u64(),
-            options["max_minutes"].as_u64(),
-        ) {
-            (Some(_), Some(_)) => return Err(invalid("conflicting time limits")),
-            (_, Some(minutes)) => Some(
-                minutes
-                    .checked_mul(60_000)
-                    .ok_or_else(|| invalid("--max-minutes is too large"))?,
-            ),
-            (time, None) => time,
-        };
-        let mut budget = json!({});
-        if let Some(tokens) = options["max_tokens"].as_u64() {
-            budget["max_tokens"] = json!(tokens);
-        }
-        if let Some(ms) = time {
-            budget["max_time_ms"] = json!(ms);
-        }
         let wire = json!({"start_key":"command", "goal":options["goal"].as_str().unwrap_or(&self.text),
             "content":options["content"].as_str().unwrap_or(""), "code_source":code_source,
-            "config":{"budget":budget}, "approval":{"budget":budget}});
+            "config":{}, "approval":{}});
         let request = normalize_start_request(
             wire,
             algorithm.or(hint),
@@ -318,7 +311,7 @@ impl<'a> Confirmation<'a> {
                 if local {
                     RunErrorCode::WorkspaceApprovalMismatch
                 } else {
-                    RunErrorCode::BudgetApprovalMismatch
+                    RunErrorCode::InvalidRequest
                 },
                 "confirmation does not match the run request",
             )
@@ -345,7 +338,7 @@ impl<'a> Confirmation<'a> {
 }
 
 pub fn confirmation(request: &StartRequest, workspace: Option<Value>) -> Value {
-    let (budget, algorithm) = (&request.config.budget, &request.config.algorithm);
+    let algorithm = &request.config.algorithm;
     let manifest = workspace
         .as_ref()
         .and_then(|value| value.pointer("/workspace_approval/manifest_ref"))
@@ -358,7 +351,7 @@ pub fn confirmation(request: &StartRequest, workspace: Option<Value>) -> Value {
         digest(request, manifest)
     );
     let mut receipt = json!({"status":"confirmation_required","goal":request.goal,
-        "algorithm":algorithm.namespace,"parameters":algorithm.parameters,"budget":budget,
+        "algorithm":algorithm.namespace,"parameters":algorithm.parameters,
         "start_key":request.start_key,"confirm_token":token});
     if let Some(workspace) = workspace {
         receipt["workspace"] = workspace;
@@ -377,7 +370,14 @@ pub async fn start_command(
         start_key: None,
     }
     .bind(&mut request)?;
-    if token.is_some() {
+    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic")
+        && service.manager.local_entry
+    {
+        return Err(invalid(
+            "start a generic task with --repo instead of --task generic",
+        ));
+    }
+    if token.is_some() || super::select_local_worktree(service, config, &request) {
         let consent = manifest.map_or(WorkspaceConsent::Preview, WorkspaceConsent::Binding);
         return start(service, config, request, consent).await;
     }
@@ -407,9 +407,12 @@ mod tests {
     #[test]
     fn text_preserves_the_goal_and_accepts_a_confirmation_after_the_separator() {
         let goal = r#"Don't change  "the API" or C:\api"#;
-        let raw = Command::parse(&format!("{goal} --max-tokens 1"), false).unwrap();
-        let cli =
-            Command::words(vec![goal.into(), "--max-tokens".into(), "1".into()], true).unwrap();
+        let raw = Command::parse(&format!("{goal} --param branching=1"), false).unwrap();
+        let cli = Command::words(
+            vec![goal.into(), "--param".into(), "branching=1".into()],
+            true,
+        )
+        .unwrap();
         assert_eq!(raw.text, goal);
         assert_eq!(raw.text, cli.text);
 

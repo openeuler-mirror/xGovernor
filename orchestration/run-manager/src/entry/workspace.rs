@@ -367,12 +367,15 @@ pub(super) fn admit(
         "status": "workspace_confirmation_required",
         "message": "The selected provider will receive all included files. Path exclusions do not scan file contents for secrets.",
         "manifest": package.manifest(),
-        "budget": request.config.budget,
         "workspace_approval": approval,
     });
     if let WorkspaceConsent::Prompt(prompt) = consent {
         drop(package);
-        prompt(&super::confirmation_view(&response, config))?;
+        prompt(&super::confirmation_view(
+            &response,
+            config,
+            &request.config.backend,
+        ))?;
         return admit(
             config,
             request,

@@ -131,22 +131,21 @@ pub(crate) fn project_runtime_event(
                 .collect(),
             ext,
         },
-        agent::RuntimeEvent::Completed { outcome, usage } => wire::SessionEvent::TurnCompleted {
-            runtime_id: runtime_id.into(),
-            turn_id: turn_id.into(),
-            outcome: match outcome {
-                agent::RuntimeTurnOutcome::Complete => wire::SessionTurnOutcome::Complete,
-                agent::RuntimeTurnOutcome::MaxTurns => wire::SessionTurnOutcome::MaxTurns,
-                agent::RuntimeTurnOutcome::BudgetExhausted => {
-                    wire::SessionTurnOutcome::BudgetExhausted
-                }
-                agent::RuntimeTurnOutcome::Cancelled => wire::SessionTurnOutcome::Cancelled,
-                agent::RuntimeTurnOutcome::ModelOutputLimit => {
-                    wire::SessionTurnOutcome::ModelOutputLimit
-                }
-            },
-            usage: session_usage(usage),
-        },
+        agent::RuntimeEvent::Completed { outcome, usage, .. } => {
+            wire::SessionEvent::TurnCompleted {
+                runtime_id: runtime_id.into(),
+                turn_id: turn_id.into(),
+                outcome: match outcome {
+                    agent::RuntimeTurnOutcome::Complete => wire::SessionTurnOutcome::Complete,
+                    agent::RuntimeTurnOutcome::MaxTurns => wire::SessionTurnOutcome::MaxTurns,
+                    agent::RuntimeTurnOutcome::Cancelled => wire::SessionTurnOutcome::Cancelled,
+                    agent::RuntimeTurnOutcome::ModelOutputLimit => {
+                        wire::SessionTurnOutcome::ModelOutputLimit
+                    }
+                },
+                usage: session_usage(usage),
+            }
+        }
         agent::RuntimeEvent::Failed { error, .. }
             if error.code == "cancelled" && error.details["usage_complete"] == false =>
         {
@@ -157,7 +156,7 @@ pub(crate) fn project_runtime_event(
                 usage: wire::SessionUsageReport::Unknown,
             }
         }
-        agent::RuntimeEvent::Failed { error, usage } => wire::SessionEvent::TurnFailed {
+        agent::RuntimeEvent::Failed { error, usage, .. } => wire::SessionEvent::TurnFailed {
             runtime_id: runtime_id.into(),
             turn_id: turn_id.into(),
             usage: if error.details["usage_complete"] == false {

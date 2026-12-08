@@ -12,9 +12,14 @@
   };
   const CLEANUP_TEXT = { pending: "进行中", complete: "已完成", unknown: "未确认", failed: "失败" };
   const STOP_TEXT = {
-    token_budget: "Token 预算用尽", time_budget: "时间预算用尽", node_budget: "节点数上限",
-    token_usage_incomplete: "用量不完整", budget_exhausted: "预算用尽",
+    node_budget: "节点数上限", no_candidates: "无候选", challenge_satisfied: "挑战达成",
   };
+  const STAGE_TEXT = { forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
+  const PURPOSE_TEXT = { solver: "解题评分", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
+  const PHASE_TEXT = { started: "开始", completed: "完成", failed: "失败", unchanged: "未改动" };
+  const MODE_TEXT = { all_pass: "全部通过", any_pass: "任一通过" };
+  const NODE_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
+  const label = (table, key) => (key == null ? "—" : table[key] || String(key));
 
   function parseLines(text) {
     const events = [];
@@ -142,6 +147,7 @@
       node = {
         id, parents: [], role: null, status: null, firstSequence: sequence, history: [], scores: [],
         details: [], expandedFrom: null, oracleRevision: null, failure: null, sequences: [],
+        stages: [], evaluations: [], messages: [], retries: [], choices: [], forkSource: null,
       };
       state.nodes.set(id, node);
       state.order.push(id);
@@ -186,16 +192,29 @@
     node_stage: "阶段", retry: "重试", evaluation: "评分反馈", official_evaluation: "官方评测",
   };
 
+  function uctText(value) {
+    return typeof value === "number" ? formatNumber(value) : "未访问";
+  }
+
   function detailText(name, d) {
     switch (name) {
-      case "author_round": return `第 ${d.round + 1} 轮 · ${d.phase} · ${d.trigger_nodes?.join("、") || "初稿或无来源记录"}${d.revision == null ? "" : " · v" + d.revision}${d.reason ? " · " + d.reason : ""}${d.revision_diff ? "\n" + d.revision_diff : ""}`;
-      case "branch_message": return [d.role, d.job_id, d.attempt ? `补救 #${d.attempt}` : null, d.summary, d.query, d.tools?.join(" → ")].filter(Boolean).join(" · ");
-      case "parent_choice": return `第 ${d.round} 轮选父 · UCT ${d.uct ?? "未访问"} · 访问 ${d.visits}${d.candidates ? " · 候选 " + JSON.stringify(d.candidates) : ""}`;
-      case "node_stage": return [d.stage, d.parent_id, d.fork_source, d.state_ref, d.error_class].filter(Boolean).join(" · ");
+      case "author_round": return `第 ${(d.round ?? 0) + 1} 轮 · ${label(PHASE_TEXT, d.phase)} · ${d.trigger_nodes?.length ? "由 " + d.trigger_nodes.join("、") + " 触发" : "初稿"}${d.revision == null ? "" : " · v" + d.revision}${d.reason ? " · " + d.reason : ""}`;
+      case "branch_message": return [d.attempt ? `补救 #${d.attempt}` : null, firstLine(d.summary), d.tools?.length ? "工具 " + d.tools.join(" → ") : null].filter(Boolean).join(" · ");
+      case "parent_choice": return `第 ${d.round} 轮选父 · 访问 ${d.visits ?? 0} · UCT ${uctText(d.uct)}${d.candidates?.length > 1 ? ` · 候选 ${d.candidates.length} 个` : ""}`;
+      case "node_stage": return [label(STAGE_TEXT, d.stage), d.fork_source ? "由 " + d.fork_source + " 触发补出" : null, d.error_class].filter(Boolean).join(" · ");
       case "retry": return `第 ${d.attempt} 次补救 · ${d.reason}`;
-      case "evaluation": return `${d.purpose} · v${d.revision ?? "?"} · ${d.score} · ${d.feedback}${d.checks?.length ? "\n" + d.checks.map(c => c.line || c.test + " " + c.result).join("\n") : ""}`;
+      case "evaluation": return `${label(PURPOSE_TEXT, d.purpose)} · v${d.revision ?? "?"} · ${formatNumber(d.score)}${d.checks?.length ? ` · ${d.checks.filter((c) => c.result === "pass").length}/${d.checks.length} 项通过` : ""}`;
       case "official_evaluation": return [d.status, d.reason].filter(Boolean).join(" · ");
     }
+  }
+
+  // The visible conclusion: the solution block when present, otherwise the first line.
+  function firstLine(text) {
+    const value = String(text ?? "");
+    const solution = /<solution>([\s\S]*?)(?:<\/solution>|$)/.exec(value);
+    const body = (solution ? solution[1] : value).trim();
+    const line = body.split("\n").find((part) => part.trim()) || "";
+    return line.length > 120 ? line.slice(0, 119) + "…" : line.trim();
   }
 
   function recordRound(state, event, data) {
@@ -206,7 +225,8 @@
     let round = state.authorRounds.find((r) => r.number === data.round);
     if (!round) {
       round = { number: data.round, node: data.node_id, start: null, end: null, version: null,
-        revision: data.base_revision != null, triggers: data.trigger_nodes || [], sequences: [] };
+        revision: data.base_revision != null, triggers: data.trigger_nodes || [], reason: data.reason ?? null,
+        diff: null, sequences: [] };
       state.authorRounds.push(round);
     }
     round.sequences.push(event.sequence);
@@ -215,6 +235,7 @@
       round.end = event.timestamp;
       round.failed = data.phase === "failed";
       round.version = data.revision ?? null;
+      round.diff = data.revision_diff ?? null;
     }
   }
 
@@ -223,6 +244,25 @@
     mcts(state, event, data, sequence) {
       const name = event.payload.name;
       const id = typeof data.node_id === "string" ? data.node_id : null;
+      const at = { sequence, timestamp: event.timestamp || null };
+      if (name === "epoch") {
+        state.epochs.push(Object.assign({ revision: data.revision ?? null, nodes: data.node_count ?? null, ms: data.rescore_ms ?? null }, at));
+        return true;
+      }
+      if (name === "challenge_started" || name === "challenge_result") {
+        const parent = typeof data.parent_id === "string" ? data.parent_id : null;
+        let challenge = state.challenges.find((item) => item.parent === parent && !item.result);
+        if (!challenge || name === "challenge_started") {
+          challenge = { parent, revision: data.revision ?? null, start: at, result: null, sequences: [] };
+          state.challenges.push(challenge);
+        }
+        challenge.sequences.push(sequence);
+        if (name === "challenge_result") {
+          challenge.result = { success: data.success === true, mode: data.mode ?? null, passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], sequence };
+        }
+        if (parent) nodeOf(state, parent, sequence).sequences.push(sequence);
+        return true;
+      }
       if (id && Object.hasOwn(detailLabels, name)) {
         const node = nodeOf(state, id, sequence);
         node.details.push(event);
@@ -235,12 +275,30 @@
         } else if (name === "node_stage") {
           if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
           if (data.error_class) node.failure = data.error_class;
+          if (typeof data.fork_source === "string") node.forkSource = data.fork_source;
+          node.stages.push(Object.assign({ stage: data.stage, stateRef: data.state_ref ?? null, error: data.error_class ?? null }, at));
           node.status = data.stage;
           node.role ??= "solver";
-        } else if (name === "parent_choice") state.round = data.round;
-        else if (name === "official_evaluation") state.official = data;
-        else if (name === "evaluation" && data.purpose === "parent_retest") {
-          node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}` });
+        } else if (name === "parent_choice") {
+          state.round = data.round;
+          const choice = Object.assign({ round: data.round, node: id, candidates: Array.isArray(data.candidates) ? data.candidates : [] }, at);
+          state.choices.push(choice);
+          node.choices.push(choice);
+        } else if (name === "official_evaluation") state.official = data;
+        else if (name === "evaluation") {
+          node.evaluations.push(Object.assign({
+            purpose: data.purpose ?? null, revision: data.revision ?? null, score: data.score ?? null,
+            feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
+          }, at));
+          // Solver scores also arrive as public `score` events; retests only arrive here.
+          if (data.purpose !== "solver" && typeof data.score === "number") {
+            node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}`, purpose: data.purpose });
+          }
+        } else if (name === "branch_message") {
+          node.messages.push(Object.assign({ round: data.round ?? null, attempt: data.attempt ?? 0, summary: data.summary ?? "",
+            query: data.query ?? null, tools: Array.isArray(data.tools) ? data.tools : [], stop: data.stop_reason ?? null, truncated: data.truncated === true }, at));
+        } else if (name === "retry") {
+          node.retries.push(Object.assign({ round: data.round ?? null, attempt: data.attempt, reason: data.reason ?? null }, at));
         }
         return true;
       }
@@ -268,7 +326,7 @@
         return true;
       }
       if (name === "search_stopped") {
-        state.stopped = { reason: data.reason || null, remainingTokens: data.remaining_tokens ?? null, sequence };
+        state.stopped = { reason: data.reason || null, sequence };
         return true;
       }
       if (typeof name === "string" && name.startsWith("plugin.")) {
@@ -280,14 +338,18 @@
   };
 
   function project(record, upto) {
-    const limit = upto === undefined ? Infinity : upto;
     const state = {
       sequence: 0, status: null, summary: null, cleanup: null, nodes: new Map(), order: [], selection: null,
       algorithm: null, authorRounds: [], revision: null, round: null, official: null, currentEvent: null,
       artifacts: [], executions: 0, stopped: null, progress: [], unknown: 0,
       firstTimestamp: null, lastTimestamp: null, lastEvent: null,
+      epochs: [], challenges: [], choices: [],
     };
-    for (const event of record.events) {
+    return projectEvents(state, record.events, upto);
+  }
+
+  function projectEvents(state, events, limit = Infinity) {
+    for (const event of events) {
       const sequence = Number(event.sequence) || 0;
       if (sequence > limit) break;
       state.sequence = sequence;
@@ -465,6 +527,7 @@
     const selected = state.selection ? state.selection.candidates : (result && result.selected_candidate_id ? [result.selected_candidate_id] : []);
     const usage = atEnd ? record.usage : null;
     const status = atEnd ? (run.status || state.status) : state.status;
+    const challenge = state.challenges.at(-1) || null;
     return {
       runId: run.run_id || null,
       goal: request.goal ?? null,
@@ -480,7 +543,49 @@
       cleanup: atEnd ? ((record.run && record.run.cleanup) || state.cleanup) : state.cleanup,
       official: atEnd ? officialEvaluation(record) : null,
       failure: atEnd ? (record.failure || null) : null,
+      challenge: challenge ? { text: challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未通过") : "挑战中", success: challenge.result ? challenge.result.success : null } : null,
+      epochs: state.epochs.length,
     };
+  }
+
+  // One plain sentence about an event, for the replay caption.
+  function narrate(event, state) {
+    const payload = event && event.payload && typeof event.payload === "object" ? event.payload : {};
+    const d = payload.data && typeof payload.data === "object" ? payload.data : {};
+    if (event.type === "lifecycle") return `运行${STATUS_TEXT[payload.status] || payload.status || ""}${payload.summary ? "：" + payload.summary : ""}`;
+    if (event.type === "selection") return `选中 ${(payload.candidate_ids || []).join("、") || "无候选"}，作为最终结果。`;
+    if (event.type === "score") {
+      const primary = primaryScore(payload.metrics);
+      return `${payload.node_id} 得分 ${primary ? formatNumber(primary.value) : "—"}。`;
+    }
+    if (event.type === "node") return `${payload.node_id ?? "节点"}：${STAGE_TEXT[payload.status] || NODE_TEXT[payload.status] || payload.status || "—"}。`;
+    if (event.type !== "extension" || payload.namespace !== "mcts") return describe(event).text;
+    switch (payload.name) {
+      case "author_round":
+        if (d.phase === "started") return d.trigger_nodes?.length
+          ? `出题者开始第 ${(d.round ?? 0) + 1} 轮修订，由 ${d.trigger_nodes.join("、")} 触发${d.reason ? "（" + d.reason + "）" : ""}。`
+          : "出题者开始编写评分脚本。";
+        if (d.phase === "completed") return d.revision == null ? "出题者本轮未改动评分脚本。"
+          : `出题者发布评分脚本 v${d.revision}${d.trigger_nodes?.length ? `（由 ${d.trigger_nodes.join("、")} 触发）` : ""}。`;
+        return `出题者第 ${(d.round ?? 0) + 1} 轮${label(PHASE_TEXT, d.phase)}。`;
+      case "parent_choice": return `第 ${d.round} 轮：从 ${d.node_id} 扩展${d.candidates?.length > 1 ? `（${d.candidates.length} 个候选中 UCT 最高）` : ""}。`;
+      case "node_stage":
+        if (d.stage === "forking") return `${d.node_id} 从 ${d.parent_id || "父节点"} 分叉${d.fork_source ? `（由 ${d.fork_source} 触发补出）` : ""}。`;
+        if (d.stage === "solving") return `${d.node_id} 开始解题。`;
+        if (d.stage === "pending_score") return `${d.node_id} 解题完成，等待评分。`;
+        if (d.stage === "scoring") return `${d.node_id} 正在评分。`;
+        return `${d.node_id} ${label(STAGE_TEXT, d.stage)}${d.error_class ? "：" + d.error_class : ""}。`;
+      case "evaluation": return `${d.node_id} ${label(PURPOSE_TEXT, d.purpose)}：v${d.revision} 得分 ${formatNumber(d.score)}。`;
+      case "branch_message": return `${d.node_id} 回复：${firstLine(d.summary) || "（无可见回复）"}`;
+      case "retry": return `${d.node_id} 第 ${d.attempt} 次补救：${d.reason}。`;
+      case "epoch": return `评分脚本更新到 v${d.revision}，整树重测 ${d.node_count} 个节点。`;
+      case "challenge_started": return `${d.parent_id} 下的候选在 v${d.revision} 全部满分，发起满分挑战。`;
+      case "challenge_result": return d.success
+        ? `挑战达成：${(d.passed_nodes || []).join("、")} 通过新版评分脚本（${label(MODE_TEXT, d.mode)}）。`
+        : `挑战未通过（${label(MODE_TEXT, d.mode)}）。`;
+      case "search_stopped": return `停止搜索：${STOP_TEXT[d.reason] || d.reason || "—"}。`;
+      default: return describe(event).text;
+    }
   }
 
   // One line describing an event for the event list.
@@ -509,7 +614,10 @@
             case "expansion": return { kind: "extension", label: "扩展", text: `${data.parent_id ?? "—"} → ${data.node_id ?? "—"}`, node };
             case "oracle": return { kind: "extension", label: "测试修订", text: `${data.node_id ?? "—"} · 第 ${data.revision ?? "—"} 版`, node };
             case "turn_failed": return { kind: "failure", label: "回合失败", text: `${data.node_id ?? "—"} · ${data.reason ?? ""}`, node };
-            case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}${data.remaining_tokens != null ? " · 剩余 " + data.remaining_tokens + " tokens" : ""}` };
+            case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}` };
+            case "epoch": return { kind: "extension", label: "整树重测", text: `v${data.revision ?? "—"} · ${data.node_count ?? "—"} 个节点${typeof data.rescore_ms === "number" ? " · " + formatNumber(data.rescore_ms / 1000) + " 秒" : ""}` };
+            case "challenge_started": return { kind: "extension", label: "满分挑战", text: `${data.parent_id ?? "—"} · v${data.revision ?? "—"} 全部满分`, node: data.parent_id };
+            case "challenge_result": return { kind: "extension", label: "挑战结果", text: `${data.success ? "达成" : "未通过"} · ${label(MODE_TEXT, data.mode)}${data.passed_nodes?.length ? " · 通过 " + data.passed_nodes.join("、") : ""}`, node: data.parent_id };
             default:
               if (typeof data.summary === "string") return { kind: "extension", label: "进度", text: data.summary };
               if (payload.name === "plugin.completed") return { kind: "extension", label: "算法完成", text: data.result?.summary ?? "" };
@@ -527,9 +635,9 @@
   }
 
   const api = {
-    FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT,
-    fromFiles, normalize, merge, lastSequence, project, layout, selectedPath, nodeScore, primaryScore,
-    summarize, describe, durationText, formatNumber, officialEvaluation, codeSourceText,
+    FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
+    fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
+    summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Replay = api;

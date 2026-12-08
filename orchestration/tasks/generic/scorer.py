@@ -1,8 +1,8 @@
 """Generic search reward: run the Author-generated verification entrypoint.
 
-The generic checker is a language-neutral executable script at
-``/home/user/workspace/repo/verify.sh``. The Author decides which test
-framework or build/run commands to invoke (pytest, npm test, mvn test, go test,
+The generic checker is a language-neutral ``verify.sh`` script in the
+branch repository. The Author decides which test framework or build/run
+commands to invoke (pytest, npm test, mvn test, go test,
 gcc + binary run, ...) and reports one ``PASS``/``FAIL`` line per check; the
 script exits 0 only when every check passes.
 """

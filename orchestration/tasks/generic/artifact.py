@@ -36,7 +36,7 @@ class FileArtifact(dict[str, str]):
 
 def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     repo = paths_for(task).repository
-    argv = [repo, "-type", "f"]
+    argv = [".", "-type", "f"]
     for skipped in SKIP_DIRS:
         argv.extend(["-not", "-path", f"*/{skipped}/*"])
     argv.append("-print0")
@@ -59,7 +59,10 @@ def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     paths = base64.b64decode(output, validate=True).decode("utf-8")
     if paths and not paths.endswith("\0"):
         raise RuntimeError("file enumeration returned an incomplete path")
-    return sorted(set(paths.split("\0")[:-1]))
+    return [
+        posixpath.join(repo, path.removeprefix("./"))
+        for path in sorted(set(paths.split("\0")[:-1]))
+    ]
 
 
 @register(ARTIFACT_READERS, "generic_repo")

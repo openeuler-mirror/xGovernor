@@ -1,5 +1,5 @@
 use crate::{
-    AgentDriver, ExecutableProbe, RuntimeCancelRequest, RuntimeCapability,
+    AgentDriver, AgentNetworkPolicy, ExecutableProbe, RuntimeCancelRequest, RuntimeCapability,
     RuntimeCapabilityContext, RuntimeError, RuntimeEvent, RuntimeInteractionRequest,
     RuntimeStartRequest, RuntimeStateSnapshot, RuntimeTurnRequest,
 };
@@ -14,6 +14,7 @@ pub type RuntimeEventReceiver = mpsc::Receiver<RuntimeEvent>;
 #[derive(Clone)]
 pub struct RuntimeExecutionContext {
     pub operation_backend: Arc<dyn OperationBackend>,
+    pub network_policy: AgentNetworkPolicy,
 }
 
 /// Runtime implementation seam independent of xGovernor's session/domain

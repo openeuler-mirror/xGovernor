@@ -37,6 +37,7 @@ use tokio::{
 
 const KEY: &str = "73146380";
 const ADAPTERS: [Adapter; 3] = [Adapter::OpenCode, Adapter::Xiaoo, Adapter::Pi];
+const PROBED_ADAPTERS: [Adapter; 2] = [Adapter::Xiaoo, Adapter::Pi];
 const NATIVE_PI: &str = "requires Node and the locked Pi CLI; see platform/tests/compat/README.md";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,14 +330,17 @@ impl Fixture {
                 metadata: Value::Null,
             },
             state: None,
-            model: Some(ResolvedModel {
+            model: (self.runtime.runtime_kind() != "opencode").then(|| ResolvedModel {
                 profile: "fixture".into(),
                 revision: 1,
                 provider: "openai-compatible".into(),
                 model: "test-model".into(),
                 api: LlmApi::OpenaiCompletions,
                 api_base: model.endpoint.clone(),
-                capabilities: None,
+                capabilities: Some(LlmCapabilities {
+                    context_window: Some(8000),
+                    ..Default::default()
+                }),
                 credential: ModelCredential::new(KEY.as_bytes().to_vec()),
             }),
             binding: DeploymentBinding {
@@ -363,6 +367,7 @@ impl Fixture {
             BackendId("local".into()),
             self.options(),
             purpose,
+            AgentNetworkPolicy::Offline,
             Instant::now() + budget,
         );
         if purpose == AdmissionPurpose::Restore {
@@ -401,7 +406,7 @@ async fn probe_keys_are_stable_and_credential_sensitive() {
     let server = ModelServer::new(ModelCase::Stop).await;
     let original = "fixture-original-credential";
     let replacement = "fixture-replacement-credential";
-    for adapter in ADAPTERS {
+    for adapter in PROBED_ADAPTERS {
         let fixture = Fixture::new(adapter, false);
         let driver = fixture.runtime.agent_driver().unwrap();
         let mut start = fixture.request("probe-key", &server);
@@ -446,7 +451,7 @@ async fn opencode_admission_checks_the_version_floor() {
         fs::write(path, settings.to_string()).unwrap();
         let model = ModelServer::new(ModelCase::Stop).await;
         let request = fixture.request("versions", &model);
-        let target = fixture.target(AdmissionPurpose::SessionOpen, Duration::from_secs(10));
+        let target = fixture.target(AdmissionPurpose::NewRoot, Duration::from_secs(10));
         if accepted {
             let result = start_instance(
                 fixture.runtime.as_ref(),
@@ -461,6 +466,7 @@ async fn opencode_admission_checks_the_version_floor() {
                 result.is_err(),
                 "{version}: admission did not reach provider dispatch"
             );
+            assert_eq!(model.count(), 0);
         } else {
             let error = fixture.rejects_before_provider(request, target).await;
             assert!(
@@ -507,7 +513,7 @@ async fn native_models_accept_empty_text_on_stop_or_length() {
     check_native_pi();
     for case in [ModelCase::Stop, ModelCase::Length] {
         let mut observations = Vec::new();
-        for adapter in ADAPTERS {
+        for adapter in PROBED_ADAPTERS {
             let fixture = Fixture::new(adapter, false);
             let model = ModelServer::new(case).await;
             let result = start_instance(
@@ -542,20 +548,12 @@ async fn native_models_accept_empty_text_on_stop_or_length() {
 async fn native_failures_precede_create_and_load() {
     check_native_pi();
     for (case, calls, purpose) in [
-        (ModelCase::Auth, [1, 1, 1], AdmissionPurpose::NewRoot),
-        (ModelCase::Auth, [1, 1, 1], AdmissionPurpose::SessionOpen),
-        (ModelCase::Auth, [1, 1, 1], AdmissionPurpose::Restore),
-        (
-            ModelCase::Forbidden,
-            [1, 1, 1],
-            AdmissionPurpose::SessionOpen,
-        ),
-        (
-            ModelCase::Connection,
-            [0, 0, 0],
-            AdmissionPurpose::SessionOpen,
-        ),
-        (ModelCase::Timeout, [1, 1, 1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Auth, [1, 1], AdmissionPurpose::NewRoot),
+        (ModelCase::Auth, [1, 1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Auth, [1, 1], AdmissionPurpose::Restore),
+        (ModelCase::Forbidden, [1, 1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Connection, [0, 0], AdmissionPurpose::SessionOpen),
+        (ModelCase::Timeout, [1, 1], AdmissionPurpose::SessionOpen),
     ] {
         assert_model_rejection(case, purpose, calls).await;
     }
@@ -566,17 +564,12 @@ async fn native_failures_precede_create_and_load() {
 async fn native_rate_limit_retries_are_bounded() {
     check_native_pi();
     // xiaoO only sends one ACP prompt and leaves error classification to xiaoO.
-    assert_model_rejection(
-        ModelCase::RateLimit,
-        AdmissionPurpose::SessionOpen,
-        [2, 1, 2],
-    )
-    .await;
+    assert_model_rejection(ModelCase::RateLimit, AdmissionPurpose::SessionOpen, [1, 2]).await;
 }
 
-async fn assert_model_rejection(case: ModelCase, purpose: AdmissionPurpose, calls: [usize; 3]) {
+async fn assert_model_rejection(case: ModelCase, purpose: AdmissionPurpose, calls: [usize; 2]) {
     let mut observations = Vec::new();
-    for adapter in ADAPTERS {
+    for adapter in PROBED_ADAPTERS {
         let fixture = Fixture::new(adapter, false);
         let model = ModelServer::new(case).await;
         let error = fixture
@@ -680,20 +673,25 @@ async fn startup_compensation_is_scoped_to_the_failed_acquisition() {
             .await
             .unwrap()
             .backend();
-        let auth = ModelServer::new(ModelCase::Auth).await;
-        let cold = start_runtime(
-            fixture.runtime.as_ref(),
-            fixture.request("existing", &auth),
-            existing.clone(),
-            fixture.options(),
-            Instant::now() + Duration::from_secs(12),
-        )
-        .await;
-        assert!(
-            cold.is_err(),
-            "{adapter:?}: existing environment admitted with bad credentials"
-        );
-        assert_eq!(auth.count(), 1, "{adapter:?}");
+        if adapter != Adapter::OpenCode {
+            let auth = ModelServer::new(ModelCase::Auth).await;
+            let cold = start_runtime(
+                fixture.runtime.as_ref(),
+                fixture.request("existing", &auth),
+                RuntimeExecutionContext {
+                    operation_backend: existing.clone(),
+                    network_policy: AgentNetworkPolicy::Offline,
+                },
+                fixture.options(),
+                Instant::now() + Duration::from_secs(12),
+            )
+            .await;
+            assert!(
+                cold.is_err(),
+                "{adapter:?}: existing environment admitted with bad credentials"
+            );
+            assert_eq!(auth.count(), 1, "{adapter:?}");
+        }
         assert_eq!(
             *fixture.provider.calls.lock().unwrap(),
             Calls {
@@ -721,7 +719,11 @@ async fn startup_compensation_is_scoped_to_the_failed_acquisition() {
             }
             Ok(_) => panic!("{adapter:?}: startup accepted the injected fault"),
         }
-        assert_eq!(model.count(), 1, "{adapter:?}");
+        assert_eq!(
+            model.count(),
+            usize::from(adapter != Adapter::OpenCode),
+            "{adapter:?}"
+        );
         assert_eq!(
             *fixture.provider.calls.lock().unwrap(),
             Calls {
@@ -751,7 +753,7 @@ async fn startup_compensation_is_scoped_to_the_failed_acquisition() {
 #[ignore = "requires Node and the locked Pi CLI"]
 async fn turn_events_redact_model_credentials_across_deltas_and_errors() {
     check_native_pi();
-    for adapter in ADAPTERS {
+    for adapter in PROBED_ADAPTERS {
         let fixture = Fixture::new(adapter, false);
         fs::write(fixture.root.path().join("echo-turn"), b"").unwrap();
         let upstream = ModelServer::new(ModelCase::Echo).await;

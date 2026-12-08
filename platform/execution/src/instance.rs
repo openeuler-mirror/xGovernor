@@ -1,10 +1,9 @@
 use crate::{admit_instance, AdmissionProvider, AdmittedStart, InstanceAdmission};
 use platform_contracts_agent::{
-    AdmissionPurpose, AdmissionRequest, AgentDriver, AgentRuntime, ExecutionFailure,
-    ExecutionFailureKind, RestoreMode, RuntimeCapabilities, RuntimeCapability, RuntimeError,
-    RuntimeExecutionContext, RuntimeStartRequest,
+    AdmissionPurpose, AdmissionRequest, AgentDriver, AgentNetworkPolicy, AgentRuntime,
+    ExecutionFailure, ExecutionFailureKind, RestoreMode, RuntimeCapabilities, RuntimeCapability,
+    RuntimeError, RuntimeExecutionContext, RuntimeStartRequest,
 };
-use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::{
     BackendId, ProviderCapabilities, ProviderCapability, ProviderControlError, ProviderSnapshotId,
 };
@@ -13,7 +12,6 @@ use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -33,6 +31,7 @@ pub struct StartupTarget {
     pub required: BTreeSet<RuntimeCapability>,
     deadline: Option<Instant>,
     overall_deadline: Option<Instant>,
+    agent_network_policy: AgentNetworkPolicy,
 }
 
 impl StartupTarget {
@@ -40,6 +39,7 @@ impl StartupTarget {
         backend: BackendId,
         options: Value,
         purpose: AdmissionPurpose,
+        agent_network_policy: AgentNetworkPolicy,
         deadline: impl Into<Option<Instant>>,
     ) -> Self {
         Self {
@@ -51,6 +51,7 @@ impl StartupTarget {
             required: BTreeSet::new(),
             deadline: deadline.into(),
             overall_deadline: None,
+            agent_network_policy,
         }
     }
 
@@ -98,6 +99,7 @@ impl StartupTarget {
                 },
                 required_capabilities: &self.required,
                 binding: &request.binding,
+                agent_network_policy: self.agent_network_policy,
                 provider: AdmissionProvider {
                     backend: self.backend.clone(),
                     options: self.options.clone(),
@@ -173,7 +175,10 @@ pub async fn start_instance<E>(
         match bind_start(
             runtime,
             request,
-            acquired.backend(),
+            RuntimeExecutionContext {
+                operation_backend: acquired.backend(),
+                network_policy: target.agent_network_policy,
+            },
             admitted,
             target.overall_deadline,
         )
@@ -215,27 +220,23 @@ async fn prepare_start<'a>(
 async fn bind_start(
     runtime: &dyn AgentRuntime,
     request: RuntimeStartRequest,
-    backend: Arc<dyn OperationBackend>,
+    context: RuntimeExecutionContext,
     admitted: Option<AdmittedStart<'_>>,
     deadline: Option<Instant>,
 ) -> Result<Option<RuntimeCapabilities>, RuntimeError> {
     match admitted {
-        Some(start) => start.start(backend).await.map(Some).map_err(runtime_error),
-        None => crate::with_deadline(
-            deadline,
-            runtime.start(
-                request,
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            ),
-        )
-        .await
-        .map_err(|_| RuntimeError::OperationResultUnknown {
-            code: "operation_result_unknown".into(),
-            message: "Agent startup did not confirm its result by the deadline".into(),
-        })?
-        .map(|()| None),
+        Some(start) => start
+            .start(context.operation_backend)
+            .await
+            .map(Some)
+            .map_err(runtime_error),
+        None => crate::with_deadline(deadline, runtime.start(request, context))
+            .await
+            .map_err(|_| RuntimeError::OperationResultUnknown {
+                code: "operation_result_unknown".into(),
+                message: "Agent startup did not confirm its result by the deadline".into(),
+            })?
+            .map(|()| None),
     }
 }
 
@@ -243,19 +244,20 @@ async fn bind_start(
 pub async fn start_runtime(
     runtime: &dyn AgentRuntime,
     request: RuntimeStartRequest,
-    backend: Arc<dyn OperationBackend>,
+    context: RuntimeExecutionContext,
     options: Value,
     deadline: impl Into<Option<Instant>>,
 ) -> Result<(), RuntimeError> {
     let target = StartupTarget::new(
-        BackendId(backend.backend_id().into()),
+        BackendId(context.operation_backend.backend_id().into()),
         options,
         AdmissionPurpose::Restore,
+        context.network_policy,
         deadline,
     );
     let driver = runtime.agent_driver();
     let admitted = prepare_start(runtime, &driver, &target, &request).await?;
-    bind_start(runtime, request, backend, admitted, target.deadline)
+    bind_start(runtime, request, context, admitted, target.deadline)
         .await
         .map(|_| ())
 }

@@ -94,7 +94,6 @@ impl PreparationStore {
         &self,
         job: Preparation,
         client_id: &str,
-        validate_new: impl FnOnce(&StartRequest) -> Result<()>,
     ) -> Result<Option<Preparation>> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -118,7 +117,6 @@ impl PreparationStore {
             )?;
             prior
         } else {
-            validate_new(&job.request)?;
             tx.execute(
                 "INSERT INTO hosted_run_preparations VALUES (?1,?2,NULL,1,0,?3)",
                 params![job.id, client_id, serde_json::to_string(&job)?],
@@ -225,15 +223,14 @@ mod tests {
     fn one_sessions_backlog_does_not_hide_other_sessions_from_dispatch() {
         let directory = tempfile::tempdir().unwrap();
         let store = PreparationStore::open(&directory.path().join("sessions.sqlite")).unwrap();
-        let budget = serde_json::json!({"max_tokens":1000,"max_time_ms":30000});
         let request: StartRequest = serde_json::from_value(serde_json::json!({
             "start_key":"request", "goal":"hosted task", "content":"",
             "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-            "config":{"budget":budget,"network_policy":"offline",
+            "config":{"network_policy":"offline",
                 "backend":{"selection":"auto"},
                 "requirements":{"capabilities":[],"isolation":"sandbox","joint_snapshots":true,"independent_branches":true},
                 "algorithm":{"namespace":"mcts","version":"1","schema":"1","parameters":{}}},
-            "approval":{"budget":budget}
+            "approval":{}
         })).unwrap();
         for (runtime, count) in [("a", 33), ("b", 1), ("c", 1)] {
             for index in 0..count {
@@ -252,7 +249,6 @@ mod tests {
                             waiting: None,
                         },
                         "writer",
-                        |_| Ok(()),
                     )
                     .unwrap();
             }

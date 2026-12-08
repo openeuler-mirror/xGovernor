@@ -1,11 +1,9 @@
-use platform_deployment::limits::{min_limit, AgentLimits};
+use platform_deployment::limits::AgentLimits;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    pub agent_turn_requests: Option<u32>,
-    pub agent_turn_timeout_s: Option<u32>,
     pub model_request_timeout_s: Option<u32>,
     pub command_timeout_s: Option<u32>,
     pub git_clone_timeout_ms: Option<u64>,
@@ -28,8 +26,6 @@ pub struct Limits {
 impl Limits {
     pub fn agent(&self) -> AgentLimits {
         AgentLimits {
-            steps: self.agent_turn_requests,
-            turn_timeout_s: self.agent_turn_timeout_s,
             model_timeout_s: self.model_request_timeout_s,
             command_timeout_s: self.command_timeout_s,
             transient_retries: self.transient_retries,
@@ -69,6 +65,13 @@ impl Limits {
         let retries = parse_transient_retries(std::env::var_os(TRANSIENT_RETRIES_ENV))?;
         self.transient_retries = self.transient_retries.or(retries);
         self.validate().map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn mcts_detail_max_bytes() -> usize {
+        std::env::var("XG_MCTS_DETAIL_MAX_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4096)
     }
 
     pub fn configure_worker(&self, command: &mut std::process::Command) {
@@ -153,21 +156,12 @@ impl Limits {
                 command.env(name, value.to_string());
             }
         }
-        if let Some(value) = std::env::var_os("XIAOO_MCTS_TOKEN_FUSE_LIMIT") {
-            command.env("XIAOO_MCTS_TOKEN_FUSE_LIMIT", value);
-        }
     }
 
-    pub fn operation_timeout_ms(
-        &self,
-        method: &str,
-        job_timeout_ms: Option<u64>,
-        remaining_ms: Option<u64>,
-    ) -> Option<u64> {
-        let limit = match method {
-            "host.agent_turn" | "host.exec" => job_timeout_ms,
+    pub fn operation_timeout_ms(&self, method: &str) -> Option<u64> {
+        match method {
+            "host.agent_turn" | "host.exec" => None,
             _ => self.host_operation_timeout_ms,
-        };
-        min_limit(limit, remaining_ms).map(|limit| limit.max(1))
+        }
     }
 }

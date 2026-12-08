@@ -2,7 +2,7 @@
 
 ## xg-go 配置
 
-配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。通常只需填写模型和密钥（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
+配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。本机 worktree 使用 OpenCode 中设置的模型（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
 
 | 字段 | 缺省值或要求 |
 | --- | --- |
@@ -10,12 +10,11 @@
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
 | `swebench_python` | 仅在运行 SWE-bench 评测时需要。填写评测所用 Python 的绝对路径。 |
-| `models` | 必填对象。以部署自选别名区分模型，后端默认引用 `solver`。 |
+| `models` | 用 xiaoO 解题时填写，以部署自选别名区分模型，后端默认引用 `solver`。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 仅在运行 SWE-bench 或 DeepSWE 评测时需要，安装生成的配置不包含此项。未配置时使用下文“任务和镜像”中的默认设置。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
-| `job_timeout_ms` | 可选正整数。作业及交付调用的毫秒上限，缺省不限。 |
 | `export_max_bytes` | 可选字节上限，适用于工作区归档和 CLI 导出中的补丁，缺省不限。 |
 | `limits` | 可选。与作业、宿主、评测和产物相关的限制。见[限制与上限](#限制与上限)。 |
 | `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
@@ -25,6 +24,18 @@
 ### 配置生效时点
 
 一次性 CLI 命令每次启动时读取配置，修改后立即生效。常驻进程（`xg-go mcp`、xg-server）只在启动时读取，修改后需重启它们及启动它们的 Agent。修改配置前，先停止受理并等在途运行结束，避免新旧配置混用（例如修改 `runs_dir` 后，worker 会去新目录查找运行）。
+
+### 算法默认参数
+
+可选的 `algorithm_parameters` 按算法名分组，只填写要调整的参数。本次运行只读取所选算法的组，参数按内置默认值、配置文件、本次运行（`--param` 或请求文件）的顺序合并，同名参数以后者为准。参数值不合法时，算法会在运行开始时报错。
+
+```json
+{
+  "algorithm_parameters": {
+    "mcts": {"max_iters": 4, "branching": 3, "max_concurrent": 2}
+  }
+}
+```
 
 ### 模型与凭据
 
@@ -45,7 +56,7 @@
 
 | Agent | 协议 | `capabilities` 支持 |
 | --- | --- | --- |
-| OpenCode 解题 | `openai-completions` | 可声明 `max_tokens`、`context_window` 和文本输入。 |
+| OpenCode 解题 | 由 OpenCode 决定 | 使用 OpenCode 中设置的默认模型和登录凭据。 |
 | xiaoO 解题和会话 | `openai-completions` 用于 `openai`、`openai-compatible`、`deepseek`，`anthropic-messages` 用于 `anthropic` | 可声明 `max_tokens`、`input: ["text"]` 和至少 4,096 token 的 `context_window`。显式 `reasoning` 或图像输入会被拒绝。 |
 | Pi 会话 | `openai-completions`、`openai-responses`、`anthropic-messages` | 支持 `reasoning`、文本或图像输入、上下文和输出 token 上限。省略的字段优先取 Pi 内置目录值。目录中没有的模型必须显式声明 `context_window`，推理与输入类型分别缺省为关闭与文本。 |
 
@@ -53,13 +64,15 @@
 
 ### 后端
 
-`backends[]` 中每项包含 `kind`、`driver` 和同名子对象。发行版支持 `driver: "own"` 的 E2B 和 Docker，每种最多一个；未指定时自动选择 E2B，其次 Docker。
+安装器为本机 Git 仓库启用 worktree，条目为 `{"kind":"worktree","driver":"own"}`。worktree 从 PATH 查找 OpenCode，使用当前用户的文件权限、网络和主目录。显式离线或更强的隔离要求会被拒绝。
+
+需要 E2B 或 Docker 时，向 `backends[]` 添加相应的 `kind`、`driver: "own"` 和同名子对象，每种最多一个。评测自动选择 E2B，其次 Docker。
 
 | 后端子对象 | 字段 |
 | --- | --- |
 | `e2b` | `api_url`、`domain`、`envd_scheme`、`credential_ref`、`timeout_secs` 必填。随包示例使用 `https://api.e2b.app`、`e2b.app`、`https`、文件引用、3600 秒。 |
-| `e2b` | `model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
-| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`model` 默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
+| `e2b` | `model` 用于 xiaoO 解题，默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
+| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`model` 用于 xiaoO 解题，默认 `solver`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
 
 **改用 xiaoO 解题。** 在 `backends[].e2b` 或 `backends[].docker` 中加入下面的字段，`executable` 为 worker 主机上 xiaoO [预览构建](build.md#准备-xiaoo-预览构建)的绝对路径。省略时使用 OpenCode。
 
@@ -71,8 +84,6 @@
   }
 }
 ```
-
-xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用量不完整时结果标记 `token_usage_incomplete`。
 
 **Docker 后端**（实验功能，见[实验后端](deploy.md#实验后端)）：
 
@@ -97,12 +108,11 @@ xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用�
 
 | 范围 | 配置与默认值 |
 | --- | --- |
-| 运行总预算 | `config.budget.max_tokens`、`max_time_ms` 和 `max_cost_microunits` 可分别省略。命令行与 MCP 发起运行均逐项读取 `defaults.budget`；新安装省略该项。零预算表示零额度。批准值须与请求一致，自有后端拒绝正金额上限。 |
-| 每次模型输出 | OpenCode、Pi 和 xiaoO 读取 `models.<name>.capabilities.max_tokens`。提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。xiaoO 在 Anthropic Messages 路径缺省发送 16,384。xiaoO 后台摘要使用 ACP 的独立上限 `limits.summary_llm_max_tokens`。 |
+| 每次模型输出 | Pi 和 xiaoO 读取 `models.<name>.capabilities.max_tokens`。提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。xiaoO 在 Anthropic Messages 路径缺省发送 16,384。xiaoO 后台摘要使用 ACP 的独立上限 `limits.summary_llm_max_tokens`。 |
 | 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
-| Agent 回合 | xg-go 用 `limits.agent_turn_requests` 限制每回合请求数，用 `limits.agent_turn_timeout_s` 限制 Agent 的工作时间。直接启动 OpenCode 的 `ext.opencode.steps`、`turn_timeout_s`、`output_tokens` 可进一步收紧。xg-server 配置见下表。 |
-| 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 设 OpenCode 上游模型请求和 shell 工具的秒数。xiaoO 解题使用同一配置，每次非流式模型尝试使用模型请求时限。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
-| 作业与其他 Host 操作 | `job_timeout_ms` 限制 Agent、exec 和交付作业，`limits.host_operation_timeout_ms` 限制其他 Host 操作，均为毫秒。Agent 作业截止取 `job_timeout_ms` 和剩余运行时间的较小值。OpenCode bridge 仍按剩余 token 预算收紧模型请求。 |
+| Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`。 |
+| 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 分别设模型请求和命令的秒数。模型请求时限用于 xiaoO 解题的每次非流式尝试。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
+| Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
 | 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
 | 评测 | `limits.evaluation_timeout_s` 统一覆盖。Generic 和 ZSoft 缺省 180 秒，SWE-bench pytest 和官方评测缺省 1,800 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
 | 暂态重试 | `limits.transient_retries`，缺省重试 3 次。xg-server 可用 `XGOVERNOR_TRANSIENT_RETRIES`。 |
@@ -111,14 +121,11 @@ xiaoO 按已报告的 token 软性控制预算，单轮可能略超阈值；用�
 | 交付工作区和补丁 | `export_max_bytes`。 |
 | E2B bootstrap 输入 | `limits.e2b_bootstrap` 的 `max_entries`、`max_file_bytes`、`max_total_bytes`。独立会话服务可用 `XGOVERNOR_E2B_BOOTSTRAP_MAX_ENTRIES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_FILE_BYTES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_TOTAL_BYTES`。E2B 沙箱租期按提供方配置执行，受监督命令运行期间按活跃节流续租。命令断流后按原 tag 重新观察；无法确认退出时保留已收到的输出并报告清理未定。运行管理对账回收原分支实例；会话仍可关闭并回收原实例。 |
 | 候选材料与终选 | `limits.candidate_file_max_bytes`、`limits.candidate_file_max_chars`、`limits.candidate_max_chars`、`limits.selection_max_chars`、`limits.selection_model_timeout_ms`。候选材料省略二进制和无法解码的文件。 |
-| MCTS token 熔断 | `XIAOO_MCTS_TOKEN_FUSE_LIMIT`，缺省关闭。显式零继续关闭。 |
 
-xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent 限制。会话中显式配置的 `ext.runtime_pi.max_turns` 或 `ext.xiaoo.max_turns` 可进一步收紧次数。
+xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent 限制。会话中显式配置的 `ext.runtime_pi.max_turns` 或 `ext.xiaoo.max_turns` 可设置回合步数上限。
 
 | xg-go `limits` 字段 | xg-server 环境变量 |
 | --- | --- |
-| `agent_turn_requests` | `XGOVERNOR_SESSION_AGENT_TURN_REQUESTS` |
-| `agent_turn_timeout_s` | `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS` |
 | `model_request_timeout_s` | `XGOVERNOR_SESSION_AGENT_MODEL_TIMEOUT_SECS` |
 | `command_timeout_s` | `XGOVERNOR_SESSION_AGENT_COMMAND_TIMEOUT_SECS` |
 | `transient_retries` | `XGOVERNOR_TRANSIENT_RETRIES` |
@@ -136,14 +143,14 @@ xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent �
 
 ## 任务和镜像
 
-运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`、`default_network_policy` 和可选的 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
+运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`，以及可选的 `default_network_policy` 和 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
 
 | 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
 | --- | --- | --- | --- |
-| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `offline` |
+| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `allow_internet` |
 | `deepswe` | `deepswe/{reference}:latest` | `/testbed` | `allow_internet` |
 
-SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
+SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。任务分支沿用运行的网络策略，可在请求中显式设置 `config.network_policy: "offline"`。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
 
 ZSoft 是可选任务模式，需另行提供任务包，在配置顶层设置 `"zsoft_tasks_dir": "/path/to/zsoft-l1/tasks"`。详见[任务模块](../orchestration/tasks/README.md)。
 

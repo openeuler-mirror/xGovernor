@@ -39,19 +39,16 @@ pub struct LocalOperationBackend {
 
 impl LocalOperationBackend {
     #[cfg(unix)]
-    pub(crate) fn worktree_helper(
+    pub(crate) fn prepare_command(
         &self,
-        args: Vec<String>,
-        cwd: BackendPath,
+        request: &platform_contracts_operation::capability::exec::ExecRequest,
     ) -> Result<tokio::process::Command, OperationError> {
-        self.exec.prepare(
-            &platform_contracts_operation::capability::exec::ExecRequest {
-                command: "python3".into(),
-                args,
-                cwd: Some(cwd),
-                ..Default::default()
-            },
-        )
+        self.exec.prepare(request)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn search_operations(&self) -> &LocalSearch {
+        &self.search
     }
 
     pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {

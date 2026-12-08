@@ -248,7 +248,7 @@
 | `output_delta`          | `stream_id`、`sequence`、`delta`                                                                  | 增量文本输出                                                   |
 | `tool_activity`         | `activity_id`、`phase`（begin/end）、`name`、`status`（running/succeeded/failed/cancelled）、`summary?` | 归一化工具活动                                                  |
 | `interaction_requested` | `interaction_id`、`interaction_kind`、`prompt`、`options[]`、`ext`                                  | runtime 请求用户交互；用 §4 的 interactions 路由应答                  |
-| `turn_completed`        | `outcome`（complete/max_turns/model_output_limit/budget_exhausted/cancelled）、`usage`                                | 软终态                                                      |
+| `turn_completed`        | `outcome`（complete/max_turns/model_output_limit/cancelled）、`usage`                                | 软终态                                                      |
 | `turn_failed`           | `error{code,message,retryable,details}`、`usage`                                                 | 硬终态。含服务端合成的 `event_stream_closed`（runtime 事件流未发终态即关闭时兜底） |
 | `extension`             | `namespace`、`payload`                                                                           | runtime 专有事件的命名空间透传，客户端按 `runtime_kind` 决定是否解释           |
 
@@ -343,7 +343,7 @@ XGOVERNOR_E2B_TIMEOUT_SECS=3600
 | --- | --- | --- |
 | `open` | `llm.profile` | E2B 可选顶层 `template` 和 `deployment.options.provider_options.timeout_secs`，均可省略。Docker 必须指定顶层 `template`，由服务端解析部署配置。 |
 | 普通 `turn` | `llm.profile` 可选，`reasoning_effort` 按能力控制 | 沿用会话环境。 |
-| `/xg-go` | 与 turn 共用请求校验 | `ext.xg_go` 承载运行配置和预算确认，使用当前会话工作区快照。 |
+| `/xg-go` | 与 turn 共用请求校验 | `ext.xg_go` 承载运行配置和确认，使用当前会话工作区快照。 |
 | `load`、`fork` | 继承来源的模型名称。若显式提供 `load.llm.profile`，名称须与绑定一致。 | 恢复使用归属校验后的 provider 快照和当前部署配置。 |
 
 已配置的模型可用于 open 和普通 turn。`llm` 出现时必须为只含 `profile` 的对象。任意连接字段和 `ext.xiaoo.model_profiles` 属于部署设置。Pi 程序、扩展目录和资源发现由部署控制。E2B 的 `timeout_secs` 须为正整数，`timeout` 按同一字段处理。第二个等价字段、禁用字段的 `null`、Docker 的 `provider_options` 和自行提供的模板 ID 均返回 400。
@@ -431,9 +431,8 @@ ORDER BY stored.source, stored.row_id, field_name;
 - `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。用户确认本机上传预览后，将包含服务签发的 `manifest_ref` 的整个 `workspace_approval` 原样传回 `approval.workspace`，并复用启动键。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
 - `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。启动时使用 `"code_source": {"kind":"snapshot","state_id":"session_workspace"}`，由服务准备快照。无需传入 provider ID 或上传审批。
 - 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `xg_go_command`（接收与 `/xg-go` 相同的命令原文）、`run_start`、`run_status`、`run_follow`、`run_cancel`、`run_result` 和 `run_list`。
-- 命令可用 `--max-tokens`、`--max-minutes` 分别设置上限。结构化请求可在 `config.budget` 和 `approval.budget` 提交一致的额度，省略或设为 `null` 的字段表示不限。确认、准备及受理回执的 `budget` 用 `null` 表示不限。
 - `run_start` 绑定会话时可能先返回 `{"status":"preparing","start_key":"…"}`。重复提交相同参数查询进度。已有受理的重查回执包含 `run_id` 和账本当前的 `status`，可能是 `accepted`、`running`、`cancelling` 或终态。凭该 ID 通过绑定端点读取状态、结果和回写。不同请求不能复用同一启动键。准备确定失败时返回 `rejected`、`code` 和原因，重查返回已记录的拒绝码。
-- `POST /api/v1/sessions/turns` 的 `/xg-go <目标> [选项]` 返回 HTTP 200 和 `confirmation_required`，用户批准后在原命令追加 `--confirm TOKEN`（取自 `confirm_token`）。也可提交 `ext.xg_go.config`，此时文字只写目标，预算核对后提交等额的 `ext.xg_go.approval.budget`。结构化批准必须带 `client_request_id`，它作为启动键，缺失时返回 `invalid_request`。批准后返回 HTTP 202 及准备或运行回执。用相同键和参数重查时，运行回执同样给出已有运行的 `run_id` 和账本当前状态。同键异参返回 409，确定拒绝返回 422，预算不符使用 `budget_approval_mismatch`。普通回合仍使用原回合回执和 SSE。
+- `POST /api/v1/sessions/turns` 的 `/xg-go <目标> [选项]` 返回 HTTP 200 和 `confirmation_required`，用户批准后在原命令追加 `--confirm TOKEN`（取自 `confirm_token`）。也可提交 `ext.xg_go.config`，此时文字只写目标，核对后提交 `ext.xg_go.approval: {}`。结构化批准必须带 `client_request_id`，它作为启动键，缺失时返回 `invalid_request`。批准后返回 HTTP 202 及准备或运行回执。用相同键和参数重查时，运行回执同样给出已有运行的 `run_id` 和账本当前状态。同键异参返回 409，确定拒绝返回 422。普通回合仍使用原回合回执和 SSE。
 - 在 `POST /api/v1/sessions/turns` 中单独指定 `Accept: text/event-stream`，已取得运行 ID 的启动回执以 SSE 事件 `receipt` 返回，随后每个 `progress` 事件携带 `state`、`frame`、`next_sequence` 与 `terminal`。确认和待准备阶段仍返回 JSON。断开观察后，向同一端点发送 `/xg-go follow RUN_ID --after N`，用相同的 Accept 头从已显示的序号继续接收进度直至终态。普通 JSON 请求返回当前查询的画面。也可用绑定 MCP 的 `run_follow` 沿游标续读。
 - `/xg-go` 和绑定 MCP 启动固定使用会话工作区，写者租约控制启动、取消和回写，当前代际限定查询范围。`/xg-go status`、`/xg-go result`、`/xg-go cancel` 与 `/xg-go list` 在会话内查询或取消，省略运行 ID 时指本会话当前代际最近一次已受理的运行；也可用绑定 MCP 查询或取消。会话关闭、代际变化或失去租约后，普通入口仍可查询运行记录。
 - MCP 的 `run_status` 仅传 `run_id` 即可返回状态快照。`run_list` 显式要求 `limit`。`run_follow` 返回渲染后的进度，`text` 和 `rows` 携带渲染后的进度明细，`frame` 为当前画面。`details` 是 CLI 渲染器的内部字段。继续跟随时将 `next_sequence` 传为下一次调用的 `after_sequence`。需要完整公开事件时，调用 `run_status` 并传入 `after_sequence`（从 0 开始）和 `limit`。从响应的 `events` 读取本页事件，并在 `has_more` 为真时将 `next_sequence` 传为下一页的 `after_sequence`。完成、失败、取消或中断后可用 `run_result` 查询回写状态，`delivered` 表示已写入源会话工作区，`undelivered` 表示交付未完成并附原因。回写使用已登记的完整补丁正文，结果给出源会话工作区中的补丁路径。远程读取通过受控制品接口取回。`run_cancel` 显式要求 `reason`，以记录取消意图。CLI 可以使用默认分页和取消原因。
@@ -446,7 +445,6 @@ CLI 业务错误输出到 stderr 并退出 1。三个 MCP 入口共用 JSON-RPC 
 
 | 条件 | CLI | stdio MCP | 普通 HTTP MCP | 绑定会话 MCP | 会话 `/xg-go` |
 | --- | --- | --- | --- | --- | --- |
-| 请求和审批的预算不同 | stderr JSON `code: budget_approval_mismatch` | `error.code: -32602`，`error.data.code: budget_approval_mismatch` | 同 stdio | 同 stdio | HTTP 422，正文 `code: budget_approval_mismatch`、`message` |
 | 已有运行库且查询不到运行 ID | stderr JSON `code: invalid_request`，`message: run was not found` | 工具错误，文本内 JSON `invalid_request` | 同 stdio | 同普通 HTTP。运行不属于当前会话代际时也用此码 | 通过绑定 MCP 查询 |
 | 已用的启动键对应不同参数 | stderr JSON `code: start_key_conflict` | 工具错误，文本内 JSON `start_key_conflict` | 同 stdio | 工具错误，文本内 JSON `start_key_conflict` | HTTP 409，正文 `code: start_key_conflict`、`message` |
 | 启动时来源会话不存在、缺少或冲突的写者租约 | 不适用 | 不适用 | 不适用 | 工具错误，`content[0].text` 可为纯文本。缺少必填客户端标头在 HTTP 层返回 400 | 正文 `not_found`（404）、`lease_required`（401）或 `lease_conflict`（409） |

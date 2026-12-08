@@ -15,16 +15,20 @@ pub use request::normalize_start_request;
 pub(crate) use request::validate_start_request;
 
 use crate::{
-    config::{configured_backend, validate_cost_budget, BackendRegistration, Configuration},
+    config::{configured_backend, BackendRegistration, Configuration},
     service::Service,
     Result, RunManager, Usage,
 };
 use orchestration_contract::{
-    execution::{CallContext, ExecutionBackend},
+    execution::{CallContext, EnvironmentRef, ExecutionBackend, RootDescription, WorkspaceSource},
     run::*,
 };
+use platform_sandbox::worktree::WorktreeProvider;
 use serde_json::Value;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Render a stable rejection without exposing internal storage diagnostics.
 pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
@@ -37,12 +41,23 @@ pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
 }
 
 /// Prepare the human confirmation prompt without exposing the approval proof.
-pub fn confirmation_view(preview: &Value, config: &Configuration) -> Value {
+pub fn confirmation_view(
+    preview: &Value,
+    config: &Configuration,
+    selection: &BackendSelection,
+) -> Value {
     let mut view = preview.clone();
     if let Some(fields) = view.as_object_mut() {
         fields.remove("confirm_token");
     }
-    crate::redaction::value(&mut view, &crate::worker::configured_secrets(config));
+    let with_model = configured_backend(config, selection)
+        .ok()
+        .and_then(|backend| solver::configured_solver(backend, false).ok())
+        .is_some_and(|(kind, _)| kind.uses_deployment_model());
+    crate::redaction::value(
+        &mut view,
+        &crate::worker::configured_secrets(config, with_model),
+    );
     view
 }
 
@@ -63,24 +78,25 @@ pub async fn admitted_service(
         )
         .into());
     }
-    config.zsoft_directory_for(request)?;
-    config.swebench_identity(request)?;
-    let descriptor = configured_backend(config, &request.config.backend)?;
-    validate_cost_budget(request, descriptor.kind)?;
-    let identity = solver::admit(descriptor).await?;
-    if identity.kind == crate::config::SolverAgentKind::Xiaoo
-        && request
-            .config
-            .requirements
-            .capabilities
-            .contains(&orchestration_contract::execution::Capability::AgentTurnTokenBudget)
-    {
+    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic") {
         return Err(RunError::new(
-            RunErrorCode::CapabilityMismatch,
-            "xiaoO does not enforce a hard token budget within an Agent turn",
+            RunErrorCode::InvalidRequest,
+            "start a generic task with --repo instead of --task generic",
         )
         .into());
     }
+    config.zsoft_directory_for(request)?;
+    config.swebench_identity(request)?;
+    let descriptor = configured_backend(config, &request.config.backend)?;
+    if descriptor.kind == BackendKind::Worktree && !select_local_worktree(service, config, request)
+    {
+        return Err(RunError::new(
+            RunErrorCode::WorkspaceUnsupported,
+            "worktree requires a local xg-go Git checkout",
+        )
+        .into());
+    }
+    let identity = solver::admit(descriptor).await?;
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(
         descriptor,
@@ -96,6 +112,7 @@ pub async fn admitted_service(
         false,
         None,
         None,
+        worktree_path(request),
     )
     .await?;
     let manager = RunManager::open(
@@ -105,7 +122,10 @@ pub async fn admitted_service(
             capabilities: backend.capabilities(),
         }],
     )?
-    .with_configuration(config)
+    .with_secrets(crate::worker::configured_secrets(
+        config,
+        identity.kind.uses_deployment_model(),
+    ))
     .with_admitted_solver(descriptor.kind, identity);
     Ok(Service {
         manager,
@@ -119,6 +139,42 @@ pub enum WorkspaceConsent<'a> {
     Preview,
     Binding(&'a str),
     Prompt(fn(&Value) -> Result<()>),
+}
+
+fn select_local_worktree(
+    service: &Service,
+    config: &Configuration,
+    request: &StartRequest,
+) -> bool {
+    service.manager.local_entry
+        && matches!(request.code_source, CodeSource::LocalRepository { .. })
+        && match request.config.backend {
+            BackendSelection::Auto => config
+                .backends
+                .iter()
+                .any(|b| b.kind == BackendKind::Worktree),
+            BackendSelection::Explicit(kind) => kind == BackendKind::Worktree,
+        }
+}
+
+fn worktree_path(request: &StartRequest) -> Option<&Path> {
+    match (&request.code_source, &request.config.backend) {
+        (
+            CodeSource::LocalRepository { path },
+            BackendSelection::Explicit(BackendKind::Worktree),
+        ) => Some(path),
+        _ => None,
+    }
+}
+
+fn checkout(path: &Path) -> Result<(PathBuf, String)> {
+    WorktreeProvider::source_checkout(path).map_err(|error| {
+        RunError::new(
+            RunErrorCode::InvalidRequest,
+            format!("a Git checkout with a commit is required: {error}"),
+        )
+        .into()
+    })
 }
 
 pub async fn start(
@@ -136,7 +192,23 @@ pub async fn start(
         )
         .into());
     }
+    let worktree = select_local_worktree(service, config, &request);
+    if worktree {
+        if !matches!(
+            consent,
+            WorkspaceConsent::Preview | WorkspaceConsent::Prompt(_)
+        ) || request.approval.workspace.is_some()
+        {
+            return Err(RunError::new(
+                RunErrorCode::WorkspaceApprovalMismatch,
+                "worktree does not use upload confirmation",
+            )
+            .into());
+        }
+        request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+    }
     let local = match &request.code_source {
+        CodeSource::LocalRepository { path } if worktree => Some(checkout(path)?.0),
         CodeSource::LocalRepository { path } => Some(std::path::absolute(path)?),
         _ if matches!(consent, WorkspaceConsent::Binding(_)) => {
             return Err("--confirm-workspace requires a local repository".into())
@@ -182,9 +254,10 @@ pub async fn start(
         return Ok(serde_json::to_value(existing)?);
     }
     let service = admitted_service(service, config, &request).await?;
-    let Some(path) = local else {
+    if worktree || local.is_none() {
         return Ok(serde_json::to_value(service.start_run(request)?)?);
-    };
+    }
+    let path = local.expect("local upload path");
     let backend = service.manager.workspace_backend(&request)?;
     request.config.backend = BackendSelection::Explicit(backend);
     let approval = match workspace::admit(config, &request, &path, backend, consent)? {
@@ -213,7 +286,23 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         None
     };
     let initialized = async {
-        let upload = workspace::worker_upload(config, &request)?;
+        let (upload, local_root) = if let Some(path) = worktree_path(&request) {
+            let (_, commit) = checkout(path)?;
+            (
+                None,
+                Some(RootDescription {
+                    environment: EnvironmentRef::Template("worktree".into()),
+                    workspace: WorkspaceSource::Git {
+                        repository: path.to_str().ok_or("worktree path must be UTF-8")?.into(),
+                        commit,
+                    },
+                    working_directory: crate::config::PACKAGE_ROOT.into(),
+                    network_policy: request.config.network_policy,
+                }),
+            )
+        } else {
+            (workspace::worker_upload(config, &request)?, None)
+        };
         let provider = open_run_backend(
             manager,
             config,
@@ -226,7 +315,7 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
             provider,
-            upload.map(|upload| upload.root),
+            local_root.or_else(|| upload.map(|upload| upload.root)),
         ))
     }
     .await;
@@ -241,9 +330,10 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
             } else {
                 "execution_failed"
             };
-            let message = crate::worker::redact_diagnostic(error.to_string(), config);
+            let manager = manager.with_run_configuration(config, run_id)?;
+            let message = crate::redaction::text(error.to_string(), &manager.secrets);
             // Approval and assembly run before this worker opens any environment.
-            let (manager, run_id) = (manager.clone(), run_id.to_owned());
+            let run_id = run_id.to_owned();
             tokio::task::spawn_blocking(move || {
                 manager.fail_initialization(
                     &run_id,
@@ -339,6 +429,7 @@ async fn open_run_backend(
         execute,
         seed,
         workspace_upload,
+        worktree_path(request),
     )
     .await
 }
@@ -347,7 +438,6 @@ async fn open_run_backend(
 mod tests {
     use super::*;
     use crate::config::SolverAgentKind;
-    use orchestration_contract::execution::Capability;
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -394,14 +484,14 @@ assert not sys.stdin.readline()
             configuration: path.join("config.json"),
             executable: path.join("xg-go"),
         };
-        let mut request: StartRequest = serde_json::from_value(json!({
+        let request: StartRequest = serde_json::from_value(json!({
             "start_key":"selected-solver","goal":"repair","content":"",
             "code_source":{"kind":"snapshot","state_id":"root"},
-            "config":{"budget":{"max_tokens":100,"max_time_ms":30000},"network_policy":"offline",
+            "config":{"network_policy":"offline",
                 "backend":{"selection":"auto"},"requirements":{"capabilities":[],
                     "isolation":"none","joint_snapshots":false,"independent_branches":false},
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{"budget":{"max_tokens":100,"max_time_ms":30000}}
+            "approval":{}
         }))?;
         let rejected = admitted_service(&service, &config, &request)
             .await
@@ -411,17 +501,6 @@ assert not sys.stdin.readline()
         assert!(service.manager.find_start(&request.start_key)?.is_none());
 
         fs::write(&executable, ACP_PROBE.replace("COMMIT", build))?;
-        request
-            .config
-            .requirements
-            .capabilities
-            .insert(Capability::AgentTurnTokenBudget);
-        let rejected = admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
-        assert!(rejected.to_string().contains("hard token budget"));
-        request.config.requirements.capabilities.clear();
         let rejected = admitted_service(&service, &config, &request)
             .await
             .err()
@@ -431,8 +510,15 @@ assert not sys.stdin.readline()
             RunErrorCode::BackendUnavailable
         );
         assert!(service.manager.find_start(&request.start_key)?.is_none());
-        fs::write(path.join("model.key"), "synthetic")?;
+        fs::write(path.join("model.key"), "")?;
         fs::set_permissions(path.join("model.key"), fs::Permissions::from_mode(0o600))?;
+        let rejected = admitted_service(&service, &config, &request)
+            .await
+            .err()
+            .unwrap();
+        assert!(rejected.to_string().contains("credential file is empty"));
+        assert!(service.manager.find_start(&request.start_key)?.is_none());
+        fs::write(path.join("model.key"), "synthetic")?;
         let admitted = admitted_service(&service, &config, &request).await?;
         let run_id = admitted.manager.start_run(request.clone())?.run_id;
         let identity = admitted.manager.solver_identity(&run_id)?.unwrap();
@@ -452,7 +538,7 @@ assert not sys.stdin.readline()
         assert_eq!(retry["run_id"], run_id);
         assert_eq!(retry["status"], "accepted");
         // Recovery can inspect and reap without starting the recorded executable.
-        let backend = open_run_backend(
+        open_run_backend(
             &admitted.manager,
             &config,
             &run_id,
@@ -462,10 +548,6 @@ assert not sys.stdin.readline()
             None,
         )
         .await?;
-        assert!(!backend
-            .capabilities()
-            .capabilities
-            .contains(&Capability::AgentTurnTokenBudget));
         run_worker(&admitted.manager, &config, &run_id).await?;
         let response = admitted.manager.result_run(ResultRequest {
             run_id: run_id.clone(),

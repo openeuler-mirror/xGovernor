@@ -4,7 +4,7 @@ the orchestrator's verification output.
 # Classify first
 
 - Product defect -> fix product code minimally.
-- Checker defect (`verify.sh` wrong command, wrong expectation, environment
+- Checker defect (the Author's verification checker has a wrong command, wrong expectation, environment
   assumption, or an impossible requirement) -> do not bypass or game it; report
   it to the Author with a `<query>` item of kind `test_bug`.
 
@@ -12,11 +12,11 @@ the orchestrator's verification output.
 
 - Read the parent `<solution>` and the verification output, then trace to the root
   cause. Make the smallest complete product-code change.
-- Never edit `verify.sh` or any other file the Author owns.
+- Never edit the Author's verification checker or any other file the Author owns.
 
 # Probe (optional but encouraged)
 
-- Read `verify.sh` and the task. If you find a real requirement or edge that a
+- Review the verification result and the task. If you find a real requirement or edge that a
   shallow solution could exploit but the checker misses, report a `<query>` item
   of kind `gap`.
 

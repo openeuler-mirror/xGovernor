@@ -275,6 +275,8 @@
       stat("用时", s.duration),
       stat("选中", s.selected.length ? s.selected.join("、") : null),
       stat("停止原因", s.stopText),
+      ...(s.challenge ? [stat("满分挑战", s.challenge.text, { tone: s.challenge.success === true ? "ok" : s.challenge.success === false ? "bad" : "running" })] : []),
+      ...(s.epochs ? [stat("整树重测", `${s.epochs} 次`)] : []),
       stat("官方评测", official, { tone: s.official && s.official.status === "passed" ? "ok" : s.official && s.official.status === "failed" ? "bad" : null }),
       stat("用量", usage, { small: s.usage && s.usage.token_usage_incomplete ? "不完整" : null }),
       stat("清理", s.cleanup ? (R.CLEANUP_TEXT[s.cleanup] || s.cleanup) : null),
@@ -324,7 +326,8 @@
       if (ui.node === round.node) classes.push("focus");
       if (fresh && round.sequences.includes(current)) classes.push("fresh");
       const head = `第 ${index + 1} 轮` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
-      const body = round.failed ? "未产出" : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成");
+      const body = (round.failed ? "未产出" : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成"))
+        + (round.reason === "Full-score challenge" ? " · 满分挑战" : "");
       const span = [round.start, round.end].filter(Boolean).map(timeText).join("–");
       const card = svg("g", { class: classes.join(" "), transform: `translate(${left},${index * LANE_STEP - CARD_H / 2})`, "data-node": round.node, tabindex: "0", role: "button" });
       card.append(svg("title", { text: `${head}\n${body}${span ? `\n${span}` : ""}` }));
@@ -381,9 +384,14 @@
       group.append(svg("text", { x: 12, y: 22, text: truncate(id, score ? 13 : 19) }));
       group.append(svg("text", { class: "sub", x: 12, y: 40, text: truncate(`${roleText(node.role)} · ${nodeStatusText(node.status)}`, 22) }));
       const marks = [];
-      const retry = node.details.filter((e) => e.payload.name === "retry").at(-1);
-      if (retry) marks.push("重试 " + retry.payload.data.attempt);
-      if (node.oracleRevision !== null && node.oracleRevision !== undefined) marks.push(`评分脚本 v${node.oracleRevision}`);
+      const retry = node.retries.at(-1);
+      if (retry) marks.push("补救 " + retry.attempt);
+      if (node.forkSource) marks.push("补出");
+      const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
+      if (challenge) marks.push(challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未过") : "挑战中");
+      const evaluated = node.evaluations.at(-1);
+      if (evaluated && evaluated.revision != null) marks.push(`评分 v${evaluated.revision}`);
+      else if (node.oracleRevision !== null && node.oracleRevision !== undefined && !challenge) marks.push(`评分脚本 v${node.oracleRevision}`);
       if (node.failure !== null) marks.push("回合失败");
       if (marks.length) group.append(svg("text", { class: "marker", x: 12, y: 53, text: marks.join(" · ") }));
       if (score) {
@@ -457,11 +465,20 @@
     applyView();
   }
 
+  // Narrated caption; a long quiet stretch before the event is shown as its own hint.
   function renderCaption(state) {
     const event = state.currentEvent || state.lastEvent;
-    if (!event) { $("caption").textContent = "回放开头：还没有事件"; return; }
-    const line = R.describe(event);
-    $("caption").textContent = `当前事件 #${event.sequence} ${timeText(event.timestamp)} ${line.label}：${line.text}`;
+    const caption = $("caption");
+    if (!event) { caption.replaceChildren(el("span", { text: "回放开头：还没有事件" })); return; }
+    const events = ui.record.events;
+    const position = events.indexOf(event);
+    const before = position > 0 ? events[position - 1] : null;
+    const gap = before ? (Date.parse(event.timestamp) - Date.parse(before.timestamp)) / 1000 : 0;
+    caption.replaceChildren(...[
+      el("span", { class: "caption-meta", text: `#${event.sequence} · ${timeText(event.timestamp)}` }),
+      gap >= 60 ? el("span", { class: "caption-gap", text: `（距上一步 ${R.durationText(before.timestamp, event.timestamp)}）` }) : null,
+      el("span", { class: "caption-text", text: R.narrate(event, state) }),
+    ].filter(Boolean));
   }
 
   // ---------- event list ----------
@@ -540,6 +557,153 @@
     return evidence.filter((item) => item && ids.includes(item.evidence_id));
   }
 
+  function openNode(id) {
+    ui.node = id;
+    selectTab("node");
+  }
+
+  function linkList(ids) {
+    const span = el("span", {});
+    ids.forEach((id, index) => {
+      if (index) span.append("、");
+      span.append(el("button", { type: "button", class: "link", text: id, onclick: () => openNode(id) }));
+    });
+    return span;
+  }
+
+  // Stage timeline; each stage lasts until the next one (or the replay cursor).
+  function nodeStages(state, node) {
+    if (!node.stages.length) {
+      if (!node.history.length) return [];
+      return [el("h2", { text: "状态变化" }), el("table", { class: "list" },
+        el("tr", {}, el("th", { text: "#" }), el("th", { text: "时间" }), el("th", { text: "状态" })),
+        node.history.map((entry) => el("tr", {}, el("td", { text: String(entry.sequence) }), el("td", { text: timeText(entry.timestamp) }), el("td", {}, value(entry.status)))))];
+    }
+    const until = state.lastTimestamp;
+    return [el("h2", { text: "阶段" }), el("table", { class: "list" },
+      el("tr", {}, ...["阶段", "开始", "用时", "检查点"].map((text) => el("th", { text }))),
+      node.stages.map((stage, index) => {
+        const next = node.stages[index + 1];
+        const scored = stage.stage === "scoring" ? node.evaluations.find((item) => item.sequence > stage.sequence) : null;
+        const end = next ? next.timestamp : scored ? scored.timestamp : (R.TERMINAL.has(state.status) ? null : until);
+        return el("tr", { class: stage.error ? "bad" : null },
+          el("td", { text: (R.STAGE_TEXT[stage.stage] || stage.stage || "—") + (stage.error ? " · " + stage.error : "") }),
+          el("td", { text: timeText(stage.timestamp) }),
+          el("td", { text: (end && R.durationText(stage.timestamp, end)) || "—" }),
+          el("td", { class: "mono", text: stage.stateRef ? String(stage.stateRef).slice(0, 22) : "—" }));
+      }))];
+  }
+
+  function nodeEvaluations(state, node) {
+    if (!node.evaluations.length) return [];
+    const parts = [el("h2", { text: "评分" }), el("table", { class: "list" },
+      el("tr", {}, ...["用途", "版本", "分数", "检查项"].map((text) => el("th", { text }))),
+      node.evaluations.map((item) => {
+        const passed = item.checks.filter((check) => check.result === "pass").length;
+        return el("tr", {},
+          el("td", { text: R.PURPOSE_TEXT[item.purpose] || item.purpose || "—" }),
+          el("td", { text: item.revision == null ? "—" : "v" + item.revision }),
+          el("td", { text: R.formatNumber(item.score) }),
+          el("td", { text: item.checks.length ? `${passed}/${item.checks.length}` : "—" }));
+      }))];
+    for (const item of node.evaluations) {
+      const lines = item.checks.length ? item.checks.map((check) => check.line || `${check.test ?? ""} ${check.result ?? ""}`).join("\n") : String(item.feedback ?? "");
+      if (lines.trim()) parts.push(collapsible(`v${item.revision ?? "?"} ${R.PURPOSE_TEXT[item.purpose] || item.purpose || ""} 反馈${item.truncated ? "（已截断）" : ""}`, lines, false));
+    }
+    return parts;
+  }
+
+  function nodeMessages(state, node) {
+    if (!node.messages.length) return [];
+    const parts = [el("h2", { text: "Agent 回复" })];
+    node.messages.forEach((message, index) => {
+      const title = [message.round != null ? `第 ${message.round + 1} 轮` : `第 ${index + 1} 回合`,
+        message.attempt ? `补救 #${message.attempt}` : null, timeText(message.timestamp)].filter(Boolean).join(" · ");
+      const body = el("div", {}, el("div", { class: "prose", text: String(message.summary || "（无可见回复）") }));
+      if (message.tools.length) body.append(el("p", { class: "muted", text: "工具：" + message.tools.join(" → ") }));
+      if (message.truncated) body.append(el("p", { class: "muted", text: "回复已截断。" }));
+      parts.push(collapsible(title, body, index === node.messages.length - 1));
+    });
+    return parts;
+  }
+
+  const STEP_KIND_TEXT = { reply: "回复", thought: "思考", tool: "工具" };
+  const AVAILABILITY_TEXT = { complete: "完整", partial: "部分", unavailable: "未采集" };
+  const TOOL_STATUS_TEXT = { completed: "完成", error: "出错", failed: "失败", running: "进行中", pending: "等待", cancelled: "已取消" };
+
+  function stepDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+    return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+  }
+
+  // One step of an agent turn: time, kind, what it did, then its excerpts.
+  function traceStep(step, start) {
+    const observed = step.timing_source === "observed";
+    const at = typeof step.at === "number" && typeof start === "number"
+      ? (observed ? "≈" : "") + "+" + stepDuration(step.at - start)
+      : "";
+    const head = el("div", { class: "trace-head" },
+      el("span", { class: "trace-at mono", text: at || "—" }),
+      el("span", { class: "trace-kind " + (step.kind || "other"), text: STEP_KIND_TEXT[step.kind] || step.kind || "步骤" }));
+    if (step.kind === "tool") {
+      head.append(el("span", { class: "mono", text: String(step.tool || "—") }));
+      if (step.status) head.append(el("span", { class: "pill" + (/error|fail/.test(step.status) ? " bad" : ""), text: TOOL_STATUS_TEXT[step.status] || step.status }));
+    }
+    const duration = stepDuration(step.duration_ms);
+    if (duration) head.append(el("span", { class: "muted", text: (observed ? "约 " : "") + duration }));
+    const item = el("li", { class: "trace-step" }, head);
+    const cut = step.truncated ? "（已截断）" : "";
+    if (step.kind === "tool") {
+      if (step.args_excerpt) item.append(el("div", { class: "trace-args mono", text: String(step.args_excerpt) }));
+      if (step.output_excerpt) item.append(collapsible("输出" + cut, String(step.output_excerpt), false));
+    } else if (step.text_excerpt) {
+      item.append(el("div", { class: "prose trace-text" + (step.kind === "thought" ? " muted" : ""), text: String(step.text_excerpt) + (cut ? "\n" + cut : "") }));
+    }
+    return item;
+  }
+
+  // Agent turns bound to this node, read up to the replay cursor.
+  function nodeTraces(state, node) {
+    const traces = window.XGTurnTraces
+      ? window.XGTurnTraces.readTurnTraces(ui.record, { node_id: node.id, through_seq: currentSequence() })
+      : [];
+    if (!traces.length) return [];
+    const parts = [el("h2", { text: "执行轨迹" })];
+    traces.forEach((trace, index) => {
+      const tools = trace.steps.filter((step) => step.kind === "tool").length;
+      const title = [`第 ${index + 1} 回合`, trace.attempt ? `补救 #${trace.attempt}` : null,
+        `${trace.steps.length} 步` + (tools ? `（工具 ${tools}）` : ""),
+        AVAILABILITY_TEXT[trace.availability] || trace.availability].filter(Boolean).join(" · ");
+      let content;
+      if (!trace.steps.length) {
+        content = el("p", { class: "none", text: trace.availability === "unavailable" ? "该 Agent 没有提供这一回合的步骤。" : "这一回合没有步骤。" });
+      } else {
+        const start = trace.steps.map((step) => step.at).find((at) => typeof at === "number");
+        content = el("ol", { class: "trace" }, trace.steps.map((step) => traceStep(step, start)));
+        if (trace.availability === "partial") content = el("div", {}, el("p", { class: "muted", text: "Agent 只提供了部分字段，缺少的内容不显示。" }), content);
+      }
+      parts.push(collapsible(title, content, index === traces.length - 1));
+    });
+    return parts;
+  }
+
+  // Author node: one entry per draft or revision, with its trigger and script diff.
+  function authorRounds(state) {
+    if (!state.authorRounds.length) return [];
+    const parts = [el("h2", { text: "出题轮次" })];
+    state.authorRounds.forEach((round, index) => {
+      const rows = [
+        ["结果", round.failed ? "未产出" : round.end === null ? "进行中" : (round.version == null ? "未改动" : "v" + round.version)],
+        ["触发", round.triggers && round.triggers.length ? linkList(round.triggers) : none("初稿")],
+        ...(round.reason ? [["原因", round.reason === "Full-score challenge" ? "满分挑战" : round.reason]] : []),
+        ["时间", [round.start, round.end].filter(Boolean).map(timeText).join("–") || none()],
+      ];
+      parts.push(el("h3", { text: `第 ${index + 1} 轮` }), fields(rows));
+      if (round.diff) parts.push(collapsible("评分脚本改动", diffBlock(round.diff), false));
+    });
+    return parts;
+  }
+
   function renderNode(state) {
     const body = $("tab-node");
     if (!ui.node) { body.replaceChildren(el("p", { class: "none", text: "点击分支图中的节点查看详情。" })); return; }
@@ -550,38 +714,50 @@
       el("h2", { text: "节点" }),
       fields([
         ["ID", el("span", { class: "mono", text: node.id })],
-        ["角色", value(node.role)],
-        ["状态", value(node.status)],
-        ["父节点", node.parents.length ? node.parents.join("、") : none("无")],
-        ["分数", score ? `${R.formatNumber(score.value)}（${score.name}）` : "—"],
-        ["评分版本", score ? value(score.version) : none()],
+        ["角色", roleText(node.role)],
+        ["状态", R.STAGE_TEXT[node.status] || nodeStatusText(node.status)],
+        ...(node.role === "author" ? [] : [
+          ["父节点", node.parents.length ? node.parents.join("、") : none("无")],
+          ["分数", score ? `${R.formatNumber(score.value)}（${score.name}）` : "—"],
+          ["评分版本", score ? value(score.version) : none()],
+        ]),
       ]),
     ];
     const mcts = [];
     if (node.expandedFrom) mcts.push(["扩展自", node.expandedFrom]);
+    if (node.forkSource) mcts.push(["补出", `由 ${node.forkSource} 触发`]);
     if (node.oracleRevision !== null && node.oracleRevision !== undefined) mcts.push(["测试修订", `第 ${node.oracleRevision} 版`]);
     if (node.failure !== null) mcts.push(["回合失败", el("span", { class: "prose", text: node.failure || "（无原因）" })]);
     if (mcts.length) parts.push(el("h2", { text: "MCTS" }), fields(mcts));
-    if (node.history.length) {
-      parts.push(el("h2", { text: "状态变化" }), el("table", { class: "list" },
-        el("tr", {}, el("th", { text: "#" }), el("th", { text: "时间" }), el("th", { text: "状态" })),
-        node.history.map((entry) => el("tr", {}, el("td", { text: String(entry.sequence) }), el("td", { text: timeText(entry.timestamp) }), el("td", {}, value(entry.status))))));
+    if (node.role === "author") parts.push(...authorRounds(state));
+    parts.push(...nodeStages(state, node), ...nodeEvaluations(state, node), ...nodeMessages(state, node), ...nodeTraces(state, node));
+    for (const challenge of state.challenges.filter((item) => item.parent === node.id)) {
+      const result = challenge.result;
+      parts.push(el("h2", { text: "满分挑战" }), fields([
+        ["挑战前版本", `v${challenge.revision ?? "—"}`],
+        ["结果", result ? el("span", { class: "pill " + (result.success ? "ok" : "bad"), text: result.success ? "达成" : "未通过" }) : none("进行中或结果未知")],
+        ["通过规则", result ? (R.MODE_TEXT[result.mode] || value(result.mode)) : none()],
+        ["通过节点", result && result.passed.length ? linkList(result.passed) : none("无")],
+      ]));
     }
-    if (node.scores.length) {
+    for (const choice of node.choices) {
+      parts.push(el("h2", { text: `第 ${choice.round} 轮选父` }), el("table", { class: "list" },
+        el("tr", {}, ...["候选", "访问次数", "UCT"].map((text) => el("th", { text }))),
+        choice.candidates.map((candidate) => el("tr", { class: candidate.node_id === choice.node ? "selected" : null },
+          el("td", { text: String(candidate.node_id ?? "—") }), el("td", { text: String(candidate.visits ?? 0) }), el("td", { text: R.uctText(candidate.uct) })))));
+    }
+    if (node.retries.length) {
+      parts.push(el("h2", { text: "补救" }), el("table", { class: "list" },
+        el("tr", {}, ...["次数", "原因", "时间"].map((text) => el("th", { text }))),
+        node.retries.map((retry) => el("tr", {}, el("td", { text: String(retry.attempt ?? "—") }), el("td", { text: String(retry.reason ?? "—") }), el("td", { text: timeText(retry.timestamp) })))));
+    }
+    if (node.scores.length && !node.evaluations.length) {
       parts.push(el("h2", { text: "评分记录" }), el("table", { class: "list" },
         el("tr", {}, el("th", { text: "#" }), el("th", { text: "指标" }), el("th", { text: "版本" })),
         node.scores.map((entry) => el("tr", {},
           el("td", { text: String(entry.sequence) }),
           el("td", { text: Object.entries(entry.metrics).map(([name, number]) => `${name}=${R.formatNumber(number)}`).join(", ") || "—" }),
           el("td", {}, value(entry.version))))));
-    }
-    if (node.details.length) {
-      parts.push(el("h2", { text: "节点详情" }));
-      for (const event of node.details) {
-        const detail = R.describe(event);
-        const current = state.currentEvent?.sequence === event.sequence;
-        parts.push(collapsible(`${current ? "当前" : "历史"} #${event.sequence} · ${detail.label}`, detail.text, current));
-      }
     }
     const candidate = ui.index === ui.record.events.length ? candidateOf(node.id) : null;
     if (candidate) {
@@ -704,15 +880,11 @@
       parts.push(el("h2", { text: "请求" }), none("记录中没有运行请求"));
     } else {
       const config = request.config || {};
-      const budget = config.budget || {};
       const algorithm = config.algorithm || {};
       const backend = config.backend || {};
       parts.push(el("h2", { text: "请求" }), fields([
         ["目标", value(request.goal)],
         ["代码来源", value(R.codeSourceText(request.code_source))],
-        ["Token 上限", typeof budget.max_tokens === "number" ? budget.max_tokens.toLocaleString("zh-CN") : none("不限")],
-        ["时间上限", typeof budget.max_time_ms === "number" ? R.durationText(new Date(0).toISOString(), new Date(budget.max_time_ms).toISOString()) : none("不限")],
-        ["费用上限", budget.max_cost_microunits == null ? none("不限") : String(budget.max_cost_microunits)],
         ["网络策略", value(config.network_policy)],
         ["后端选择", value(backend.selection === "explicit" ? backend.backend : backend.selection)],
         ["算法", value([algorithm.namespace, algorithm.version].filter(Boolean).join(" "))],
@@ -768,6 +940,13 @@
     tick();
   }
 
+  function togglePresent() {
+    const on = document.body.classList.toggle("present");
+    $("present").setAttribute("aria-pressed", String(on));
+    ui.autoFit = true;
+    requestAnimationFrame(() => { fit(); applyView(); });
+  }
+
   // ---------- wiring ----------
   function wire() {
     $("file-input").addEventListener("change", (event) => { openFile(event.target.files[0]); event.target.value = ""; });
@@ -788,6 +967,7 @@
     $("zoom-in").addEventListener("click", () => zoom(1.25));
     $("zoom-out").addEventListener("click", () => zoom(0.8));
     $("zoom-fit").addEventListener("click", () => { ui.autoFit = true; fit(); applyView(); });
+    $("present").addEventListener("click", togglePresent);
     $("theme-toggle").addEventListener("click", () => {
       const dark = document.documentElement.dataset.theme
         ? document.documentElement.dataset.theme === "dark"
@@ -840,6 +1020,7 @@
       if (event.key === " ") { event.preventDefault(); togglePlay(); }
       else if (event.key === "ArrowLeft") { stopPlaying(); goTo(ui.index - 1); }
       else if (event.key === "ArrowRight") { stopPlaying(); goTo(ui.index + 1, true); }
+      else if (event.key === "p" || event.key === "P") togglePresent();
     });
 
     document.addEventListener("dragover", (event) => { event.preventDefault(); $("drop").classList.add("over"); });

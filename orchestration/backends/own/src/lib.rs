@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::{
-    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTurnOutcome,
-    RuntimeTurnRequest, RuntimeUsage,
+    AgentRuntime, ResolvedModel, RuntimeEvent, RuntimeExtensions, RuntimeTraceCoverage,
+    RuntimeTurnOutcome, RuntimeTurnRequest, RuntimeTurnTrace, RuntimeUsage,
 };
 use platform_contracts_operation::{
     capability::{
@@ -29,10 +29,7 @@ use platform_contracts_operation::{
 use platform_execution::{
     self as execution, OperationExecutionExt, SnapshotAccess, SnapshotManifest, TurnGate,
 };
-use platform_sandbox::{
-    quota::InstanceManager,
-    worktree::{WorktreeDeployment, WorktreeProvider},
-};
+use platform_sandbox::{quota::InstanceManager, worktree::WorktreeProvider};
 use runtime::{CaptureIntent, ProvisionIntent};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -135,7 +132,7 @@ pub struct OwnBackend(
 enum Environment {
     E2b,
     Docker,
-    Worktree(WorktreeDeployment),
+    Worktree,
 }
 
 impl Environment {
@@ -143,7 +140,7 @@ impl Environment {
         match self {
             Self::E2b => "e2b",
             Self::Docker => "docker",
-            Self::Worktree(_) => "worktree",
+            Self::Worktree => "worktree",
         }
     }
 
@@ -156,7 +153,7 @@ impl Environment {
                 serde_json::json!({"network_mode":"none"})
             }
             Self::Docker => serde_json::json!({"network_mode":"bridge","isolate_peers":true}),
-            Self::Worktree(_) => serde_json::json!({"offline": policy == NetworkPolicy::Offline}),
+            Self::Worktree => serde_json::json!({"offline": policy == NetworkPolicy::Offline}),
         }
     }
 }
@@ -190,6 +187,7 @@ struct Inner {
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<BranchLock>>>,
     turns: TurnGate,
+    turn_traces: Mutex<HashMap<String, RuntimeTurnTrace>>,
     snapshots: SnapshotAccess,
     run_gate: Arc<RwLock<()>>,
     reclaim_gate: AsyncMutex<()>,
@@ -286,7 +284,7 @@ impl OwnBackend {
         Ok(backend)
     }
 
-    /// Register the run's trusted local Git source and enclosing deployment.
+    /// Register the run's trusted local Git source.
     #[allow(clippy::too_many_arguments)]
     pub fn open_worktree(
         path: &Path,
@@ -301,11 +299,10 @@ impl OwnBackend {
         provider: Arc<WorktreeProvider>,
         repository: String,
     ) -> BackendResult<Self> {
-        let deployment = provider.deployment();
-        if deployment.network_isolated != (policy == NetworkPolicy::Offline) {
+        if policy == NetworkPolicy::Offline {
             return Err(error(
                 ErrorCode::CapabilityDenied,
-                "worktree deployment does not supply the requested network policy",
+                "worktree does not support offline execution",
             ));
         }
         if repository.is_empty() {
@@ -314,7 +311,6 @@ impl OwnBackend {
                 "worktree repository identity is required",
             ));
         }
-        let ttl = chrono::Duration::from_std(provider.snapshot_ttl()).map_err(internal)?;
         let directory = provider.run_directory().to_path_buf();
         let execution_lock = lock_run(&directory).map_err(internal)?.ok_or_else(|| {
             error(
@@ -333,8 +329,8 @@ impl OwnBackend {
             policy,
             llm,
             bootstrap,
-            Environment::Worktree(deployment),
-            Some(ttl),
+            Environment::Worktree,
+            None,
             Some(WorktreeSource {
                 provider,
                 repository,
@@ -380,11 +376,8 @@ impl OwnBackend {
             admission["environment"] = serde_json::json!(environment.backend_id());
         }
         if let Some(source) = &worktree {
-            let deployment = source.provider.deployment();
             admission["worktree"] = serde_json::json!({
                 "repository": source.repository,
-                "container_isolated": deployment.container_isolated,
-                "network_isolated": deployment.network_isolated,
             });
         }
         if let Some(old) = store.get::<serde_json::Value>("admission", "run")? {
@@ -415,6 +408,7 @@ impl OwnBackend {
                 bootstrap,
                 store,
                 locks: Mutex::new(HashMap::new()),
+                turn_traces: Mutex::new(HashMap::new()),
                 turns: TurnGate::default(),
                 snapshots: SnapshotAccess::default(),
                 run_gate: Arc::new(RwLock::new(())),
@@ -447,6 +441,16 @@ impl OwnBackend {
         self.branch_lock(branch)
             .try_lock_owned()
             .map_err(|_| error(ErrorCode::BranchBusy, "branch has an active mutation"))
+    }
+
+    fn with_turn_trace(&self, job: &str, mut state: JobState) -> JobState {
+        let trace = match &mut state {
+            JobState::Completed(result) => &mut result.trace,
+            JobState::Failed(result) => &mut result.trace,
+            _ => return state,
+        };
+        *trace = self.0.turn_traces.lock().unwrap().remove(job);
+        state
     }
 
     fn branch_lock(&self, branch: &str) -> Arc<BranchLock> {
@@ -502,7 +506,7 @@ impl OwnBackend {
             .store
             .get::<StateRecord>("state", state)?
             .ok_or_else(|| error(ErrorCode::StateExpired, "snapshot not found"))?;
-        if self.0.environment != Environment::E2b
+        if self.0.environment == Environment::Docker
             && chrono::DateTime::parse_from_rfc3339(&s.expires_at).map_err(internal)?
                 <= chrono::Utc::now()
         {
@@ -656,7 +660,7 @@ impl OwnBackend {
         }
     }
     fn snapshot_receipt(&self, mut snapshot: Snapshot) -> BackendResult<Snapshot> {
-        if self.0.environment == Environment::E2b {
+        if self.0.environment != Environment::Docker {
             snapshot.expires_at = self.run_lease_expiry()?;
         }
         Ok(snapshot)
@@ -846,6 +850,13 @@ impl OwnBackend {
             failure
                 .get_or_insert_with(|| internal("managed recovery retained quarantined runtimes"));
         }
+        if failure.is_none() {
+            if let Some(source) = &self.0.worktree {
+                WorktreeProvider::cleanup_run(source.provider.run_directory(), &self.0.owner)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
         failure.map_or(Ok(()), Err)
     }
 
@@ -1017,25 +1028,17 @@ impl ExecutionBackend for OwnBackend {
             .into(),
             network_policies: match self.0.environment {
                 Environment::E2b => [NetworkPolicy::Offline, NetworkPolicy::AllowInternet].into(),
-                Environment::Docker | Environment::Worktree(_) => [self.0.policy].into(),
+                Environment::Docker | Environment::Worktree => [self.0.policy].into(),
             },
             isolation: match self.0.environment {
                 Environment::E2b => Isolation::Sandbox,
                 Environment::Docker => Isolation::Container,
-                Environment::Worktree(deployment) if deployment.container_isolated => {
-                    Isolation::Container
-                }
-                Environment::Worktree(_) => Isolation::Workspace,
+                Environment::Worktree => Isolation::Workspace,
             },
             joint_snapshots: true,
             independent_branches: true,
             can_reset_history: true,
         };
-        if execution::supports_turn_token_budget(self.0.runtime.as_ref()) {
-            declaration
-                .capabilities
-                .insert(Capability::AgentTurnTokenBudget);
-        }
         if self.supports_workspace_packages() {
             declaration
                 .capabilities
@@ -1269,15 +1272,15 @@ impl ExecutionBackend for OwnBackend {
         loop {
             let record = self.job(job)?;
             if matches!(record.state, JobState::Completed(_) | JobState::Failed(_)) {
-                return Ok(record.state);
+                return Ok(self.with_turn_trace(job, record.state));
             }
             if let Some(pending) = record.pending {
-                return Ok(pending.state);
+                return Ok(self.with_turn_trace(job, pending.state));
             }
             if let Ok(guard) = self.branch_lock(&record.branch).try_lock() {
                 if let Some((pending_job, pending)) = guard.as_ref() {
                     if pending_job == job {
-                        return Ok(pending.state.clone());
+                        return Ok(self.with_turn_trace(job, pending.state.clone()));
                     }
                 }
             }
@@ -1407,6 +1410,7 @@ impl ExecutionBackend for OwnBackend {
                         match result {
                             Ok(result) if !result.timed_out && result.exit_code.is_some() => {
                                 JobState::Completed(JobCompleted {
+                                    trace: None,
                                     output: format!(
                                         "{}{}",
                                         String::from_utf8_lossy(&result.stdout),
@@ -1458,14 +1462,6 @@ impl ExecutionBackend for OwnBackend {
     }
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
         self.check(&r.context.call, Some(Capability::AgentTurn))?;
-        if r.token_budget.is_some()
-            && !execution::supports_turn_token_budget(self.0.runtime.as_ref())
-        {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "runtime does not enforce a turn token budget",
-            ));
-        }
         if r.profile.is_some() {
             return Err(error(
                 ErrorCode::Unsupported,
@@ -1493,8 +1489,8 @@ impl ExecutionBackend for OwnBackend {
                 binding: b.agent_binding(b.0.llm.as_ref()),
                 reasoning_effort: None, ext: Default::default(),
             };
-            let mut events = match execution::submit_turn_with_budget(
-                &b.0.turns, b.0.runtime.as_ref(), input, request.token_budget,
+            let mut events = match execution::submit_turn(
+                &b.0.turns, b.0.runtime.as_ref(), input,
             ).await {
                 Ok(events) => events,
                 Err(reason) => {
@@ -1519,7 +1515,7 @@ impl ExecutionBackend for OwnBackend {
                     std::future::pending::<()>(),
                 );
                 tokio::pin!(deadline);
-                let (state, cleanup_pending) = loop {
+                let (state, cleanup_pending, trace) = loop {
                     tokio::select! {
                         _ = &mut deadline, if !expired => {
                             expired = true;
@@ -1533,7 +1529,7 @@ impl ExecutionBackend for OwnBackend {
                             {
                                 usage_incomplete = true;
                             }
-                            Some(RuntimeEvent::Completed { outcome, usage }) => {
+                            Some(RuntimeEvent::Completed { outcome, usage, trace }) => {
                                 let usage = if usage_incomplete {
                                     usage_counts(usage).into_iter()
                                         .map(|(key, count)| (format!("observed_{key}"), count)).collect()
@@ -1547,9 +1543,9 @@ impl ExecutionBackend for OwnBackend {
                                 } else {
                                     completed_turn(outcome, usage, output)
                                 };
-                                break (state, false);
+                                break (state, false, trace);
                             }
-                            Some(RuntimeEvent::Failed { error, usage }) => {
+                            Some(RuntimeEvent::Failed { error, usage, trace }) => {
                                 let cleanup_pending = error.code == "operation_result_unknown";
                                 let observed = cleanup_pending.then(|| {
                                     serde_json::from_value::<RuntimeTurnOutcome>(
@@ -1557,7 +1553,7 @@ impl ExecutionBackend for OwnBackend {
                                     ).ok()
                                 }).flatten();
                                 let state = failed_runtime_turn(
-                                    error, usage, request.token_budget.is_some(), expired,
+                                    error, usage, expired,
                                 );
                                 let state = match (observed, state) {
                                     (Some(outcome), JobState::Failed(failure))
@@ -1565,19 +1561,25 @@ impl ExecutionBackend for OwnBackend {
                                         completed_turn(outcome, failure.usage, output),
                                     (_, state) => failure_with_output(state, Some(output)),
                                 };
-                                break (state, cleanup_pending);
+                                break (state, cleanup_pending, trace);
                             }
                             None => {
                                 let state = failure_with_output(
                                     failed("operation_result_unknown", "Agent event stream ended before a terminal", BTreeMap::new()),
                                     Some(output),
                                 );
-                                break (state, true);
+                                break (state, true, None);
                             }
                             _ => {}
                         }
                     }
                 };
+                if let Some(mut trace) = trace {
+                    if matches!(&state, JobState::Failed(_)) {
+                        trace.coverage = RuntimeTraceCoverage::Partial;
+                    }
+                    worker.0.turn_traces.lock().unwrap().insert(job_id.clone(), trace);
+                }
                 if !cleanup_pending {
                     worker.0.turns.release(&request.branch_id, &job_id);
                 }
@@ -1604,10 +1606,10 @@ fn completed_turn(
     let outcome = match outcome {
         RuntimeTurnOutcome::MaxTurns => Some(AgentTurnOutcome::MaxTurns),
         RuntimeTurnOutcome::ModelOutputLimit => Some(AgentTurnOutcome::ModelOutputLimit),
-        RuntimeTurnOutcome::BudgetExhausted => Some(AgentTurnOutcome::BudgetExhausted),
         _ => None,
     };
     JobState::Completed(JobCompleted {
+        trace: None,
         output,
         usage,
         exit_code: None,
@@ -1618,6 +1620,7 @@ fn completed_turn(
 
 fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
     JobState::Failed(JobFailed {
+        trace: None,
         failure: Failure {
             code: code.into(),
             message: message.into(),
@@ -1654,7 +1657,6 @@ fn command_partial(result: &Result<ExecResult, OperationError>) -> Option<String
 fn failed_runtime_turn(
     error: platform_contracts_agent::RuntimeFailure,
     usage: RuntimeUsage,
-    budgeted: bool,
     expired: bool,
 ) -> JobState {
     let observed = &error.details["observed_usage"];
@@ -1672,10 +1674,8 @@ fn failed_runtime_turn(
             counts.insert("observed_total_tokens".into(), total);
         }
         counts
-    } else if budgeted {
-        [("observed_total_tokens".into(), usage.total_tokens)].into()
     } else {
-        BTreeMap::new()
+        [("observed_total_tokens".into(), usage.total_tokens)].into()
     };
     if expired && error.code != "operation_result_unknown" {
         failed("deadline_exceeded", "Agent deadline expired", counts)
@@ -1717,7 +1717,6 @@ mod tests {
                 output_tokens: 0,
                 total_tokens: 7,
             },
-            false,
             true,
         );
         let JobState::Failed(receipt) = state else {

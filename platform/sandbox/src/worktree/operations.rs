@@ -18,73 +18,65 @@ use platform_contracts_operation::{
         OperationSearch,
     },
     BackendPath, ExportedFileHandle, ExportedFileMeta, ExportedFileReader, OperationBackend,
-    OperationBackendCapabilities, OperationError, OperationExecutionControl,
-    OperationPermissionControl, PathStat, SharedExportedFileHandle,
+    OperationBackendCapabilities, OperationError, OperationExecutionControl, PathStat,
+    SharedExportedFileHandle,
 };
 use tokio::io::AsyncWriteExt;
 
-use super::{io, WorktreeDeployment, KIND};
+use super::{io, KIND};
 use crate::exec_control::CommandControl;
 use crate::execution::OPERATION_CONTEXT;
 
-pub(super) const SYSTEM_MOUNTS: &[&str] =
-    &["/bin", "/etc", "/lib", "/lib64", "/opt", "/sbin", "/usr"];
-
-const MOUNTED_HOME: &str = "/home/xgovernor-worktree";
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) struct WorktreeOperations {
-    local: Arc<dyn OperationBackend>,
-    executor: Arc<crate::local::LocalOperationBackend>,
+    local: Arc<crate::local::LocalOperationBackend>,
     control: Arc<CommandControl>,
+    root: PathBuf,
     scratch: PathBuf,
-    logical_root: Option<PathBuf>,
-    deployment: WorktreeDeployment,
 }
 
 impl WorktreeOperations {
-    pub(super) fn new(
-        local: Arc<dyn OperationBackend>,
-        executor: Arc<crate::local::LocalOperationBackend>,
-        scratch: PathBuf,
-        logical_root: Option<PathBuf>,
-        deployment: WorktreeDeployment,
-    ) -> Self {
-        Self {
+    pub(super) fn new(workspace: PathBuf, scratch: PathBuf) -> super::Result<Self> {
+        let local = crate::local::build_local_backend(
+            workspace,
+            std::env::home_dir(),
+            None,
+            Some("/bin/bash".into()),
+            None,
+        )
+        .map_err(super::failure)?;
+        Ok(Self {
+            root: PathBuf::from(&local.paths().workspace_root().0),
             local,
-            executor,
             control: Default::default(),
             scratch,
-            logical_root,
-            deployment,
+        })
+    }
+
+    fn checked_path(&self, path: &Path) -> Result<PathBuf, OperationError> {
+        let path = crate::local::normalize_absolute_host_path(&self.root.join(path))?;
+        let denied = || OperationError::PermissionDenied {
+            path: path.display().to_string(),
+        };
+        if !path.starts_with(&self.root) {
+            return Err(denied());
         }
-    }
-
-    fn mounted(&self) -> bool {
-        self.logical_root.is_some() && self.deployment.container_isolated
-    }
-
-    fn translate(&self, path: &str) -> String {
-        if self.mounted() {
-            if let Ok(rel) = Path::new(path).strip_prefix(MOUNTED_HOME) {
-                return self
-                    .scratch
-                    .join("home")
-                    .join(rel)
-                    .to_string_lossy()
-                    .into_owned();
+        for ancestor in path.ancestors() {
+            match std::fs::canonicalize(ancestor) {
+                Ok(resolved) if resolved.starts_with(&self.root) => return Ok(path),
+                Ok(_) => return Err(denied()),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && !ancestor.is_symlink() => {}
+                Err(error) => return Err(crate::local::io_error_for_path(ancestor, error)),
             }
         }
-        self.logical_root
-            .as_ref()
-            .and_then(|root| Path::new(path).strip_prefix(root).ok())
-            .map(|relative| {
-                Path::new(&self.workspace_root().0)
-                    .join(relative)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|| path.into())
+        Err(denied())
+    }
+
+    fn path(&self, path: &BackendPath) -> Result<BackendPath, OperationError> {
+        self.checked_path(Path::new(&path.0))
+            .map(|path| BackendPath(path.to_string_lossy().into_owned()))
     }
 }
 
@@ -129,11 +121,10 @@ impl OperationPathResolver for WorktreeOperations {
         mut request: ResolvePathRequest,
     ) -> Result<BackendPath, OperationError> {
         self.control.check_context()?;
-        request.raw_path = self.translate(&request.raw_path);
         if let ResolveBase::Explicit(path) = &mut request.base {
-            path.0 = self.translate(&path.0);
+            *path = self.path(path)?;
         }
-        self.local.paths().resolve_path(request).await
+        self.path(&self.local.paths().resolve_path(request).await?)
     }
 }
 
@@ -148,24 +139,19 @@ impl OperationExec for WorktreeOperations {
         let token = uuid::Uuid::new_v4().to_string();
         let marker = self.scratch.join(format!("{token}.cancel"));
         let receipt = self.scratch.join(format!("{token}.receipt"));
-        let home = self.scratch.join("home");
         let temp = self.scratch.join("tmp");
         let mut env = std::collections::BTreeMap::from([
             (
                 "PATH".to_owned(),
                 std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
             ),
-            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
             ("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()),
         ]);
-        if self.mounted() {
-            env.insert("HOME".into(), MOUNTED_HOME.into());
+        if let Some(home) = std::env::home_dir() {
+            env.insert("HOME".into(), home.to_string_lossy().into_owned());
         }
         env.extend(request.env.unwrap_or_default());
-        let cwd = request
-            .cwd
-            .map(|path| BackendPath(self.translate(&path.0)))
-            .unwrap_or_else(|| self.workspace_root().clone());
+        let cwd = request.cwd.unwrap_or_else(|| self.workspace_root().clone());
         let command = match request.shell {
             Some(shell) if request.args.is_empty() => vec![shell, "-c".into(), request.command],
             Some(_) => return Err(execution_error("shell execution does not support args")),
@@ -193,56 +179,14 @@ impl OperationExec for WorktreeOperations {
                 .as_millis()
                 .to_string(),
         ];
-        if let Some(root) = self
-            .logical_root
-            .as_ref()
-            .filter(|_| self.deployment.container_isolated)
-        {
-            let relative = Path::new(&cwd.0)
-                .strip_prefix(&self.workspace_root().0)
-                .map_err(|_| {
-                    execution_error("worktree command cwd must be inside the workspace")
-                })?;
-            args.extend([
-                "bwrap".into(),
-                "--unshare-user".into(),
-                "--unshare-pid".into(),
-                "--die-with-parent".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-            ]);
-            // A private procfs mount is unavailable under some container
-            // profiles. Leave host process metadata outside the command view.
-            if self.deployment.network_isolated {
-                args.push("--unshare-net".into());
-            }
-            for &system in SYSTEM_MOUNTS {
-                args.extend(["--ro-bind-try".into(), system.into(), system.into()]);
-            }
-            for target in [
-                root.to_string_lossy().into_owned(),
-                self.workspace_root().0.clone(),
-            ] {
-                args.extend(["--bind".into(), self.workspace_root().0.clone(), target]);
-            }
-            args.extend([
-                "--bind".into(),
-                home.to_string_lossy().into_owned(),
-                MOUNTED_HOME.into(),
-                // Exports reopen this path on the host after the command exits.
-                "--bind".into(),
-                temp.to_string_lossy().into_owned(),
-                temp.to_string_lossy().into_owned(),
-                "--chdir".into(),
-                root.join(relative).to_string_lossy().into_owned(),
-                "--".into(),
-            ]);
-        }
         args.extend(command);
         let env = serde_json::to_vec(&env).map_err(execution_error)?;
-        let mut helper = self.executor.worktree_helper(args, cwd)?;
+        let mut helper = self.local.prepare_command(&ExecRequest {
+            command: "python3".into(),
+            args,
+            cwd: Some(self.path(&cwd)?),
+            ..Default::default()
+        })?;
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
         let flight = control.register_exclusive(context)?;
@@ -359,43 +303,79 @@ impl OperationFileSystem for WorktreeOperations {
 
     async fn stat(&self, path: &BackendPath) -> Result<PathStat, OperationError> {
         self.control.check_context()?;
-        self.local.files().stat(path).await
+        self.local.files().stat(&self.path(path)?).await
     }
 
-    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
+    async fn read_bytes(&self, mut request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
         self.control.check_context()?;
+        request.path = self.path(&request.path)?;
         self.local.files().read_bytes(request).await
     }
 
     async fn write_bytes(
         &self,
-        request: WriteBytesRequest,
+        mut request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
         self.control.check_context()?;
+        request.path = self.path(&request.path)?;
         self.local.files().write_bytes(request).await
     }
 
     async fn create_dir_all(&self, path: &BackendPath) -> Result<(), OperationError> {
         self.control.check_context()?;
-        self.local.files().create_dir_all(path).await
+        self.local.files().create_dir_all(&self.path(path)?).await
     }
 
-    async fn temp_path(&self, request: TempPathRequest) -> Result<BackendPath, OperationError> {
+    async fn temp_path(&self, mut request: TempPathRequest) -> Result<BackendPath, OperationError> {
         self.control.check_context()?;
+        if [&request.prefix, &request.suffix]
+            .into_iter()
+            .flatten()
+            .any(|part| part.contains('/'))
+        {
+            return Err(OperationError::InvalidPath {
+                message: "temporary entry must be a single file name".into(),
+            });
+        }
+        request.preferred_parent = Some(
+            self.path(
+                request
+                    .preferred_parent
+                    .as_ref()
+                    .unwrap_or_else(|| self.workspace_root()),
+            )?,
+        );
         self.local.files().temp_path(request).await
     }
 }
 
 #[async_trait]
 impl OperationSearch for WorktreeOperations {
-    async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+    async fn glob(&self, mut request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
         self.control.check_context()?;
-        self.local.search().glob(request).await
+        request.base_dir = Some(
+            self.path(
+                request
+                    .base_dir
+                    .as_ref()
+                    .unwrap_or_else(|| self.workspace_root()),
+            )?,
+        );
+        self.local.search_operations().glob_with(
+            request,
+            &|path| self.checked_path(path).is_ok(),
+            false,
+        )
     }
 
-    async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
+    async fn grep(&self, mut request: GrepRequest) -> Result<GrepResult, OperationError> {
         self.control.check_context()?;
-        self.local.search().grep(request).await
+        request.base_dir = self.path(&request.base_dir)?;
+        self.local.search_operations().grep_with(
+            request,
+            &|path| self.checked_path(path).is_ok(),
+            false,
+        )
     }
 }
 
@@ -403,9 +383,10 @@ impl OperationSearch for WorktreeOperations {
 impl OperationExport for WorktreeOperations {
     async fn export_file(
         &self,
-        request: ExportFileRequest,
+        mut request: ExportFileRequest,
     ) -> Result<SharedExportedFileHandle, OperationError> {
         self.control.check_context()?;
+        request.path = self.path(&request.path)?;
         let handle = self.local.export().export_file(request).await?;
         Ok(Arc::new(WorktreeExport {
             control: self.control.clone(),
@@ -454,22 +435,12 @@ impl OperationBackend for WorktreeOperations {
     fn export(&self) -> &dyn OperationExport {
         self
     }
-    fn permission_control(&self) -> Option<&dyn OperationPermissionControl> {
-        if self.mounted() {
-            None
-        } else {
-            self.local.permission_control()
-        }
-    }
     fn execution_control(&self) -> Option<&dyn OperationExecutionControl> {
         Some(self)
     }
 
     async fn shutdown(&self) -> Result<(), OperationError> {
-        self.control
-            .shutdown_commands_within(CLEANUP_TIMEOUT)
-            .await?;
-        self.local.shutdown().await
+        self.control.shutdown_commands_within(CLEANUP_TIMEOUT).await
     }
 }
 
@@ -482,15 +453,7 @@ mod receipt_tests {
     async fn unknown_cleanup_fences_direct_workspace_access() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("target");
-        let local =
-            crate::local::build_local_backend(dir.path().into(), None, None, None, None).unwrap();
-        let backend = WorktreeOperations::new(
-            local.clone(),
-            local,
-            dir.path().into(),
-            None,
-            Default::default(),
-        );
+        let backend = WorktreeOperations::new(dir.path().into(), dir.path().into()).unwrap();
         let source = dir.path().join("export");
         std::fs::write(&source, b"source").unwrap();
         let handle = backend

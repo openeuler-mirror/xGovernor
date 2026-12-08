@@ -426,9 +426,6 @@ async fn configure_pi_launch(
                 .unwrap(),
         )
         .await?;
-        if let Some(steps) = limits.steps {
-            command.env("XGOVERNOR_PI_MAX_TURNS", steps.to_string());
-        }
         if let Some(ms) = limits.command_timeout_ms(None) {
             command.env("XGOVERNOR_PI_COMMAND_TIMEOUT_MS", ms.to_string());
         }
@@ -1471,6 +1468,7 @@ async fn read_worker_turn(
                             details: json!({"usage_complete": false}),
                         },
                         usage: RuntimeUsage::default(),
+                        trace: None,
                     })
                 } else {
                     retire_failed_worker(&instance).await;
@@ -1510,11 +1508,12 @@ async fn read_worker_turn(
                     if current.as_ref().is_some_and(|turn| turn.cancel_requested) {
                         instance.poisoned.store(true, Ordering::Release);
                     }
+                    let trace = event.take_trace();
                     let (usage, details) = match event {
-                        RuntimeEvent::Completed { usage, outcome } => {
+                        RuntimeEvent::Completed { usage, outcome, .. } => {
                             (usage, json!({"observed_outcome": outcome}))
                         }
-                        RuntimeEvent::Failed { usage, error } => {
+                        RuntimeEvent::Failed { usage, error, .. } => {
                             instance.poisoned.store(true, Ordering::Release);
                             let mut details =
                                 error.details.as_object().cloned().unwrap_or_default();
@@ -1537,7 +1536,11 @@ async fn read_worker_turn(
                             details,
                         },
                         usage,
+                        trace: None,
                     };
+                    if let Some(trace) = trace {
+                        event.set_trace(trace);
+                    }
                 }
                 if current
                     .as_ref()

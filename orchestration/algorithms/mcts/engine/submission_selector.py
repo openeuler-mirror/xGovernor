@@ -1,19 +1,15 @@
-"""可选、只读的 LLM 提交选择器：在满分/并列最高分节点里挑最终提交物。
+"""只读的 LLM 提交选择器：在满分/并列最高分节点里挑最终提交物。
 
-union 版：候选产物类型（git diff / PoC 文件）和评分维度都由模式注册层决定——
-任务层的 export 接口读取候选产物，``prompt_submission_selector.txt``
-里的 ``DIMENSIONS:`` 行声明评分维度（名字:上限，逗号分隔），因此新增模式只需
-改提示词文件，不必碰本模块。
+确定性回退选“最深叶子”；选择器运行环境从 author 最新版 fork（不继承候选补丁）；
+输出为 ``SELECTED: candidate_XX`` 单行，不再要求结构化 JSON。
 
-默认只收集满分节点（score >= 1.0）；``min_score`` 可放低门槛比较并列最高分。
-LLM 总是对并列最高分候选做最终挑选；只有候选为空/唯一或调用失败时才回退。
-与 MCTS 调度完全解耦。
+候选产物类型与评分维度仍由模式注册层决定；``prompt_submission_selector.txt``
+里的 ``DIMENSIONS:`` 行声明评分维度（名字:上限，逗号分隔）。
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,7 +161,6 @@ def collect_candidates(
 
 def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
     dims = _dimensions(task)
-    dim_names = [name for name, _max in dims]
     dim_desc = "; ".join(f"{name} 0-{maximum:g}" for name, maximum in dims)
     parts = [
         _rubric_text(task).strip(),
@@ -192,96 +187,30 @@ def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
             f"status:\n{candidate.status or '(clean except shown artifact)'}\n"
             f"{label}:\n{artifact if candidate.artifact else '(empty artifact)'}"
         )
-    schema_fields = ", ".join(f'"{name}":0' for name in dim_names)
     parts.append(
-        "\nReturn JSON only. Evaluate every candidate exactly once. The program will "
-        "recompute totals and select by: eligible first, total descending, then "
-        + ", ".join(dim_names)
-        + ", and finally candidate label ascending. Requirements must be atomic and "
-        "each candidate's coverage must address every requirement. "
-        "Schema: "
-        '{"requirements":[{"id":"R1","text":"..."}],"evaluations":['
-        '{"candidate":"candidate_XX","eligible":true,"coverage":['
-        '{"requirement":"R1","covered":true,"evidence":"..."}],'
-        + schema_fields
-        + ',"fatal_flaws":[],"reason":"..."}]}'
+        "\nInternally evaluate every candidate using the dimensions above, then "
+        "select the single candidate most likely to satisfy the task.\n"
+        "Do not output JSON. You may inspect the repository with read-only tools "
+        "(read, grep, glob, list). Do not edit, write, or run commands.\n"
+        "Your final answer must end with exactly one line:\n"
+        "SELECTED: candidate_XX"
     )
     return "\n".join(parts)
 
 
-def _first_selector_object(text: str) -> dict[str, Any]:
-    """Extract the selector JSON object from a model response.
+_SELECTED_RE = re.compile(r"SELECTED:\s*(candidate_\d+)", re.IGNORECASE)
 
-    Selector models frequently emit Markdown fences, reasoning prose, and source
-    code snippets before the final JSON object.  A naive ``text.find("{")``
-    picks up the first brace in an example, so prefer a fenced block, then the
-    known ``{"requirements"`` prefix, then scan every opening brace from the end
-    backwards with :func:`json.JSONDecoder.raw_decode`.
-    """
-    candidates: list[str] = []
 
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    if fenced:
-        candidates.append(fenced.group(1).strip())
-
-    root_pos = text.find('{"requirements"')
-    if root_pos >= 0:
-        candidates.append(text[root_pos:].strip())
-
-    for match in reversed(list(re.finditer(r"\{", text))):
-        candidates.append(text[match.start():].strip())
-
-    errors: list[str] = []
-    decoder = json.JSONDecoder()
-    for candidate in candidates:
-        try:
-            data, _ = decoder.raw_decode(candidate)
-        except Exception as exc:
-            errors.append(str(exc))
-            continue
-        if isinstance(data, dict) and isinstance(data.get("evaluations"), list):
-            return data
-        errors.append("decoded value is not a selector object")
-    detail = errors[0] if errors else "no JSON object found"
-    raise ValueError(f"selector JSON extraction failed: {detail}")
-
-def _parse_winner(raw: str, labels: set[str], task: Any = None) -> str:
-    data = _first_selector_object(raw.strip())
-    evaluations = data.get("evaluations")
-    if not isinstance(evaluations, list):
-        raise ValueError("selector response has no evaluations list")
-
-    limits = dict(_dimensions(task))
-    scored: list[tuple[bool, float, tuple[float, ...], str]] = []
-    seen: set[str] = set()
-    for item in evaluations:
-        if not isinstance(item, dict):
-            raise ValueError("selector evaluation is not an object")
-        label = str(item.get("candidate") or "")
-        if label not in labels or label in seen:
-            raise ValueError(f"invalid or duplicate candidate {label!r}")
-        seen.add(label)
-        values: list[float] = []
-        for name, maximum in limits.items():
-            value = item.get(name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"{label} has invalid {name}")
-            value = float(value)
-            if not 0.0 <= value <= maximum:
-                raise ValueError(f"{label} {name} is outside 0..{maximum:g}")
-            values.append(value)
-        eligible = item.get("eligible")
-        if not isinstance(eligible, bool):
-            raise ValueError(f"{label} has invalid eligible flag")
-        total = sum(values)
-        scored.append((eligible, total, tuple(values), label))
-    if seen != labels:
-        raise ValueError(f"selector omitted candidates: {sorted(labels - seen)}")
-
-    pool = [row for row in scored if row[0]] or scored
-    # 并列时按维度顺序（提示词里的声明顺序）降序，最后 label 升序。
-    pool.sort(key=lambda row: (-row[1],) + tuple(-v for v in row[2]) + (row[3],))
-    return pool[0][3]
+def _parse_selection(raw: str, labels: set[str], task: Any = None) -> str:
+    """Return the single selected candidate label from a plain-text response."""
+    del task  # retained for call-site compatibility
+    matches = _SELECTED_RE.findall(raw)
+    if not matches:
+        raise ValueError("selector response has no SELECTED line")
+    winner = matches[-1]
+    if winner not in labels:
+        raise ValueError(f"unknown candidate {winner!r}")
+    return winner
 
 
 def select_node(
@@ -294,9 +223,10 @@ def select_node(
     wait_job=None,
     on_event: Callable[[str, dict], None] | None = None,
     on_exclusion: Callable[[str], None] | None = None,
-    allow_model: bool = True,
+    selector_parent_state_id: str | None = None,
+    selector_inherit_history: bool | None = None,
 ) -> Any:
-    """Choose from verified material, with a stable fallback if review cannot run."""
+    """Choose from verified material, with the passed deterministic fallback."""
     if host is None or wait_job is None:
         return fallback
     gate = 1.0 if min_score is None else min_score
@@ -309,8 +239,7 @@ def select_node(
             on_exclusion(note)
     if not candidates:
         raise RuntimeError("No eligible candidate material could be read: " + "; ".join(notes))
-    fallback = min((candidate.node for candidate in candidates), key=lambda node: node.node_id)
-    if not allow_model or len(candidates) == 1:
+    if len(candidates) == 1:
         return fallback
     try:
         if on_event:
@@ -325,10 +254,17 @@ def select_node(
         if on_exclusion and material_limit is not None and material_size > material_limit:
             on_exclusion(f"selection_max_chars={material_limit}, actual={material_size}")
         prompt = _build_prompt(task, candidates)
-        if not getattr(fallback, "state_id", None):
+        labels = {c.label for c in candidates}
+        fork_state_id = selector_parent_state_id or getattr(fallback, "state_id", None)
+        if not fork_state_id:
             return fallback
-        state = {"state_id": fallback.state_id}
-        branch = host.fork(state["state_id"], timeout_ms=limits.host_operation_ms(), idempotency_key=operation_key(state["state_id"], "selector:fork", prompt))
+        inherit_history = True if selector_inherit_history is None else bool(selector_inherit_history)
+        fresh_session = {} if inherit_history else {"inherit_history": False}
+        branch = host.fork(
+            fork_state_id, timeout_ms=limits.host_operation_ms(),
+            idempotency_key=operation_key(fork_state_id, "selector:fork", prompt),
+            **fresh_session,
+        )
         try:
             receipt = host.agent_turn(branch["branch_id"], prompt, profile=PROFILE_ID,
                                       timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:turn", prompt))
@@ -339,7 +275,23 @@ def select_node(
                     on_exclusion(f"Selector stopped with {outcome}; fallback={fallback.node_id}")
                 return fallback
             raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
-            winner = _parse_winner(raw, {c.label for c in candidates}, task=task)
+            try:
+                winner = _parse_selection(raw, labels, task=task)
+            except ValueError as parse_error:
+                repair_prompt = (
+                    "Your previous response did not contain a valid final selection.\n"
+                    f"Parser error: {parse_error}\n"
+                    "Reply with exactly one line:\n"
+                    "SELECTED: candidate_XX"
+                )
+                receipt = host.agent_turn(
+                    branch["branch_id"], repair_prompt, profile=PROFILE_ID,
+                    timeout_ms=limits.selection_model_ms(),
+                    idempotency_key=operation_key(branch["branch_id"], "selector:repair", repair_prompt),
+                )
+                completed = wait_job(receipt)
+                raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
+                winner = _parse_selection(raw, labels, task=task)
         finally:
             try:
                 host.release(branch["branch_id"], timeout_ms=limits.host_operation_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:release"))
@@ -363,3 +315,4 @@ def select_node(
                 ),
             })
         return fallback
+

@@ -175,7 +175,7 @@ XG_SERVER_URL=http://127.0.0.1:8787
 
 ### 3. 通过 HTTP MCP 运行问候示例
 
-示例脚本不在安装包内，需在源码仓库根目录运行。脚本展示文件清单和示例请求中的预算，输入 `yes` 后开始运行，完成时输出结果，`completed` 时退出码为 0：
+示例脚本不在安装包内，需在源码仓库根目录运行。脚本展示文件清单，输入 `yes` 后开始运行，完成时输出结果，`completed` 时退出码为 0：
 
 ```sh
 XG_SERVER_URL="$XG_SERVER_URL" XGOVERNOR_BEARER_TOKEN="$(
@@ -183,11 +183,9 @@ XG_SERVER_URL="$XG_SERVER_URL" XGOVERNOR_BEARER_TOKEN="$(
 )" python3 session/server/examples/run_greeting.py mcp --request "$HOME/greeting-request.json"
 ```
 
-HTTP MCP 与会话均可分别省略 token 或时间上限。回执的 `budget` 中，`null` 表示不限。
-
 ### 4. 在 Pi 会话中运行 /xg-go
 
-脚本在默认 E2B 模板中打开 Pi 会话，发送 `/xg-go`，确认预算后等运行完成、结果写回会话，最后关闭会话：
+脚本在默认 E2B 模板中打开 Pi 会话，发送 `/xg-go`，确认后等运行完成、结果写回会话，最后关闭会话：
 
 ```sh
 (
@@ -363,10 +361,10 @@ python3 "$HOME/.local/share/xg-go/uninstall.py" --uninstall
 
 ## 实验后端
 
-生产环境请使用 E2B。Docker 和 worktree 只适合能接受中断和人工清理的测试。
+需要离线或更强隔离时使用 E2B。Docker 只适合能接受中断和人工清理的测试。
 
 - **Docker**：每个分支一个容器，代码来自镜像内的 Git 仓库，不支持本机代码上传。容器与宿主共享内核，请只用可信镜像。网络策略在后端配置中固定。需自行定时运行[到期清扫脚本](../platform/sandbox/src/docker/README.md#resource-expiry)。
-- **worktree**：只供自行集成的宿主使用，发行版不包含。文件和命令直接在宿主上运行，需要隔离时由部署方提供外层沙箱。快照只包含 Git 能记录的内容，有子模块时会被拒绝。不支持 xiaoO 解题。
+- **worktree**：安装后，本机 Git 仓库默认使用 worktree。命令从分支检出目录启动，使用宿主用户的权限、网络和主目录。worktree 拒绝离线请求。快照只包含 Git 能记录的内容，有子模块时会被拒绝。不支持 xiaoO 解题。
 
 ### 打开 Docker 会话
 
@@ -389,7 +387,7 @@ python3 "$HOME/.local/share/xg-go/uninstall.py" --uninstall
 ### 已知缺陷
 
 - Docker 服务崩溃后可能残留容器、快照镜像或未结清的配额。先核对实际的容器和镜像，再决定是否重试，无法确认归属的资源保留不动。
-- worktree 在崩溃或文件损坏后可能留下工作树及 Git 引用。确认没有活跃 worker 后再检查，无法确定归属时交由管理员处理。
+- worktree 在崩溃后可能留下分支及私有 Git 仓库。用 `xg-go reap` 重试清理，无法确定归属时交由管理员处理。
 - 实验性的 Docker SWE-bench 批跑需要初始化程序目录，见[批跑配置](../tools/swebench/README.md#依赖与配置)。
 
 [检查 Docker 残留](../platform/sandbox/src/docker/README.md#known-issues)

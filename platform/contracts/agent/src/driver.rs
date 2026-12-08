@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use platform_contracts_operation::OperationBackend;
 use std::{
     any::Any,
-    num::NonZeroU64,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -40,6 +39,7 @@ pub struct AdmissionRequest<'a> {
 pub enum ModelProbeTarget {
     Configured,
     Unconfigured,
+    AgentManaged,
 }
 
 pub trait PreparedAgentStart: Any + Send + Sync {}
@@ -113,8 +113,16 @@ pub enum TurnDispatchError {
     ResultUnknown(RuntimeError),
 }
 
+/// The host's network policy for Agent-native tools in this execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentNetworkPolicy {
+    Offline,
+    AllowInternet,
+}
+
 pub struct DriverExecutionContext {
     pub operation_backend: Arc<dyn OperationBackend>,
+    pub network_policy: AgentNetworkPolicy,
     /// Optional overall startup deadline. Component probes have their own deadlines.
     pub startup_deadline: Option<Instant>,
     pub generation: u64,
@@ -137,7 +145,6 @@ pub trait TurnDeadlineView: Send + Sync {
 pub struct TurnPolicy {
     pub key: TurnKey,
     pub deadlines: Arc<dyn TurnDeadlineView>,
-    pub hard_token_budget: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +152,6 @@ pub enum NativeTurnEnd {
     Complete,
     MaxTurns,
     ModelOutputLimit,
-    BudgetDispatchDenied,
     Stopped,
     Failed(RuntimeFailure),
 }
@@ -159,7 +165,6 @@ pub enum CompletedTurnOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeTurnResult {
     Completed { outcome: CompletedTurnOutcome },
-    BudgetExhausted,
     ModelOutputLimit,
     TimedOut,
     Cancelled,

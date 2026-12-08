@@ -68,6 +68,13 @@ def main():
         managed_parameters={"max_concurrent": 1},
     )
     executor.host.profile_prompt = lambda _: ""
+    fork = executor.host.fork
+
+    def fork_online(parent_state_id, **options):
+        options["offline"] = False
+        return fork(parent_state_id, **options)
+
+    executor.host.fork = fork_online
     transport.send(result(start["id"], {
         "run_id": params["run_id"], "status": "accepted",
     }, method="plugin.start"))

@@ -3,7 +3,7 @@ use platform_agent_support::RuntimeHostError;
 use platform_contracts_agent::{
     LlmApi, LlmCapabilities, LlmInput, ModelCredential, ResolvedLlmDescriptor, ResolvedModel,
 };
-use platform_deployment::limits::{min_limit, AgentLimits};
+use platform_deployment::limits::AgentLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,12 +191,6 @@ pub(crate) fn launch_config(
         max_tokens: model.max_tokens,
         reasoning,
     };
-    let mut role = role.cloned();
-    if let Some(steps) = limits.steps {
-        let role = role.get_or_insert_with(Role::default);
-        role.max_turns = min_limit(role.max_turns, Some(steps));
-    }
-    let role = role.as_ref();
     let text = toml::to_string(&Config {
         default_model: ACTIVE,
         default_role: role.map(|_| "session"),

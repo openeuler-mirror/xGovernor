@@ -29,6 +29,7 @@ impl Memory {
         for state in self.jobs.values_mut() {
             if matches!(state, JobState::Accepted | JobState::Running) {
                 *state = JobState::Failed(JobFailed {
+                    trace: None,
                     failure: Failure {
                         code: "cancelled".into(),
                         message: "run reclaimed".into(),
@@ -321,12 +322,6 @@ impl ExecutionBackend for MemoryBackend {
     }
 
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
-        if r.token_budget.is_some() {
-            return Err(BackendError::Rejected {
-                code: ErrorCode::Unsupported,
-                message: "model budgets are unavailable on the memory backend".into(),
-            });
-        }
         self.0
             .lock()
             .unwrap()
@@ -336,6 +331,7 @@ impl ExecutionBackend for MemoryBackend {
                 m.jobs.insert(
                     job_id.clone(),
                     JobState::Completed(JobCompleted {
+                        trace: None,
                         output: "memory Agent output".into(),
                         usage: BTreeMap::new(),
                         exit_code: None,
@@ -361,6 +357,7 @@ impl ExecutionBackend for MemoryBackend {
                     .ok_or_else(|| rejected(ErrorCode::JobNotFound))?;
                 if matches!(job, JobState::Accepted | JobState::Running) {
                     *job = JobState::Failed(JobFailed {
+                        trace: None,
                         failure: Failure {
                             code: "cancelled".into(),
                             message: r.reason.clone(),
@@ -398,6 +395,7 @@ impl ExecutionBackend for MemoryBackend {
                     JobState::Running
                 } else {
                     JobState::Completed(JobCompleted {
+                        trace: None,
                         output: "compat-exec".into(),
                         usage: BTreeMap::new(),
                         exit_code: Some(7),

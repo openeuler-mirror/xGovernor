@@ -7,7 +7,11 @@ import tempfile
 
 limit = int(sys.argv[1]) if sys.argv[1] else None
 include_vcs = sys.argv[2] == 'true'
-fd, path = tempfile.mkstemp(prefix='xgovernor-workspace-', suffix='.tar')
+if len(sys.argv) == 4:
+    path = sys.argv[3]
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+else:
+    fd, path = tempfile.mkstemp(prefix='xgovernor-workspace-', suffix='.tar')
 count = 0
 
 class TooLarge(Exception):

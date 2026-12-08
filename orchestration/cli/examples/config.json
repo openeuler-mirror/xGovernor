@@ -3,33 +3,10 @@
   "algorithms_dir": "./algorithms",
   "python_executable": "python3",
   "package_directory": ".",
-  "models": {
-    "solver": {
-      "provider": "openai-compatible",
-      "model": "model-name",
-      "api_base": "https://model.example.invalid/v1",
-      "credential_ref": "file:/home/your-user/.config/xg-go/credentials/solver.key"
-    },
-    "reviewer": {
-      "provider": "openai-compatible",
-      "model": "model-name",
-      "api_base": "https://model.example.invalid/v1",
-      "credential_ref": "file:/home/your-user/.config/xg-go/credentials/reviewer.key"
-    }
-  },
   "backends": [
     {
-      "kind": "e2b",
-      "driver": "own",
-      "e2b": {
-        "api_url": "https://api.e2b.app",
-        "domain": "e2b.app",
-        "envd_scheme": "https",
-        "credential_ref": "file:/home/your-user/.config/xg-go/credentials/e2b.key",
-        "timeout_secs": 3600,
-        "model": "solver",
-        "opencode_executable": "/usr/local/bin/opencode"
-      }
+      "kind": "worktree",
+      "driver": "own"
     }
   ],
   "lease_ttl_ms": 30000,

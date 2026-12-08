@@ -357,29 +357,14 @@ mod tests {
             assert_eq!(event["payload"]["status"], status);
         }
 
-        let budget = json!({"max_tokens":1,"max_time_ms":1000});
-        for (goal, approval, code, unknown) in [
-            (
-                "x".repeat(16 * 1024 + 1),
-                budget.clone(),
-                "invalid_request",
-                false,
-            ),
-            ("repair".into(), budget.clone(), "invalid_request", true),
-            (
-                "repair".into(),
-                json!({"max_tokens":2,"max_time_ms":1000}),
-                "budget_approval_mismatch",
-                false,
-            ),
-        ] {
+        for (goal, unknown) in [("x".repeat(16 * 1024 + 1), false), ("repair".into(), true)] {
             let mut raw = json!({
                 "start_key":"parity","goal":goal,"content":"",
                 "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-                "config":{"budget":budget},"approval":{"budget":approval},
+                "config":{},"approval":{},
             });
             if unknown {
-                raw["config"]["budget"]["max_token"] = json!(2);
+                raw["config"]["budget"] = json!({"max_tokens":2});
             }
             let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"run_start","arguments":raw}});
@@ -396,13 +381,13 @@ mod tests {
             ] {
                 let value = post(path, body.to_string()).await;
                 let rejection = value.pointer("/error/data/code").unwrap_or(&value["code"]);
-                assert_eq!(rejection, code, "{path}");
+                assert_eq!(rejection, "invalid_request", "{path}");
                 if unknown {
                     assert_eq!(
                         value
                             .pointer("/error/data/message")
                             .unwrap_or(&value["message"]),
-                        "unknown field $.config.budget.max_token",
+                        "unknown field $.config.budget",
                         "{path}"
                     );
                 }
@@ -413,7 +398,7 @@ mod tests {
         let raw = json!({
             "start_key":"known-rejection","goal":"repair","content":"",
             "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-            "config":{"budget":budget},"approval":{"budget":budget},
+            "config":{},"approval":{},
         });
         let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"run_start","arguments":raw}})
@@ -448,7 +433,10 @@ mod tests {
         let reply = post(turns, slash.to_string()).await;
         assert_eq!(reply["code"], "invalid_request");
         assert!(reply["message"].as_str().unwrap().contains("run backend"));
-        let duplicate = mcp.replace("\"max_tokens\":1", "\"max_tokens\":1,\"max_tokens\":1");
+        let duplicate = mcp.replace(
+            "\"start_key\":",
+            "\"start_key\":\"duplicate\",\"start_key\":",
+        );
         for path in ["/api/v1/mcp", bound] {
             assert_eq!(post(path, duplicate.clone()).await["error"]["code"], -32700);
         }

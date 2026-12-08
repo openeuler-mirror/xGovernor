@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+build = "src/build.rs"
 
 [[bin]]
 name = "xg-go"
@@ -18,7 +19,11 @@ orchestration-mcp = { path = "../mcp" }
 crossterm = "0.28"
 clap.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "io-std", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-std", "net", "signal", "time"] }
+
+[build-dependencies]
+clap.workspace = true
+clap_complete.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

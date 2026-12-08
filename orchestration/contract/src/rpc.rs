@@ -10,7 +10,6 @@ use crate::execution::*;
 use crate::run::RunConfig;
 
 pub const API_VERSION: &str = "mcts.rpc.v1";
-pub const BUDGET_OUTCOME_API_VERSION: &str = "mcts.rpc.v1.1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -79,7 +78,7 @@ impl TryFrom<BackendError> for RpcError {
                 ErrorCode::IdempotencyConflict => -32007,
                 ErrorCode::Unsupported => -32008,
                 ErrorCode::BranchBusy => -32009,
-                ErrorCode::BudgetExhausted | ErrorCode::TokenUsageIncomplete => -32010,
+                ErrorCode::BudgetExhausted => -32010,
                 ErrorCode::JobNotFound | ErrorCode::Internal => -32603,
             },
             BackendError::OutcomeUnknown { .. } => unreachable!(),
@@ -124,7 +123,6 @@ impl WireCapability {
             Capability::Release => Self::Release,
             Capability::PrepareRoot
             | Capability::PrepareWorkspacePackage
-            | Capability::AgentTurnTokenBudget
             | Capability::RenewRunLease
             | Capability::ReclaimRun
             | Capability::ExportWorkspace => return None,
@@ -318,21 +316,14 @@ pub struct InitializeResult {
     pub optional_host_capabilities: BTreeSet<WireCapability>,
 }
 
-/// Legacy start budget mapping. Run management combines the public limits with
-/// the selected algorithm's parameters at this wire boundary. No algorithm
-/// parameter names are part of the common run configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WireBudget {
+pub struct SearchSize {
     pub max_iters: std::num::NonZeroU64,
     pub branching: std::num::NonZeroU64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_time_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
 }
 
-impl WireBudget {
+impl SearchSize {
     pub fn from_config(config: &RunConfig) -> Result<Self, serde_json::Error> {
         let mut values = BTreeMap::new();
         for key in ["max_iters", "branching"] {
@@ -340,10 +331,7 @@ impl WireBudget {
                 values.insert(key.to_owned(), value.clone());
             }
         }
-        let mut budget: Self = serde_json::from_value(serde_json::to_value(values)?)?;
-        budget.max_time_ms = config.budget.max_time_ms;
-        budget.max_tokens = config.budget.max_tokens;
-        Ok(budget)
+        serde_json::from_value(serde_json::to_value(values)?)
     }
 }
 
@@ -358,7 +346,7 @@ pub struct StartParams {
     pub root_state_id: String,
     pub goal: String,
     pub content: String,
-    pub budget: WireBudget,
+    pub search: SearchSize,
     pub granted_capabilities: BTreeSet<WireCapability>,
 }
 

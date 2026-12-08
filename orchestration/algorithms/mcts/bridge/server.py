@@ -52,6 +52,32 @@ class LifecycleServer:
         except Exception as exc:  # noqa: BLE001
             self._reply(request_id, 'plugin.wait', err=exc)
 
+    def _start_executor_after_ack(self, run_id, executor):
+        """Start the run executor after its plugin.start receipt is observable.
+
+        The executor thread emits plugin.started and then immediately issues
+        host calls such as host.fork. Starting it before the manager can read
+        the plugin.start receipt lets the first host request overtake the
+        receipt on stdio. A slow backend host.fork then blocks the manager's
+        read loop while ``started`` is still false and trips the manager's
+        initialization deadline.
+        """
+        try:
+            executor.thread.start()
+        except Exception as exc:  # noqa: BLE001
+            # The request was already acknowledged; send a terminal run event
+            # instead of a second response for the same request id.
+            try:
+                event = self.registry.fail(
+                    run_id,
+                    type(exc).__name__,
+                    str(exc) or "executor thread failed to start",
+                )
+                with self._send_lock:
+                    self.transport.send(event)
+            except Exception:
+                pass
+
     def handle(self, message):
         if 'method' not in message: return None
         method, params, request_id=message['method'], message['params'], message.get('id')
@@ -60,7 +86,10 @@ class LifecycleServer:
             elif method=='plugin.start':
                 value=self.registry.start(params)
                 if params['run_id'] not in self.executors:
-                    executor=self._make_executor(params); self.executors[params['run_id']]=executor; executor.thread.start()
+                    executor=self._make_executor(params); self.executors[params['run_id']]=executor
+                    self._reply(request_id, 'plugin.start', value)
+                    self._start_executor_after_ack(params['run_id'], executor)
+                    return None
             elif method=='plugin.wait':
                 # Reply asynchronously; do not block serve_forever.
                 threading.Thread(

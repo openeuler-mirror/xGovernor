@@ -11,8 +11,6 @@ pub enum RuntimeCapability {
     ModelOverride,
     ReasoningControl,
     #[serde(skip)]
-    HardTurnTokenBudget,
-    #[serde(skip)]
     ModelDescription,
     #[serde(skip)]
     RecentTurnTexts,

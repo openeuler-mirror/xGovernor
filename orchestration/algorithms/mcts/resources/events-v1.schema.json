@@ -181,9 +181,13 @@
             "author_round",
             "node_stage",
             "branch_message",
+            "turn_binding",
             "parent_choice",
             "retry",
             "evaluation",
+            "epoch",
+            "challenge_started",
+            "challenge_result",
             "official_evaluation",
             "expansion",
             "oracle",
@@ -223,11 +227,10 @@
               "revision_diff": {"type": "string"},
               "node_id": {"type": "string"},
               "round": {"type": "integer"},
-              "phase": {"type": "string"},
+              "phase": {"enum": ["started", "completed", "unchanged", "failed"]},
               "base_revision": {"type": "integer"},
               "trigger_nodes": {"type": "array", "items": {"type": "string"}},
               "revision": {"type": "integer"},
-              "digest": {"type": "string"},
               "state_ref": {"type": "string"}
             }
           }}}
@@ -238,6 +241,7 @@
             "required": ["node_id", "stage"],
             "properties": {
               "parent_id": {"type": "string"},
+              "round": {"type": "integer"},
               "fork_source": {"type": "string"},
               "error_class": {"type": "string"},
               "node_id": {"type": "string"},
@@ -249,13 +253,12 @@
         {
           "if": {"properties": {"name": {"const": "branch_message"}}},
           "then": {"properties": {"data": {
-            "required": ["node_id", "role", "summary"],
+            "required": ["node_id", "attempt", "summary"],
             "properties": {
               "attempt": {"type": "integer"},
               "stop_reason": {"enum": ["max_turns", "model_output_limit"]},
-              "job_id": {"type": ["string", "null"]},
               "node_id": {"type": "string"},
-              "role": {"type": "string"},
+              "round": {"type": "integer"},
               "summary": {"type": "string"},
               "query": {"type": "string"},
               "tools": {"type": "array", "items": {"type": "string"}}
@@ -263,11 +266,32 @@
           }}}
         },
         {
+          "if": {"properties": {"name": {"const": "turn_binding"}}},
+          "then": {"properties": {"data": {
+            "required": ["job_id", "node_id", "attempt"],
+            "properties": {
+              "job_id": {"type": "string"},
+              "node_id": {"type": "string"},
+              "attempt": {"type": "integer"},
+              "round": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }}}
+        },
+        {
           "if": {"properties": {"name": {"const": "parent_choice"}}},
           "then": {"properties": {"data": {
-            "required": ["node_id", "round", "visits", "uct"],
+            "required": ["node_id", "round", "visits", "uct", "candidates"],
             "properties": {
-              "candidates": {"type": "array"},
+              "candidates": {"type": "array", "items": {
+                "type": "object",
+                "required": ["node_id", "visits", "uct"],
+                "properties": {
+                  "node_id": {"type": "string"},
+                  "visits": {"type": "integer"},
+                  "uct": {"type": ["number", "null"]}
+                }
+              }},
               "node_id": {"type": "string"},
               "round": {"type": "integer"},
               "visits": {"type": "integer"},
@@ -282,6 +306,7 @@
             "properties": {
               "node_id": {"type": "string"},
               "attempt": {"type": "integer"},
+              "round": {"type": "integer"},
               "reason": {"type": "string"}
             }
           }}}
@@ -291,13 +316,52 @@
           "then": {"properties": {"data": {
             "required": ["node_id", "feedback", "revision", "score", "purpose"],
             "properties": {
-              "checks": {"type": "array"},
+              "checks": {"type": "array", "items": {
+                "type": "object",
+                "required": ["result", "line"],
+                "properties": {
+                  "result": {"enum": ["pass", "fail"]},
+                  "line": {"type": "string"}
+                }
+              }},
               "node_id": {"type": "string"},
               "feedback": {"type": "string"},
               "revision": {"type": ["integer", "null"]},
               "score": {"type": "number"},
-              "purpose": {"type": "string"},
-              "state_ref": {"type": "string"}
+              "purpose": {"enum": ["solver", "parent_retest", "epoch_retest", "challenge_retest"]}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "epoch"}}},
+          "then": {"properties": {"data": {
+            "required": ["revision", "node_count", "rescore_ms"],
+            "properties": {
+              "revision": {"type": "integer"},
+              "node_count": {"type": "integer"},
+              "rescore_ms": {"type": "number"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "challenge_started"}}},
+          "then": {"properties": {"data": {
+            "required": ["parent_id", "revision"],
+            "properties": {
+              "parent_id": {"type": "string"},
+              "revision": {"type": "integer"}
+            }
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "challenge_result"}}},
+          "then": {"properties": {"data": {
+            "required": ["parent_id", "success", "mode", "passed_nodes"],
+            "properties": {
+              "parent_id": {"type": "string"},
+              "success": {"type": "boolean"},
+              "mode": {"enum": ["all_pass", "any_pass"]},
+              "passed_nodes": {"type": "array", "items": {"type": "string"}}
             }
           }}}
         },
@@ -373,7 +437,8 @@
                 "properties": {
                   "node_id": {"type": "string"},
                   "reason": {"type": "string"},
-                  "partial_output": {"type": "string"}
+                  "partial_output": {"type": "string"},
+                  "truncated": {"type": "boolean"}
                 },
                 "additionalProperties": false
               }
@@ -391,22 +456,10 @@
           "then": {
             "properties": {
               "data": {
-                "required": [
-                  "reason",
-                  "remaining_tokens"
-                ],
+                "required": ["reason"],
                 "properties": {
                   "reason": {
-                    "enum": [
-                      "token_budget",
-                      "token_usage_incomplete",
-                      "node_budget",
-                      "time_budget"
-                    ]
-                  },
-                  "remaining_tokens": {
-                    "type": ["integer", "null"],
-                    "minimum": 0
+                    "enum": ["node_budget", "no_candidates", "challenge_satisfied"]
                   }
                 }
               }

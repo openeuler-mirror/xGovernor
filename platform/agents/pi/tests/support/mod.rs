@@ -10,7 +10,8 @@
 use async_trait::async_trait;
 use platform_agent_pi::{PiRuntime, EXT_NAMESPACE};
 use platform_contracts_agent::{
-    AgentRuntime, RuntimeEntryContext, RuntimeExecutionContext, RuntimeStartRequest,
+    AgentNetworkPolicy, AgentRuntime, RuntimeEntryContext, RuntimeExecutionContext,
+    RuntimeStartRequest,
 };
 use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
 use platform_sandbox::local::LocalProvider;
@@ -132,6 +133,7 @@ pub async fn runtime_context(root: &str) -> RuntimeExecutionContext {
         .expect("provider start must succeed");
     RuntimeExecutionContext {
         operation_backend: backend,
+        network_policy: AgentNetworkPolicy::Offline,
     }
 }
 
@@ -295,6 +297,7 @@ pub async fn start_runtime(
             request,
             RuntimeExecutionContext {
                 operation_backend: backend,
+                network_policy: AgentNetworkPolicy::Offline,
             },
         )
         .await

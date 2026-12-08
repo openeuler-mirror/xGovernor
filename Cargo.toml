@@ -59,6 +59,7 @@ ratatui = "0.28"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ulid = "1.1"
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.6"
 axum = "0.7"
 tower = "0.5"
 tower-http = { version = "0.5", features = ["fs"] }

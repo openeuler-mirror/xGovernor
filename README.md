@@ -12,7 +12,7 @@ algorithm included in the bundle.
 | Module group | Role |
 | --- | --- |
 | [Execution platform](platform/README.md) | Execution environments, operations, checkpoints and Agent adapters shared by both products. |
-| [Orchestration](orchestration/README.md) | Run management, algorithms, tasks, and the xg-go CLI, MCP server, plugins, Skill and replay viewer. |
+| [Orchestration](orchestration/README.md) | Run management, algorithms, tasks, and the xg-go CLI, MCP server, plugins, Skill and [replay viewer](docs/viewer.md). |
 | [Session service](session/server/README.md) | xg-server provides HTTP/SSE sessions and hosts xg-go runs using an installation on the same machine. |
 
 ```mermaid

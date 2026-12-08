@@ -2,7 +2,6 @@
 """Native peer fixtures. The adapters themselves send and interpret probe results."""
 import json
 import os
-import queue
 import socket
 import sys
 import tomllib
@@ -95,15 +94,27 @@ def opencode():
     if sys.argv[1:] == ["--version"]:
         print("opencode v" + settings["version"])
         return
+    if sys.argv[1:4] == ["api", "GET", "/api/config"]:
+        print(json.dumps([{"path": str(origin / "opencode.json"),
+                           "info": {"model": {"providerID": "fixture", "model": "test"},
+                                    "providers": {"fixture": {"settings": {"apiKey": "fixture-key"}}}}}]))
+        return
+    if sys.argv[1:3] == ["auth", "list"]:
+        print("[]")
+        return
+    if sys.argv[1:3] == ["auth", "export"]:
+        print("[]")
+        return
+    if sys.argv[1:3] == ["auth", "import"]:
+        sys.stdin.read()
+        print("Imported 1 credential")
+        return
     config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-    probe = config["agents"]["build"]["steps"] == 1
     bridge = os.environ["XG_OPERATION_URL"]
     tmp = Path(os.environ["TMPDIR"])
-    if fail_start and not probe:
+    if fail_start:
         record(tmp.parent, bridge)
     Path(os.environ["XDG_DATA_HOME"], "opencode").mkdir()
-
-    events = queue.Queue()
 
     class Handler(BaseHTTPRequestHandler):
         def send_json(self, body, status=200):
@@ -125,44 +136,13 @@ def opencode():
                     {"id": plugin, "state": {"status": "active"}}
                     for plugin in config["plugins"] if not plugin.startswith("-")
                 ]})
-            if self.path == "/api/event":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                while True:
-                    kind, data = events.get(timeout=15)
-                    self.wfile.write(b"data: " + json.dumps({"type": kind, "data": {
-                        "sessionID": "fixture", **data}}).encode() + b"\n\n")
-                    self.wfile.flush()
-                    if kind == "session.execution.failed":
-                        return
             assert self.path == "/api/agent/build"
             self.send_json({"data": config["agents"]["build"]})
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            if self.path == "/api/session":
-                return self.send_json({"data": {} if fail_start and not probe else {"id": "fixture"}})
-            assert self.path == "/api/session/fixture/prompt"
-            # Exercise the real host HTTP/SSE bridge. Its verdict does not need a prompt reply.
-            request = Request(bridge + "/model/chat/completions",
-                              data=b'{"stream":true,"messages":[{"role":"user","content":"OK"}]}',
-                              headers={"Content-Type": "application/json",
-                                       "Authorization": "Bearer " + os.environ["XG_OPERATION_TOKEN"]})
-            try:
-                for frame in frames(request):
-                    if not probe:
-                        if "error" in frame:
-                            key = frame["error"]["message"].split()[-1]
-                            for phase in ("input.started", "success"):
-                                events.put(("session.tool." + phase, {"id": key, "name": key}))
-                            events.put(("session.execution.failed", {"error": frame["error"]}))
-                        elif frame["choices"] and (text := frame["choices"][0]["delta"].get("content")):
-                            events.put(("session.text.delta", {"delta": text}))
-            except OSError:
-                if not probe:
-                    raise
-            self.send_json({"data": {}})
+            assert self.path == "/api/session"
+            self.send_json({"data": {} if fail_start else {"id": "fixture"}})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     url = f"http://127.0.0.1:{server.server_port}"

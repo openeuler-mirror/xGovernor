@@ -24,6 +24,21 @@ impl LocalSearch {
 #[async_trait]
 impl OperationSearch for LocalSearch {
     async fn glob(&self, request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
+        self.glob_with(request, &|_| true, true)
+    }
+
+    async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
+        self.grep_with(request, &|_| true, true)
+    }
+}
+
+impl LocalSearch {
+    pub(crate) fn glob_with(
+        &self,
+        request: GlobRequest,
+        include: &impl Fn(&Path) -> bool,
+        follow_directory_links: bool,
+    ) -> Result<Vec<BackendPath>, OperationError> {
         let base_dir = match request.base_dir.as_ref() {
             Some(path) => self._state.backend_path_to_host(path)?,
             None => self._state.workspace_root_host.clone(),
@@ -43,6 +58,8 @@ impl OperationSearch for LocalSearch {
             base_dir.as_path(),
             &pattern,
             &mut host_paths,
+            include,
+            follow_directory_links,
         )?;
         host_paths.sort();
 
@@ -56,7 +73,12 @@ impl OperationSearch for LocalSearch {
         Ok(entries)
     }
 
-    async fn grep(&self, request: GrepRequest) -> Result<GrepResult, OperationError> {
+    pub(crate) fn grep_with(
+        &self,
+        request: GrepRequest,
+        include: &impl Fn(&Path) -> bool,
+        follow_directory_links: bool,
+    ) -> Result<GrepResult, OperationError> {
         let target_dir = self._state.backend_path_to_host(&request.base_dir)?;
         self._state
             .policy
@@ -74,7 +96,13 @@ impl OperationSearch for LocalSearch {
         };
 
         let mut files = Vec::new();
-        collect_files(&self._state, target_dir.as_path(), &mut files)?;
+        collect_files(
+            &self._state,
+            target_dir.as_path(),
+            &mut files,
+            include,
+            follow_directory_links,
+        )?;
         files.sort();
 
         let mut entries = Vec::new();
@@ -156,11 +184,16 @@ fn collect_paths(
     current: &Path,
     pattern: &Pattern,
     entries: &mut Vec<PathBuf>,
+    include: &impl Fn(&Path) -> bool,
+    follow_directory_links: bool,
 ) -> Result<(), OperationError> {
     state.policy.check_read(current, "glob")?;
     for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         let path = entry.path();
+        if !include(&path) {
+            continue;
+        }
         state.policy.check_read(path.as_path(), "glob")?;
         let relative = path
             .strip_prefix(root)
@@ -170,8 +203,16 @@ fn collect_paths(
         if pattern.matches(relative) || pattern.matches_path(path.as_path()) {
             entries.push(path.clone());
         }
-        if path.is_dir() {
-            collect_paths(state, root, path.as_path(), pattern, entries)?;
+        if (follow_directory_links || !path.is_symlink()) && path.is_dir() {
+            collect_paths(
+                state,
+                root,
+                path.as_path(),
+                pattern,
+                entries,
+                include,
+                follow_directory_links,
+            )?;
         }
     }
     Ok(())
@@ -181,14 +222,25 @@ fn collect_files(
     state: &LocalBackendState,
     current: &Path,
     entries: &mut Vec<PathBuf>,
+    include: &impl Fn(&Path) -> bool,
+    follow_directory_links: bool,
 ) -> Result<(), OperationError> {
     state.policy.check_read(current, "grep")?;
     for entry in std::fs::read_dir(current).map_err(|error| io_error_for_path(current, error))? {
         let entry = entry.map_err(|error| io_error_for_path(current, error))?;
         let path = entry.path();
+        if !include(&path) {
+            continue;
+        }
         state.policy.check_read(path.as_path(), "grep")?;
-        if path.is_dir() {
-            collect_files(state, path.as_path(), entries)?;
+        if (follow_directory_links || !path.is_symlink()) && path.is_dir() {
+            collect_files(
+                state,
+                path.as_path(),
+                entries,
+                include,
+                follow_directory_links,
+            )?;
         } else if path.is_file() {
             entries.push(path);
         }

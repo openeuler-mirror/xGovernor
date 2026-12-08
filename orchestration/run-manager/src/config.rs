@@ -8,13 +8,14 @@ use orchestration_contract::execution::{
     WorkspaceSource,
 };
 use orchestration_contract::run::{
-    BackendKind, BackendSelection, BudgetLimits, CodeSource, ExecutionRequirements, RunError,
-    RunErrorCode, StartRequest, WorkspaceApproval,
+    BackendKind, BackendSelection, CodeSource, ExecutionRequirements, RunError, RunErrorCode,
+    StartRequest, WorkspaceApproval,
 };
 use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
 use platform_contracts_agent::ResolvedModel;
 use platform_deployment::model::resolve_model;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use platform_deployment::model::ModelEntry as ModelDescriptor;
 
@@ -25,6 +26,8 @@ use crate::Result;
 pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
     #[serde(default)]
@@ -34,9 +37,8 @@ pub struct Configuration {
     /// Private signing key for local workspace approvals (file:/absolute/path).
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
+    #[serde(default)]
     pub models: BTreeMap<String, ModelDescriptor>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub defaults: Option<RunDefaults>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
     pub record_execution: bool,
@@ -46,21 +48,12 @@ pub struct Configuration {
     pub tasks: BTreeMap<String, TaskDescriptor>,
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
-    /// Maximum job and selected-result delivery call duration, clamped to the run deadline when set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_timeout_ms: Option<u64>,
     #[serde(default)]
     pub limits: crate::limits::Limits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_max_bytes: Option<u64>,
     /// Distribution root containing plugins/opencode and skills/xg-go.
     pub package_directory: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunDefaults {
-    pub budget: Option<BudgetLimits>,
 }
 
 impl Configuration {
@@ -101,22 +94,10 @@ impl Configuration {
         if config.export_max_bytes == Some(0) {
             return Err("export_max_bytes=0 must be positive when configured".into());
         }
-        if config.job_timeout_ms == Some(0) {
-            return Err("job_timeout_ms must be positive".into());
-        }
         if config.lease_ttl_ms < 300 {
             return Err("lease ttl must be at least 300ms".into());
         }
         Ok(config)
-    }
-
-    pub(crate) fn operation_timeout_ms(
-        &self,
-        method: &str,
-        remaining_ms: Option<u64>,
-    ) -> Option<u64> {
-        self.limits
-            .operation_timeout_ms(method, self.job_timeout_ms, remaining_ms)
     }
 
     pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
@@ -204,7 +185,6 @@ pub fn select_backend(
     backends: &[BackendRegistration],
 ) -> Result<BackendKind> {
     let selected = preferred_backend(&request.config.backend, backends, |backend| backend.kind)?;
-    validate_cost_budget(request, selected.kind)?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
     if !needs.capabilities.is_subset(&caps.capabilities)
@@ -223,39 +203,6 @@ pub fn select_backend(
         .into());
     }
     Ok(selected.kind)
-}
-
-pub(crate) fn validate_cost_budget(request: &StartRequest, kind: BackendKind) -> Result<()> {
-    // Zero stops the run before backend preparation and requires no cost accounting.
-    if request
-        .config
-        .budget
-        .max_cost_microunits
-        .is_some_and(|limit| limit > 0)
-    {
-        return Err(RunError::new(
-            RunErrorCode::CapabilityMismatch,
-            format!(
-                "selected {kind:?} backend cannot enforce a monetary budget: cost accounting is unavailable. Use token and time limits instead"
-            ),
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// Check monetary admission without assembling the backend.
-pub fn check_request_cost(config: &Configuration, request: &StartRequest) -> Result<()> {
-    if request
-        .config
-        .budget
-        .max_cost_microunits
-        .is_some_and(|limit| limit > 0)
-    {
-        let backend = configured_backend(config, &request.config.backend)?;
-        validate_cost_budget(request, backend.kind)?;
-    }
-    Ok(())
 }
 
 /// Resolve the configured backend before performing live admission checks.
@@ -353,6 +300,12 @@ pub enum SolverAgentKind {
     Xiaoo,
 }
 
+impl SolverAgentKind {
+    pub(crate) fn uses_deployment_model(self) -> bool {
+        self == Self::Xiaoo
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolverAgent {
@@ -387,7 +340,7 @@ pub struct TaskDescriptor {
     /// Image naming pattern with {reference} replaced by the task instance ID.
     pub image: String,
     pub working_directory: String,
-    #[serde(rename = "default_network_policy")]
+    #[serde(rename = "default_network_policy", default = "default_network_policy")]
     pub(crate) network: NetworkPolicy,
     #[serde(default)]
     pub instances: BTreeMap<String, GitWorkspace>,
@@ -397,6 +350,10 @@ pub struct TaskDescriptor {
 pub struct GitWorkspace {
     pub repository: String,
     pub commit: String,
+}
+
+fn default_network_policy() -> NetworkPolicy {
+    NetworkPolicy::AllowInternet
 }
 
 fn default_lease() -> u64 {
@@ -414,11 +371,11 @@ pub(crate) struct TaskRegistration {
 }
 
 impl TaskRegistration {
-    pub fn requirements(&self) -> ExecutionRequirements {
+    pub fn requirements(&self, isolation: Isolation) -> ExecutionRequirements {
         use Capability::*;
         ExecutionRequirements {
             capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
-            isolation: Isolation::Sandbox,
+            isolation,
             joint_snapshots: true,
             independent_branches: true,
             can_reset_history: true,
@@ -431,14 +388,14 @@ const TASKS: &[TaskRegistration] = &[
         aliases: &["generic"],
         mode: "generic",
         reference_argument: None,
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: None,
     },
     TaskRegistration {
         aliases: &["swe_bench", "swe-bench", "sweverified"],
         mode: "sweverified",
         reference_argument: Some("instance_id"),
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: Some("swebench/sweb.eval.x86_64.{reference}:latest"),
     },
     TaskRegistration {
@@ -452,7 +409,7 @@ const TASKS: &[TaskRegistration] = &[
         aliases: &["zsoft"],
         mode: "zsoft",
         reference_argument: Some("task_id"),
-        network: NetworkPolicy::Offline,
+        network: NetworkPolicy::AllowInternet,
         image: None,
     },
 ];
@@ -670,40 +627,5 @@ impl Configuration {
             working_directory,
             network_policy: request.config.network_policy,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn job_deadlines_obey_configuration_and_remaining_budget() {
-        let mut input = serde_json::json!({
-            "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {}
-        });
-        let config: Configuration = serde_json::from_value(input.clone()).unwrap();
-        assert_eq!(config.operation_timeout_ms("host.exec", None), None);
-        assert_eq!(
-            config.operation_timeout_ms("host.exec", Some(900_000)),
-            Some(900_000)
-        );
-        input["limits"] = serde_json::json!({"agent_turn_timeout_s": 1});
-        let config: Configuration = serde_json::from_value(input.clone()).unwrap();
-        assert_eq!(config.operation_timeout_ms("host.agent_turn", None), None);
-        input["job_timeout_ms"] = serde_json::json!(2_400_000);
-        let config: Configuration = serde_json::from_value(input).unwrap();
-        assert_eq!(
-            config.operation_timeout_ms("host.exec", None),
-            Some(2_400_000)
-        );
-        assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", Some(3_600_000)),
-            Some(2_400_000)
-        );
-        assert_eq!(
-            config.operation_timeout_ms("host.agent_turn", Some(900_000)),
-            Some(900_000)
-        );
     }
 }
