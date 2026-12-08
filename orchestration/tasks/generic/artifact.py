@@ -43,7 +43,7 @@ def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     receipt = host.exec(
         branch_id,
         ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "-o", "pipefail",
-         "-c", 'find "$@" | base64 -w0', "find", *argv],
+         "-c", 'find "$@" | base64', "find", *argv],
         cwd=repo,
         timeout_ms=limits.operation_ms(),
         idempotency_key=operation_key(branch_id, operation, candidate_id),
@@ -56,7 +56,8 @@ def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     truncated = job.get("truncated") if isinstance(job, dict) else getattr(job, "truncated", False)
     if truncated:
         raise RuntimeError("file enumeration output was truncated")
-    paths = base64.b64decode(output, validate=True).decode("utf-8")
+    # GNU and macOS base64 can wrap lines or append a final LF.
+    paths = base64.b64decode(output.replace("\n", ""), validate=True).decode("utf-8")
     if paths and not paths.endswith("\0"):
         raise RuntimeError("file enumeration returned an incomplete path")
     return [
