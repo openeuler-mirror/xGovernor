@@ -15,44 +15,89 @@ async function query(args, signal) {
   return JSON.parse(stdout)
 }
 
-function treeRows(state) {
-  const nodes = state.order.filter(id => state.nodes.get(id).role !== "author")
-  const known = new Set(nodes)
-  const children = new Map()
-  for (const id of nodes) {
-    const parent = state.nodes.get(id).parents.find(p => p !== id && known.has(p))
-    if (!children.has(parent)) children.set(parent, [])
-    children.get(parent).push(id)
-  }
-  const rows = []
-  const seen = new Set()
+const dashed = {
+  topLeft: "╭", topRight: "╮", bottomLeft: "╰", bottomRight: "╯",
+  horizontal: "┄", vertical: "┆", topT: "┬", bottomT: "┴", leftT: "├", rightT: "┤", cross: "┼",
+}
+const spinning = new Set(["running", "forking", "solving", "scoring", "retrying"])
+const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+function Frame(props) {
+  return <box flexDirection="column" flexShrink={0} border customBorderChars={dashed}
+    borderColor={props.fg} paddingX={1}>{props.children}</box>
+}
+
+function diagram(state) {
+  const authors = new Set(state.order.filter(id => state.nodes.get(id).role === "author"))
+  const { positions, edges, width: leaves } = Replay.layout(state, authors)
   const path = Replay.selectedPath(state)
   const selected = new Set(state.selection?.candidates)
-  function visit(id, prefix, branch, indent) {
-    if (seen.has(id)) return
-    seen.add(id)
+  const firstChild = new Map()
+  for (const edge of edges) {
+    if (edge.primary && !firstChild.has(edge.from)) firstChild.set(edge.from, edge.to)
+  }
+  const widths = []
+  const cards = new Map()
+  for (const [id, pos] of positions) {
     const node = state.nodes.get(id)
     const score = Replay.nodeScore(node)
     const version = score?.version?.split(":").pop()?.replace(/^oracle-/, "") ??
       (node.oracleRevision == null ? null : "v" + node.oracleRevision)
-    const label = [prefix + branch + id, statuses[node.status] || Replay.STAGE_TEXT[node.status] || node.status,
-      score && "分数 " + Replay.formatNumber(score.value), version, selected.has(id) && "◆ 选中"].filter(Boolean)
-    rows.push({ label: label.join("  "), selected: path.has(id) })
-    const kids = children.get(id) || []
-    kids.forEach((kid, i) => {
-      const last = i === kids.length - 1
-      visit(kid, prefix + indent, last ? "└─ " : "├─ ", last ? "   " : "│  ")
-    })
+    const active = spinning.has(node.status)
+    const status = statuses[node.status] || Replay.STAGE_TEXT[node.status] || node.status
+    const label = [status, score && "分数 " + Replay.formatNumber(score.value), version,
+      selected.has(id) && "◆ 选中"].filter(Boolean).join(" · ")
+    const width = Math.max(Bun.stringWidth(id) + 8, Bun.stringWidth(label) + (active ? 2 : 0) + 4)
+    widths[pos.depth] = Math.max(widths[pos.depth] || 0, width)
+    // Replay visits children first. Keep the parent on its first branch so
+    // even the top of a tall, scrollable tree shows its root.
+    const y = cards.get(firstChild.get(id))?.y ?? Math.round(pos.x * 4)
+    cards.set(id, { id, depth: pos.depth, y, label, active, selected: path.has(id) })
   }
-  for (const id of children.get(undefined) || []) visit(id, "", "", "")
-  for (const id of nodes) if (!seen.has(id)) visit(id, "", "", "")
-  return rows
+  let width = 0
+  const offsets = widths.map(w => {
+    const offset = width
+    width += w + 5
+    return offset
+  })
+  const children = new Map()
+  for (const { from, to, primary } of edges) {
+    if (!primary) continue
+    if (!children.has(from)) children.set(from, [])
+    children.get(from).push(cards.get(to).y + 1)
+  }
+  const lines = []
+  for (const [id, ends] of children) {
+    const parent = cards.get(id)
+    const mid = parent.y + 1
+    const x = offsets[parent.depth] + widths[parent.depth]
+    const top = Math.min(mid, ...ends), bottom = Math.max(mid, ...ends)
+    const destinations = new Set(ends)
+    for (let y = top; y <= bottom; y++) {
+      const right = destinations.has(y)
+      let joint = "│"
+      if (top === bottom) joint = "─"
+      else if (y === mid) joint = right ? "┬" : "┐"
+      else if (right) joint = y === top ? "┌" : y === bottom ? "└" : "├"
+      lines.push({ x, y, text: (y === mid ? "─" : " ") + joint + (right ? "-->" : "") })
+    }
+  }
+  return { cards: [...cards.values()], offsets, widths, lines, width: Math.max(1, width - 5),
+    height: Math.max(1, leaves * 4 - 1) }
 }
 
 function Tree(props) {
-  const [rows, setRows] = createSignal([])
+  const [graph, setGraph] = createSignal()
+  const [running, setRunning] = createSignal(false)
+  const [frame, setFrame] = createSignal(0)
+  createEffect(() => {
+    if (!props.live || !running() || (!authorActive() && !graph()?.cards.some(card => card.active))) return
+    const timer = setInterval(() => setFrame(n => (n + 1) % frames.length), 120)
+    onCleanup(() => clearInterval(timer))
+  })
   const [header, setHeader] = createSignal("读取中")
   const [author, setAuthor] = createSignal("")
+  const [authorActive, setAuthorActive] = createSignal(false)
   const [error, setError] = createSignal("")
   createEffect(() => {
     const id = props.id
@@ -72,11 +117,13 @@ function Tree(props) {
         cursor = page.next_sequence
         setError("")
         const terminal = Replay.TERMINAL.has(page.run.status)
+        setRunning(!terminal)
         const phase = Replay.STATUS_TEXT[page.run.status] || page.run.status
         setHeader(page.has_more ? "载入历史…" : !terminal && !live ? "已脱离 · " + phase : phase)
         if (events.length) {
-          setRows(treeRows(state))
+          setGraph(diagram(state))
           const round = state.authorRounds.at(-1)
+          setAuthorActive(Boolean(round && !round.failed && !round.end))
           if (round) setAuthor("出题者 · 第 " + state.authorRounds.length + " 轮 · " +
             (round.failed ? "失败" : round.end ? "完成" : "进行中") +
             (round.version == null ? "" : " · v" + round.version))
@@ -95,10 +142,21 @@ function Tree(props) {
   return <box flexDirection="column" flexShrink={0}>
     <text fg={props.fg}>MCTS 树 · {header()} · {props.id}</text>
     <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
-    <Show when={author()}><text fg={props.fg}>{author()}</text></Show>
-    <scrollbox height={Math.min(props.height, Math.max(1, rows().length))} scrollX>
-      <Show when={rows().length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
-        <For each={rows()}>{row => <text wrapMode="none" fg={row.selected ? "#329665" : props.fg}>{row.label}</text>}</For>
+    <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>
+    <scrollbox height={Math.min(props.height, graph()?.height || 1)} scrollX>
+      <Show when={graph()?.cards.length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
+        <box width={graph().width} height={graph().height} flexShrink={0}>
+          <For each={graph().lines}>{line =>
+            <text position="absolute" left={line.x} top={line.y} fg={props.fg}>{line.text}</text>}
+          </For>
+          <For each={graph().cards}>{card =>
+            <box position="absolute" left={graph().offsets[card.depth]} top={card.y}
+              width={graph().widths[card.depth]} height={3} border borderStyle="rounded"
+              borderColor={card.selected ? "#329665" : props.fg} paddingX={1} title={" " + card.id + " "}>
+              <text fg={props.fg} wrapMode="none">{card.active && props.live && running() ? frames[frame()] + " " : ""}{card.label}</text>
+            </box>}
+          </For>
+        </box>
       </Show>
     </scrollbox>
   </box>
@@ -193,7 +251,7 @@ export default {
             context.ui.toast.show({ message: "请输入有效的运行 ID", variant: "error" })
             return
           }
-          context.ui.dialog.show(() => <Tree fg={context.theme.text.base} id={id} live height={Math.max(3, Math.floor(process.stdout.rows / 2) || 12)} />)
+          context.ui.dialog.show(() => <Frame fg={context.theme.text.base}><Tree fg={context.theme.text.base} id={id} live height={Math.max(3, Math.floor(process.stdout.rows / 2) || 12)} /></Frame>)
           context.ui.dialog.set({ size: "large", centered: true })
         },
       }],
@@ -207,11 +265,13 @@ export default {
           const part = view()?.tool
           return part?.name === "xg_go_live_follow" && part.state.status === "running" && part.state.metadata?.output && part
         }
-        return <box flexDirection="column" flexShrink={0}>
+        return <Show when={id() || (local && view()?.pending) || active()}>
+          <Frame fg={context.theme.text.base}>
           <Show when={local && view()?.pending}>{label => <text fg={context.theme.text.base}>MCTS 树 · {label()}</text>}</Show>
-          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} height={7} />}</Show>
+          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />}</Show>
           <Show when={active()?.id} keyed>{() => <FollowPanel fg={context.theme.text.base} page={active()?.state.metadata} maxHeight={id() ? 3 : Infinity} />}</Show>
-        </box>
+          </Frame>
+        </Show>
       },
     })
   },
