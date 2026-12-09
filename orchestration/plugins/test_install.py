@@ -244,6 +244,12 @@ class PluginOwnershipTest(unittest.TestCase):
 
                 self.assertEqual(install().returncode, 0)
                 installed = registration.read_text()
+                guidance = skill.read_text()
+                self.assertIn("Stopping follow only detaches observation.", guidance)
+                self.assertIn("Agent that started a run through local stdio exits and closes its MCP connection, "
+                              "xg-go cancels that run.", guidance)
+                self.assertIn("Runs started from a terminal or a remote entry continue in the background "
+                              "after the caller exits.", guidance)
                 if platform == "xiaoo":
                     arguments = json.loads(installed)["mcpServers"]["xg-go"]["args"]
                 elif platform == "dsh":

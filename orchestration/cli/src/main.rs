@@ -285,12 +285,18 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             }
         }
         Action::Mcp => {
-            orchestration_mcp::McpServer::new(start::McpEntry { service, config })
+            let mut service = service;
+            service.manager = service.manager.with_stdio_owner()?;
+            let manager = service.manager.clone();
+            let transport = orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
                     tokio::io::BufReader::new(tokio::io::stdin()),
                     tokio::io::stdout(),
                 )
-                .await?;
+                .await;
+            let cancellation = manager.cancel_stdio_runs();
+            transport?;
+            cancellation?;
             return Ok(());
         }
         Action::Worker { run_id, supervise } => {

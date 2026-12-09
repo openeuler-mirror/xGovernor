@@ -8,6 +8,28 @@ use serde_json::json;
 use std::{fs, process::Command};
 
 #[test]
+fn stdio_runs_are_cancelled_when_their_connection_exits() -> Result<()> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            include_str!("mcp_owner_exit.py"),
+            env!("CARGO_BIN_EXE_xg-go"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../plugins/xiaoo/install.py"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../platform/tests/compat/tests/fixtures/native.py"
+            ),
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
 fn detaching_from_the_terminal_keeps_observed_run_history() -> Result<()> {
     let root = tempfile::tempdir()?;
     let runs = root.path().join("runs");

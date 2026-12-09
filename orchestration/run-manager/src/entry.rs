@@ -126,7 +126,7 @@ pub async fn admitted_service(
         config,
         identity.kind.uses_deployment_model(),
     ))
-    .with_admitted_solver(descriptor.kind, identity);
+    .with_admitted_solver(descriptor.kind, identity, &service.manager);
     Ok(Service {
         manager,
         configuration: service.configuration.clone(),

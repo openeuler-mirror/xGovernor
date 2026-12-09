@@ -23,6 +23,7 @@ use crate::export;
 use crate::Result;
 
 const CHECKPOINT_INTERVAL: u64 = 1000;
+const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -115,6 +116,8 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     solver_agent: Option<SolverIdentity>,
     owner: Option<ProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdio_owner: Option<ProcessIdentity>,
     accepted_ms: u64,
     usage: Usage,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -125,6 +128,22 @@ struct Record {
 }
 
 impl Record {
+    fn stdio_owner_exited(&self) -> bool {
+        matches!(
+            self.summary.status,
+            RunStatus::Accepted | RunStatus::Running
+        ) && self
+            .stdio_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.alive())
+    }
+
+    fn cancelling_for_stdio_exit(&self) -> bool {
+        self.stdio_owner.is_some()
+            && self.summary.status == RunStatus::Cancelling
+            && self.summary.summary == STDIO_OWNER_EXIT_REASON
+    }
+
     fn redact_diagnostics(&mut self, secrets: &[String]) {
         self.summary.summary =
             crate::redaction::text(std::mem::take(&mut self.summary.summary), secrets);
@@ -180,6 +199,7 @@ pub struct RunManager {
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
+    stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
 }
 
@@ -218,6 +238,7 @@ impl RunManager {
             backends,
             secrets: Default::default(),
             admitted_solver: None,
+            stdio_owner: None,
             local_entry: false,
         };
         manager.connection()?.execute_batch(
@@ -240,9 +261,16 @@ impl RunManager {
         mut self,
         backend: BackendKind,
         solver: SolverIdentity,
+        entry: &Self,
     ) -> Self {
         self.admitted_solver = Some((backend, solver));
+        self.stdio_owner = entry.stdio_owner.clone();
         self
+    }
+
+    pub fn with_stdio_owner(mut self) -> Result<Self> {
+        self.stdio_owner = Some(ProcessIdentity::read(std::process::id())?);
+        Ok(self)
     }
 
     pub(crate) fn solver_identity(&self, run_id: &str) -> Result<Option<SolverIdentity>> {
@@ -285,6 +313,7 @@ impl RunManager {
             backends: Vec::new(),
             secrets: Default::default(),
             admitted_solver: None,
+            stdio_owner: None,
             local_entry: false,
         };
         manager.reader_if_present()?;
@@ -477,6 +506,7 @@ impl RunManager {
                 .and_then(|(kind, identity)| (*kind == backend).then(|| identity.clone())),
             request,
             owner: None,
+            stdio_owner: self.stdio_owner.clone(),
             accepted_ms: now_ms(),
             usage: Usage::default(),
             accounted_jobs: BTreeSet::new(),
@@ -616,11 +646,8 @@ impl RunManager {
 
     pub fn cancel_run(&self, request: CancelRequest) -> Result<CancelResponse> {
         self.update(&request.run_id, |tx, record| {
-            if !terminal(record.summary.status) && record.summary.status != RunStatus::Cancelling {
-                record.summary.status = RunStatus::Cancelling;
-                record.summary.summary = crate::redaction::text(request.reason, &self.secrets);
-                append_lifecycle(tx, record)?;
-            }
+            let reason = crate::redaction::text(request.reason, &self.secrets);
+            request_cancellation(tx, record, &reason)?;
             Ok(CancelResponse {
                 run_id: request.run_id.clone(),
                 status: record.summary.status,
@@ -630,8 +657,44 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn run_status(&self, run_id: &str) -> Result<RunStatus> {
-        self.read(run_id, |_, record| Ok(record.summary.status))
+    pub fn cancel_stdio_runs(&self) -> Result<()> {
+        let Some(owner) = &self.stdio_owner else {
+            return Ok(());
+        };
+        let connection = self.reader_connection()?;
+        let mut query = connection.prepare(
+            "SELECT id FROM runs WHERE json_extract(record, '$.stdio_owner.pid') = ?1
+             AND json_extract(record, '$.summary.status') IN ('accepted', 'running')",
+        )?;
+        let ids = query
+            .query_map([owner.pid], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut outcome = Ok(());
+        for id in ids {
+            let result = self.update(&id, |tx, record| {
+                if record.stdio_owner.as_ref() == Some(owner) {
+                    cancel_for_stdio_exit(tx, record)?;
+                }
+                Ok(())
+            });
+            if outcome.is_ok() {
+                outcome = result;
+            }
+        }
+        outcome
+    }
+
+    pub(crate) fn poll_run_status(&self, run_id: &str) -> Result<RunStatus> {
+        let (status, owner_exited) = self.read(run_id, |_, record| {
+            Ok((record.summary.status, record.stdio_owner_exited()))
+        })?;
+        if owner_exited {
+            return self.update(run_id, |tx, record| {
+                cancel_for_stdio_exit(tx, record)?;
+                Ok(record.summary.status)
+            });
+        }
+        Ok(status)
     }
 
     /// Worker only: record a terminal after execution has stopped, with an honest
@@ -651,8 +714,12 @@ impl RunManager {
             if terminal(record.summary.status) {
                 return Ok(());
             }
+            if record.stdio_owner_exited() {
+                cancel_for_stdio_exit(tx, record)?;
+            }
+            let stdio_exit = record.cancelling_for_stdio_exit();
             let status = if record.summary.status == RunStatus::Cancelling
-                && status == RunStatus::Completed
+                && (status == RunStatus::Completed || stdio_exit)
             {
                 if cleanup == CleanupStatus::Complete {
                     RunStatus::Cancelled
@@ -665,6 +732,9 @@ impl RunManager {
             let result = if status == RunStatus::Cancelled {
                 result.map(|mut value| {
                     value.stop_reason = "user_cancelled".into();
+                    if stdio_exit {
+                        value.summary = STDIO_OWNER_EXIT_REASON.into();
+                    }
                     value
                 })
             } else {
@@ -702,9 +772,11 @@ impl RunManager {
             });
             record.summary.status = status;
             record.summary.cleanup = cleanup;
-            record.summary.summary = result
-                .as_ref()
-                .map_or_else(|| format!("{status:?}"), |r| r.summary.clone());
+            if !stdio_exit {
+                record.summary.summary = result
+                    .as_ref()
+                    .map_or_else(|| format!("{status:?}"), |r| r.summary.clone());
+            }
             record.result = result;
             append_lifecycle(tx, record)
         })
@@ -786,7 +858,8 @@ impl RunManager {
 
     pub(crate) fn reconcile_interruption(&self, run_id: &str) -> Result<()> {
         let vanished = self.read(run_id, |_, record| {
-            Ok(!terminal(record.summary.status) && worker_vanished(record))
+            Ok((record.owner.is_none() && record.stdio_owner_exited())
+                || (!terminal(record.summary.status) && worker_vanished(record)))
         })?;
         if vanished {
             self.update(run_id, |_, _| Ok(()))?;
@@ -1142,6 +1215,14 @@ impl RunManager {
             if terminal(record.summary.status) {
                 return Ok(());
             }
+            if record.stdio_owner_exited() {
+                cancel_for_stdio_exit(tx, record)?;
+            }
+            if record.cancelling_for_stdio_exit() {
+                record.summary.status = RunStatus::Cancelled;
+                record.summary.cleanup = CleanupStatus::Complete;
+                return append_lifecycle(tx, record);
+            }
             record.summary.status = RunStatus::Failed;
             record.summary.cleanup = CleanupStatus::Complete;
             let message = crate::redaction::text(message, &self.secrets);
@@ -1179,7 +1260,9 @@ impl RunManager {
             .optional()?
             .ok_or_else(|| RunError::new(RunErrorCode::InvalidRequest, "run was not found"))?,
         )?;
-        if observe_interruption(&mut record) {
+        if record.owner.is_none() && record.stdio_owner_exited() {
+            cancel_for_stdio_exit(&tx, &mut record)?;
+        } else if observe_interruption(&mut record) {
             append_lifecycle(&tx, &record)?;
         }
         let outcome = change(&tx, &mut record);
@@ -1354,6 +1437,29 @@ fn terminal(status: RunStatus) -> bool {
         status,
         RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed | RunStatus::Interrupted
     )
+}
+
+fn request_cancellation(tx: &Transaction<'_>, record: &mut Record, reason: &str) -> Result<()> {
+    if matches!(
+        record.summary.status,
+        RunStatus::Accepted | RunStatus::Running
+    ) {
+        record.summary.status = RunStatus::Cancelling;
+        record.summary.summary = reason.into();
+        append_lifecycle(tx, record)?;
+    }
+    Ok(())
+}
+
+fn cancel_for_stdio_exit(tx: &Transaction<'_>, record: &mut Record) -> Result<()> {
+    request_cancellation(tx, record, STDIO_OWNER_EXIT_REASON)?;
+    // A run that has never been claimed cannot have allocated backend resources.
+    if record.owner.is_none() && record.cancelling_for_stdio_exit() {
+        record.summary.status = RunStatus::Cancelled;
+        record.summary.cleanup = CleanupStatus::Complete;
+        append_lifecycle(tx, record)?;
+    }
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -1558,6 +1664,7 @@ mod tests {
                 request,
                 accepted_ms: 0,
                 owner: None,
+                stdio_owner: None,
                 result: None,
                 failure: None,
                 solver_agent: None,

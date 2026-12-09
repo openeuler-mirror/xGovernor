@@ -136,6 +136,8 @@ def opencode():
                     {"id": plugin, "state": {"status": "active"}}
                     for plugin in config["plugins"] if not plugin.startswith("-")
                 ]})
+            if self.path == "/api/experimental/session/fixture/export":
+                return self.send_json({"data": {"info": {"id": "fixture"}, "messages": []}})
             assert self.path == "/api/agent/build"
             self.send_json({"data": config["agents"]["build"]})
 
@@ -146,7 +148,9 @@ def opencode():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     url = f"http://127.0.0.1:{server.server_port}"
-    ready = Request(bridge + "/ready", data=b'{"tools":["shell","read","write","edit","glob","grep"]}',
+    tools = ["shell", "read", "write", "edit", "glob", "grep"]
+    tools.extend(json.loads(os.environ["XG_OPERATION_WEB_TOOLS"]))
+    ready = Request(bridge + "/ready", data=json.dumps({"tools": tools}).encode(),
                     headers={"Authorization": "Bearer " + os.environ["XG_OPERATION_TOKEN"],
                              "Content-Type": "application/json"})
     with urlopen(ready, timeout=5):

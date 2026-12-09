@@ -637,7 +637,7 @@ impl<'a> Worker<'a> {
     }
 
     async fn status(&self) -> Result<RunStatus> {
-        self.ledger(RunManager::run_status).await
+        self.ledger(RunManager::poll_run_status).await
     }
 
     async fn write_json(&self, name: &str, value: impl Serialize + Send + 'static) -> Result<()> {
@@ -1831,7 +1831,8 @@ async fn wait_for_user_cancel(manager: &RunManager, run_id: &str) -> Result<()> 
     loop {
         ticks.tick().await;
         let (manager, run_id) = (manager.clone(), run_id.to_owned());
-        let status = tokio::task::spawn_blocking(move || manager.run_status(&run_id)).await??;
+        let status =
+            tokio::task::spawn_blocking(move || manager.poll_run_status(&run_id)).await??;
         if status == RunStatus::Cancelling {
             return Ok(());
         }
@@ -2757,7 +2758,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let blocked_id = blocked.clone();
         let claim = tokio::task::spawn_blocking(move || writer.claim(&blocked_id));
         let advanced = tokio::time::timeout(Duration::from_secs(3), async {
-            while manager.run_status(&blocked)? != RunStatus::Running {
+            while manager.poll_run_status(&blocked)? != RunStatus::Running {
                 tokio::task::yield_now().await;
             }
             let writer = manager.clone();
