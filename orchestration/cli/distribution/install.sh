@@ -332,6 +332,42 @@ print("existing" if any(os.path.lexists(path) for path in paths) else "new")
 PY
 }
 
+read_configuration() {
+    python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
+from pathlib import Path
+import runpy
+import sys
+
+installer = runpy.run_path(sys.argv[1])
+print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
+PYTHON
+}
+
+check_configuration() {
+    if detail=$("$work/xg-go/bin/xg-go" --config "$config" algorithms 2>&1 >/dev/null); then
+        return 0
+    fi
+    printf '  Checking xg-go configuration ... failed\n' >&2
+    case "$detail" in
+        "$config is not valid for this version: "*)
+            uninstall=$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$prefix/xg-go/uninstall.py")
+            fail "$detail
+Remove the field, or reinstall to reset the configuration:
+  python3 $uninstall --uninstall
+  then run the install command again
+Reinstalling resets saved settings and credentials. Run xg-go setup afterwards."
+            ;;
+        *) fail "${detail:-Could not check xg-go configuration: $config}" ;;
+    esac
+}
+
+checked_config=
+if [ -f "$manifest" ]; then
+    config=$(read_configuration) || show_failure "Reading xg-go configuration"
+    check_configuration
+    checked_config=$config
+fi
+
 for name in $packages; do
     state=$(deployment_state "$name" 2>>"$log") || show_failure "Inspecting $name deployment"
     action=Installing
@@ -358,15 +394,10 @@ runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
         go_state=$state
     fi
 done
-config=$(python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
-from pathlib import Path
-import runpy
-import sys
-
-installer = runpy.run_path(sys.argv[1])
-print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
-PYTHON
-) || show_failure "Reading xg-go configuration"
+config=$(read_configuration) || show_failure "Reading xg-go configuration"
+if [ "$config" != "$checked_config" ]; then
+    check_configuration
+fi
 set -- "$config" --install-version "$version" --log "$log"
 if [ "$go_state" = existing ]; then
     set -- "$@" --upgrade

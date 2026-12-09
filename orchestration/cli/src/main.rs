@@ -91,15 +91,19 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             PathBuf::from(home).join(".config/xg-go/config.json")
         }
     };
-    let config_path = std::fs::canonicalize(path)?;
-    let config = Configuration::load(&config_path)?;
+    let config_path = std::fs::canonicalize(&path)?;
+    let config = Configuration::load(&config_path);
     if matches!(args.action, Action::Algorithms) {
+        let config = config.map_err(|error| {
+            format!("{} is not valid for this version: {error}", path.display())
+        })?;
         println!(
             "{}",
             serde_json::to_string(&installed_algorithms(&config)?)?
         );
         return Ok(());
     }
+    let config = config?;
     let setup_script = config
         .package_directory
         .as_ref()
