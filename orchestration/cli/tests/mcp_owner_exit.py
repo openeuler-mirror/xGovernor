@@ -80,12 +80,18 @@ def exercise(root, cli, installer, native_fixture):
     algorithm.parent.mkdir(parents=True)
     algorithm.write_text(ALGORITHM)
     (root / "xg-go").symlink_to(cli)
-    opencode = root / "opencode"
-    opencode.write_bytes(Path(native_fixture).read_bytes())
-    opencode.chmod(0o700)
-    (root / "settings.json").write_text(json.dumps(dict(adapter="opencode", version="2.3.0")))
+    for agent, version in (("opencode", "2.3.0"), ("xiaoo", "5.0.0-fixture")):
+        directory = root / f"{agent}-bin"
+        directory.mkdir()
+        executable = directory / agent
+        executable.write_bytes(Path(native_fixture).read_bytes())
+        executable.chmod(0o700)
+        (directory / "settings.json").write_text(json.dumps(
+            dict(adapter=agent, version=version, incompatible=False)
+        ))
+    path = os.pathsep.join(map(str, (root, root / "opencode-bin", root / "xiaoo-bin", os.environ["PATH"])))
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / ".config"),
-               XGOVERNOR_DATA_DIR=str(root / ".xgovernor"), PATH=f"{root}:{os.environ['PATH']}")
+               XGOVERNOR_DATA_DIR=str(root / ".xgovernor"), PATH=path)
     env.pop("XG_GO_MCP_URL", None)
     subprocess.run(["git", "init", "-q", repository], check=True, env=env)
     (repository / "fixture.txt").write_text("worktree fixture\n")
@@ -110,6 +116,8 @@ def exercise(root, cli, installer, native_fixture):
     with mcp([entry["command"], *entry["args"]]) as eof:
         completed = start(eof, "complete")
         prior = until(lambda: state(runs, completed, "completed"))
+        status = subprocess.check_output([cli, "status", completed, "--json"], env=env)
+        assert json.loads(status)["agent"] == "xiaoo", status
         disconnected = start(eof, "wait")
         until((runs / disconnected / "algorithm-ready").exists)
         with mcp([cli, "mcp"]) as killed:

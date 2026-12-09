@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const python = "python3";
-const command = ["xg-go", "mcp"];
+const command = ["xg-go", "mcp", "--agent", "opencode"];
 
 function connection() {
   if (process.env.XG_GO_MCP_URL === undefined) return { type: "local", command };

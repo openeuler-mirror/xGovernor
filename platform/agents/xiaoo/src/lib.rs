@@ -36,6 +36,7 @@ pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
 pub const E2B_BACKEND_ID: &str = "e2b";
+const WORKTREE_BACKEND_ID: &str = "worktree";
 const STATE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
@@ -224,15 +225,18 @@ impl XiaooRuntime {
         } = prepared;
         if coding
             && (workspace.access != RuntimeWorkspaceAccess::ReadWrite
-                || !matches!(backend.backend_id(), E2B_BACKEND_ID | DOCKER_BACKEND_ID)
+                || !matches!(
+                    backend.backend_id(),
+                    E2B_BACKEND_ID | DOCKER_BACKEND_ID | WORKTREE_BACKEND_ID
+                )
                 || backend.execution_control().is_none())
         {
             return Err(unsupported("xiaoo_isolated_tool_delegation"));
         }
-        let logical_root = if coding {
-            backend.paths().workspace_root().0.clone()
-        } else {
-            "/workspace".into()
+        let logical_root = match (coding, backend.backend_id()) {
+            (true, WORKTREE_BACKEND_ID) => workspace.root.clone(),
+            (true, _) => backend.paths().workspace_root().0.clone(),
+            (false, _) => "/workspace".into(),
         };
         if !Path::new(&logical_root).is_absolute() || logical_root.contains('\0') {
             return Err(invalid("invalid xiaoO workspace root").into());
@@ -581,6 +585,7 @@ impl AgentRuntime for XiaooRuntime {
                 session.backend.clone(),
                 request.turn_id.clone(),
                 session.coding,
+                Some(session.logical_root.clone()),
                 limits,
                 cancel.clone(),
             ));
