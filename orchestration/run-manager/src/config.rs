@@ -26,6 +26,8 @@ use crate::Result;
 pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<SolverAgentKind>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default = "default_python")]
@@ -235,8 +237,6 @@ pub struct E2bDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub solver_agent: Option<SolverAgent>,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
 }
@@ -252,8 +252,6 @@ pub struct DockerDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub solver_agent: Option<SolverAgent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,11 +261,32 @@ pub enum SolverAgentKind {
     Xiaoo,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SolverAgent {
-    pub kind: SolverAgentKind,
-    pub executable: PathBuf,
+impl SolverAgentKind {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Xiaoo => "xiaoo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opencode => "OpenCode",
+            Self::Xiaoo => "xiaoO",
+        }
+    }
+}
+
+impl std::str::FromStr for SolverAgentKind {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "opencode" => Ok(Self::Opencode),
+            "xiaoo" => Ok(Self::Xiaoo),
+            _ => Err("choose opencode or xiaoo"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

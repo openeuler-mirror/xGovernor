@@ -260,7 +260,10 @@ class PluginOwnershipTest(unittest.TestCase):
                     arguments = json.loads(re.search(r"args: (\[.*\])", installed)[1])
                 else:
                     arguments = json.loads(re.search(r"const command = (\[.*\]);", installed)[1])[1:]
-                self.assertEqual(arguments, ["--config", str(config), "mcp"])
+                expected = ["--config", str(config), "mcp"]
+                if platform in ("opencode", "xiaoo"):
+                    expected.extend(("--agent", platform))
+                self.assertEqual(arguments, expected)
 
                 config = config.with_name("upgraded.json")
                 config.write_text("{}")

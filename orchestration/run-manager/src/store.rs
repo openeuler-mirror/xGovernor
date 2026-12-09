@@ -200,6 +200,7 @@ pub struct RunManager {
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
+    pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
 }
@@ -237,6 +238,7 @@ impl RunManager {
             backends,
             secrets: Default::default(),
             admitted_solver: None,
+            solver_override: None,
             stdio_owner: None,
             local_entry: false,
         };
@@ -254,6 +256,15 @@ impl RunManager {
              );",
         )?;
         Ok(manager)
+    }
+
+    pub fn with_solver_override(mut self, kind: Option<crate::config::SolverAgentKind>) -> Self {
+        self.solver_override = kind;
+        self
+    }
+
+    pub fn solver_agent(&self, run_id: &str) -> Result<Option<crate::config::SolverAgentKind>> {
+        Ok(self.solver_identity(run_id)?.map(|identity| identity.kind))
     }
 
     pub(crate) fn with_admitted_solver(
@@ -312,6 +323,7 @@ impl RunManager {
             backends: Vec::new(),
             secrets: Default::default(),
             admitted_solver: None,
+            solver_override: None,
             stdio_owner: None,
             local_entry: false,
         };

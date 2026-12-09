@@ -2,7 +2,11 @@
 use super::{
     admitted_service, normalize_start_request, public_error, start, workspace, WorkspaceConsent,
 };
-use crate::{config::Configuration, service::Service, Result};
+use crate::{
+    config::{Configuration, SolverAgentKind},
+    service::Service,
+    Result,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use orchestration_contract::run::*;
 use orchestration_mcp::{validate_page_size, RunClient};
@@ -29,6 +33,17 @@ fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Syn
 }
 
 impl Command {
+    pub fn solver_override(
+        &self,
+        explicit: Option<SolverAgentKind>,
+    ) -> Result<Option<SolverAgentKind>> {
+        match (explicit, self.options.get("agent").and_then(Value::as_str)) {
+            (Some(_), Some(_)) => Err(invalid("repeated option --agent")),
+            (None, Some(value)) => value.parse().map(Some).map_err(invalid),
+            (kind, None) => Ok(kind),
+        }
+    }
+
     pub fn parse(text: &str, force_start: bool) -> Result<Self> {
         Self::parse_words(text.split_whitespace().collect(), force_start, Some(text))
     }
@@ -61,6 +76,9 @@ impl Command {
             _ => json!({"algorithm":null,"repo":null,"task":null,"ref":null,
                 "confirm":null,"goal":null,"content":null,"preset":null}),
         };
+        if force_start && original.is_none() {
+            allowed["agent"] = Value::Null;
+        }
         let (mut options, mut parameters, mut text) = (Map::new(), Map::new(), Vec::new());
         let mut words = words.into_iter();
         while let Some(word) = words.next() {

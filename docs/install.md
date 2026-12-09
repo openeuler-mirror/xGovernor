@@ -35,10 +35,10 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
 
 ### 安装选项
 
-安装器会列出 PATH 上可用的 OpenCode 和 xiaoO，询问要用哪一个。按 Enter 可跳过。没有终端时不询问，没有检测到 Agent 时仍会完成安装。安装后可运行 `xg-go setup` 选择或更换 Agent。
+安装器和 `xg-go setup` 都会注册 OpenCode 与 xiaoO 插件。首次交互安装或运行 `xg-go setup` 时，可从 PATH 上可用的 Agent 中选择默认解题 Agent。按 Enter 跳过，保留已有默认值。
 
-- `--plugin opencode` 或 `--plugin xiaoo`：直接选择已安装的 Agent，适用于非交互安装。
-- `--no-plugin`：跳过本次插件注册。
+- `--agent opencode` 或 `--agent xiaoo`：指定已安装的 Agent 为默认解题 Agent，适用于非交互安装。
+- `--no-plugin`：跳过本次插件注册和默认 Agent 设置。
 - `--with-server`：同时安装 xg-server。
 - `--no-viewer`：关闭回放查看器用户服务。
 
@@ -47,7 +47,7 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
 例如，非交互安装并选择 OpenCode：
 
 ```sh
-sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode
+sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --agent opencode
 ```
 
 安装中断后，重新执行同一条命令可继续完成安装。
@@ -62,7 +62,7 @@ sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --plugin opencode
 
 ## 配置
 
-本机运行使用安装器生成的 worktree 配置。模型在 Agent 中设置。选好 Agent 后，安装器会注册插件并发送一条简短消息来检查模型。模型检查失败时，安装仍会完成。修正 Agent 的模型设置后，可运行 `xg-go setup` 重新检查。E2B 等后端的设置见[配置参考](configuration.md#后端)。
+本机运行使用安装器生成的 worktree 配置。模型在 Agent 中设置。设置默认 Agent 时，安装器只检查所选 Agent 的模型。模型检查失败时，安装仍会完成。修正 Agent 的模型设置后，可运行 `xg-go setup` 重新检查。E2B 等后端的设置见[配置参考](configuration.md#后端)。
 
 检查安装：
 
@@ -167,7 +167,7 @@ xg-go setup
 
 ### 升级或重装
 
-先等运行结束，停止入口 Agent 和 xg-server。使用新版本的发布地址或离线目录重新运行[安装命令](#安装)即可升级，配置、密钥和运行记录都会保留。需要同时升级 xg-server 时，加上 `--with-server`。
+先等运行结束，停止入口 Agent 和 xg-server。使用新版本的发布地址或离线目录重新运行[安装命令](#安装)即可升级，配置、密钥和运行记录都会保留。升级时沿用默认解题 Agent，安装器不再询问。需要同时升级 xg-server 时，加上 `--with-server`。
 
 也可以将新版本的安装包下载到 `~/xg-release`，解包后手动升级：
 
@@ -197,7 +197,7 @@ python3 ~/.local/share/xg-go/uninstall.py --uninstall
 - **E2B 额度不足**：用 `xg-go list` 查看是否有未结束的运行，运行 `xg-go reap` 回收后再试。
 - **模型服务连不上或返回 429**：用 `xg-go result RUN_ID` 查看失败原因，核对端点、模型名和密钥；遇到限流时降低并发后重试。主机需要代理时，在启动 xg-go 的环境中设置 `HTTPS_PROXY` 等变量。
 - **结果为 `no_candidates`**：本次没有可交付的补丁。查看 `result.limitations` 中的原因，或在 `xg-go view` 中查看失败的节点。
-- **先装了 xg-go、后装 OpenCode**：确认 `command -v opencode` 能找到 OpenCode，再运行 `xg-go setup`。本机 worktree 从 PATH 查找 OpenCode。E2B 可在 `backends[].e2b.opencode_executable` 中指定绝对路径。
+- **先装了 xg-go、后装 Agent**：将 Agent 加入 PATH。需要设置默认值或检查模型时，运行 `xg-go setup`。
 - **端口被占用**：查看器省略 `--port` 时从 38765 起寻找空闲端口，也可用 `xg-go view --port N` 指定空闲端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
 
 已知限制见[使用指南](usage.md#已知限制)。

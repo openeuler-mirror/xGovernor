@@ -21,6 +21,9 @@ enum Action {
     Run {
         #[arg(long, conflicts_with = "direct")]
         request: Option<PathBuf>,
+        /// Solver Agent (opencode or xiaoo).
+        #[arg(long, value_parser = ["opencode", "xiaoo"])]
+        agent: Option<String>,
         /// Print the receipt and leave the run in the background.
         #[arg(long)]
         detach: bool,
@@ -84,7 +87,11 @@ enum Action {
         #[command(flatten)]
         query: Query,
     },
-    Mcp,
+    Mcp {
+        /// Solver Agent for runs started by this MCP server (opencode or xiaoo).
+        #[arg(long, value_parser = ["opencode", "xiaoo"])]
+        agent: Option<String>,
+    },
     /// List the installed algorithms.
     Algorithms,
     /// Settle expired own E2B resources from durable run journals.
@@ -93,7 +100,7 @@ enum Action {
     ReconcileUsage {
         run_id: String,
     },
-    /// Choose an Agent and check its model.
+    /// Register plugins and optionally set the default solver Agent.
     Setup,
     Install {
         #[arg(long)]

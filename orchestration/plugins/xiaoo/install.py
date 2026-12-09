@@ -60,7 +60,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     if remote is None:
         entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
         entry["command"] = launch_command()
-        entry["args"] = launch_args(config)
+        entry["args"] = [*launch_args(config), "--agent", "xiaoo"]
     else:
         entry = {"transport": "streamable_http", "bearer_token_env": TOKEN_ENV, **remote}
     servers["xg-go"] = entry

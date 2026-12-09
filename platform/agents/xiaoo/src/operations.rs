@@ -72,6 +72,7 @@ pub struct TurnOperations {
     pub backend: Arc<dyn OperationBackend>,
     pub turn_id: String,
     pub coding: bool,
+    logical_root: String,
     pub stopping: AtomicBool,
     pub terminal_interrupted: AtomicBool,
     pub cancel_prompt: tokio_util::sync::CancellationToken,
@@ -85,10 +86,13 @@ impl TurnOperations {
         backend: Arc<dyn OperationBackend>,
         turn_id: String,
         coding: bool,
+        logical_root: Option<String>,
         limits: AgentLimits,
         cancel_prompt: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
+            logical_root: logical_root
+                .unwrap_or_else(|| backend.paths().workspace_root().0.clone()),
             backend,
             turn_id,
             coding,
@@ -131,7 +135,7 @@ impl TurnOperations {
         arguments: impl IntoIterator<Item = String>,
     ) -> Result<ExecRequest, CallbackError> {
         let raw = path.as_str().ok_or(CallbackError::Denied)?;
-        let root = Path::new(&self.backend.paths().workspace_root().0);
+        let root = Path::new(&self.logical_root);
         if raw.contains('\0') || !under_root(Path::new(raw), root) {
             return Err(CallbackError::Denied);
         }
@@ -382,10 +386,8 @@ impl Callbacks {
             .map_err(|_| CallbackError::Denied)?;
         // xiaoO v1 delegates stat and parent creation through terminal.
         // Execute those operations against the same descriptor-scoped paths.
-        let root_cwd = params["cwd"].as_str().map(Path::new)
-            == Some(Path::new(
-                &self.operations.backend.paths().workspace_root().0,
-            ));
+        let root_cwd =
+            params["cwd"].as_str().map(Path::new) == Some(Path::new(&self.operations.logical_root));
         let mut output_limit = ("terminal_output_bytes", None);
         let request = match (command, args.as_slice()) {
             ("bash", [flag, _, kind, path]) if flag == "-c" && kind == "stat" => {
@@ -518,6 +520,7 @@ mod tests {
             backend.clone(),
             "rejected".into(),
             true,
+            None,
             AgentLimits::default(),
             Default::default(),
         ));
@@ -597,6 +600,7 @@ mod tests {
                 backend.clone(),
                 "turn".into(),
                 true,
+                None,
                 limits,
                 Default::default(),
             ));
@@ -663,6 +667,7 @@ mod tests {
             backend,
             "scope".into(),
             true,
+            Some("/branch".into()),
             AgentLimits {
                 command_timeout_s: Some(1),
                 ..Default::default()
@@ -672,19 +677,19 @@ mod tests {
         operations.backend.begin_turn("scope").await.unwrap();
         assert_eq!(
             operations
-                .workspace_request("exec", &json!(root), ["true".into()])
+                .workspace_request("exec", &json!("/branch"), ["true".into()])
                 .unwrap()
                 .timeout_ms,
             Some(1000)
         );
         assert_eq!(
             operations
-                .workspace_request("stat", &json!(root), [])
+                .workspace_request("stat", &json!("/branch"), [])
                 .unwrap()
                 .timeout_ms,
             None
         );
-        let read = |name: &str| json!({"path":root.join(name)});
+        let read = |name: &str| json!({"path":Path::new("/branch").join(name)});
         assert!(
             matches!(operations.file("fs/read_text_file", &read("visible")).await,
             Ok(value) if value["content"] == "visible")
@@ -698,13 +703,13 @@ mod tests {
                 .file(
                     "fs/write_text_file",
                     &json!({
-                        "path":root.join("alias/marker"), "content":"changed"
+                        "path":Path::new("/branch/alias/marker"), "content":"changed"
                     })
                 )
                 .await,
             Err(CallbackError::Diagnostic { unknown: false, .. })
         ));
-        let legitimate = json!({"path":root.join("visible"), "content":"updated"});
+        let legitimate = json!({"path":"/branch/visible", "content":"updated"});
         assert!(operations
             .file("fs/write_text_file", &legitimate)
             .await
@@ -713,7 +718,7 @@ mod tests {
         let mut callbacks = Callbacks::new(operations);
         let slow = callbacks
             .create(&json!({
-                "command":"sleep", "args":["30"], "cwd":root
+                "command":"sleep", "args":["30"], "cwd":"/branch"
             }))
             .await
             .unwrap();
@@ -729,7 +734,7 @@ mod tests {
         assert_ne!(exit["exitCode"], 124);
         let natural = callbacks
             .create(&json!({
-                "command": "sh", "args": ["-c", "exit 124"], "cwd": root,
+                "command": "sh", "args": ["-c", "exit 124"], "cwd": "/branch",
             }))
             .await
             .unwrap();
@@ -746,8 +751,8 @@ mod tests {
         assert!(!callbacks.operations.cancel_prompt.is_cancelled());
         let stat = callbacks
             .create(&json!({
-                "command":"bash", "args":["-c", "", "stat", root.join("visible")],
-                "cwd":format!("{}/", root.display())
+                "command":"bash", "args":["-c", "", "stat", "/branch/visible"],
+                "cwd":"/branch/"
             }))
             .await
             .ok()
@@ -757,7 +762,7 @@ mod tests {
         assert!(matches!(&*ready, Some(Ok(output)) if output.exit_code == Some(0)));
         let terminal = callbacks
             .create(&json!({
-                "command":"/bin/true", "args":[], "cwd":root.join("alias")
+                "command":"/bin/true", "args":[], "cwd":"/branch/alias"
             }))
             .await
             .ok()

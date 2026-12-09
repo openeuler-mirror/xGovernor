@@ -26,6 +26,7 @@ use orchestration_contract::{
 use platform_sandbox::worktree::WorktreeProvider;
 use serde_json::Value;
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -60,6 +61,16 @@ pub async fn admitted_service(
     config: &Configuration,
     request: &StartRequest,
 ) -> Result<Service> {
+    let path = std::env::var_os("PATH");
+    admitted_service_on_path(service, config, request, path.as_deref()).await
+}
+
+async fn admitted_service_on_path(
+    service: &Service,
+    config: &Configuration,
+    request: &StartRequest,
+    path: Option<&OsStr>,
+) -> Result<Service> {
     let algorithm = &request.config.algorithm.namespace;
     let entry = config
         .algorithm_entry(algorithm)
@@ -87,7 +98,7 @@ pub async fn admitted_service(
         )
         .into());
     }
-    let identity = solver::admit(descriptor).await?;
+    let identity = solver::admit(service.manager.solver_override, config.agent, path).await?;
     let probe = tempfile::tempdir()?;
     let backend = assembly::assemble(
         descriptor,
@@ -456,13 +467,12 @@ assert not sys.stdin.readline()
         fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
         let runs = path.join("runs");
         let mut config: Configuration = serde_json::from_value(json!({
-            "runs_dir": runs, "algorithms_dir": path.join("algorithms"),
+            "runs_dir": runs, "algorithms_dir": path.join("algorithms"), "agent":"xiaoo",
             "models": {"solver": {"provider":"openai-compatible","model":"test",
                 "api_base":"https://example.invalid","credential_ref":format!("file:{}", path.join("model.key").display())}},
             "backends": [{"kind":"e2b","driver":"own","e2b":{
                 "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-                "credential_ref":"env:NOT_NEEDED","timeout_secs":60,
-                "solver_agent":{"kind":"xiaoo","executable":executable}
+                "credential_ref":"env:NOT_NEEDED","timeout_secs":60
             }}]
         }))?;
         let service = Service {
@@ -479,24 +489,30 @@ assert not sys.stdin.readline()
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
             "approval":{}
         }))?;
-        let rejected = admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
+        let rejected =
+            admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+                .await
+                .err()
+                .unwrap();
         assert!(rejected
             .to_string()
             .contains("The installed xiaoO version is not supported by xg-go."));
         assert!(service.manager.find_start(&request.start_key)?.is_none());
 
         fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-coding"))?;
-        let admitted = admitted_service(&service, &config, &request).await?;
+        let admitted =
+            admitted_service_on_path(&service, &config, &request, Some(path.as_os_str())).await?;
         let run_id = admitted.manager.start_run(request.clone())?.run_id;
         let identity = admitted.manager.solver_identity(&run_id)?.unwrap();
         assert_eq!(identity.kind, SolverAgentKind::Xiaoo);
         assert_eq!(identity.executable, executable);
         assert!(identity.version.is_none() && identity.build_commit.is_none());
 
-        config.backends[0].e2b.as_mut().unwrap().solver_agent = None;
+        assert_eq!(
+            admitted.manager.solver_agent(&run_id)?,
+            Some(SolverAgentKind::Xiaoo)
+        );
+        config.agent = Some(SolverAgentKind::Opencode);
         fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
         let retry = start(
             &service,

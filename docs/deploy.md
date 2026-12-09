@@ -364,7 +364,7 @@ python3 "$HOME/.local/share/xg-go/uninstall.py" --uninstall
 需要离线或更强隔离时使用 E2B。Docker 只适合能接受中断和人工清理的测试。
 
 - **Docker**：每个分支一个容器，代码来自镜像内的 Git 仓库，不支持本机代码上传。容器与宿主共享内核，请只用可信镜像。网络策略在后端配置中固定。需自行定时运行[到期清扫脚本](../platform/sandbox/src/docker/README.md#resource-expiry)。
-- **worktree**：安装后，本机 Git 仓库默认使用 worktree。命令从分支检出目录启动，使用宿主用户的权限、网络和主目录。worktree 拒绝离线请求。快照只包含 Git 能记录的内容，有子模块时会被拒绝。不支持 xiaoO 解题。
+- **worktree**：安装后，本机 Git 仓库默认使用 worktree。命令从分支检出目录启动，使用宿主用户的权限、网络和主目录。worktree 拒绝离线请求。快照只包含 Git 能记录的内容，有子模块时会被拒绝。
 
 ### 打开 Docker 会话
 
