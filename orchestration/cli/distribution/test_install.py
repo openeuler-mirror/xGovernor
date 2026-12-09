@@ -38,12 +38,48 @@ class InstallTest(unittest.TestCase):
             completion.parent.mkdir()
             completion.touch()
             binary = bundle / "bin/xg-go"
-            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/plugin-args"\n')
+            binary.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > "$HOME/plugin-args"
+plugins=$(dirname "$0")/../plugins
+case "$3" in
+    install)
+        target=$5 config=$2
+        shift 5
+        exec python3 "$plugins/$target/install.py" --config "$config" "$@"
+        ;;
+    setup) exec python3 -IB "$plugins/setup.py" "$2" ;;
+esac
+""")
             binary.chmod(0o755)
             (bundle / "examples/config.json").write_text(
                 '{"models": {}, "backends": []}'
             )
             shutil.copy2(install.__file__, bundle / "install.py")
+            shutil.copy2(Path(install.__file__).with_name("setup.py"), bundle / "plugins")
+            orchestration = Path(install.__file__).resolve().parents[2]
+            for agent in ("opencode", "xiaoo"):
+                shutil.copytree(
+                    orchestration / "plugins" / agent, bundle / "plugins" / agent,
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
+            for name in ("install_support.py", "remote.py"):
+                shutil.copy2(orchestration / "plugins" / name, bundle / "plugins")
+            shutil.copytree(orchestration / "skills/xg-go", bundle / "skills/xg-go")
+            replay = Path("viewer/static/replay.js")
+            (bundle / replay).parent.mkdir(parents=True)
+            shutil.copy2(orchestration / replay, bundle / replay)
+            agents = root / "agents"
+            agents.mkdir()
+            (agents / "opencode").write_text("""#!/bin/sh
+case " $* " in
+    *" --version "*) echo "opencode v2.3.0" ;;
+    *" /api/config "*) echo '[{"info":{"model":{"model":"fixture"}}}]' ;;
+    *) echo '{"type":"text","part":{"text":"OK"}}' ;;
+esac
+""")
+            (agents / "xiaoo").write_text("#!/bin/sh\necho 'xiaoo 0.2.0'\n")
+            for executable in agents.iterdir():
+                executable.chmod(0o755)
             with ZipFile(
                 bundle / "wheelhouse/fixture-1-py3-none-any.whl", "w"
             ) as wheel:
@@ -70,8 +106,10 @@ class InstallTest(unittest.TestCase):
                 os.environ,
                 HOME=str(home),
                 XDG_DATA_HOME=str(home / ".local/share"),
+                XDG_CONFIG_HOME=str(home / ".config"),
                 TMPDIR=str(root),
-                PATH=f"{home / '.local/bin'}:{root}:{os.environ['PATH']}",
+                PATH=f"{home / '.local/bin'}:{root}:{agents}:/usr/bin:/bin",
+                PYTHONDONTWRITEBYTECODE="1",
             )
             command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
             for commit in ("old-commit", "new-commit"):
@@ -152,7 +190,8 @@ class InstallTest(unittest.TestCase):
                     env,
                     HOME=str(custom_home),
                     XDG_DATA_HOME=str(custom_home / ".local/share"),
-                    PATH=f'{custom_home / ".local/bin"}:{root}:{os.environ["PATH"]}',
+                    XDG_CONFIG_HOME=str(custom_home / ".config"),
+                    PATH=f'{custom_home / ".local/bin"}:{root}:{agents}:/usr/bin:/bin',
                 )
                 subprocess.run(
                     [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
@@ -169,9 +208,67 @@ class InstallTest(unittest.TestCase):
                     f"Start the viewer with: xg-go --config {shlex.quote(str(custom))} view",
                     rerun.stdout.splitlines(),
                 )
+                self.assertNotIn("Which agent", rerun.stdout)
                 self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
                                  ["--config", str(custom), "install", "--target", "xiaoo"])
                 self.assertEqual(custom.read_bytes(), saved_config)
+
+            interactive = command[:-1]
+            opencode_state = home / ".config/opencode/.xg-go-install.json"
+            xiaoo_state = home / ".config/xiaoo/.xg-go-install.json"
+            with self.subTest(scenario="no terminal"):
+                output = subprocess.run(
+                    interactive, check=True, env=env, capture_output=True,
+                    text=True, start_new_session=True,
+                ).stdout
+                self.assertIn("Agent not set up yet", output)
+                self.assertNotIn("Which agent", output)
+                self.assertFalse(opencode_state.exists())
+            with self.subTest(scenario="skip"):
+                output = self.run_in_terminal(interactive, env, "\n")
+                self.assertIn("Found agents: OpenCode 2.3.0, xiaoO 0.2.0", output)
+                self.assertIn("Agent not set up yet", output)
+                self.assertFalse(opencode_state.exists())
+            with self.subTest(scenario="choose and reinstall"):
+                output = self.run_in_terminal(interactive, env, "opencode\n")
+                self.assertIn("Checking OpenCode model ... ok (fixture)", output)
+                self.assertTrue(opencode_state.is_file())
+                output = self.run_in_terminal(interactive, env)
+                self.assertIn("To change it, run: xg-go setup", output)
+                self.assertEqual(config.read_text(), custom_config)
+            with self.subTest(scenario="setup keeps current agent by default or changes it"):
+                setup_cmd = [str(manifest.parent / "bin/xg-go"), "--config", str(config), "setup"]
+                output = self.run_in_terminal(setup_cmd, env, "\n")
+                self.assertIn("Enter for opencode", output)
+                self.assertTrue(opencode_state.is_file())
+                output = self.run_in_terminal(setup_cmd, env, "xiaoo\n")
+                self.assertIn("Registering xiaoO plugin ... done", output)
+                self.assertIn("model not working", output)
+                self.assertFalse(opencode_state.exists())
+                self.assertTrue(xiaoo_state.is_file())
+                self.assertEqual(config.read_text(), custom_config)
+            with self.subTest(scenario="no agents"):
+                empty_home = root / "empty-home"
+                empty_home.mkdir()
+                unix_bin = root / "unix-bin"
+                unix_bin.mkdir()
+                for tool in (
+                    "cat", "cp", "dirname", "mktemp", "python3", "rm", "sed",
+                    "sh", "sha256sum", "tail", "uname",
+                ):
+                    (unix_bin / tool).symlink_to(shutil.which(tool))
+                output = self.run_in_terminal(
+                    interactive,
+                    dict(
+                        env,
+                        HOME=str(empty_home),
+                        XDG_CONFIG_HOME=str(empty_home / ".config"),
+                        XDG_DATA_HOME=str(empty_home / ".local/share"),
+                        PATH=f'{empty_home / ".local/bin"}:{unix_bin}',
+                    ),
+                )
+                self.assertIn("no supported agent was found", output)
+                self.assertIn("Install one of them, then run:", output)
 
             with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
                 uninstaller = manifest.parent / "uninstall.py"
@@ -227,6 +324,17 @@ class InstallTest(unittest.TestCase):
                                             capture_output=True, text=True)
                 self.assertFalse(unit.exists())
 
+    def run_in_terminal(self, command, env, reply=None):
+        # script provides a controlling terminal even when the test runner has none.
+        result = subprocess.run(
+            [shutil.which("script"), "-qe", "-c", shlex.join(command), "/dev/null"],
+            input=reply or "", check=False, env=env, capture_output=True,
+            text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual("Which agent" in result.stdout, reply is not None, result.stdout)
+        return result.stdout
+
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):
             home = Path(temp)
@@ -245,7 +353,7 @@ class InstallTest(unittest.TestCase):
             root = Path(temp)
             bundle = root / 'bundle'
             bundle.mkdir()
-            for name in ('bin', 'wheelhouse', 'plugins', 'skills', 'examples'):
+            for name in install.PACKAGE_DIRS["xg-go"]:
                 (bundle / name).mkdir()
             bootstrap = bundle / 'share/xgovernor/docker-bootstrap'
             bootstrap.mkdir(parents=True)

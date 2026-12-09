@@ -47,7 +47,7 @@
 )
 ```
 
-**Node.js 22.23.3**（装在 `~/.local/node`）。如需 dsh 所需的 Node.js 24.22.3，先执行 `export XG_NODE_VERSION=24.22.3`，再运行同一段命令，将安装到 `~/.local/node24`：
+**Node.js 22.23.3**（装在 `~/.local/node`）。安装命令如下。
 
 ```sh
 (

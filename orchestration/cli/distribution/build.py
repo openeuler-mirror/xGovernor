@@ -146,6 +146,7 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
         shutil.copy2(source / 'orchestration' / replay, package / replay)
         for name in ('install_support.py', 'remote.py'):
             shutil.copy2(source / 'orchestration/plugins' / name, package / 'plugins')
+        shutil.copy2(source / DISTRIBUTION / 'setup.py', package / 'plugins')
         python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
 
 

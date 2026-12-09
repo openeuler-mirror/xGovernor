@@ -90,6 +90,8 @@ enum Action {
     ReconcileUsage {
         run_id: String,
     },
+    /// Choose an Agent and check its model.
+    Setup,
     Install {
         #[arg(long)]
         target: String,
