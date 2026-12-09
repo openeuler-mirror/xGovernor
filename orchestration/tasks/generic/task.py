@@ -8,10 +8,11 @@ from typing import Any
 
 from xgovernor_tasks.common.mode import MATERIALIZERS, ModeSpec
 from xgovernor_tasks.common.paths import SANDBOX_PATHS, TaskPaths
+from xgovernor_tasks.common.workspace_paths import ORACLE_DIRECTORY
 
 SANDBOX_WORKSPACE = SANDBOX_PATHS.workspace
 SANDBOX_REPO = SANDBOX_PATHS.repository
-VERIFY_SCRIPT = f"{SANDBOX_REPO}/verify.sh"
+ORACLE_PATH = f"{ORACLE_DIRECTORY}/verify.sh"
 TASK_JSON = f"{SANDBOX_WORKSPACE}/.mcts/task.json"
 
 

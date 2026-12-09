@@ -4,7 +4,8 @@ import shlex
 
 from xgovernor_tasks.common.benchmark_util import login_script, operation_key
 from xgovernor_tasks.common.mode import ARTIFACT_READERS, register
-from xgovernor_tasks.common.patch_export import SKIP_DIRS, task_patch
+from xgovernor_tasks.common.patch_export import task_patch
+from xgovernor_tasks.common.workspace_paths import SKIP_DIRS
 
 REPO = "/home/user/workspace/repo"
 

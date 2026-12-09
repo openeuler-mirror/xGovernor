@@ -102,6 +102,20 @@ class ManifestTest(unittest.TestCase):
                 path = launch_spec.resolve_profile_source(mode, profile)
                 self.assertTrue(path.is_file(), f"missing template {path}")
 
+    def test_generic_profiles_keep_temporary_files_outside_product(self) -> None:
+        for profile in ("solver-init", "solver-step", "author-init", "author-step"):
+            with self.subTest(profile=profile):
+                prompt = launch_spec.resolve_profile_source("generic", profile).read_text()
+                self.assertNotIn("/tmp/mcts-verify/", prompt)
+                if profile.startswith("solver"):
+                    self.assertIn('mktemp -d "${TMPDIR:-/tmp}/mcts-solver.XXXXXX"', prompt)
+                    self.assertIn("outside the repository", prompt)
+                    self.assertIn("clean up temporary files", prompt)
+                else:
+                    self.assertIn('mktemp -d "${TMPDIR:-/tmp}/mcts-verify.XXXXXX"', prompt)
+                    self.assertIn("on every invocation", prompt)
+                    self.assertIn("trap 'rm -rf -- \"$scratch\"' EXIT", prompt)
+
     def test_manifest_rejects_absolute_source(self) -> None:
         payload = copy.deepcopy(self.manifest)
         payload["modes"]["zsoft"]["profiles"]["solver-step"]["source"] = "/etc/passwd"

@@ -32,7 +32,7 @@ from xgovernor_mcts.engine.mcts_coordinator import (
 from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.retest_gate import RetestGate, retest_gate_enabled
 from xgovernor_mcts.engine.submission_selector import candidate_eligible, select_node
-from xgovernor_tasks.common.patch_export import filter_workspace_patch
+from xgovernor_tasks.common.patch_export import excluded_oracle, filter_workspace_patch
 from xgovernor_mcts.memory import MemoryPool
 from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_mcts.memory.merger import SemanticMerger
@@ -830,7 +830,8 @@ class BenchmarkStrategy:
                            state_ref=solution_snapshot["state_id"])
         if child.stop_reason:
             patch = host.diff(child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms())
-            if not filter_workspace_patch(patch, oracle=self.task.spec.oracle_rel_path):
+            oracle = excluded_oracle(self.task.spec) or self.task.spec.oracle_rel_path
+            if not filter_workspace_patch(patch, oracle=oracle):
                 raise ExpansionFailed(f"Solver stopped with {child.stop_reason} without a product change")
         remaining = executor.operation_timeout_ms()
         if not self.oracle_ready.wait(timeout=None if remaining is None else remaining / 1000):

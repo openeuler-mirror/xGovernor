@@ -103,7 +103,7 @@ xg-go algorithms
 3. 发起运行。`--param` 将示例限定为一轮搜索、一个分支，以缩短时间、减少用量：
 
    ```sh
-   xg-go run 'Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. For the verification script verify.sh, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure.' \
+   xg-go run 'Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. In the verification script, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure.' \
        --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
@@ -162,7 +162,7 @@ xg-go install --target dsh
 2. 在 OpenCode 底部的输入框中粘贴以下命令，按回车发送：
 
    ```text
-   /xg-go Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. For the verification script verify.sh, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure. --param max_iters=1 --param branching=1 --param max_concurrent=1
+   /xg-go Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. In the verification script, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure. --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
 3. OpenCode 发起本机运行并显示 `run_id`。

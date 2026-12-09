@@ -1,8 +1,7 @@
 """Artifact reader for the generic code-task mode.
 
 Generic tasks are open-ended and have no official evaluator, so the final
-deliverable is the repository content itself (product code plus the
-author-generated verifier). The sandbox is not required to be a git repository,
+deliverable is the repository's product files. The sandbox may lack Git metadata,
 therefore this reader lists and reads files instead of relying on ``git diff``.
 """
 
@@ -11,19 +10,31 @@ from __future__ import annotations
 from xgovernor_tasks import limits
 import base64
 import hashlib
+import inspect
 import posixpath
 import warnings
 from typing import Any
 
 from xgovernor_tasks.common.benchmark_util import completed_exit_code, completed_output, operation_key, wait_completed
 from xgovernor_tasks.common.mode import ARTIFACT_FILES_READERS, ARTIFACT_READERS, register
-from xgovernor_tasks.common.patch_export import SKIP_DIRS
+from xgovernor_tasks.common import workspace_paths
 from xgovernor_tasks.common.paths import paths_for
 
 # Keep the artifact bounded for all consumers (selector prompt, result.answer,
 # artifact.txt). Heavy dependency/cache directories are never part of a code
 # deliverable; binary files are skipped; large files are truncated.
 _OMIT_PREVIEW = 20
+_LIST_FILES = inspect.getsource(workspace_paths) + r"""
+import base64
+import stat
+import sys
+
+files = bytearray()
+for path in iter_product_paths():
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        files.extend(os.fsencode(path) + b"\0")
+sys.stdout.buffer.write(base64.b64encode(files))
+"""
 
 
 class FileArtifact(dict[str, str]):
@@ -36,14 +47,9 @@ class FileArtifact(dict[str, str]):
 
 def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
     repo = paths_for(task).repository
-    argv = [".", "-type", "f"]
-    for skipped in SKIP_DIRS:
-        argv.extend(["-not", "-path", f"*/{skipped}/*"])
-    argv.append("-print0")
     receipt = host.exec(
         branch_id,
-        ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "-o", "pipefail",
-         "-c", 'find "$@" | base64', "find", *argv],
+        ["python3", "-I", "-B", "-c", _LIST_FILES],
         cwd=repo,
         timeout_ms=limits.operation_ms(),
         idempotency_key=operation_key(branch_id, operation, candidate_id),

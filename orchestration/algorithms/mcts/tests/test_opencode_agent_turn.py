@@ -21,6 +21,9 @@ from xgovernor_opencode_host.run_opencode_mcts import (
     opencode_generic_test,
 )
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_tasks.common.mode import MODES
+from xgovernor_tasks.common.patch_export import task_patch
+from xgovernor_tasks.generic.task import ORACLE_DIRECTORY, ORACLE_PATH
 from test_benchmark_strategy import ScriptedHost
 
 
@@ -225,20 +228,33 @@ class AgentTurnExecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = _init_repo(root)
+            root_check = b"echo 'FAIL unrelated check'\n"
+            (source / "verify.sh").write_bytes(root_check)
+            stale = source / ORACLE_PATH
+            stale.parent.mkdir()
+            stale.write_text("echo 'FAIL previous goal'\n")
+            _git(source, "add", ".")
+            _git(source, "commit", "-m", "Add existing checks")
             sessions = FakeSessionApi(assistant_reply="solver: patch applied")
             adapter = OpenCodeAdapter(session_api=sessions)
             waiter = _WaitHost(adapter)
             state = adapter.create_root_snapshot(repo=str(source), output_dir=str(root / "out"))
-            branch = adapter.fork(state, timeout_ms=1000, idempotency_key="f", run_id="run")
 
             task = OpenCodeGenericTask(
                 goal="make tests pass",
                 oracle_dir=root / "oracles",
                 task_id="expand-case",
             )
-            task.oracle_host_path.write_text(
-                "#!/bin/sh\necho 'PASS ok'\nexit 0\n", encoding="utf-8"
-            )
+            generated = b"#!/bin/sh\necho 'PASS current goal'\n"
+
+            def author_write(session_id):
+                worktree = Path(sessions.sessions[session_id].directory)
+                self.assertEqual((worktree / "verify.sh").read_bytes(), root_check)
+                self.assertFalse((worktree / ORACLE_PATH).parent.exists())
+                (worktree / ORACLE_PATH).parent.mkdir()
+                (worktree / ORACLE_PATH).write_bytes(generated)
+
+            sessions.on_wait = author_write
             strategy = BenchmarkStrategy(
                 task,
                 opencode_generic_test,
@@ -246,17 +262,12 @@ class AgentTurnExecTests(unittest.TestCase):
                 evaluation_version="opencode-local:generic_test:v1",
                 inherit_scoring_history=False,
             )
-            strategy.search_root_state_id = state
-            strategy._published_oracle = (0, task.oracle_host_path.read_bytes(), None)
-            # This test pre-materializes an oracle and calls expand() directly;
-            # it never runs the background _author_init thread.
-            strategy.oracle_ready.set()
-
             class _Exec:
                 def extension(self, name, **data):
                     self.emit("plugin.progress", {"summary": name, "detail": data})
 
                 def __init__(self) -> None:
+                    self.host = adapter
                     self.params = {
                         "goal": "make tests pass",
                         "content": "",
@@ -297,9 +308,17 @@ class AgentTurnExecTests(unittest.TestCase):
                 def emit(self, method, payload):
                     self.events.append((method, payload))
 
-            parent = Node("root", state_id=state)
+            with patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False):
+                strategy.initialize(_Exec())
+            sessions.on_wait = None
+            self.assertIn(generated.splitlines()[1], strategy.oracle_bytes)
+            self.assertEqual(strategy.oracle_version, 0)
+
+            parent = Node("root", state_id=strategy.search_root_state_id)
             child = Node("root/c0", parent=parent, depth=1)
-            child.branch_id = branch["branch_id"]
+            child.branch_id = adapter.fork(
+                parent.state_id, timeout_ms=1000, idempotency_key="f", run_id="run",
+            )["branch_id"]
             with patch.object(adapter, "fork", wraps=adapter.fork) as fork:
                 expansion = strategy.expand(_Exec(), parent, child, adapter)
             self.assertFalse(fork.call_args.kwargs["inherit_history"])
@@ -321,6 +340,14 @@ class AgentTurnExecTests(unittest.TestCase):
             child2.branch_id = adapter.fork(
                 expansion.state_id, timeout_ms=1000, idempotency_key="f2", run_id="run"
             )["branch_id"]
+            changes = {
+                "app.py": b"print('fixed')\n",
+                str(Path(ORACLE_PATH).with_name("helper.txt")): b"internal\n",
+            }
+            for path, data in changes.items():
+                adapter.file_write(
+                    child2.branch_id, path, data, timeout_ms=1000, idempotency_key=f"write:{path}",
+                )
             with patch.object(adapter, "fork", wraps=adapter.fork) as fork:
                 expansion2 = strategy.expand(_Exec(), child, child2, adapter)
             self.assertEqual(
@@ -329,6 +356,19 @@ class AgentTurnExecTests(unittest.TestCase):
             )
             self.assertTrue(all(not call.kwargs["inherit_history"] for call in fork.call_args_list))
             self.assertEqual(expansion2.score, 1.0)
+            diff = _git(
+                adapter.private_repo, "diff", "--binary",
+                adapter.states[state].commit, adapter.states[expansion2.state_id].commit,
+            )
+            self.assertIn(ORACLE_PATH, diff)
+            self.assertIn("helper.txt", diff)
+            product = task_patch(MODES.get("generic"), diff)
+            self.assertNotIn(ORACLE_DIRECTORY, product)
+            self.assertEqual(product, adapter.diff(child2.branch_id, state))
+            subprocess.run(["git", "apply", "-"], cwd=source, input=product, text=True, check=True)
+            self.assertEqual((source / "app.py").read_bytes(), changes["app.py"])
+            self.assertEqual((source / "verify.sh").read_bytes(), root_check)
+            self.assertEqual(stale.read_text(), "echo 'FAIL previous goal'\n")
             prompt_calls = [c for c in sessions.calls if c[0] == "prompt"]
             self.assertTrue(
                 any("Verification result" in c[1]["text"] for c in prompt_calls),
@@ -360,10 +400,10 @@ class AgentTurnExecTests(unittest.TestCase):
             followup = prompts_for(task).step_solver({"feedback": "FAIL example"})
             self.assertIn("Repository: .", followup)
             self.assertIn("FAIL example", followup)
-            self.assertIn("./verify.sh", prompts_for(task).init_author())
+            self.assertIn(f"./{ORACLE_PATH}", prompts_for(task).init_author())
+            self.assertIn(f"./{ORACLE_PATH}", prompts_for(task).step_author({}))
             for name in ("author-init", "author-step", "solver-init"):
                 self.assertNotIn("/home/user/workspace/repo", profiles[name].prompt)
-            self.assertIn("./verify.sh", profiles["author-init"].prompt)
 
     def test_collect_candidates_uses_spec_artifact_reader(self) -> None:
         """Regression: missing artifact_reader_fn used to yield candidates=0."""

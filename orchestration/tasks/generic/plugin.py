@@ -3,6 +3,7 @@
 from xgovernor_tasks.common.mode import MODES, ModeSpec
 
 from . import artifact, loader, materializer, scorer  # noqa: F401
+from .task import ORACLE_PATH
 
 
 def configure_cli(parser) -> None:
@@ -17,12 +18,13 @@ MODES.register(
         name="Generic Code Task",
         load_task="generic_task",
         scorer="generic_test",
-        materialize="generic-noop",
+        materialize="generic-clean-root",
         artifact_reader="generic_repo",
         artifact_files_reader="generic_files",
         official_eval=None,
-        oracle_rel_path="verify.sh",
-        oracle_host_name="verify.sh",
+        oracle_rel_path=ORACLE_PATH,
+        oracle_host_name=ORACLE_PATH.rsplit("/", 1)[-1],
+        exclude_oracle_from_patch=True,
         runtime_backend="docker",
         configure_cli=configure_cli,
         snapshot_scoring_oracle=True,

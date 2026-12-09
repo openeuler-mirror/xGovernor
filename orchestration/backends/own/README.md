@@ -60,10 +60,13 @@ cargo test --locked -p orchestration-backend-own
 
 `export_workspace` publishes a complete tar with a byte limit and SHA-256, using
 descriptor-relative paths to reject traversal and symlink destinations. It
-includes new files and symlinks, excludes `.git` unless requested, and rejects
-special files. Over-limit exports never publish a partial destination. Exported
-artifacts survive `reclaim_run`. Reclamation waits for running work and retains
-unknown resource and operation identities.
+includes new files and symlinks and applies the same product path rules as
+generic patch delivery. It omits the root `.xgovernor`, reserved scratch
+directories, and cache directories such as `__pycache__`. It excludes `.git`
+unless requested.
+Special files are rejected. Over-limit exports never publish a partial
+destination. Exported artifacts survive `reclaim_run`. Reclamation waits for
+running work and retains unknown resource and operation identities.
 
 Hosts pass OpenCode as the runtime implementation. The execution layer
 supplies the run-owned operation backend, and the adapter owns operation token

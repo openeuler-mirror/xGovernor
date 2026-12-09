@@ -68,7 +68,8 @@ class GenericPrompts:
                 "Write the verification entrypoint at "
                 f"{self.task.prompt_repo}/{self.task.spec.oracle_rel_path} that checks whether the "
                 "product code satisfies the task.",
-                "Read the repository as evidence, but write only the verification script.",
+                "Read the repository as evidence. Create the script's parent directory "
+                "if needed and write only the verification script.",
                 "Task:",
                 goal,
             ]
@@ -78,7 +79,9 @@ class GenericPrompts:
         snapshot = (prior.get("memory") or prior.get("query") or "").strip()
         return "\n\n".join(
             [
-                "Merged solver findings — revise the verification script once using this snapshot.",
+                f"Revise the verification script at "
+                f"{self.task.prompt_repo}/{self.task.spec.oracle_rel_path} once "
+                "using these merged solver findings.",
                 snapshot or "(no new findings)",
                 self.task.issue_text(),
             ]

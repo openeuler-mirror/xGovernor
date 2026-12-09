@@ -48,7 +48,7 @@ from xgovernor_tasks.common.mode import MODES
 from xgovernor_tasks.common.paths import WORKTREE_PATHS
 from xgovernor_tasks.generic.artifact import generic_files, generic_repo
 from xgovernor_tasks.generic.scorer import generic_test as opencode_generic_test
-from xgovernor_tasks.generic.task import GenericTask
+from xgovernor_tasks.generic.task import ORACLE_PATH, GenericTask
 
 ALL_CAPABILITIES = [
     "snapshot",
@@ -73,11 +73,12 @@ DEFAULT_PLUGIN_RPC_TIMEOUT_S = 30.0
 class _OpenCodeGenericSpec:
     id = "opencode-generic"
     name = "OpenCode generic code task"
-    oracle_rel_path = "verify.sh"
-    oracle_host_name = "verify.sh"
+    oracle_rel_path = ORACLE_PATH
+    oracle_host_name = ORACLE_PATH.rsplit("/", 1)[-1]
+    exclude_oracle_from_patch = True
     artifact_rel_path = ""
     prompts_dir = "generic/prompts"
-    materialize = "generic-noop"
+    materialize = "generic-clean-root"
 
     def official_fn(self):
         return None

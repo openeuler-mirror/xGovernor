@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,7 @@ from xgovernor_tasks.common import interface
 from xgovernor_tasks.common.mode import MODES
 from xgovernor_tasks.common.paths import SANDBOX_PATHS, WORKTREE_PATHS
 from xgovernor_tasks.generic.artifact import generic_files, generic_repo
-from xgovernor_tasks.generic.task import GenericTask
+from xgovernor_tasks.generic.task import ORACLE_PATH, GenericTask
 
 
 class CommandWorkspace:
@@ -46,7 +47,9 @@ class GenericPathsTest(unittest.TestCase):
             repository = Path(work)
             (repository / "shell-startup.sh").write_text('printf "FAIL startup\\n"\n')
             (repository / "answer.txt").write_text("correct\n")
-            (repository / "verify.sh").write_text(
+            verifier = repository / ORACLE_PATH
+            verifier.parent.mkdir()
+            verifier.write_text(
                 '[ "$(cat answer.txt)" = correct ] || exit 2\n'
                 'printf "PASS answer\\nFAIL extra\\n"\n'
                 'exit 1\n'
@@ -62,15 +65,32 @@ class GenericPathsTest(unittest.TestCase):
     def test_repository_artifact_preserves_whitespace_paths(self):
         with tempfile.TemporaryDirectory() as work:
             repository = Path(work)
-            # A long name also exercises base64 encoders that wrap at 76 columns.
             name = " answer\n" + "long-name-" * 6 + "file.py "
             (repository / name).write_text("answer = 42\n")
+            (repository / "verify.sh").write_text("echo 'repository check'\n")
+            verifier = repository / ORACLE_PATH
+            verifier.parent.mkdir()
+            verifier.write_text("echo 'generated check'\n")
+            for relative in ("__pycache__/greeting.pyc", ".pytest_cache/nodeids",
+                             "mcts-verify.Ab12cd/output", "fixtures/__pycache__"):
+                path = repository / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n")
             host = CommandWorkspace(repository, WORKTREE_PATHS)
             task = GenericTask(MODES.get("generic"), task_id="artifact", paths=WORKTREE_PATHS)
-            kwargs = dict(host=host, branch_id="candidate", wait_job=host.wait)
+
+            def wait_with_wrapped_output(receipt):
+                job = host.wait(receipt)
+                return {**job, "output": textwrap.fill(job["output"], width=76) + "\n"}
+
+            kwargs = dict(host=host, branch_id="candidate", wait_job=wait_with_wrapped_output)
             _, material, _ = generic_repo("candidate", task, with_identity=True, **kwargs)
             self.assertIn(f"### ./{name}\nanswer = 42", material)
-            self.assertEqual(generic_files("candidate", task, **kwargs), {name: "answer = 42\n"})
+            self.assertNotIn(ORACLE_PATH, material)
+            self.assertEqual(generic_files("candidate", task, **kwargs), {
+                name: "answer = 42\n", "verify.sh": "echo 'repository check'\n",
+                "fixtures/__pycache__": "fixture\n",
+            })
 
     def test_repository_artifact_reports_nul_bytes_as_binary(self):
         host = Mock()

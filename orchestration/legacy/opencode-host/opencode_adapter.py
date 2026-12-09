@@ -26,6 +26,8 @@ from xgovernor_opencode_host.opencode_sse import (
     open_http_event_stream,
 )
 from xgovernor_mcts.bridge.launch_spec import load_manifest, manifest_mode, resolve_profile_source
+from xgovernor_tasks.common.patch_export import filter_workspace_patch
+from xgovernor_tasks.common.workspace_paths import ORACLE_DIRECTORY
 from xgovernor_tasks.generic.task import SANDBOX_REPO
 
 EXPECTED_OPENCODE_VERSION = "2.2.6"
@@ -1932,10 +1934,13 @@ class OpenCodeAdapter:
         private = self._require_private()
         completed = _git(
             private,
-            ["diff", "--binary", base_commit, head_commit],
+            [
+                "diff", "--binary", "--no-renames", "--no-ext-diff",
+                "--no-textconv", base_commit, head_commit,
+            ],
             check=True,
         )
-        return completed.stdout
+        return filter_workspace_patch(completed.stdout, oracle=f"{ORACLE_DIRECTORY}/")
 
     def diff(self, branch_id: str, base_state_id: str) -> str:
         with self._lock:
