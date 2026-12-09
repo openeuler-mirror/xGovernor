@@ -367,7 +367,7 @@ def write_json(path, data):
     temporary.replace(path)
 
 
-def stage_budget_removal(config, journal):
+def stage_deprecated_field_removal(config, journal):
     try:
         with config.open("rb") as stream:
             original = stream.read()
@@ -375,13 +375,34 @@ def stage_budget_removal(config, journal):
     except FileNotFoundError:
         return {}, {}, None
     settings = json.loads(original)
-    defaults = settings.get("defaults") if isinstance(settings, dict) else None
-    if not isinstance(defaults, dict) or "budget" not in defaults:
+    if not isinstance(settings, dict):
         return {}, {}, None
 
-    del defaults["budget"]
-    if not defaults:
+    removed = []
+    for field in ("swebench_python", "zsoft_tasks_dir", "job_timeout_ms"):
+        if field in settings:
+            del settings[field]
+            removed.append(field)
+
+    defaults = settings.get("defaults")
+    if "defaults" in settings and (defaults is None or defaults == {}):
         del settings["defaults"]
+        removed.append("defaults")
+    elif isinstance(defaults, dict) and "budget" in defaults:
+        del defaults["budget"]
+        removed.append("defaults.budget")
+        if not defaults:
+            del settings["defaults"]
+
+    limits = settings.get("limits")
+    if isinstance(limits, dict):
+        for field in ("agent_turn_requests", "agent_turn_timeout_s"):
+            if field in limits:
+                del limits[field]
+                removed.append(f"limits.{field}")
+
+    if not removed:
+        return {}, {}, None
 
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     backup = config.with_name(f"{config.name}.{timestamp}.bak")
@@ -394,7 +415,10 @@ def stage_budget_removal(config, journal):
     writes = {str(backup): staged_backup.name, str(config): staged_config.name}
     before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": mode}
     prior_states = {str(backup): None, str(config): before}
-    notice = f"Removed deprecated field defaults.budget from {config} (backup: {backup})"
+    notice = "\n".join(
+        f"Removed deprecated field {field} from {config} (backup: {backup})"
+        for field in removed
+    )
     return writes, prior_states, notice
 
 
@@ -550,8 +574,8 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     directories = {prefix}
     if name == "xg-go":
         if upgrade:
-            external, configuration_states, configuration_notice = stage_budget_removal(
-                Path(deployment["paths"]["config"]), journal
+            external, configuration_states, configuration_notice = (
+                stage_deprecated_field_removal(Path(deployment["paths"]["config"]), journal)
             )
         else:
             paths, references, external = configure_go(source, prefix, config, journal)

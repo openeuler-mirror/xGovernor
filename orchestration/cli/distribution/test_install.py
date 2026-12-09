@@ -147,8 +147,15 @@ esac
                     self.assertNotIn("agent", settings)
                     settings["export_max_bytes"] = 42
                     settings["agent"] = "opencode"
+                    settings["limits"] = {"command_timeout_s": 30}
                     expected_configuration = settings.copy()
                     settings["defaults"] = {"budget": {"max_tokens": 300_000}}
+                    settings["swebench_python"] = None
+                    settings["zsoft_tasks_dir"] = "/old/zsoft"
+                    settings["job_timeout_ms"] = 5000
+                    settings["limits"] = {
+                        **settings["limits"], "agent_turn_requests": 2, "agent_turn_timeout_s": 60,
+                    }
                     old_configuration = json.dumps(settings)
                     config.write_text(old_configuration)
                     config.chmod(0o640)
@@ -169,6 +176,10 @@ esac
             self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
             self.assertIn(
                 f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
+                output,
+            )
+            self.assertIn(
+                f"Removed deprecated field swebench_python from {config} (backup: {backup})",
                 output,
             )
             custom_config = config.read_text()
