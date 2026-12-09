@@ -125,15 +125,15 @@ class BranchReleaseTests(unittest.TestCase):
 
         with patch("xgovernor_mcts.engine.submission_selector.task_ops.export", side_effect=export):
             self.host.busy_prefix = ":artifact-release"
-            self.assertIs(select_node(root, None, children[0], host=self.host, wait_job=wait_job), children[0])
+            self.assertIs(select_node(root, None, children[2], host=self.host, wait_job=wait_job), children[0])
             self.assertEqual(len(self.host.refusals), 3)
             self.host.busy_prefix = "selector:release"
-            self.assertIs(select_node(root, None, children[0], host=self.host, wait_job=wait_job), children[0])
+            self.assertIs(select_node(root, None, children[2], host=self.host, wait_job=wait_job), children[0])
             self.assertEqual(len(self.host.refusals), 4)
             self.assertEqual(self.host.branches, {"branch-root"})
             self.host.recover = False
             with self.assertRaises(BranchReleaseFailed) as failed:
-                select_node(root, None, children[0], host=self.host, wait_job=wait_job)
+                select_node(root, None, children[2], host=self.host, wait_job=wait_job)
             self.assertIsInstance(failed.exception.original, HostJobFailed)
 
     def test_evidence_and_delivery_only_degrade_after_confirmed_release(self):
