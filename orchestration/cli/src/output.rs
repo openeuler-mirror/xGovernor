@@ -1,5 +1,5 @@
 use orchestration_contract::run::{ListResponse, PatchView, ResultResponse, RunSummary};
-use orchestration_mcp::follow::{failure_reason, solution, Follow};
+use orchestration_mcp::follow::{failure_reason, failure_summary, solution, Follow};
 use orchestration_run_manager::{Result, Usage};
 use serde_json::Value;
 
@@ -60,7 +60,9 @@ pub fn run(value: &Value) {
         println!("Run {id} accepted");
     } else {
         println!("{}", preview(value));
-        println!("Confirmation required. Rerun interactively or use --json for the confirmation details.");
+        println!(
+            "Confirmation required. Rerun interactively or use --json for the confirmation details."
+        );
     }
 }
 
@@ -139,7 +141,7 @@ pub async fn result(
             .failure
             .as_ref()
             .map_or(&run.summary, |failure| &failure.message);
-        println!("{}", summary(run, detail));
+        println!("{}", summary(run, &failure_summary(detail)));
         return Ok(());
     };
     println!("{}", summary(run, &result.summary));

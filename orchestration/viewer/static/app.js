@@ -18,6 +18,7 @@
   const ui = {
     record: null, index: 0, playing: false, timer: null, node: null, tab: "events",
     view: { x: 0, y: 0, k: 1 }, autoFit: true, serverRun: null, poll: null, pollBusy: false,
+    runOptions: new Map(),
     groups: null, hidden: new Set(), showFuture: false, openDetail: null, nodeCount: -1,
   };
 
@@ -94,6 +95,7 @@
     const previousEnd = ui.record ? ui.record.events.length : 0;
     const atEnd = !ui.record || ui.index >= previousEnd;
     ui.record = record;
+    updateRunOption(record);
     if (!keepPosition) {
       ui.index = record.events.length;
       ui.node = null;
@@ -179,6 +181,26 @@
     return response.json();
   }
 
+  function runOptionText(run) {
+    const title = run.task || run.goal || run.run_id.slice(0, 8);
+    const status = R.STATUS_TEXT[run.status] || run.status;
+    return [title, status, dateTimeText(run.updated_at)].filter(Boolean).join(" · ");
+  }
+
+  function updateRunOption(record) {
+    const entry = ui.runOptions.get(ui.serverRun);
+    if (!entry || record.run?.run_id !== ui.serverRun) return;
+    const { run, option } = entry;
+    // Detail responses carry event times. Keep the listing time until a newer event arrives.
+    const latest = record.events.at(-1)?.timestamp;
+    const updatedAt = Date.parse(latest) > Date.parse(run.updated_at) ? latest : run.updated_at;
+    const status = record.run.status ?? run.status;
+    if (status === run.status && updatedAt === run.updated_at) return;
+    run.status = status;
+    run.updated_at = updatedAt;
+    option.textContent = runOptionText(run);
+  }
+
   async function initServer() {
     if (!/^https?:$/.test(location.protocol)) return;
     let listing;
@@ -187,10 +209,11 @@
     $("empty-hint").textContent = runs.length ? "记录只在本机读取。" : "运行目录中还没有运行；也可以打开导出的记录文件。";
     if (!runs.length) return;
     const select = $("run-select");
-    select.replaceChildren(...runs.map((run) => el("option", {
-      value: run.run_id,
-      text: [run.task || run.goal || run.run_id.slice(0, 8), R.STATUS_TEXT[run.status] || run.status, dateTimeText(run.updated_at)].filter(Boolean).join(" · "),
-    })));
+    select.replaceChildren(...runs.map((run) => {
+      const option = el("option", { value: run.run_id, text: runOptionText(run) });
+      ui.runOptions.set(run.run_id, { run, option });
+      return option;
+    }));
     $("run-picker").hidden = false;
     const wanted = new URLSearchParams(location.hash.slice(1)).get("run");
     const chosen = runs.some((run) => run.run_id === wanted) ? wanted : runs[0].run_id;
@@ -274,8 +297,8 @@
       stat("最高分", s.best ? R.formatNumber(s.best.value) : null, { small: s.best ? s.best.version || "评分版本无数据" : null, title: s.best ? `${s.best.node} · ${s.best.name} · ${s.best.version || "评分版本无数据"}` : null }),
       stat("用时", s.duration),
       stat("选中", s.selected.length ? s.selected.join("、") : null),
-      stat("停止原因", s.stopText),
-      ...(s.challenge ? [stat("满分挑战", s.challenge.text, { tone: s.challenge.success === true ? "ok" : s.challenge.success === false ? "bad" : "running" })] : []),
+      s.failureReason ? stat("失败原因", s.failureReason, { wide: true }) : stat("停止原因", s.stopText),
+      ...(s.challenge ? [stat("满分挑战", s.challenge.text, { tone: s.challenge.incomplete ? null : s.challenge.success === true ? "ok" : s.challenge.success === false ? "bad" : "running" })] : []),
       ...(s.epochs ? [stat("整树重测", `${s.epochs} 次`)] : []),
       stat("官方评测", official, { tone: s.official && s.official.status === "passed" ? "ok" : s.official && s.official.status === "failed" ? "bad" : null }),
       stat("用量", usage, { small: s.usage && s.usage.token_usage_incomplete ? "不完整" : null }),
@@ -326,7 +349,7 @@
       if (ui.node === round.node) classes.push("focus");
       if (fresh && round.sequences.includes(current)) classes.push("fresh");
       const head = `第 ${index + 1} 轮` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
-      const body = (round.failed ? "未产出" : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成"))
+      const body = (round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成"))
         + (round.reason === "Full-score challenge" ? " · 满分挑战" : "");
       const span = [round.start, round.end].filter(Boolean).map(timeText).join("–");
       const card = svg("g", { class: classes.join(" "), transform: `translate(${left},${index * LANE_STEP - CARD_H / 2})`, "data-node": round.node, tabindex: "0", role: "button" });
@@ -388,7 +411,8 @@
       if (retry) marks.push("补救 " + retry.attempt);
       if (node.forkSource) marks.push("补出");
       const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
-      if (challenge) marks.push(challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未过") : "挑战中");
+      if (challenge) marks.push(challenge.result?.reason === "author_revision_failed" ? "挑战未完成"
+        : challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未过") : "挑战中");
       const evaluated = node.evaluations.at(-1);
       if (evaluated && evaluated.revision != null) marks.push(`评分 v${evaluated.revision}`);
       else if (node.oracleRevision !== null && node.oracleRevision !== undefined && !challenge) marks.push(`评分脚本 v${node.oracleRevision}`);
@@ -693,9 +717,10 @@
     const parts = [el("h2", { text: "出题轮次" })];
     state.authorRounds.forEach((round, index) => {
       const rows = [
-        ["结果", round.failed ? "未产出" : round.end === null ? "进行中" : (round.version == null ? "未改动" : "v" + round.version)],
+        ["结果", round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? "进行中" : (round.version == null ? "未改动" : "v" + round.version)],
         ["触发", round.triggers && round.triggers.length ? linkList(round.triggers) : none("初稿")],
         ...(round.reason ? [["原因", round.reason === "Full-score challenge" ? "满分挑战" : round.reason]] : []),
+        ...(round.failureReason && round.failureReason !== round.reason ? [["失败原因", round.failureReason]] : []),
         ["时间", [round.start, round.end].filter(Boolean).map(timeText).join("–") || none()],
       ];
       parts.push(el("h3", { text: `第 ${index + 1} 轮` }), fields(rows));
@@ -808,7 +833,7 @@
       ["选中", value(result && result.selected_candidate_id)],
       ["限制", result && result.limitations && result.limitations.length ? el("span", { class: "prose", text: result.limitations.join("\n") }) : none("无")],
     ]));
-    if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: String(record.failure.message ?? "") })]]));
+    if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: R.failureMessage(record.failure.message) ?? "" })]]));
     const official = R.officialEvaluation(record);
     if (official) parts.push(el("h2", { text: "官方评测" }), fields([["结论", el("span", { class: "pill " + (official.status === "passed" ? "ok" : official.status === "failed" ? "bad" : ""), text: official.text })], ["候选", value(official.candidate)]]));
     if (state.official) {

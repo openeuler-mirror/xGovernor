@@ -93,8 +93,8 @@ pub async fn failure_reason(client: &impl RunClient, run: &RunSummary) -> Option
         })
         .await;
     let reason = result.ok().and_then(|result| result.failure).map_or_else(
-        || first_line(&run.summary),
-        |failure| first_line(&failure.message),
+        || failure_summary(&run.summary),
+        |failure| failure_summary(&failure.message),
     );
     (!reason.is_empty() && !reason.eq_ignore_ascii_case("failed")).then_some(reason)
 }
@@ -138,6 +138,19 @@ pub fn first_line(text: &str) -> String {
     line
 }
 
+pub fn failure_summary(detail: &str) -> String {
+    let failure = detail
+        .strip_prefix("algorithm failed: ")
+        .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+        .filter(|failure| failure["code"] == "NoCandidates");
+    first_line(
+        failure
+            .as_ref()
+            .and_then(|failure| failure["message"].as_str())
+            .unwrap_or(detail),
+    )
+}
+
 fn extension(name: &str, data: &Value) -> Option<String> {
     let node = data["node_id"].as_str().unwrap_or("—");
     let parent = data["parent_id"].as_str().unwrap_or("—");
@@ -156,12 +169,36 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             let phase = data["phase"].as_str().unwrap_or("—");
             let round = data["round"]
                 .as_u64()
-                .map_or_else(String::new, |round| format!(" {round}"));
-            format!("Author round{round} {phase}")
+                .map_or_else(String::new, |round| format!(" {}", round.saturating_add(1)));
+            let revision = data["revision"]
+                .as_i64()
+                .or_else(|| data["base_revision"].as_i64());
+            let mut text = format!("Author round{round} {phase}");
+            if phase == "failed" {
+                if let Some(revision) = revision {
+                    text.push_str(&format!(", keeping v{revision}"));
+                }
+                if let Some(reason) = data["reason"].as_str() {
+                    text.push_str(&format!(": {}", first_line(reason)));
+                }
+            }
+            text
         }
         "node_stage" => match data["stage"].as_str()? {
             "forking" => format!("{node} forking from {parent}"),
-            "fork_failed" => format!("{node} could not fork from {parent}"),
+            stage @ ("fork_failed" | "failed" | "stopped") => {
+                let mut text = if stage == "fork_failed" {
+                    format!("{node} could not fork from {parent}")
+                } else if let Some(phase) = data["failed_stage"].as_str() {
+                    format!("{node} {stage} during {}", phase.replace('_', " "))
+                } else {
+                    format!("{node} {stage}")
+                };
+                if let Some(reason) = data["reason"].as_str() {
+                    text.push_str(&format!(": {}", first_line(reason)));
+                }
+                text
+            }
             stage => format!("{node} {stage}"),
         },
         "oracle" if node == "author" => format!("author published oracle v{}", data["revision"]),
@@ -187,6 +224,11 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             };
             format!("{node} evaluated {score}{version}{purpose}")
         }
+        "evaluation_failed" => format!(
+            "{node} reevaluation failed (v{}): {}",
+            data["revision"],
+            first_line(data["reason"].as_str().unwrap_or(""))
+        ),
         "search_stopped" => {
             let reason = match data["reason"].as_str().unwrap_or("unknown reason") {
                 "node_budget" => "node limit".into(),
@@ -217,6 +259,8 @@ fn extension(name: &str, data: &Value) -> Option<String> {
                 .join(", ");
             if data["success"] == true {
                 format!("challenge passed: {passed}")
+            } else if data["reason"] == "author_revision_failed" {
+                "challenge incomplete: oracle revision failed".into()
             } else {
                 "challenge failed".into()
             }
@@ -262,6 +306,15 @@ impl Follow {
                 status, summary, ..
             } => {
                 self.phase = Some(status);
+                if matches!(
+                    status,
+                    RunStatus::Completed
+                        | RunStatus::Failed
+                        | RunStatus::Cancelled
+                        | RunStatus::Interrupted
+                ) {
+                    self.active.clear();
+                }
                 let summary = first_line(&summary);
                 let label = format!("{status:?}");
                 terminal_text = match (status, summary.as_str()) {
@@ -338,10 +391,21 @@ impl Follow {
                         }
                     }
                 } else if name == "node_stage" {
-                    if data["stage"] == "fork_failed" {
-                        self.active.remove(node);
-                    } else if let Some(stage) = data["stage"].as_str() {
-                        self.active.insert(node.into(), stage.into());
+                    if let Some(stage) = data["stage"].as_str() {
+                        if matches!(
+                            stage,
+                            "fork_failed"
+                                | "failed"
+                                | "stopped"
+                                | "completed"
+                                | "cancelled"
+                                | "interrupted"
+                                | "skipped"
+                        ) {
+                            self.active.remove(node);
+                        } else {
+                            self.active.insert(node.into(), stage.into());
+                        }
                     }
                 } else if name == "evaluation" && data["purpose"] == "parent_retest" {
                     if let (Some(score), Some(version)) =
@@ -406,8 +470,12 @@ impl Follow {
         };
         format!(
             "Phase {phase} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {}",
-            self.round.map(|r| r.to_string()).unwrap_or_else(|| "—".into()),
-            self.tokens.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+            self.round
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "—".into()),
+            self.tokens
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into())
         )
     }
 
@@ -718,4 +786,74 @@ fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> S
         },
         page.run.cleanup
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn failed_search_extracts_the_node_reason() {
+        let reason = "No evaluated candidates. First failed node root/c1: model rejected";
+        let detail = format!(
+            "algorithm failed: {}",
+            json!({"code": "NoCandidates", "message": reason})
+        );
+        assert_eq!(failure_summary(&detail), reason);
+        assert_eq!(
+            failure_summary("host connection failed\nother details"),
+            "host connection failed"
+        );
+    }
+
+    #[test]
+    fn terminal_stages_remove_active_nodes() {
+        let mut follow = Follow::terminal();
+        for stage in [
+            "fork_failed",
+            "failed",
+            "stopped",
+            "completed",
+            "cancelled",
+            "interrupted",
+            "skipped",
+        ] {
+            follow.active.insert("child".into(), "scoring".into());
+            let event = serde_json::from_value(json!({
+                "run_id": "run", "sequence": 1, "timestamp": "2026-12-08T00:00:00Z",
+                "source": {"source": "mcts", "source_sequence": 1},
+                "type": "extension", "payload": {"namespace": "mcts", "version": "1",
+                    "schema": "urn:xgovernor:mcts:events:1", "name": "node_stage",
+                    "data": {"node_id": "child", "stage": stage}}
+            }))
+            .unwrap();
+            follow.consume(event);
+            assert!(follow.active.is_empty(), "{stage}");
+        }
+    }
+
+    #[test]
+    fn reports_retained_oracle_and_incomplete_challenge() {
+        assert_eq!(
+            extension(
+                "author_round",
+                &json!({
+                    "phase": "failed", "round": 1, "base_revision": 0, "reason": "rejected\ndetails"
+                })
+            )
+            .as_deref(),
+            Some("Author round 2 failed, keeping v0: rejected")
+        );
+        assert_eq!(
+            extension(
+                "challenge_result",
+                &json!({
+                    "success": false, "reason": "author_revision_failed"
+                })
+            )
+            .as_deref(),
+            Some("challenge incomplete: oracle revision failed")
+        );
+    }
 }
