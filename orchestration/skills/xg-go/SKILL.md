@@ -1,9 +1,11 @@
 ---
 name: xg-go
-description: Use xg-go to explore alternative solutions to a difficult coding task with executable scoring, then inspect progress and retrieve the selected patch. Installed algorithms are @ALGORITHMS@. Triggers include @TRIGGERS@.
+description: Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. Installed algorithms are @ALGORITHMS@.
 ---
 
-Use xg-go when several solution paths are worth comparing and the task has executable tests or another explicit scoring method. For a small, direct edit, use ordinary editing tools.
+Use xg-go for code changes in a Git repository when several approaches are worth comparing and a test or script can judge the result, or when the user explicitly requests xg-go or an installed algorithm.
+
+Handle questions, explanations, translations, chat, and read-only analysis directly, and use ordinary editing tools for small edits by default. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions.
 
 Pass the user's command to `xg_go_command` as `{"command":"..."}`.
 Use `GOAL [--algorithm NAME] [--param KEY=VALUE]...`.
@@ -34,7 +36,7 @@ If the receipt is `preparing`, repeat the same request and start key until a run
 ID or rejection is returned. Query writeback progress via `run_result`.
 
 The installed algorithms are @ALGORITHMS@. Trigger phrases include @TRIGGERS@.
-When the user requests an installed algorithm by name, follow the confirmation
+When starting a run for an explicitly requested algorithm, follow the confirmation
 workflow above and pass that name to `run_start`.
 
 Select an installed algorithm with the top-level `algorithm` string in

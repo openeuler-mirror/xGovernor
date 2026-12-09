@@ -2,8 +2,11 @@
 description: Run or query xg-go
 ---
 
-For a request to follow an existing run, use its run ID directly in the follow workflow below.
-For a new goal or another query, call the xg-go MCP tool `xg_go_command` with the command text below as `command`.
+For `status`, `result`, `list`, and `cancel`, pass the query text directly to `xg_go_command`. For a request to follow an existing run, use its run ID directly in the follow workflow below. Apply the following check only to new goals.
+
+Before starting a new run, decide whether the goal needs code changes. For a goal that clearly needs no code changes, such as a question, explanation, translation, casual chat, or read-only analysis, say "Search is unnecessary for this request because it needs no code changes." on one line, then answer directly. Do not call any xg-go tool on that turn, even for an explicit slash command.
+
+If the user explicitly asks again in a later turn, start the run with the original goal and the same algorithm. For a goal that needs code changes or has this follow-up confirmation, call `xg_go_command` with the command text below as `command`.
 For local starts, add `--repo <absolute workspace path>` before any `--` if no source was given.
 For bound sessions the workspace is supplied by the service.
 
