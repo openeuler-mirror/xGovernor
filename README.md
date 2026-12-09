@@ -28,7 +28,7 @@ flowchart TD
 ## Quick start
 
 1. Install xg-go as described in the [installation guide](docs/install.md),
-   configure the model and E2B credentials, and run the greeting example to
+   configure your Agent and E2B credentials, and run the greeting example to
    verify the installation.
 2. To host and manage multiple Agents centrally on a server, install and deploy
    xg-server as described in [deployment and operations](docs/deploy.md).

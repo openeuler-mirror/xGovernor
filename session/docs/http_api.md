@@ -300,7 +300,7 @@
 
 ## 会话部署
 
-会话模型清单供 Pi 和 xiaoO 对话使用。`xg-go` 的 `config.json` 供 CLI、stdio MCP、普通和绑定 HTTP MCP 及 `/xg-go` 发起的运行使用。会话 turn 的 `llm.profile` 按会话清单校验，解题模型由运行配置选定。[模型支持与配置生效时点](../../docs/configuration.md)
+会话模型清单供 Pi 和 xiaoO 对话使用。`xg-go` 的 `config.json` 供 CLI、stdio MCP、普通和绑定 HTTP MCP 及 `/xg-go` 发起的运行使用。会话 turn 的 `llm.profile` 按会话清单校验。xg-go 发起的运行使用解题 Agent 自己的模型配置。[模型支持与配置生效时点](../../docs/configuration.md)
 
 部署账户在 `server.env` 设置如下配置，服务启动时读取清单。凭据文件由部署账户持有，权限为 `0600`。按部署实际位置填写程序、扩展及连接。
 

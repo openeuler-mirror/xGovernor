@@ -32,7 +32,7 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     let config = root.path().join("config.json");
     std::fs::write(
         &config,
-        json!({"runs_dir":runs,"algorithms_dir":"missing","models":{},
+        json!({"runs_dir":runs,"algorithms_dir":"missing",
         "backends":[{"kind":"e2b","driver":"unavailable"}]})
         .to_string(),
     )
@@ -92,7 +92,7 @@ fn algorithms_list_and_plugin_skills_use_the_same_installed_names() {
         .unwrap();
     std::fs::write(
         &config,
-        json!({"runs_dir":"runs","algorithms_dir":"algorithms","models":{},
+        json!({"runs_dir":"runs","algorithms_dir":"algorithms",
                "package_directory":package})
         .to_string(),
     )
@@ -158,7 +158,7 @@ fn absent_database_is_an_empty_read_only_store() {
     let root = temp.path();
     std::fs::write(
         root.join("config.json"),
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms"}"#,
     )
     .unwrap();
     let run = |args: &[&str]| {
@@ -195,4 +195,25 @@ fn absent_database_is_an_empty_read_only_store() {
     std::fs::create_dir(root.join("runs")).unwrap();
     std::fs::write(root.join("runs/runs.sqlite"), "damaged").unwrap();
     assert!(!run(&["list"]).status.success());
+}
+
+#[test]
+fn rejects_removed_models_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.json");
+    std::fs::write(
+        &config,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .arg("--config")
+        .arg(&config)
+        .arg("list")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field `models`"));
 }

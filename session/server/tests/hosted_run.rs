@@ -183,8 +183,6 @@ os.execv({binary}, [{binary}, *sys.argv[1:]])
         &cfg,
         json!({
             "runs_dir":runs, "algorithms_dir":algorithms, "agent":"opencode",
-            "models":{"solver":{"provider":"probe","model":"probe","api_base":"http://127.0.0.1:1",
-                "credential_ref":"env:HOSTED_SMOKE_UNUSED_MODEL_KEY"}},
             "backends":[{"kind":"e2b","driver":"own","e2b":{
                 "api_url":api_url, "domain":domain, "envd_scheme":"https",
                 "credential_ref":"env:E2B_API_KEY","timeout_secs":600

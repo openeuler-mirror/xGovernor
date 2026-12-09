@@ -33,7 +33,7 @@ Reattach using the same run ID.
 When the Agent that started a run through local stdio exits and closes its MCP connection, xg-go cancels that run.
 Runs started from a terminal or a remote entry continue in the background after the caller exits.
 
-Acceptance means the run has been received. The run uses its own model configuration.
+Acceptance means the run has been received. The solver Agent uses its own model configuration.
 
 For a bound xGovernor session, use the already prepared workspace with
 `code_source: {"kind":"snapshot","state_id":"session_workspace"}`. The service

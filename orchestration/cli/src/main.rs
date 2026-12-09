@@ -431,7 +431,7 @@ mod tests {
             unreachable!()
         };
         let config = serde_json::from_value(json!({
-            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
         }))
         .unwrap();
         let direct = Command::words(direct, true)

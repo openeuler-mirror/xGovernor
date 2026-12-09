@@ -305,7 +305,7 @@ mod tests {
             "config":{}, "approval":{},
         });
         let mut deployment: Configuration = serde_json::from_value(json!({
-            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
         }))
         .unwrap();
         fn normalize(raw: Value, deployment: &Configuration) -> Result<StartRequest, RunError> {

@@ -68,7 +68,7 @@ esac
 """)
             binary.chmod(0o755)
             (bundle / "examples/config.json").write_text(
-                '{"models": {}, "backends": []}'
+                '{"backends": []}'
             )
             shutil.copy2(install.__file__, bundle / "install.py")
             shutil.copy2(Path(install.__file__).with_name("setup.py"), bundle / "plugins")
@@ -519,7 +519,14 @@ esac
             completion = root / 'xdg/bash-completion/completions/xg-go'
             shutil.copy2(install.__file__, bundle / 'install.py')
             (bundle / 'examples/config.json').write_text(json.dumps({
-                'models': {'solver': {'credential_ref': 'file:solver.key'}}, 'backends': [],
+                'backends': [{
+                    'kind': 'e2b', 'driver': 'own',
+                    'e2b': {
+                        'api_url': 'https://api.example.invalid', 'domain': 'example.invalid',
+                        'envd_scheme': 'https', 'credential_ref': 'file:e2b.key',
+                        'timeout_secs': 60,
+                    },
+                }],
             }))
 
             (bundle / 'distribution.json').write_text(json.dumps({
@@ -560,15 +567,15 @@ esac
                 self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
                 self.assertEqual(key.stat().st_uid, os.geteuid())
                 keys.append(key.read_bytes())
-                solver_key = key.parent / 'solver.key'
-                self.assertEqual(solver_key.read_bytes(), b'')
-                solver_key.write_text('private-test-value')
+                e2b_key = key.parent / 'e2b.key'
+                self.assertEqual(e2b_key.read_bytes(), b'')
+                e2b_key.write_text('private-test-value')
                 manifest = prefix / install.DEPLOYMENT
                 encoded = manifest.read_text()
                 deployment = json.loads(encoded)
                 self.assertEqual(deployment['owner_uid'], os.geteuid())
                 self.assertEqual(deployment['paths']['config'], str(config))
-                self.assertIn(f'file:{solver_key}', deployment['credential_refs'])
+                self.assertIn(f'file:{e2b_key}', deployment['credential_refs'])
                 self.assertNotIn('private-test-value', encoded)
                 self.assertNotIn(keys[-1].hex(), encoded)
                 subprocess.run([sys.executable, str(prefix / 'uninstall.py'), '--uninstall'], check=True,

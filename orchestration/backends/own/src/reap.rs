@@ -348,7 +348,7 @@ mod tests {
         for scenario in ["created", "found_on_reclaim", "absent", "query_failed"] {
             let run_root = root.0.join(scenario);
             let config: Configuration = serde_json::from_value(json!({
-                "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
+                "runs_dir": run_root, "algorithms_dir": root.0,
                 "tasks": {"generic": {
                     "image": "fixture-image", "working_directory": "/testbed",
                     "default_network_policy": "offline",

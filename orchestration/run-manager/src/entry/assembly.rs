@@ -562,7 +562,7 @@ mod tests {
         fs::rename(&source, root.path().join("source-moved")).unwrap();
 
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir": runs, "algorithms_dir": root.path(), "models": {},
+            "runs_dir": runs, "algorithms_dir": root.path(),
         }))
         .unwrap();
         let worker = orchestration_backend_own::lock_run(&run).unwrap().unwrap();

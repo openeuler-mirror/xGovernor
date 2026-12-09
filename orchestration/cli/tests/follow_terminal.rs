@@ -37,7 +37,7 @@ fn detaching_from_the_terminal_keeps_observed_run_history() -> Result<()> {
     fs::write(
         &config,
         json!({
-            "runs_dir": runs, "algorithms_dir": "algorithms", "models": {},
+            "runs_dir": runs, "algorithms_dir": "algorithms",
         })
         .to_string(),
     )?;

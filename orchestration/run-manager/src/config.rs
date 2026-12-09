@@ -1,4 +1,4 @@
-//! File configuration contains descriptors, never model credentials.
+//! Run configuration loaded from a JSON file.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -12,12 +12,8 @@ use orchestration_contract::run::{
     StartRequest, WorkspaceApproval,
 };
 use orchestration_workspace_pack::{BackendTarget, Confirmation, PreparedPack};
-use platform_contracts_agent::ResolvedModel;
-use platform_deployment::model::resolve_model;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-pub use platform_deployment::model::ModelEntry as ModelDescriptor;
 
 use crate::Result;
 
@@ -35,8 +31,6 @@ pub struct Configuration {
     /// Private signing key for local workspace approvals (file:/absolute/path).
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
-    #[serde(default)]
-    pub models: BTreeMap<String, ModelDescriptor>,
     /// Save a private execution recording in the run directory.
     #[serde(default)]
     pub record_execution: bool,
@@ -55,14 +49,6 @@ pub struct Configuration {
 }
 
 impl Configuration {
-    pub fn resolve_model(&self, name: &str) -> Result<ResolvedModel> {
-        let entry = self
-            .models
-            .get(name)
-            .ok_or("configured backend model is missing")?;
-        Ok(resolve_model(name, entry)?)
-    }
-
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -233,23 +219,19 @@ pub struct E2bDescriptor {
     pub envd_scheme: String,
     pub credential_ref: String,
     pub timeout_secs: u64,
-    #[serde(default = "default_model")]
-    pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
 }
 
-/// Host-selected local image and model configuration for the Docker backend.
+/// Host-selected local image and socket for the Docker backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DockerDescriptor {
     pub image: String,
     #[serde(default = "default_docker_socket")]
     pub socket: String,
-    #[serde(default = "default_model")]
-    pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
 }
@@ -303,9 +285,6 @@ fn default_docker_socket() -> String {
     "/var/run/docker.sock".into()
 }
 
-fn default_model() -> String {
-    "solver".into()
-}
 fn default_opencode() -> PathBuf {
     "/usr/local/bin/opencode".into()
 }

@@ -37,7 +37,7 @@ request["code_source"]["path"] = str(demo)
 PY
 ```
 
-再生成服务配置。下面的脚本会询问 E2B 模板列表（逗号分隔，第一个为默认，填问候示例的模板），从 xg-go 配置中读取 E2B 设置和模型，自动生成访问令牌，写出 `~/.config/xg-server/server.env` 和 `session-models.json`（权限 `0600`）。服务监听 `127.0.0.1:8787`；从其他机器访问时，在前面加 HTTPS 反向代理。
+按[会话模型清单](configuration.md#会话模型清单)准备 `~/.config/xg-server/session-models.json`。下面的脚本会询问 E2B 模板列表（逗号分隔，第一个为默认，填问候示例的模板），从 xg-go 配置中读取 E2B 设置，自动生成访问令牌并写出 `~/.config/xg-server/server.env`（权限 `0600`）。服务监听 `127.0.0.1:8787`；从其他机器访问时，在前面加 HTTPS 反向代理。
 
 ```sh
 XG_SERVER_PREFIX="$HOME/.local/share/xg-server"
@@ -85,12 +85,6 @@ elif ref_kind == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ref_value):
 else:
     sys.exit("Configure E2B credential_ref as file:/absolute/path or env:NAME.")
 e2b_key = e2b_key.strip(" \t\n\r\v\f")
-solver = config["models"]["solver"]
-models = {"schema": 1, "models": {"solver": {
-    "revision": 1, "provider": "openai", "model": solver["model"], "api": "openai-completions",
-    "api_base": solver["api_base"], "credential_ref": solver["credential_ref"],
-    "capabilities": {"input": ["text"]},
-}}}
 values = {
     "XGOVERNOR_BEARER_TOKEN": secrets.token_urlsafe(32),
     "XGOVERNOR_BIND_ADDR": "127.0.0.1:8787",
@@ -125,11 +119,10 @@ def quoted(value):
     return '"' + "".join("\\" + c if c in '\\"$`' else c for c in value) + '"'
 
 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-if target.exists() or models_path.exists():
-    sys.exit("Reuse the existing deployment files or update them explicitly.")
-with os.fdopen(os.open(models_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
-    json.dump(models, output, indent=2)
-    output.write("\n")
+if target.exists():
+    sys.exit("Reuse the existing server.env or update it explicitly.")
+if not models_path.is_file():
+    sys.exit(f"Create the session model catalog at {models_path}.")
 with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
     for name, value in values.items():
         output.write(f"{name}={quoted(value)}\n")

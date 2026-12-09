@@ -24,7 +24,7 @@ flowchart TD
 
 ## 快速开始
 
-1. 参照[安装指南](docs/install.md)安装 xg-go，配置模型与 E2B 凭据，并运行问候示例以验证安装。
+1. 参照[安装指南](docs/install.md)安装 xg-go，配置解题 Agent 与 E2B 凭据，并运行问候示例以验证安装。
 2. 如需在服务端集中托管和管理多个 Agent，参照[部署与运维](docs/deploy.md)安装并部署 xg-server。
 
 ## 文档

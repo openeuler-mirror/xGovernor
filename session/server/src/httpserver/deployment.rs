@@ -672,28 +672,15 @@ mod tests {
         (result, warnings)
     }
 
-    fn configured_model(
-        dir: &Path,
-        entry: &Value,
-    ) -> (
-        orchestration_run_manager::config::Configuration,
-        SessionDeployment,
-    ) {
-        let run_config = dir.join("config.json");
+    fn configured_model(dir: &Path, entry: &Value) -> SessionDeployment {
         let catalog = dir.join("models.json");
-        write_private(
-            &run_config,
-            json!({"runs_dir": "runs", "algorithms_dir": "algorithms", "models": {"solver": entry}})
-                .to_string(),
-        );
         write_private(
             &catalog,
             json!({"schema": 1, "models": {"solver": entry}}).to_string(),
         );
-        let run = orchestration_run_manager::config::Configuration::load(&run_config).unwrap();
         let session = SessionDeployment::for_test_with_model_catalog(&catalog);
         assert!(session.model_configuration_error().is_none());
-        (run, session)
+        session
     }
 
     fn model_with_credential(reference: String) -> Value {
@@ -704,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn run_and_session_share_model_defaults_binding_and_file_rules() {
+    fn session_model_defaults_binding_and_file_rules() {
         use std::os::unix::fs::{chown, MetadataExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -716,10 +703,9 @@ mod tests {
         set_mode(0o400);
         let mut entry = model_with_credential(format!("file:{}", key.display()));
         let resolve = |entry: &Value| {
-            let (run, session) = configured_model(dir.path(), entry);
-            let model = run.resolve_model("solver").unwrap();
-            assert_eq!(model, session.resolve_model("solver").unwrap());
-            model
+            configured_model(dir.path(), entry)
+                .resolve_model("solver")
+                .unwrap()
         };
         let default = resolve(&entry);
         assert_eq!(default.api, LlmApi::OpenaiCompletions);
@@ -741,9 +727,9 @@ mod tests {
         );
 
         let rejected = |entry: &Value| {
-            let (run, session) = configured_model(dir.path(), entry);
-            assert!(run.resolve_model("solver").is_err());
-            session.resolve_model("solver").unwrap_err()
+            configured_model(dir.path(), entry)
+                .resolve_model("solver")
+                .unwrap_err()
         };
         for mode in [0o700, 0o640] {
             set_mode(mode);
@@ -767,12 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn run_and_session_deliver_the_same_trimmed_environment_bytes() {
-        const KEY: &str = "XGOVERNOR_TEST_RUN_SESSION_SHARED_CREDENTIAL";
+    fn session_model_uses_trimmed_environment_credential() {
+        const KEY: &str = "XGOVERNOR_TEST_SESSION_MODEL_CREDENTIAL";
         if std::env::var_os(KEY).is_none() {
             let module = module_path!().split_once("::").unwrap().1;
-            let test =
-                format!("{module}::run_and_session_deliver_the_same_trimmed_environment_bytes");
+            let test = format!("{module}::session_model_uses_trimmed_environment_credential");
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env(KEY, " \t shared-key \r\n")
                 .args(["--exact", &test])
@@ -787,11 +772,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let entry = model_with_credential(format!("env:{KEY}"));
-        let (run, session) = configured_model(dir.path(), &entry);
-        let run = run.resolve_model("solver").unwrap();
-        let session = session.resolve_model("solver").unwrap();
-        assert_eq!(run.credential, session.credential);
-        assert_eq!(session.credential.as_bytes(), b"shared-key");
+        let model = configured_model(dir.path(), &entry)
+            .resolve_model("solver")
+            .unwrap();
+        assert_eq!(model.credential.as_bytes(), b"shared-key");
     }
 
     #[test]

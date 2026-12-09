@@ -2034,7 +2034,7 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         ]);
         let id = manager.start_run(request)?.run_id;
         let config = serde_json::from_value(json!({
-            "runs_dir":runs, "algorithms_dir":root.path(), "models":{},
+            "runs_dir":runs, "algorithms_dir":root.path(),
         }))?;
         tokio::time::timeout(Duration::from_secs(15), async {
             tokio::try_join!(execute(&manager, &config, backend, &id), async {
@@ -2133,7 +2133,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         ]);
         let id = manager.start_run(request)?.run_id;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":runs, "algorithms_dir":root.path(), "models":{},
+            "runs_dir":runs, "algorithms_dir":root.path(),
             "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
         }))?;
         execute(&manager, &config, backend, &id).await?;
@@ -2399,7 +2399,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             repository.into(),
         )?;
         let config = serde_json::from_value(json!({
-            "runs_dir":runs, "algorithms_dir":directory.path(), "models":{},
+            "runs_dir":runs, "algorithms_dir":directory.path(),
             "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
         }))?;
         let request = claim(&manager, &id).await?.unwrap();
@@ -2507,7 +2507,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         ]);
         let id = manager.start_run(request)?.run_id;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":runs, "algorithms_dir":root.path(), "models":{}, "record_execution":true
+            "runs_dir":runs, "algorithms_dir":root.path(), "record_execution":true
         }))?;
         execute(&manager, &config, backend, &id).await?;
         let export = root.path().join("export.json");
@@ -2774,7 +2774,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             }],
         )?;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":dir.path(), "algorithms_dir":dir.path(), "models":{},
+            "runs_dir":dir.path(), "algorithms_dir":dir.path(),
         }))?;
         let request = test_request("test");
         let run_id = manager.start_run(request)?.run_id;
@@ -2807,7 +2807,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             }],
         )?;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir": dir.path().join("runs"), "algorithms_dir": dir.path(), "models": {},
+            "runs_dir": dir.path().join("runs"), "algorithms_dir": dir.path(),
         }))?;
         let request = test_request("test");
         let run_id = manager.start_run(request.clone())?.run_id;
@@ -2859,7 +2859,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             }],
         )?;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir": runs, "algorithms_dir": dir.path(), "models": {}, "lease_ttl_ms": 600,
+            "runs_dir": runs, "algorithms_dir": dir.path(), "lease_ttl_ms": 600,
         }))?;
         let request = test_request("test");
         let run_id = manager.start_run(request.clone())?.run_id;
@@ -2994,7 +2994,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             }],
         )?;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":root, "algorithms_dir":"unused", "models":{},
+            "runs_dir":root, "algorithms_dir":"unused",
         }))?;
         if let Ok(run_id) = std::env::var(CHILD_RUN) {
             let mut worker = Worker::new(
@@ -3140,7 +3140,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             )
             .unwrap();
             let config: Configuration = serde_json::from_value(json!({
-                "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+                "runs_dir":directory.path(), "algorithms_dir":"unused",
             }))
             .unwrap();
             let run_id = manager.start_run(test_request("test")).unwrap().run_id;
@@ -3286,7 +3286,7 @@ exec python3 "$@"
         let run_directory = manager.run_directory(&id)?;
         let config = serde_json::from_value(json!({
             "runs_dir":root.path().join("runs"), "algorithms_dir":root.path(),
-            "models":{}, "python_executable":runner,
+            "python_executable":runner,
         }))?;
         tokio::time::timeout(Duration::from_secs(8), async {
             let (outcome, cancelled) =
@@ -3442,7 +3442,7 @@ exec python3 "$@"
             .insert("task".into(), json!({"mode": "generic"}));
         let run_id = manager.start_run(request).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
+            "runs_dir":directory.path(), "algorithms_dir":"unused",
             "python_executable":python,
         }))
         .unwrap();
