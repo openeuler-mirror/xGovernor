@@ -43,6 +43,18 @@ class InstallTest(unittest.TestCase):
             completion.touch()
             binary = bundle / "bin/xg-go"
             binary.write_text("""#!/bin/sh
+if [ "$3" = algorithms ]; then
+    exec python3 -B - "$2" <<'PYTHON'
+from pathlib import Path
+import json
+import sys
+
+config = Path(sys.argv[1])
+if "swebench_python" in json.loads(config.read_bytes()):
+    sys.exit(f"{config} is not valid for this version: unknown field `swebench_python`")
+print("[]")
+PYTHON
+fi
 printf '%s\\n' "$@" > "$HOME/plugin-args"
 plugins=$(dirname "$0")/../plugins
 case "$3" in
@@ -163,16 +175,9 @@ esac
                     settings["export_max_bytes"] = 42
                     settings["agent"] = "opencode"
                     settings["limits"] = {"command_timeout_s": 30}
-                    expected_configuration = settings.copy()
-                    settings["defaults"] = {"budget": {"max_tokens": 300_000}}
-                    settings["swebench_python"] = None
-                    settings["zsoft_tasks_dir"] = "/old/zsoft"
-                    settings["job_timeout_ms"] = 5000
-                    settings["limits"] = {
-                        **settings["limits"], "agent_turn_requests": 2, "agent_turn_timeout_s": 60,
-                    }
-                    old_configuration = json.dumps(settings)
-                    config.write_text(old_configuration)
+                    expected_configuration = settings
+                    custom_config = json.dumps(settings)
+                    config.write_text(custom_config)
                     config.chmod(0o640)
                 else:
                     output = self.run_in_terminal(command[:-1], env)
@@ -187,20 +192,8 @@ esac
             self.assertNotIn("Checking", output)
             self.assertTrue(opencode_state.is_file())
             self.assertTrue(xiaoo_state.is_file())
-            self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
+            self.assertEqual(config.read_text(), custom_config)
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
-            backups = list(config.parent.glob("config.json.*.bak"))
-            self.assertEqual(len(backups), 1)
-            backup = backups[0]
-            self.assertEqual(backup.read_text(), old_configuration)
-            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
-            info = output.split("\ninfo:\n", 1)[1].split("\n\n", 1)[0].splitlines()
-            for field in ("defaults.budget", "swebench_python"):
-                self.assertIn(
-                    f"    Removed deprecated field {field} from {config} (backup: {backup})",
-                    info,
-                )
-            custom_config = config.read_text()
             manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
             self.assertEqual(json.loads(manifest.read_bytes())["commit"], new_commit)
 
@@ -208,9 +201,7 @@ esac
                 command, check=False, env=env, capture_output=True, text=True
             )
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-            self.assertNotIn("info:", repeated.stdout)
             self.assertEqual(config.read_text(), custom_config)
-            self.assertEqual(list(config.parent.glob("config.json.*.bak")), backups)
 
             with self.subTest(scenario="different release versions"):
                 deployment = json.loads(manifest.read_bytes())
@@ -246,7 +237,6 @@ esac
                     check=True, env=custom_env, capture_output=True,
                 )
                 saved_config = json.loads(custom.read_bytes())
-                custom.write_text(json.dumps({**saved_config, "defaults": {"budget": {}}}))
                 (custom_home / ".local/share/xg-go/bin/xg-go-native").unlink()
                 rerun = subprocess.run(
                     [*command[:-1], "--agent", "xiaoo"],
@@ -267,7 +257,6 @@ esac
                     "Upgraded xg-go 0.1.0 (bbbbbbb) -> 0.1.0 (bbbbbbb) with 1 warning.",
                 )
                 self.assertIn("  Checking xiaoO model ... failed", rerun.stdout.splitlines())
-                self.assertLess(rerun.stdout.index("\ninfo:\n"), rerun.stdout.index("\nwarning:\n"))
                 self.assertEqual(rerun.stderr, "")
                 self.assertNotIn("\x1b", rerun.stdout)
                 self.assertNotIn("Which agent", rerun.stdout)
@@ -360,6 +349,34 @@ esac
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("python3 install.py --upgrade from the extracted new bundle",
                               rejected.stderr)
+
+            with self.subTest(scenario="upgrade with an incompatible configuration"):
+                legacy = json.loads(config.read_bytes())
+                legacy["swebench_python"] = None
+                original_config = json.dumps(legacy).encode()
+                config.write_bytes(original_config)
+                deployment = json.loads(manifest.read_bytes())
+                original_manifest = json.dumps({**deployment, "commit": old_commit}).encode()
+                manifest.write_bytes(original_manifest)
+                native = manifest.parent / "bin/xg-go-native"
+                original_inode = native.stat().st_ino
+
+                failed = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("The previous installation is unchanged.", failed.stderr)
+                self.assertEqual(failed.stderr.splitlines()[-8:], [
+                    "error:",
+                    f"    {config} is not valid for this version: unknown field `swebench_python`",
+                    "    Remove the field, or reinstall to reset the configuration:",
+                    f"      python3 {manifest.parent / 'uninstall.py'} --uninstall",
+                    "      then run the install command again",
+                    "    Reinstalling resets saved settings and credentials. Run xg-go setup afterwards.",
+                    "",
+                    "Upgrade failed.",
+                ])
+                self.assertEqual(config.read_bytes(), original_config)
+                self.assertEqual(manifest.read_bytes(), original_manifest)
+                self.assertEqual(native.stat().st_ino, original_inode)
 
     def test_opencode_model_probe_waits_for_adapter_lock(self):
         plugins = Path(__file__).resolve().parents[2] / "plugins"

@@ -21,7 +21,7 @@
 
 相对路径以配置文件所在目录为基准。
 
-从带内置评测任务的版本升级时，请删除旧配置顶层的 `swebench_python` 和 `zsoft_tasks_dir`。MCTS 当前只接受 `generic` 任务模式。
+MCTS 当前只接受 `generic` 任务模式。
 
 ### 配置生效时点
 

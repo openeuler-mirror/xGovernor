@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import UTC, datetime
 
 
 DEPLOYMENT = "deployment.json"
@@ -367,61 +366,6 @@ def write_json(path, data):
     temporary.replace(path)
 
 
-def stage_deprecated_field_removal(config, journal):
-    try:
-        with config.open("rb") as stream:
-            original = stream.read()
-            mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
-    except FileNotFoundError:
-        return {}, {}, None
-    settings = json.loads(original)
-    if not isinstance(settings, dict):
-        return {}, {}, None
-
-    removed = []
-    for field in ("swebench_python", "zsoft_tasks_dir", "job_timeout_ms"):
-        if field in settings:
-            del settings[field]
-            removed.append(field)
-
-    defaults = settings.get("defaults")
-    if "defaults" in settings and (defaults is None or defaults == {}):
-        del settings["defaults"]
-        removed.append("defaults")
-    elif isinstance(defaults, dict) and "budget" in defaults:
-        del defaults["budget"]
-        removed.append("defaults.budget")
-        if not defaults:
-            del settings["defaults"]
-
-    limits = settings.get("limits")
-    if isinstance(limits, dict):
-        for field in ("agent_turn_requests", "agent_turn_timeout_s"):
-            if field in limits:
-                del limits[field]
-                removed.append(f"limits.{field}")
-
-    if not removed:
-        return {}, {}, None
-
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    backup = config.with_name(f"{config.name}.{timestamp}.bak")
-    staged_backup = journal / "config-backup"
-    staged_backup.write_bytes(original)
-    staged_backup.chmod(0o600)
-    staged_config = journal / "config-migrated.json"
-    write_json(staged_config, settings)
-    staged_config.chmod(mode)
-    writes = {str(backup): staged_backup.name, str(config): staged_config.name}
-    before = {"sha256": hashlib.sha256(original).hexdigest(), "mode": mode}
-    prior_states = {str(backup): None, str(config): before}
-    notice = "\n".join(
-        f"Removed deprecated field {field} from {config} (backup: {backup})"
-        for field in removed
-    )
-    return writes, prior_states, notice
-
-
 def journal_paths(prefix):
     digest = hashlib.sha256(os.fsencode(prefix)).hexdigest()
     journal = Path.home() / f".xg-install-{digest}"
@@ -525,9 +469,6 @@ def apply_plan(journal, plan):
     temporary.unlink(missing_ok=True)
     shutil.copy2(journal / DEPLOYMENT, temporary)
     temporary.replace(destination)
-    if notice := plan.get("configuration_notice"):
-        for line in notice.split("\n"):
-            print(f"info: {line}")
 
 
 def recover(journal, retired):
@@ -570,19 +511,12 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     staged.mkdir()
     install_payload(source, staged, prefix, name, lock)
     external = {}
-    configuration_states = {}
-    configuration_notice = None
     directories = {prefix}
-    if name == "xg-go":
-        if upgrade:
-            external, configuration_states, configuration_notice = (
-                stage_deprecated_field_removal(Path(deployment["paths"]["config"]), journal)
-            )
-        else:
-            paths, references, external = configure_go(source, prefix, config, journal)
-            deployment["paths"].update(paths)
-            deployment["credential_refs"] = references
-            directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
+    if name == "xg-go" and not upgrade:
+        paths, references, external = configure_go(source, prefix, config, journal)
+        deployment["paths"].update(paths)
+        deployment["credential_refs"] = references
+        directories.update((prefix / "runs", config.parent, Path(paths["credentials"])))
 
     writes = {}
     for path in sorted(staged.rglob("*")):
@@ -626,8 +560,6 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
               for path, staged_file in sources.items()}
     states.update({str(path): [file_state(path), None] for path in obsolete})
-    for path, before in configuration_states.items():
-        states[path][0] = before
     plan = {
         "states": states,
         "mkdir": list(map(str, append_dirs)),
@@ -637,8 +569,6 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         "deployment": str(destination),
         "temporary": f".xg-install-{secrets.token_hex(16)}",
     }
-    if configuration_notice:
-        plan["configuration_notice"] = configuration_notice
     write_json(journal / PLAN, plan)
     apply_plan(journal, plan)
     retire(journal, retired)
