@@ -1,6 +1,7 @@
 """Select an Agent, register its plugin, and check its model."""
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 # The bundle installs this entry alongside the plugin installers.
@@ -41,15 +43,34 @@ def detect_agents():
         if executable := shutil.which(agent):
             command = [str(Path(executable).absolute()), *COMMANDS[agent]]
             try:
-                result = subprocess.run(
-                    [*command, "--version"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=5,
-                    check=True,
+                location = (
+                    tempfile.TemporaryDirectory(prefix="xg-opencode-version-")
+                    if agent == "opencode"
+                    else nullcontext()
                 )
+                with location as directory:
+                    env = None
+                    if directory is not None:
+                        env = dict(
+                            os.environ,
+                            HOME=directory,
+                            XDG_CONFIG_HOME=str(Path(directory, "config")),
+                            XDG_DATA_HOME=str(Path(directory, "data")),
+                            XDG_CACHE_HOME=str(Path(directory, "cache")),
+                            XDG_STATE_HOME=str(Path(directory, "state")),
+                            TMPDIR=directory,
+                        )
+                    result = subprocess.run(
+                        [*command, "--version"],
+                        cwd=directory,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=5,
+                        check=True,
+                    )
                 version = re.search(
                     r"\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b", result.stdout
                 )
@@ -202,6 +223,22 @@ def model_name(agent, command, directory, env, session_id):
     return ""
 
 
+@contextmanager
+def opencode_account_lock(env):
+    data_home = Path(env.get("XDG_DATA_HOME", ""))
+    if not data_home.is_absolute():
+        data_home = Path.home() / ".local/share"
+    if not data_home.is_absolute():
+        raise OSError("Cannot locate user data directory")
+    directory = data_home / "xg-go" / "opencode"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The native OpenCode adapter takes the same exclusive flock.
+    descriptor = os.open(directory / "auth.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def agent_reply(agent, command):
     prompt = "Reply with exactly OK. Do not use tools."
     env = os.environ.copy()
@@ -225,7 +262,15 @@ def agent_reply(agent, command):
     else:
         probe = [*command, "run", "--no-tools", "--format", "json", "--prompt", prompt]
         env["RUST_LOG"] = "off"
-    with tempfile.TemporaryDirectory(prefix="xg-agent-check-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="xg-agent-check-") as directory,
+        ExitStack() as locks,
+    ):
+        if agent == "opencode":
+            try:
+                locks.enter_context(opencode_account_lock(env))
+            except (OSError, RuntimeError):
+                return False, "could not lock OpenCode configuration and credentials"
         try:
             status, output, stderr = run_probe(probe, directory, env, 45)
         except subprocess.TimeoutExpired:
