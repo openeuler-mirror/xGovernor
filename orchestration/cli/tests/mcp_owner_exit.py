@@ -75,7 +75,7 @@ def exercise(root, cli, installer, native_fixture):
     config = root / ".config/xg-go/config.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps(dict(runs_dir=str(runs), algorithms_dir=str(root / "algorithms"),
-                                     models={}, backends=[dict(kind="worktree", driver="own")])))
+                                     backends=[dict(kind="worktree", driver="own")])))
     algorithm = root / "algorithms/fixture/__main__.py"
     algorithm.parent.mkdir(parents=True)
     algorithm.write_text(ALGORITHM)

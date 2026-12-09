@@ -1312,7 +1312,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     let config = directory.path().join("config.json");
     std::fs::write(
         &config,
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{},"backends":[{"kind":"e2b","driver":"own"}]}"#,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","backends":[{"kind":"e2b","driver":"own"}]}"#,
     )
     .unwrap();
     let router = || {

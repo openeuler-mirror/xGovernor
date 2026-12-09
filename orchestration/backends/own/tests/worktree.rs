@@ -1263,7 +1263,7 @@ async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
         "runs_dir": root.0.join("runs"),
         "algorithms_dir": root.0,
         "python_executable": "/bin/false",
-        "models": {},
+
         "lease_ttl_ms": 60_000,
         "tasks": {"generic": {
             "image": "fixture",

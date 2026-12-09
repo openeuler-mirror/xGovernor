@@ -36,7 +36,7 @@ fn viewer_uses_installed_module_from_an_isolated_directory() -> orchestration_ru
     fs::write(
         &configuration,
         serde_json::to_vec(&json!({
-            "runs_dir": "runs", "algorithms_dir": "unused", "models": {},
+            "runs_dir": "runs", "algorithms_dir": "unused",
             "python_executable": python,
         }))?,
     )?;

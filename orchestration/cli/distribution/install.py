@@ -340,8 +340,7 @@ def configure_go(source, prefix, config, journal):
                 backend["e2b"]["opencode_executable"] = str(Path(opencode).absolute())
     approval_key = credentials / "workspace-approval.key"
     configuration["workspace_approval_key_ref"] = f"file:{approval_key}"
-    settings = [*configuration.get("models", {}).values(),
-                *(backend["e2b"] for backend in configuration["backends"] if "e2b" in backend)]
+    settings = (backend["e2b"] for backend in configuration["backends"] if "e2b" in backend)
     keys = {approval_key: secrets.token_bytes(32)}
     for item in settings:
         path = credentials / Path(item["credential_ref"].removeprefix("file:")).name

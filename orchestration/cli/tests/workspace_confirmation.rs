@@ -130,7 +130,7 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
     let root = temp.path();
     std::fs::write(
         root.join("config.json"),
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms"}"#,
     )
     .unwrap();
     let mut request = json!({
@@ -194,7 +194,7 @@ fn cli_and_stdio_normalize_the_same_start_requests() {
     std::fs::write(root.join("algorithms/mcts/__main__.py"), "").unwrap();
     std::fs::write(
         root.join("config.json"),
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms","models":{}}"#,
+        r#"{"runs_dir":"runs","algorithms_dir":"algorithms"}"#,
     )
     .unwrap();
     let request = json!({

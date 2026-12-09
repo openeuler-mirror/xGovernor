@@ -468,8 +468,6 @@ assert not sys.stdin.readline()
         let runs = path.join("runs");
         let mut config: Configuration = serde_json::from_value(json!({
             "runs_dir": runs, "algorithms_dir": path.join("algorithms"), "agent":"xiaoo",
-            "models": {"solver": {"provider":"openai-compatible","model":"test",
-                "api_base":"https://example.invalid","credential_ref":format!("file:{}", path.join("model.key").display())}},
             "backends": [{"kind":"e2b","driver":"own","e2b":{
                 "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
                 "credential_ref":"env:NOT_NEEDED","timeout_secs":60

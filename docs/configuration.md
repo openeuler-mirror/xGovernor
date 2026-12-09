@@ -10,7 +10,6 @@
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
 | `agent` | 可选。默认解题 Agent，取值为 `opencode` 或 `xiaoo`。省略时从 PATH 依次查找 OpenCode、xiaoO。 |
-| `models` | 按部署自选别名保留的模型配置。xiaoO 和 OpenCode 使用各自的模型配置。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
 | `tasks` | 可选。可通过 `tasks.generic.default_network_policy` 配置 generic 任务的默认网络策略。 |
@@ -41,29 +40,6 @@
 
 MCTS 的 `preset` 接受 Low、Medium、High 和 Custom，忽略大小写。每层先展开档次，再应用该层的单项参数。本次请求选择的档次优先于部署配置；运行记录保存展开后的参数。命令行使用 `--preset Custom` 时沿用当前配置文件的 `algorithm_parameters.mcts`（上例为 Medium，并发为 2）。配置文件默认在 `~/.config/xg-go/config.json`，也可以用 `xg-go --config <路径> run --preset Custom "<目标>"` 指定。未配置的参数沿用默认值。
 
-### 模型与凭据
-
-`models` 下每个条目以别名区分：
-
-```json
-{
-  "provider": "openai-compatible",
-  "model": "model-name",
-  "api_base": "https://models.example.invalid/v1",
-  "credential_ref": "file:/home/your-user/.config/xg-go/credentials/solver.key"
-}
-```
-
-- `api_base`：OpenAI 兼容端点，须为不含用户名、查询参数的 HTTP(S) 地址。
-- `credential_ref`：`file:/绝对路径` 指向密钥文件（属于部署账户，权限 `0600` 或 `0400`），或 `env:变量名` 从环境变量读取。不要把密钥写进 JSON、请求或日志。
-- 可选 `api`（`openai-completions` 默认、`openai-responses`、`anthropic-messages`）、`revision`（正整数，默认 1）和 `capabilities`（`reasoning`、`input`、`context_window`、`max_tokens`）。各 Agent 支持的范围不同：
-
-| Agent | 协议 | `capabilities` 支持 |
-| --- | --- | --- |
-| OpenCode 解题 | 由 OpenCode 决定 | 使用 OpenCode 中设置的默认模型和登录凭据。 |
-| xiaoO 解题和会话 | 由 xiaoO 决定 | 使用启动用户在 xiaoO 中配置的模型和凭据。 |
-| Pi 会话 | `openai-completions`、`openai-responses`、`anthropic-messages` | 支持 `reasoning`、文本或图像输入、上下文和输出 token 上限。省略的字段优先取 Pi 内置目录值。目录中没有的模型必须显式声明 `context_window`，推理与输入类型分别缺省为关闭与文本。 |
-
 `workspace_approval_key_ref` 引用本机代码上传的批准密钥，由安装器生成，无需修改；缺失时无法批准上传。更换该密钥或上传目标的凭据后，需重新确认上传。
 
 ### 后端
@@ -88,8 +64,7 @@ worktree、Docker 和 E2B 使用同一套 Agent 选择规则。xg-server 发起�
   "driver": "own",
   "docker": {
     "image": "coding-sandbox:local",
-    "socket": "/var/run/docker.sock",
-    "model": "solver"
+    "socket": "/var/run/docker.sock"
   }
 }
 ```
@@ -102,7 +77,7 @@ worktree、Docker 和 E2B 使用同一套 Agent 选择规则。xg-server 发起�
 
 | 范围 | 配置与默认值 |
 | --- | --- |
-| 每次模型输出 | xiaoO 使用自己的模型配置。Pi 读取 `models.<name>.capabilities.max_tokens`，提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。 |
+| 每次模型输出 | xiaoO 使用自己的模型配置。Pi 读取[会话模型清单](#会话模型清单)中的 `capabilities.max_tokens`，提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。 |
 | 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
 | Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`。 |
 | 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 分别设模型请求和命令的秒数。模型请求时限用于 xiaoO 解题的每次非流式尝试。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
@@ -193,7 +168,7 @@ xg-go 运行使用 `config.json` 中的 E2B 设置，xg-server 会话使用 `ser
 
 ### 会话模型清单
 
-`XGOVERNOR_SESSION_MODELS` 指向的 JSON 文件（权限 `0600` 或 `0400`），字段与[模型与凭据](#模型与凭据)相同。打开会话时用 `"llm":{"profile":"solver"}` 选择。
+`XGOVERNOR_SESSION_MODELS` 指向的 JSON 文件（权限 `0600` 或 `0400`）。以部署自选别名区分条目。打开 Pi 会话时用 `"llm":{"profile":"solver"}` 选择。
 
 ```json
 {
@@ -211,6 +186,10 @@ xg-go 运行使用 `config.json` 中的 E2B 设置，xg-server 会话使用 `ser
   }
 }
 ```
+
+- `api_base`：OpenAI 兼容端点，须为不含用户名、查询参数的 HTTP(S) 地址。
+- `credential_ref`：`file:/绝对路径` 指向密钥文件（属于部署账户，权限 `0600` 或 `0400`），或 `env:变量名` 从环境变量读取。不要把密钥写进 JSON、请求或日志。
+- 可选 `api`（`openai-completions` 默认、`openai-responses`、`anthropic-messages`）、`revision`（正整数，默认 1）和 `capabilities`（`reasoning`、`input`、`context_window`、`max_tokens`）。Pi 支持推理、文本或图像输入以及上下文和输出 token 上限。省略的字段优先取 Pi 内置目录值。目录中没有的模型必须显式声明 `context_window`。
 
 ### Docker 会话模板
 

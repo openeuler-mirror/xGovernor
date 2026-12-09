@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn confirmation_redacts_secrets_and_omits_token() {
         let config = serde_json::from_value(json!({
-            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{},
+            "runs_dir":"runs", "algorithms_dir":"algorithms",
         }))
         .unwrap();
         let (request, _) = Command::parse("repair --task generic --ref fixture", false)

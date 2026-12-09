@@ -505,7 +505,7 @@ mod tests {
             let credential = dir.path().join("e2b.key");
             write_key(&credential, b"credential-before");
             let config = serde_json::from_value(json!({
-                "runs_dir":dir.path(), "algorithms_dir":dir.path(), "models":{},
+                "runs_dir":dir.path(), "algorithms_dir":dir.path(),
                 "workspace_approval_key_ref":format!("file:{}", key.display()),
                 "backends":[{"kind":"e2b","driver":"own","e2b":{
                     "api_url":"https://control.invalid", "domain":"data.invalid", "envd_scheme":"https",

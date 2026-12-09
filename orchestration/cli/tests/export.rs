@@ -58,7 +58,7 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
 
     let config = root.path().join("config.json");
     let mut settings = json!({
-        "runs_dir": "runs", "algorithms_dir": "unused", "models": {}, "export_max_bytes": patch_bytes,
+        "runs_dir": "runs", "algorithms_dir": "unused", "export_max_bytes": patch_bytes,
     });
     fs::write(&config, serde_json::to_vec(&settings)?)?;
     let export = |name: &str| -> std::io::Result<_> {

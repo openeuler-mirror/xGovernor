@@ -380,7 +380,7 @@ mod tests {
             "approval":{}
         })).unwrap();
         let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":directory.path(), "models":{},
+            "runs_dir":directory.path(), "algorithms_dir":directory.path(),
             "backends":[{"kind":"e2b","driver":"own","e2b":{
                 "api_url":"https://api.custom.example", "domain":"custom.example",
                 "envd_scheme":"https", "credential_ref":format!("env:{KEY_ENV}"), "timeout_secs":600
