@@ -25,6 +25,17 @@ INSTALL_HELP = (
 )
 
 
+def colored(text, color, stream):
+    return f"\033[{color}m{text}\033[0m" if stream.isatty() else text
+
+
+def report_group(level, messages, color, stream):
+    if messages:
+        print(f"\n{colored(level + ':', color, stream)}", file=stream)
+        for message in messages:
+            print(f"    {message}", file=stream)
+
+
 def detect_agents():
     detected = {}
     for agent, name in AGENTS.items():
@@ -68,20 +79,19 @@ def detect_agents():
     return detected
 
 
-def choose_agent(agents):
+def choose_agent(agents, warn):
     try:
         with open("/dev/tty", encoding="utf-8") as tty:
-            print("\nFound agents: " + ", ".join(name for _, name in agents.values()))
+            print("Found agents: " + ", ".join(name for _, name in agents.values()))
             print(
-                f"Which agent should xg-go use by default? [{'/'.join(agents)}, Enter to skip]: ",
-                end="",
+                f"Which agent should xg-go use by default? [{'/'.join(agents)}, Enter to skip]",
                 flush=True,
             )
             choice = tty.readline().strip().lower() or None
     except OSError:
         return None
     if choice and choice not in agents:
-        print("  Selected agent is not installed. Run: xg-go setup")
+        warn("Selected agent is not installed. Run: xg-go setup")
         return None
     return choice
 
@@ -97,22 +107,37 @@ def register_plugin(config, agent, log):
         agent,
     ]
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env=env,
+            check=False,
+        )
+    except OSError:
+        print(f"  {label} ... failed", file=sys.stderr, flush=True)
+        raise
+    success = result.returncode == 0
     if log:
         with log.open("a") as output:
-            result = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=output,
-                env=env,
-                check=False,
-            )
-            if result.returncode == 0:
+            if result.stdout:
+                print(result.stdout.rstrip("\n"), file=output)
+            if success:
                 print(f"Registered agent plugin: {agent}", file=output)
-    else:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env, check=False)
-    print(f"  {label} ... {'failed' if result.returncode else 'done'}", flush=True)
-    return result.returncode == 0
+    print(
+        f"  {label} ... {'done' if success else 'failed'}",
+        file=sys.stdout if success else sys.stderr,
+        flush=True,
+    )
+    if not success:
+        detail = next((line for line in result.stdout.splitlines() if line.strip()), "")
+        detail = detail.removeprefix("error: ")
+        return f"Could not register the {AGENTS[agent]} plugin" + (f": {detail}" if detail else "")
+    return None
 
 
 def run_probe(command, directory, env, timeout):
@@ -305,20 +330,22 @@ def agent_reply(agent, command):
     ] or "model name unavailable"
 
 
-def setup(config, version, requested, log, upgrade):
+def setup(config, requested, log, upgrade, warnings, errors):
+    warn = warnings.append
     agents = detect_agents()
     selected = None
     if requested != "skip":
         for agent in AGENTS:
-            if not register_plugin(config, agent, log):
+            if failure := register_plugin(config, agent, log):
+                errors.append(failure)
                 return 1
         if requested:
             if requested in agents:
                 selected = requested
             else:
-                print(f"  {AGENTS[requested]} is not installed. Run: xg-go setup")
+                warn(f"{AGENTS[requested]} is not installed. Run: xg-go setup")
         elif not upgrade and agents:
-            selected = choose_agent(agents)
+            selected = choose_agent(agents, warn)
 
     if selected:
         settings = json.loads(config.read_bytes())
@@ -326,31 +353,25 @@ def setup(config, version, requested, log, upgrade):
         _replace(config, json_bytes(settings), durable=True)
         command, name = agents[selected]
         print(f"  Checking {AGENTS[selected]} model ... ", end="", flush=True)
-        ok, detail = agent_reply(selected, command)
-        print(f"ok ({detail})" if ok else f"failed: {detail}")
-
-    print()
-    if version:
-        heading = f"xg-go {version}"
-        if not agents:
-            print(f"{heading} is installed, but no supported agent was found.")
-        else:
-            print(f"{heading} is {'ready' if selected and ok else 'installed'}.")
-    else:
-        print("Setup complete.")
-    if selected:
-        state = f"model {detail}" if ok else "model not working"
-        print(f"  Agent   {name} ({state})")
+        try:
+            ok, detail = agent_reply(selected, command)
+        except KeyboardInterrupt:
+            print("failed", flush=True)
+            raise
+        print(f"ok ({detail})" if ok else "failed", flush=True)
         if ok:
-            print(
-                f'  Try     in {AGENTS[selected]}: /xg-go <task>     or: xg-go run "<task>"'
-            )
+            print(f"Agent: {name} ({detail})")
+            print(f'Try /xg-go <task> in {AGENTS[selected]} or xg-go run "<task>".')
         else:
-            print("  To check again, run: xg-go setup")
+            warn(f"{AGENTS[selected]} model check failed: {detail}. Run: xg-go setup")
     if not agents:
-        print("  xg-go works through OpenCode or xiaoO. Install one of them, then run:")
-        print("    xg-go setup")
-        print(f"  How to install them: {INSTALL_HELP}")
+        text = "No supported agent found. Install OpenCode or xiaoO, then run: xg-go setup"
+        if requested is None:
+            warn(text)
+        else:
+            print(text)
+        print(f"Agent installation guide: {INSTALL_HELP}")
+
     return 0
 
 
@@ -362,13 +383,35 @@ def main():
     parser.add_argument("--log", type=Path)
     parser.add_argument("--upgrade", action="store_true")
     args = parser.parse_args()
+    warnings = []
+    errors = []
     try:
-        return setup(args.config, args.install_version, args.agent, args.log, args.upgrade)
+        status = setup(args.config, args.agent, args.log, args.upgrade, warnings, errors)
     except KeyboardInterrupt:
-        parser.exit(2, "\nSetup cancelled. Run: xg-go setup\n")
+        errors.append("Setup cancelled. Run: xg-go setup")
+        status = 2
     except (OSError, ValueError, AttributeError) as error:
-        print(f"Could not set up the Agent: {error}", file=sys.stderr)
-        return 2
+        errors.append(str(error))
+        status = 2
+    warnings = list(dict.fromkeys(warnings))
+    if args.log:
+        with args.log.open("a") as log:
+            for level, messages in (("warning", warnings), ("error", errors)):
+                for message in messages:
+                    print(f"Setup {level}: {message}", file=log)
+    if not args.install_version:
+        stream = sys.stderr if status else sys.stdout
+        report_group("warning", warnings, 33, stream)
+        report_group("error", errors, 31, stream)
+        if status:
+            summary, color = "Setup failed.", 31
+        elif warnings:
+            suffix = "s" if len(warnings) != 1 else ""
+            summary, color = f"Setup complete with {len(warnings)} warning{suffix}.", 33
+        else:
+            summary, color = "Setup complete.", 32
+        print(f"\n{colored(summary, color, stream)}", file=stream)
+    return status
 
 
 if __name__ == "__main__":

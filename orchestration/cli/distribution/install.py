@@ -139,7 +139,7 @@ def stage_integration(staged, prefix, owned):
         if path == target:
             continue
         if os.path.lexists(path) and str(path) not in owned:
-            print(f"Skipping existing file: {path}")
+            print(f"warning: Skipping existing file: {path}")
             continue
         if path == link:
             source.symlink_to(target)
@@ -250,7 +250,7 @@ def viewer_service(prefix, config, *, remove=False):
         return manual
     fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
     if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
-        return f"A different viewer service is already registered. {manual}"
+        return f"warning: A different viewer service is already registered. {manual}"
     owned_path(unit, stat.S_ISREG)
     if not owned:
         unit.parent.mkdir(parents=True, exist_ok=True)
@@ -526,7 +526,8 @@ def apply_plan(journal, plan):
     shutil.copy2(journal / DEPLOYMENT, temporary)
     temporary.replace(destination)
     if notice := plan.get("configuration_notice"):
-        print(notice)
+        for line in notice.split("\n"):
+            print(f"info: {line}")
 
 
 def recover(journal, retired):
@@ -729,11 +730,12 @@ def main(*, upgrade_existing=False):
                 if upgrade_existing:
                     config = deployment["paths"].get("config")
                     upgrade = different_commit or missing_files
-                    if different_commit:
-                        print(
-                            f"Upgrading {name} {deployment['version']}/{deployment['commit']} -> "
-                            f"{distribution['version']}/{distribution['commit']}"
-                        )
+                    if name == "xg-go":
+                        old, new = deployment["version"], distribution["version"]
+                        if old == new:
+                            old = f"{old} ({str(deployment['commit'])[:7]})"
+                            new = f"{new} ({str(distribution['commit'])[:7]})"
+                        print(f"xg-go upgrade versions: {old} -> {new}")
             if name == "xg-go" and config is None and not upgrade:
                 config = configuration_path(
                     Path.home() / DEFAULT_CONFIG, prefix
@@ -779,8 +781,12 @@ def main(*, upgrade_existing=False):
         finally:
             os.close(descriptor)
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"{error}\n")
-    print(f"Installed {name} {distribution['version']} into {prefix}")
+        parser.exit(1, f"error: {error}\n")
+    if not upgrade_existing or name == "xg-server":
+        if upgrade_existing and (upgrade or deployment is not None):
+            print(f"Upgraded {name} {distribution['version']} in {prefix}")
+        else:
+            print(f"Installed {name} {distribution['version']} into {prefix}")
     if config is not None:
         print(f"Configuration: {config}")
     if name == "xg-go":
