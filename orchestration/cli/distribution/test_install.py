@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -117,7 +118,18 @@ esac
             command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
             opencode_state = home / ".config/opencode/.xg-go-install.json"
             xiaoo_state = home / ".config/xiaoo/.xg-go-install.json"
-            for commit in ("old-commit", "new-commit"):
+            failed = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            progress, rollback, log, blank, heading, detail, gap, conclusion = failed.stderr.splitlines()
+            self.assertEqual(progress, "  Verifying xg-go package ... failed")
+            self.assertEqual(rollback, "Nothing was installed.")
+            self.assertTrue(log.startswith("Log: "))
+            self.assertTrue(Path(log.removeprefix("Log: ")).is_file())
+            self.assertEqual((blank, heading, gap, conclusion), ("", "error:", "", "Installation failed."))
+            self.assertEqual(detail, f"    could not obtain {archive.name}")
+            self.assertNotIn("\x1b", failed.stdout + failed.stderr)
+            old_commit, new_commit = "a" * 40, "b" * 40
+            for commit in (old_commit, new_commit):
                 (bundle / install.DISTRIBUTION).write_text(
                     json.dumps(
                         {
@@ -137,10 +149,13 @@ esac
                 archive.with_suffix(".gz.sha256").write_text(
                     f"{digest}  {archive.name}\n"
                 )
-                if commit == "old-commit":
+                if commit == old_commit:
                     result = subprocess.run(
                         command, check=True, env=env, capture_output=True, text=True
                     )
+                    self.assertEqual(result.stdout.splitlines()[-1], "Installed xg-go 0.1.0.")
+                    self.assertEqual(result.stderr, "")
+                    self.assertNotIn("\x1b", result.stdout)
                     self.assertFalse(opencode_state.exists())
                     self.assertFalse(xiaoo_state.exists())
                     settings = json.loads(config.read_bytes())
@@ -162,8 +177,13 @@ esac
                 else:
                     output = self.run_in_terminal(command[:-1], env)
 
-            self.assertIn("Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", output)
+            self.assertTrue(output.splitlines()[0].startswith("Upgrading xg-go 0.1.0"))
             self.assertIn("Start the viewer with: xg-go view", output.splitlines())
+            self.assertEqual(
+                output.splitlines()[-1], "Upgraded xg-go 0.1.0 (aaaaaaa) -> 0.1.0 (bbbbbbb)."
+            )
+            self.assertNotIn(old_commit, output)
+            self.assertNotIn(new_commit, output)
             self.assertNotIn("Checking", output)
             self.assertTrue(opencode_state.is_file())
             self.assertTrue(xiaoo_state.is_file())
@@ -174,25 +194,31 @@ esac
             backup = backups[0]
             self.assertEqual(backup.read_text(), old_configuration)
             self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
-            self.assertIn(
-                f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
-                output,
-            )
-            self.assertIn(
-                f"Removed deprecated field swebench_python from {config} (backup: {backup})",
-                output,
-            )
+            info = output.split("\ninfo:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+            for field in ("defaults.budget", "swebench_python"):
+                self.assertIn(
+                    f"    Removed deprecated field {field} from {config} (backup: {backup})",
+                    info,
+                )
             custom_config = config.read_text()
             manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
-            self.assertEqual(json.loads(manifest.read_bytes())["commit"], "new-commit")
+            self.assertEqual(json.loads(manifest.read_bytes())["commit"], new_commit)
 
             repeated = subprocess.run(
                 command, check=False, env=env, capture_output=True, text=True
             )
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-            self.assertNotIn("Upgrading", repeated.stdout)
+            self.assertNotIn("info:", repeated.stdout)
             self.assertEqual(config.read_text(), custom_config)
             self.assertEqual(list(config.parent.glob("config.json.*.bak")), backups)
+
+            with self.subTest(scenario="different release versions"):
+                deployment = json.loads(manifest.read_bytes())
+                manifest.write_text(json.dumps({**deployment, "version": "0.0.9", "commit": old_commit}))
+                upgraded = subprocess.run(
+                    command, check=True, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(upgraded.stdout.splitlines()[-1], "Upgraded xg-go 0.0.9 -> 0.1.0.")
 
             with self.subTest(scenario="same release with missing payload"):
                 native = manifest.parent / "bin/xg-go-native"
@@ -220,6 +246,8 @@ esac
                     check=True, env=custom_env, capture_output=True,
                 )
                 saved_config = json.loads(custom.read_bytes())
+                custom.write_text(json.dumps({**saved_config, "defaults": {"budget": {}}}))
+                (custom_home / ".local/share/xg-go/bin/xg-go-native").unlink()
                 rerun = subprocess.run(
                     [*command[:-1], "--agent", "xiaoo"],
                     check=False, env=custom_env, capture_output=True, text=True,
@@ -230,6 +258,18 @@ esac
                     f"Start the viewer with: xg-go --config {shlex.quote(str(custom))} view",
                     rerun.stdout.splitlines(),
                 )
+                self.assertIn(
+                    "    xiaoO model check failed: the agent did not reply OK. Run: xg-go setup",
+                    rerun.stdout.splitlines(),
+                )
+                self.assertEqual(
+                    rerun.stdout.splitlines()[-1],
+                    "Upgraded xg-go 0.1.0 (bbbbbbb) -> 0.1.0 (bbbbbbb) with 1 warning.",
+                )
+                self.assertIn("  Checking xiaoO model ... failed", rerun.stdout.splitlines())
+                self.assertLess(rerun.stdout.index("\ninfo:\n"), rerun.stdout.index("\nwarning:\n"))
+                self.assertEqual(rerun.stderr, "")
+                self.assertNotIn("\x1b", rerun.stdout)
                 self.assertNotIn("Which agent", rerun.stdout)
                 self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
                                  ["--config", str(custom), "install", "--target", "xiaoo"])
@@ -245,10 +285,12 @@ esac
                 self.assertIn("Registering OpenCode plugin", output)
                 self.assertIn("Registering xiaoO plugin", output)
                 self.assertNotIn("Checking", output)
+                self.assertEqual(output.splitlines()[-1], "Setup complete.")
                 self.assertTrue(opencode_state.is_file())
                 self.assertTrue(xiaoo_state.is_file())
                 self.assertEqual(config.read_text(), custom_config)
-                output = self.run_in_terminal(setup_cmd, env, "xiaoo\n")
+                output = self.run_in_terminal(setup_cmd, env, "xiaoo\n", color=33)
+                self.assertEqual(output.splitlines()[-1], "Setup complete with 1 warning.")
                 self.assertIn("Checking xiaoO model", output)
                 self.assertNotIn("Checking OpenCode", output)
                 self.assertTrue(opencode_state.is_file())
@@ -259,7 +301,7 @@ esac
                 unix_bin = root / "unix-bin"
                 unix_bin.mkdir()
                 for tool in (
-                    "cat", "cp", "dirname", "mktemp", "python3", "rm", "sed",
+                    "awk", "cat", "cp", "dirname", "mktemp", "python3", "rm", "sed",
                     "readlink", "sh", "sha256sum", "tail", "uname",
                 ):
                     (unix_bin / tool).symlink_to(shutil.which(tool))
@@ -272,13 +314,42 @@ esac
                         XDG_DATA_HOME=str(empty_home / ".local/share"),
                         PATH=f'{empty_home / ".local/bin"}:{unix_bin}',
                     ),
+                    color=33,
                 )
-                self.assertIn("no supported agent was found", output)
-                self.assertIn("Install one of them, then run:", output)
+                self.assertIn(
+                    "    No supported agent found. Install OpenCode or xiaoO, then run: xg-go setup",
+                    output.splitlines(),
+                )
+                self.assertEqual(output.splitlines()[-1], "Installed xg-go 0.1.0 with 1 warning.")
                 self.assertTrue((empty_home / ".config/opencode/.xg-go-install.json").is_file())
                 self.assertTrue((empty_home / ".config/xiaoo/.xg-go-install.json").is_file())
                 self.assertNotIn("agent", json.loads((empty_home / ".config/xg-go/config.json").read_bytes()))
                 self.assertNotIn("Checking", output)
+
+            with self.subTest(scenario="plugin failure after a package warning"):
+                failure_home = root / "failure-home"
+                invalid_plugin = failure_home / ".config/xiaoo/mcp.json"
+                invalid_plugin.parent.mkdir(parents=True)
+                invalid_plugin.write_text('{"mcpServers":false}')
+                completion = failure_home / ".local/share/bash-completion/completions/xg-go"
+                completion.parent.mkdir(parents=True)
+                completion.touch()
+                result = subprocess.run(
+                    interactive,
+                    env=dict(
+                        env, HOME=str(failure_home),
+                        XDG_CONFIG_HOME=str(failure_home / ".config"),
+                        XDG_DATA_HOME=str(failure_home / ".local/share"),
+                        PATH=f"{failure_home / '.local/bin'}:{env['PATH']}",
+                    ),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Rolled back; nothing was installed.", result.stderr)
+                self.assertLess(result.stderr.index("\nwarning:\n"), result.stderr.index("\nerror:\n"))
+                self.assertEqual(result.stderr.count("mcpServers must be an object"), 1)
+                self.assertTrue(result.stderr.endswith("\n\nInstallation failed.\n"))
+                self.assertNotIn("\x1b", result.stdout + result.stderr)
 
             with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
                 uninstaller = manifest.parent / "uninstall.py"
@@ -383,7 +454,7 @@ esac
                                             capture_output=True, text=True)
                 self.assertFalse(unit.exists())
 
-    def run_in_terminal(self, command, env, reply=None):
+    def run_in_terminal(self, command, env, reply=None, color=32):
         # script provides a controlling terminal even when the test runner has none.
         result = subprocess.run(
             [shutil.which("script"), "-qe", "-c", shlex.join(command), "/dev/null"],
@@ -392,7 +463,8 @@ esac
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual("Which agent" in result.stdout, reply is not None, result.stdout)
-        return result.stdout
+        self.assertTrue(result.stdout.splitlines()[-1].startswith(f"\x1b[{color}m"))
+        return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
 
     def test_command_link_selects_path_or_falls_back(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(os, 'access', return_value=True):

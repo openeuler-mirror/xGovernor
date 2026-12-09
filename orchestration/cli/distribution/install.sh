@@ -9,10 +9,146 @@ packages=xg-go
 agent=default
 no_viewer=
 
+work=
+log=
+rollback=
+failure=
+conclusion=
+existing_attempted=
+operation=Installation
+prefix=${HOME:-}/.local/share
+manifest="$prefix/xg-go/deployment.json"
+if [ -n "${HOME:-}" ] && { [ -e "$manifest" ] || [ -L "$manifest" ]; }; then
+    operation=Upgrade
+fi
+
+colored() {
+    if [ -n "$1" ] && [ -t 1 ]; then
+        printf '\033[%sm%s\033[0m\n' "$1" "$2"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
+group() {
+    [ -n "$3" ] || return 0
+    printf '\n'
+    colored "$2" "$1:"
+    printf '%s\n' "$3" | sed 's/^/    /'
+}
+
 fail() {
-    printf '%s\n' "install.sh: $*" >&2
+    failure=$*
     exit 1
 }
+
+create_log() {
+    mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX"
+}
+
+cleanup() {
+    status=$?
+    trap - 0 HUP INT TERM
+    notes=
+    errors=
+    extra_warning=
+    if [ "$status" -ne 0 ]; then
+        errors=${failure:-Installer exited with status $status}
+        rolled_back=
+        rollback_failed=
+        if [ -z "$log" ]; then
+            log=$(create_log 2>/dev/null || TMPDIR=/tmp create_log 2>/dev/null) ||
+                log=
+        fi
+        case " $rollback " in
+            *" xg-go "*)
+                for target in $(sed -n 's/^Registered agent plugin: \(opencode\|xiaoo\)$/\1/p' "$log"); do
+                    if ! PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target" --uninstall >>"$log" 2>&1; then
+                        rollback_failed=yes
+                        errors="$errors
+Could not remove the $target plugin."
+                    fi
+                done
+                ;;
+        esac
+        for name in $rollback; do
+            if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
+                continue
+            fi
+            if python3 "$work/$name/install.py" --uninstall >>"$log" 2>&1; then
+                rolled_back=yes
+            else
+                rollback_failed=yes
+                errors="$errors
+Could not roll back $name. Rerun this command to resume."
+            fi
+        done
+        if [ -n "$rollback_failed" ]; then
+            notes='Rollback incomplete.'
+        elif [ -n "$existing_attempted" ]; then
+            # Only newly installed packages are removed by rollback.
+            if [ -n "$rolled_back" ]; then
+                notes='Rolled back new packages; changes to existing installations may remain.'
+            else
+                notes='Changes to the existing installation may remain.'
+            fi
+        elif [ "$operation" = Upgrade ]; then
+            notes='The previous installation is unchanged.'
+        elif [ -n "$rolled_back" ]; then
+            notes='Rolled back; nothing was installed.'
+        else
+            notes='Nothing was installed.'
+        fi
+    fi
+    if [ -n "$work" ] && ! rm -rf -- "$work" 2>/dev/null; then
+        if [ "$status" -eq 0 ]; then
+            extra_warning="Could not remove $work."
+        else
+            errors="$errors
+Could not remove $work."
+        fi
+    fi
+    infos=
+    warnings=
+    if [ -n "$log" ]; then
+        infos=$(sed -n 's/^info: //p' "$log" | awk 'NF && !seen[$0]++')
+        warnings=$(sed -n 's/^warning: //p; s/^Setup warning: //p' "$log")
+    fi
+    if [ "$status" -ne 0 ]; then
+        warnings=$(printf '%s\n' "$warnings" | awk 'NF && !seen[$0]++')
+        if [ -n "$log" ]; then
+            printf '%s failed:\n%s\n' "$operation" "$errors" >>"$log" 2>/dev/null || :
+        fi
+        printf '%s\n' "$notes" "Log: ${log:-Unavailable}" >&2
+        group info '' "$infos" >&2
+        group warning 33 "$warnings" >&2
+        group error 31 "$(printf '%s\n' "$errors" | awk 'NF && !seen[$0]++')" >&2
+        printf '\n' >&2
+        colored 31 "$operation failed." >&2
+    elif [ -n "$conclusion" ]; then
+        if ! rm -f -- "$log" 2>/dev/null; then
+            extra_warning="$extra_warning
+Could not remove $log."
+        fi
+        warnings=$(printf '%s\n' "$warnings" "$extra_warning" | awk 'NF && !seen[$0]++')
+        count=$(printf '%s\n' "$warnings" | awk 'NF { count++ } END { print count+0 }')
+        color=33
+        case "$count" in
+            0) color=32 ;;
+            1) conclusion="$conclusion with 1 warning" ;;
+            *) conclusion="$conclusion with $count warnings" ;;
+        esac
+        group info '' "$infos"
+        group warning 33 "$warnings"
+        printf '\n'
+        colored "$color" "$conclusion."
+    fi
+    exit "$status"
+}
+trap cleanup 0
+trap 'failure="Installer interrupted"; exit 129' HUP
+trap 'failure="Installer interrupted"; exit 130' INT
+trap 'failure="Installer interrupted"; exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -81,48 +217,16 @@ esac
 case "$version" in
     ''|*[!a-zA-Z0-9.+-]*) fail "use install.sh from a built release" ;;
 esac
-os=$(uname -s)
-arch=$(uname -m)
+os=$(uname -s 2>/dev/null) || fail "could not determine the host OS"
+arch=$(uname -m 2>/dev/null) || fail "could not determine the host architecture"
 case "$os/$arch" in
     Linux/aarch64|Linux/x86_64) platform=linux ;;
     Darwin/arm64|Darwin/x86_64) platform=darwin ;;
     *) fail "unsupported host: $os $arch" ;;
 esac
-: "${HOME:?Set HOME to your home directory}"
-work=$(mktemp -d) || fail "cannot create a temporary directory"
-log=$(mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX") || {
-    rm -rf -- "$work"
-    fail "cannot create an installation log"
-}
-rollback=
-cleanup() {
-    status=$?
-    trap - 0 HUP INT TERM
-    if [ "$status" -ne 0 ]; then
-        case " $rollback " in
-            *" xg-go "*)
-                for target in $(sed -n 's/^Registered agent plugin: \(opencode\|xiaoo\)$/\1/p' "$log"); do
-                    PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target" --uninstall >>"$log" 2>&1 ||
-                        printf '%s\n' "install.sh: could not remove the $target plugin" >&2
-                done
-                ;;
-        esac
-        for name in $rollback; do
-            if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
-                continue
-            fi
-            python3 "$work/$name/install.py" --uninstall >>"$log" 2>&1 ||
-                printf '%s\n' "install.sh: could not roll back $name; rerun this command to resume" >&2
-        done
-    fi
-    if [ "$status" -eq 0 ]; then rm -f -- "$log"; fi
-    rm -rf -- "$work" || printf '%s\n' "install.sh: could not remove $work" >&2
-    exit "$status"
-}
-trap cleanup 0
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+[ -n "${HOME:-}" ] || fail "set HOME to your home directory"
+work=$(mktemp -d 2>/dev/null) || fail "cannot create a temporary directory"
+log=$(create_log 2>/dev/null) || fail "cannot create an installation log"
 
 fetch() {
     if [ "$mode" = --from ]; then
@@ -140,8 +244,8 @@ fetch() {
 
 show_failure() {
     printf '  %s ... failed\n' "$1" >&2
-    tail -n 3 "$log" >&2
-    printf 'Installation log: %s\n' "$log" >&2
+    detail=$(tail -n 1 "$log" | sed 's/^error: //')
+    failure=${detail:-$1 failed}
     exit 1
 }
 
@@ -158,12 +262,12 @@ step() {
 verify_package() {
     name=$1
     archive="$name-$version-$platform-$arch.tar.gz"
-    fetch "$archive" || fail "could not obtain $archive"
-    fetch "$archive.sha256" || fail "could not obtain $archive.sha256"
-    checksum=$(cat "$work/$archive.sha256") || fail "could not read $archive.sha256"
+    fetch "$archive" || { printf '%s\n' "could not obtain $archive" >&2; return 1; }
+    fetch "$archive.sha256" || { printf '%s\n' "could not obtain $archive.sha256" >&2; return 1; }
+    checksum=$(cat "$work/$archive.sha256") || { printf '%s\n' "could not read $archive.sha256" >&2; return 1; }
     digest=${checksum%% *}
-    [ "$checksum" = "$digest  $archive" ] || fail "invalid checksum file for $archive"
-    python3 -I - "$work" "$archive" "$name" "$version" "$arch" "$platform" "$digest" <<'PY' || fail "could not verify or unpack $archive"
+    [ "$checksum" = "$digest  $archive" ] || { printf '%s\n' "invalid checksum file for $archive" >&2; return 1; }
+    python3 -I - "$work" "$archive" "$name" "$version" "$arch" "$platform" "$digest" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -204,7 +308,11 @@ if (info["name"], info["version"], info["machine"], info.get("platform", "linux"
 PY
 }
 
-printf 'Installing xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
+if [ "$operation" = Upgrade ]; then
+    printf 'Upgrading xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
+else
+    printf 'Installing xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
+fi
 # Verify and extract every selected package before making any installation changes.
 for name in $packages; do
     step "Verifying $name package" verify_package "$name"
@@ -224,17 +332,22 @@ print("existing" if any(os.path.lexists(path) for path in paths) else "new")
 PY
 }
 
-prefix="$HOME/.local/share"
 for name in $packages; do
     state=$(deployment_state "$name" 2>>"$log") || show_failure "Inspecting $name deployment"
+    action=Installing
     if [ "$state" = new ]; then
         rollback="$name $rollback"
+    else
+        existing_attempted=yes
+        if [ -e "$prefix/$name/deployment.json" ] || [ -L "$prefix/$name/deployment.json" ]; then
+            action=Upgrading
+        fi
     fi
     set -- "$work/$name/install.py"
     if [ "$name" = xg-go ] && [ -n "$no_viewer" ]; then
         set -- "$@" "$no_viewer"
     fi
-    step "Installing $name" python3 -I -c '
+    step "$action $name" python3 -I -c '
 import runpy
 import sys
 
@@ -243,7 +356,6 @@ runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
 ' "$@"
     if [ "$name" = xg-go ]; then
         go_state=$state
-        sed -n '/^Removed deprecated field /p' "$log"
     fi
 done
 config=$(python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
@@ -262,15 +374,18 @@ fi
 if [ "$agent" != default ]; then
     set -- "$@" --agent "$agent"
 fi
-python3 -IB "$prefix/xg-go/plugins/setup.py" "$@" || show_failure "Setting up agent"
+python3 -IB "$prefix/xg-go/plugins/setup.py" "$@" || {
+    detail=$(sed -n 's/^Setup error: //p' "$log" | tail -n 1)
+    fail "${detail:-Could not set up the agent}"
+}
 rollback=
+sed -n '/^Configuration: /p; /^To use xg-go, /p; /^Replay viewer: /p;
+    /^Find the replay viewer address /p; /^Start the viewer with: /p;
+    /^Installed xg-server /p; /^Upgraded xg-server /p; /^Add to your shell: /p' "$log"
 
-printf 'Configuration: %s\n' "$config"
-case "$packages" in
-    *xg-server*)
-        printf 'Installed xg-server in %s\n' "$prefix/xg-server"
-        printf '%s\n' 'Optional for xg-server: export PATH="$HOME/.local/share/xg-server/bin:$PATH"'
-        ;;
-esac
-sed -n '/^Upgrading /p; /^Skipping existing file: /p; /^To use xg-go, /p' "$log"
-sed -n '/^Replay viewer: /p; /^Find the replay viewer address /p; /Start the viewer with: /p' "$log"
+upgrade_versions=$(sed -n 's/^xg-go upgrade versions: //p' "$log")
+if [ "$operation" = Upgrade ]; then
+    conclusion="Upgraded xg-go ${upgrade_versions:-unknown -> $version}"
+else
+    conclusion="Installed xg-go $version"
+fi

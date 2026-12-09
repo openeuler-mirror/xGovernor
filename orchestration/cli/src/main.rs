@@ -51,7 +51,20 @@ async fn main() {
     let mut args = Arguments::parse();
     args.normalize_output_flags();
     let human = !args.json && std::io::stdout().is_terminal();
+    let setup = matches!(args.action, Action::Setup);
     if let Err(error) = run(args, human).await {
+        if setup {
+            let (red, reset) = if std::io::stderr().is_terminal() {
+                ("\x1b[31m", "\x1b[0m")
+            } else {
+                ("", "")
+            };
+            eprintln!(
+                "\n{red}error:{reset}\n    {}\n\n{red}Setup failed.{reset}",
+                output::first_line(&error.to_string())
+            );
+            std::process::exit(1);
+        }
         eprintln!(
             "{}",
             error.downcast_ref::<RunError>().map_or_else(
