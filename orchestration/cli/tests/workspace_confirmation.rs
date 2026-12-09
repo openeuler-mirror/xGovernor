@@ -52,11 +52,11 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         .write_all(b"#!/bin/sh\necho 'opencode v2.3.0'\n")
         .unwrap();
     let mut config = json!({
-        "runs_dir": "runs", "algorithms_dir": "algorithms",
+        "runs_dir": "runs", "algorithms_dir": "algorithms", "agent":"opencode",
         "workspace_approval_key_ref": format!("file:{}", root.join("approval.key").display()),
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-            "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30,"opencode_executable":opencode
+            "credential_ref":format!("file:{}", root.join("e2b.key").display()),"timeout_secs":30
         }}]
     });
     let request = json!({
@@ -69,10 +69,16 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         "approval":{}
     });
     std::fs::write(root.join("request.json"), request.to_string()).unwrap();
-    let run = |config: &Value, args: &[&str]| {
+    let search_path = std::env::join_paths(
+        std::iter::once(root.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |config: &Value, args: &[&str], path: &std::ffi::OsStr| {
         std::fs::write(root.join("config.json"), config.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .current_dir(root)
+            .env("PATH", path)
             .env_remove("XG_GO_WORKSPACE_ROOTS")
             .args([
                 "--config",
@@ -86,13 +92,11 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
             .unwrap()
     };
 
-    let mut missing = config.clone();
-    missing["backends"][0]["e2b"]["opencode_executable"] = json!(root.join("missing-opencode"));
-    let rejected = run(&missing, &[]);
+    let rejected = run(&config, &["--agent", "xiaoo"], root.as_os_str());
     assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("command -v opencode"));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("xiaoO was not found on PATH"));
 
-    let preview = run(&config, &[]);
+    let preview = run(&config, &[], &search_path);
     assert!(
         preview.status.success(),
         "{}",
@@ -108,6 +112,7 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
     let stale = run(
         &config,
         &["-a", "mcts", "--confirm-workspace", confirmation],
+        &search_path,
     );
     assert!(!stale.status.success());
     let error: Value = serde_json::from_slice(&stale.stderr).unwrap();

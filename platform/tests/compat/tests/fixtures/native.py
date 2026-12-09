@@ -58,6 +58,9 @@ def xiaoo():
                 send(id=request["id"], error={"code": -32000, "message": "fixture session rejected"})
                 continue
             result = {"sessionId": "fixture"}
+        elif method == "_org.openeuler.xiaoo/session/export":
+            result = {"state": {"format": "xiaoo-acp-conversation", "version": 1,
+                                "messages": [], "plan": [], "history": []}}
         elif method == "session/prompt":
             raise AssertionError("xiaoO admission must not send a prompt")
         else:

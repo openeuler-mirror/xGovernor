@@ -122,7 +122,7 @@ impl AgentDriver for XiaooDriver<'_> {
                 || request.start.binding.version == 1
                     && !matches!(
                         request.start.binding.backend.as_str(),
-                        E2B_BACKEND_ID | DOCKER_BACKEND_ID
+                        E2B_BACKEND_ID | DOCKER_BACKEND_ID | WORKTREE_BACKEND_ID
                     ))
         {
             return Err(unsupported("xiaoo_isolated_tool_delegation"));

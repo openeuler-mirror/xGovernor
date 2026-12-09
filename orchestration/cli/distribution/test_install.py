@@ -115,6 +115,8 @@ esac
                 PYTHONDONTWRITEBYTECODE="1",
             )
             command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
+            opencode_state = home / ".config/opencode/.xg-go-install.json"
+            xiaoo_state = home / ".config/xiaoo/.xg-go-install.json"
             for commit in ("old-commit", "new-commit"):
                 (bundle / install.DISTRIBUTION).write_text(
                     json.dumps(
@@ -135,23 +137,29 @@ esac
                 archive.with_suffix(".gz.sha256").write_text(
                     f"{digest}  {archive.name}\n"
                 )
-                result = subprocess.run(
-                    command, check=False, env=env, capture_output=True, text=True
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if commit == "old-commit":
+                    result = subprocess.run(
+                        command, check=True, env=env, capture_output=True, text=True
+                    )
+                    self.assertFalse(opencode_state.exists())
+                    self.assertFalse(xiaoo_state.exists())
                     settings = json.loads(config.read_bytes())
+                    self.assertNotIn("agent", settings)
                     settings["export_max_bytes"] = 42
+                    settings["agent"] = "opencode"
                     expected_configuration = settings.copy()
                     settings["defaults"] = {"budget": {"max_tokens": 300_000}}
                     old_configuration = json.dumps(settings)
                     config.write_text(old_configuration)
                     config.chmod(0o640)
+                else:
+                    output = self.run_in_terminal(command[:-1], env)
 
-            self.assertIn(
-                "Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", result.stdout
-            )
-            self.assertIn("Start the viewer with: xg-go view", result.stdout.splitlines())
+            self.assertIn("Upgrading xg-go 0.1.0/old-commit -> 0.1.0/new-commit", output)
+            self.assertIn("Start the viewer with: xg-go view", output.splitlines())
+            self.assertNotIn("Checking", output)
+            self.assertTrue(opencode_state.is_file())
+            self.assertTrue(xiaoo_state.is_file())
             self.assertEqual(json.loads(config.read_bytes()), expected_configuration)
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
             backups = list(config.parent.glob("config.json.*.bak"))
@@ -161,7 +169,7 @@ esac
             self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
             self.assertIn(
                 f"Removed deprecated field defaults.budget from {config} (backup: {backup})",
-                result.stdout,
+                output,
             )
             custom_config = config.read_text()
             manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
@@ -200,9 +208,9 @@ esac
                     [sys.executable, str(bundle / "install.py"), "--config", str(custom)],
                     check=True, env=custom_env, capture_output=True,
                 )
-                saved_config = custom.read_bytes()
+                saved_config = json.loads(custom.read_bytes())
                 rerun = subprocess.run(
-                    [*command[:-1], "--plugin", "xiaoo"],
+                    [*command[:-1], "--agent", "xiaoo"],
                     check=False, env=custom_env, capture_output=True, text=True,
                 )
                 self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
@@ -214,42 +222,26 @@ esac
                 self.assertNotIn("Which agent", rerun.stdout)
                 self.assertEqual((custom_home / "plugin-args").read_text().splitlines(),
                                  ["--config", str(custom), "install", "--target", "xiaoo"])
-                self.assertEqual(custom.read_bytes(), saved_config)
+                self.assertTrue((custom_home / ".config/opencode/.xg-go-install.json").is_file())
+                self.assertTrue((custom_home / ".config/xiaoo/.xg-go-install.json").is_file())
+                self.assertEqual(json.loads(custom.read_bytes()), {**saved_config, "agent": "xiaoo"})
 
             interactive = command[:-1]
-            opencode_state = home / ".config/opencode/.xg-go-install.json"
-            xiaoo_state = home / ".config/xiaoo/.xg-go-install.json"
-            with self.subTest(scenario="no terminal"):
-                output = subprocess.run(
-                    interactive, check=True, env=env, capture_output=True,
-                    text=True, start_new_session=True,
-                ).stdout
-                self.assertIn("Agent not set up yet", output)
-                self.assertNotIn("Which agent", output)
-                self.assertFalse(opencode_state.exists())
-            with self.subTest(scenario="skip"):
-                output = self.run_in_terminal(interactive, env, "\n")
-                self.assertIn("Found agents: OpenCode 2.3.0, xiaoO 0.2.0", output)
-                self.assertIn("Agent not set up yet", output)
-                self.assertFalse(opencode_state.exists())
-            with self.subTest(scenario="choose and reinstall"):
-                output = self.run_in_terminal(interactive, env, "opencode\n")
-                self.assertIn("Checking OpenCode model ... ok (fixture)", output)
-                self.assertTrue(opencode_state.is_file())
-                output = self.run_in_terminal(interactive, env)
-                self.assertIn("To change it, run: xg-go setup", output)
-                self.assertEqual(config.read_text(), custom_config)
-            with self.subTest(scenario="setup keeps current agent by default or changes it"):
+            with self.subTest(scenario="setup registers both plugins when skipping the default"):
                 setup_cmd = [str(manifest.parent / "bin/xg-go"), "--config", str(config), "setup"]
                 output = self.run_in_terminal(setup_cmd, env, "\n")
-                self.assertIn("Enter for opencode", output)
+                self.assertIn("Enter to skip", output)
+                self.assertIn("Registering OpenCode plugin", output)
+                self.assertIn("Registering xiaoO plugin", output)
+                self.assertNotIn("Checking", output)
                 self.assertTrue(opencode_state.is_file())
-                output = self.run_in_terminal(setup_cmd, env, "xiaoo\n")
-                self.assertIn("Registering xiaoO plugin ... done", output)
-                self.assertIn("model not working", output)
-                self.assertFalse(opencode_state.exists())
                 self.assertTrue(xiaoo_state.is_file())
                 self.assertEqual(config.read_text(), custom_config)
+                output = self.run_in_terminal(setup_cmd, env, "xiaoo\n")
+                self.assertIn("Checking xiaoO model", output)
+                self.assertNotIn("Checking OpenCode", output)
+                self.assertTrue(opencode_state.is_file())
+                self.assertEqual(json.loads(config.read_bytes()), {**expected_configuration, "agent": "xiaoo"})
             with self.subTest(scenario="no agents"):
                 empty_home = root / "empty-home"
                 empty_home.mkdir()
@@ -257,7 +249,7 @@ esac
                 unix_bin.mkdir()
                 for tool in (
                     "cat", "cp", "dirname", "mktemp", "python3", "rm", "sed",
-                    "sh", "sha256sum", "tail", "uname",
+                    "readlink", "sh", "sha256sum", "tail", "uname",
                 ):
                     (unix_bin / tool).symlink_to(shutil.which(tool))
                 output = self.run_in_terminal(
@@ -272,6 +264,10 @@ esac
                 )
                 self.assertIn("no supported agent was found", output)
                 self.assertIn("Install one of them, then run:", output)
+                self.assertTrue((empty_home / ".config/opencode/.xg-go-install.json").is_file())
+                self.assertTrue((empty_home / ".config/xiaoo/.xg-go-install.json").is_file())
+                self.assertNotIn("agent", json.loads((empty_home / ".config/xg-go/config.json").read_bytes()))
+                self.assertNotIn("Checking", output)
 
             with self.subTest(scenario="attempted upgrade with the installed uninstaller"):
                 uninstaller = manifest.parent / "uninstall.py"

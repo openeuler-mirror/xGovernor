@@ -148,7 +148,7 @@ mkdir -p "$HOME/.local/bin" &&
 install -m 755 "$XIAOO_TARGET_DIR/debug/xiaoo" "$HOME/.local/bin/xiaoo"
 ```
 
-在 xiaoO 中配置模型和凭据。用 `command -v xiaoo` 取得绝对路径，填入 xg-go 的 `solver_agent.executable`（见[配置参考](configuration.md#后端)）或 xg-server 的 `XGOVERNOR_XIAOO_ACP`。准入依据为 ACP 能力。缺项写入 xGovernor 数据目录的 `xiaoo-acp.log`，默认位于 `~/.xgovernor/`。
+在 xiaoO 中配置模型和凭据。用 xiaoO 解题时，将 `xiaoo` 加入 PATH，按[使用指南](usage.md#发起运行)选择 Agent。托管 xiaoO 会话时，将 xg-server 的 `XGOVERNOR_XIAOO_ACP` 设为 `xiaoo` 的绝对路径。准入依据为 ACP 能力。缺项写入 xGovernor 数据目录的 `xiaoo-acp.log`，默认位于 `~/.xgovernor/`。
 
 ## Cargo 镜像下载超时
 

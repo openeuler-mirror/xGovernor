@@ -101,21 +101,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             .exec()
             .into());
     }
-    if matches!(args.action, Action::Run { .. }) {
-        if let Some(script) = setup_script {
-            let status = std::process::Command::new(&config.python_executable)
-                .arg("-IB")
-                .arg(script)
-                .arg(&config_path)
-                .arg("--check-registration")
-                .status()?;
-            match status.code() {
-                Some(0) => (),
-                Some(1) => return Err("No agent is set up yet. Run: xg-go setup".into()),
-                _ => return Err("Could not check Agent setup. Run: xg-go setup".into()),
-            }
-        }
-    }
     if let Action::Install {
         target,
         config_dir,
@@ -199,7 +184,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if matches!(args.action, Action::Mcp)
+    if matches!(args.action, Action::Mcp { .. })
         && std::env::var_os("XG_GO_MCP_URL").is_some_and(|value| !value.is_empty())
     {
         return Err("stdio MCP plugins do not support remote MCP mode".into());
@@ -213,7 +198,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         RunManager::open(&config.runs_dir, Vec::new())?
     }
     .with_configuration(&config);
-    let service = Service {
+    let mut service = Service {
         manager,
         configuration: config_path,
         executable: std::env::current_exe()?,
@@ -228,11 +213,17 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     let value = match args.action {
         Action::Run {
             request,
+            agent,
             detach,
             direct,
             algorithm,
             confirm_workspace,
         } => {
+            let command = Command::words(direct, true)?;
+            let agent = agent.as_deref().map(str::parse).transpose()?;
+            service.manager = service
+                .manager
+                .with_solver_override(command.solver_override(agent)?);
             let client = start::McpEntry { service, config };
             let value = if let Some(path) = request {
                 let wire =
@@ -253,14 +244,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 )
                 .await?
             } else {
-                start::command(
-                    &client,
-                    Command::words(direct, true)?,
-                    algorithm.as_deref(),
-                    true,
-                    !args.json,
-                )
-                .await?
+                start::command(&client, command, algorithm.as_deref(), true, !args.json).await?
             };
             if human {
                 output::run(&value);
@@ -287,8 +271,12 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             if let Some(limit) = limit {
                 words.extend(["--limit".into(), limit.to_string()]);
             }
-            words.extend(["--".into(), run_id]);
-            Command::words(words, false)?.query(&client, None).await?
+            words.extend(["--".into(), run_id.clone()]);
+            let mut status = Command::words(words, false)?.query(&client, None).await?;
+            if let Some(agent) = client.service.manager.solver_agent(&run_id)? {
+                status["agent"] = serde_json::to_value(agent)?;
+            }
+            status
         }
         Action::Cancel(query) | Action::Result(query) | Action::List { query, .. } => {
             let words = std::iter::once(query_verb.to_owned())
@@ -313,9 +301,12 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 _ => value,
             }
         }
-        Action::Mcp => {
-            let mut service = service;
-            service.manager = service.manager.with_stdio_owner()?;
+        Action::Mcp { agent } => {
+            let agent = agent.as_deref().map(str::parse).transpose()?;
+            service.manager = service
+                .manager
+                .with_solver_override(agent)
+                .with_stdio_owner()?;
             let manager = service.manager.clone();
             let transport = orchestration_mcp::McpServer::new(start::McpEntry { service, config })
                 .serve(
@@ -372,6 +363,28 @@ mod tests {
         };
         assert!(args.json && detach);
         assert_eq!(direct, ["repair", "--", "--detach"]);
+    }
+
+    #[test]
+    fn run_accepts_an_agent_after_text_and_repository_options() {
+        use orchestration_run_manager::config::SolverAgentKind;
+        for words in [
+            vec!["repair", "--agent", "xiaoo"],
+            vec!["repair", "--repo", "example", "--agent", "xiaoo"],
+        ] {
+            let args =
+                Arguments::try_parse_from(["xg-go", "run"].into_iter().chain(words)).unwrap();
+            let Action::Run { direct, agent, .. } = args.action else {
+                unreachable!();
+            };
+            let command = Command::words(direct, true).unwrap();
+            assert_eq!(
+                command
+                    .solver_override(agent.as_deref().map(str::parse).transpose().unwrap())
+                    .unwrap(),
+                Some(SolverAgentKind::Xiaoo),
+            );
+        }
     }
 
     #[test]

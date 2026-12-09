@@ -1,11 +1,12 @@
 use std::{
+    ffi::OsStr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
-use orchestration_contract::run::{BackendKind, RunError, RunErrorCode};
+use orchestration_contract::run::{RunError, RunErrorCode};
 use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeExtensions};
@@ -17,46 +18,54 @@ use serde_json::json;
 
 use crate::{config::*, Result};
 
-pub(super) fn configured_solver(
-    backend: &BackendDescriptor,
-    legacy: bool,
-) -> Result<(SolverAgentKind, &Path)> {
-    let (settings, opencode) = match (&backend.e2b, &backend.docker) {
-        (Some(e2b), None) => (&e2b.solver_agent, e2b.opencode_executable.as_path()),
-        (None, Some(docker)) => (&docker.solver_agent, docker.opencode_executable.as_path()),
-        _ => return Err("own backend requires matching E2B or Docker configuration".into()),
-    };
-    Ok(match settings.as_ref().filter(|_| !legacy) {
-        Some(solver) => (solver.kind, &solver.executable),
-        None => (SolverAgentKind::Opencode, opencode),
-    })
-}
-
-fn local_opencode() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join("opencode"))
+fn executable(kind: SolverAgentKind, path: Option<&OsStr>) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|directory| directory.join(kind.command()))
         .find(|path| {
             path.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+        .and_then(|path| std::path::absolute(path).ok())
+}
+
+fn select(
+    explicit: Option<SolverAgentKind>,
+    configured: Option<SolverAgentKind>,
+    path: Option<&OsStr>,
+) -> Result<(SolverAgentKind, PathBuf)> {
+    if let Some(kind) = explicit.or(configured) {
+        return executable(kind, path)
+            .map(|path| (kind, path))
+            .ok_or_else(|| {
+                RunError::new(
+                    RunErrorCode::BackendUnavailable,
+                    format!(
+                        "{} was not found on PATH. Install it or run xg-go setup.",
+                        kind.label()
+                    ),
+                )
+                .into()
+            });
+    }
+    [SolverAgentKind::Opencode, SolverAgentKind::Xiaoo]
+        .into_iter()
+        .find_map(|kind| executable(kind, path).map(|path| (kind, path)))
         .ok_or_else(|| {
             RunError::new(
                 RunErrorCode::BackendUnavailable,
-                "install OpenCode and add it to PATH",
+                "Install OpenCode or xiaoO on PATH, or run xg-go setup.",
             )
             .into()
         })
 }
 
-pub(super) async fn admit(backend: &BackendDescriptor) -> Result<SolverIdentity> {
-    let (kind, executable) = if backend.kind == BackendKind::Worktree {
-        (SolverAgentKind::Opencode, local_opencode()?)
-    } else {
-        let (kind, path) = configured_solver(backend, false)?;
-        (kind, path.into())
-    };
+pub(super) async fn admit(
+    explicit: Option<SolverAgentKind>,
+    configured: Option<SolverAgentKind>,
+    path: Option<&OsStr>,
+) -> Result<SolverIdentity> {
+    let (kind, executable) = select(explicit, configured, path)?;
     let mut identity = SolverIdentity {
         kind,
         executable,
@@ -73,7 +82,11 @@ pub(super) async fn admit(backend: &BackendDescriptor) -> Result<SolverIdentity>
 }
 
 pub(super) fn legacy(backend: &BackendDescriptor) -> Result<SolverIdentity> {
-    let (_, executable) = configured_solver(backend, true)?;
+    let executable = match (&backend.e2b, &backend.docker) {
+        (Some(e2b), None) => &e2b.opencode_executable,
+        (None, Some(docker)) => &docker.opencode_executable,
+        _ => return Err("run has no recorded solver".into()),
+    };
     Ok(legacy_opencode(executable))
 }
 
@@ -125,10 +138,12 @@ async fn admit_installation(
             let mut message = error.message;
             if error.kind == ExecutionFailureKind::NotFound {
                 message.push_str(match identity.kind {
-                    SolverAgentKind::Opencode =>
-                        ". Install OpenCode and configure the absolute path from command -v opencode",
-                    SolverAgentKind::Xiaoo =>
-                        ". Install xiaoO with ACP support and configure the absolute path from command -v xiaoo",
+                    SolverAgentKind::Opencode => {
+                        ". Install OpenCode on PATH (check with command -v opencode)"
+                    }
+                    SolverAgentKind::Xiaoo => {
+                        ". Install xiaoO with ACP support on PATH (check with command -v xiaoo)"
+                    }
                 });
             }
             RunError::new(RunErrorCode::BackendUnavailable, message)
@@ -172,6 +187,32 @@ pub(super) fn bootstrap(kind: SolverAgentKind) -> RuntimeExtensions {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn selection_prefers_override_then_config_then_available_default() -> Result<()> {
+        use SolverAgentKind::{Opencode, Xiaoo};
+
+        let directory = tempfile::tempdir()?;
+        let path = Some(directory.path().as_os_str());
+        let opencode = directory.path().join("opencode");
+        let xiaoo = directory.path().join("xiaoo");
+        write_fixture(&opencode, Opencode, "2.4.0", true)?;
+        write_fixture(&xiaoo, Xiaoo, "9.9.9", true)?;
+        assert_eq!(select(Some(Xiaoo), Some(Opencode), path)?.0, Xiaoo);
+        assert_eq!(select(Some(Opencode), Some(Xiaoo), path)?.0, Opencode);
+        assert_eq!(select(None, Some(Xiaoo), path)?.0, Xiaoo);
+        assert_eq!(select(None, None, path)?.0, Opencode);
+        fs::remove_file(opencode)?;
+        assert_eq!(select(None, None, path)?.0, Xiaoo);
+        for (explicit, configured) in [(Some(Opencode), Some(Xiaoo)), (None, Some(Opencode))] {
+            let error = select(explicit, configured, path).unwrap_err();
+            assert!(error.to_string().contains("OpenCode was not found on PATH"));
+        }
+        fs::remove_file(xiaoo)?;
+        let error = select(None, None, path).unwrap_err();
+        assert!(error.to_string().contains("Install OpenCode or xiaoO"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn executable_admission_rejects_invalid_installations_for_both_solvers() -> Result<()> {

@@ -1,4 +1,4 @@
-"""Select an Agent, register its plugin, and check its model."""
+"""Register Agent plugins and optionally set the default solver."""
 
 import argparse
 import fcntl
@@ -16,25 +16,13 @@ from pathlib import Path
 
 # The bundle installs this entry alongside the plugin installers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_support import STATE, read
+from install_support import _replace, json_bytes
 
 AGENTS = {"opencode": "OpenCode", "xiaoo": "xiaoO"}
 COMMANDS = {"opencode": [], "xiaoo": ["--cli"]}
 INSTALL_HELP = (
     "https://atomgit.com/openeuler/xGovernor/blob/dev/docs/install.md#准备入口-agent"
 )
-
-
-def registered_agents():
-    home = Path.home()
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
-    roots = {"opencode": config_home / "opencode", "xiaoo": home / ".config/xiaoo"}
-    for agent, directory in roots.items():
-        path = directory / STATE
-        if path.exists() and (data := read(path)) is not None:
-            state = json.loads(data)
-            if state.get("platform") == agent and state.get("objects"):
-                yield agent
 
 
 def detect_agents():
@@ -80,27 +68,26 @@ def detect_agents():
     return detected
 
 
-def choose_agent(agents, default):
+def choose_agent(agents):
     try:
         with open("/dev/tty", encoding="utf-8") as tty:
             print("\nFound agents: " + ", ".join(name for _, name in agents.values()))
-            hint = f"Enter for {default}" if default else "Enter to skip"
             print(
-                f"Which agent will you use with xg-go? [{'/'.join(agents)}, {hint}]: ",
+                f"Which agent should xg-go use by default? [{'/'.join(agents)}, Enter to skip]: ",
                 end="",
                 flush=True,
             )
-            choice = tty.readline().strip().lower() or default
+            choice = tty.readline().strip().lower() or None
     except OSError:
-        return default
+        return None
     if choice and choice not in agents:
         print("  Selected agent is not installed. Run: xg-go setup")
         return None
     return choice
 
 
-def register_plugin(config, agent, log, *, uninstall=False):
-    label = f"{'Removing' if uninstall else 'Registering'} {AGENTS[agent]} plugin"
+def register_plugin(config, agent, log):
+    label = f"Registering {AGENTS[agent]} plugin"
     command = [
         str(Path(__file__).resolve().parents[1] / "bin/xg-go"),
         "--config",
@@ -109,8 +96,6 @@ def register_plugin(config, agent, log, *, uninstall=False):
         "--target",
         agent,
     ]
-    if uninstall:
-        command.append("--uninstall")
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     if log:
         with log.open("a") as output:
@@ -122,7 +107,7 @@ def register_plugin(config, agent, log, *, uninstall=False):
                 env=env,
                 check=False,
             )
-            if not uninstall and result.returncode == 0:
+            if result.returncode == 0:
                 print(f"Registered agent plugin: {agent}", file=output)
     else:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, env=env, check=False)
@@ -320,30 +305,26 @@ def agent_reply(agent, command):
     ] or "model name unavailable"
 
 
-def setup(config, version, requested, log):
-    registered = list(registered_agents())
+def setup(config, version, requested, log, upgrade):
     agents = detect_agents()
-    default = next((agent for agent in registered if agent in agents), None)
-    if requested == "skip":
-        selected = None
-    elif requested:
-        selected = requested if requested in agents else None
-        if selected is None and agents:
-            print(f"  {AGENTS[requested]} is not installed. Run: xg-go setup")
-    elif version and registered:
-        selected = default
-    else:
-        selected = choose_agent(agents, default) if agents else None
+    selected = None
+    if requested != "skip":
+        for agent in AGENTS:
+            if not register_plugin(config, agent, log):
+                return 1
+        if requested:
+            if requested in agents:
+                selected = requested
+            else:
+                print(f"  {AGENTS[requested]} is not installed. Run: xg-go setup")
+        elif not upgrade and agents:
+            selected = choose_agent(agents)
+
     if selected:
+        settings = json.loads(config.read_bytes())
+        settings["agent"] = selected
+        _replace(config, json_bytes(settings), durable=True)
         command, name = agents[selected]
-        if not register_plugin(config, selected, log):
-            return 1
-        if not version or requested:
-            for agent in registered:
-                if agent != selected and not register_plugin(
-                    config, agent, log, uninstall=True
-                ):
-                    return 1
         print(f"  Checking {AGENTS[selected]} model ... ", end="", flush=True)
         ok, detail = agent_reply(selected, command)
         print(f"ok ({detail})" if ok else f"failed: {detail}")
@@ -366,18 +347,10 @@ def setup(config, version, requested, log):
             )
         else:
             print("  To check again, run: xg-go setup")
-    elif default:
-        print(f"  Agent   {agents[default][1]}")
-    elif version and registered and agents:
-        print(f"  Agent   {AGENTS[registered[0]]} (not detected)")
-    elif agents:
-        print("  Agent not set up yet. Run: xg-go setup")
     if not agents:
         print("  xg-go works through OpenCode or xiaoO. Install one of them, then run:")
         print("    xg-go setup")
         print(f"  How to install them: {INSTALL_HELP}")
-    if version and registered:
-        print("  To change it, run: xg-go setup")
     return 0
 
 
@@ -387,12 +360,10 @@ def main():
     parser.add_argument("--install-version")
     parser.add_argument("--agent", choices=[*AGENTS, "skip"])
     parser.add_argument("--log", type=Path)
-    parser.add_argument("--check-registration", action="store_true")
+    parser.add_argument("--upgrade", action="store_true")
     args = parser.parse_args()
     try:
-        if args.check_registration:
-            return 0 if next(registered_agents(), None) else 1
-        return setup(args.config, args.install_version, args.agent, args.log)
+        return setup(args.config, args.install_version, args.agent, args.log, args.upgrade)
     except KeyboardInterrupt:
         parser.exit(2, "\nSetup cancelled. Run: xg-go setup\n")
     except (OSError, ValueError, AttributeError) as error:

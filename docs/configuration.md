@@ -2,13 +2,14 @@
 
 ## xg-go 配置
 
-配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。本机 worktree 使用 OpenCode 中设置的模型（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
+配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。解题 Agent 使用自身配置的模型（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
 
 | 字段 | 缺省值或要求 |
 | --- | --- |
 | `runs_dir` | 必填。运行记录与交付文件的存储目录。安装器写入安装目录下的 `runs`。 |
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
+| `agent` | 可选。默认解题 Agent，取值为 `opencode` 或 `xiaoo`。省略时从 PATH 依次查找 OpenCode、xiaoO。 |
 | `models` | 按部署自选别名保留的模型配置。xiaoO 和 OpenCode 使用各自的模型配置。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
@@ -65,26 +66,17 @@
 
 ### 后端
 
-安装器为本机 Git 仓库启用 worktree，条目为 `{"kind":"worktree","driver":"own"}`。worktree 从 PATH 查找 OpenCode，使用当前用户的文件权限、网络和主目录。显式离线或更强的隔离要求会被拒绝。
+安装器为本机 Git 仓库启用 worktree，条目为 `{"kind":"worktree","driver":"own"}`。worktree 使用当前用户的文件权限、网络和主目录。显式离线或更强的隔离要求会被拒绝。
 
 需要 E2B 或 Docker 时，向 `backends[]` 添加相应的 `kind`、`driver: "own"` 和同名子对象，每种最多一个。评测自动选择 E2B，其次 Docker。
 
 | 后端子对象 | 字段 |
 | --- | --- |
 | `e2b` | `api_url`、`domain`、`envd_scheme`、`credential_ref`、`timeout_secs` 必填。随包示例使用 `https://api.e2b.app`、`e2b.app`、`https`、文件引用、3600 秒。 |
-| `e2b` | `opencode_executable` 默认 `/usr/local/bin/opencode`，`image_templates` 默认空对象，按镜像引用映射到模板 ID。可选 `solver_agent`。 |
-| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`，`opencode_executable` 默认 `/usr/local/bin/opencode`，可选 `solver_agent`。 |
+| `e2b` | `image_templates` 默认空对象，按镜像引用映射到模板 ID。 |
+| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`。 |
 
-**改用 xiaoO 解题。** 在 `backends[].e2b` 或 `backends[].docker` 中加入下面的字段，`executable` 为 worker 主机上 [xiaoO](build.md#准备-xiaoo-acp) 的绝对路径。省略时使用 OpenCode。
-
-```json
-{
-  "solver_agent": {
-    "kind": "xiaoo",
-    "executable": "/home/your-user/.local/bin/xiaoo"
-  }
-}
-```
+worktree、Docker 和 E2B 使用同一套 Agent 选择规则。xg-server 发起的运行也从服务使用的配置和 PATH 读取默认 Agent。
 
 **Docker 后端**（实验功能，见[实验后端](deploy.md#实验后端)）：
 
@@ -95,8 +87,7 @@
   "docker": {
     "image": "coding-sandbox:local",
     "socket": "/var/run/docker.sock",
-    "model": "solver",
-    "opencode_executable": "/usr/local/bin/opencode"
+    "model": "solver"
   }
 }
 ```

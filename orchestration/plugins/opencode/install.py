@@ -53,9 +53,9 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     skill = root / "skills/xg-go/SKILL.md"
     contents[skill] = render_skill(sources[skill], algorithms)
     plugin = root / "plugins/xg-go.js"
-    command = json.dumps([launch_command(), *launch_args(config)])
+    command = json.dumps([launch_command(), *launch_args(config), "--agent", "opencode"])
     contents[plugin] = contents[plugin].replace(
-        b'const command = ["xg-go", "mcp"];', f"const command = {command};".encode("utf-8"), 1,
+        b'const command = ["xg-go", "mcp", "--agent", "opencode"];', f"const command = {command};".encode("utf-8"), 1,
     )
     contents[plugin] = contents[plugin].replace(
         b'const python = "python3";', f"const python = {json.dumps(sys.executable)};".encode(), 1,

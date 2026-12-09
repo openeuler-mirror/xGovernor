@@ -1,5 +1,5 @@
 {
   "mcpServers": {
-    "xg-go": {"transport": "stdio", "command": "xg-go", "args": ["mcp"]}
+    "xg-go": {"transport": "stdio", "command": "xg-go", "args": ["mcp", "--agent", "xiaoo"]}
   }
 }

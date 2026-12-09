@@ -149,7 +149,9 @@ async fn hosted_checkpoint_creates_an_isolated_run_root() {
     let https_probe = include_str!("fixtures/hosted_https.py");
     std::fs::write(algorithms.join("probe/hosted_network.py"), NETWORK).unwrap();
     let gate = root.join("root-probe-finished");
-    let executable = root.join("probe-opencode");
+    let solver_bin = root.join("solver-bin");
+    std::fs::create_dir_all(&solver_bin).unwrap();
+    let executable = solver_bin.join("opencode");
     let wrapper = format!(
         r#"#!/usr/bin/python3
 import os, pathlib, sys, time
@@ -164,6 +166,11 @@ os.execv({binary}, [{binary}, *sys.argv[1:]])
     );
     std::fs::write(&executable, wrapper).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let search_path =
+        std::env::join_paths(std::iter::once(solver_bin).chain(std::env::split_paths(&path)))
+            .unwrap();
+    std::env::set_var("PATH", search_path);
     let address = ("example.com", 443)
         .to_socket_addrs()
         .unwrap()
@@ -175,12 +182,12 @@ os.execv({binary}, [{binary}, *sys.argv[1:]])
     std::fs::write(
         &cfg,
         json!({
-            "runs_dir":runs, "algorithms_dir":algorithms,
+            "runs_dir":runs, "algorithms_dir":algorithms, "agent":"opencode",
             "models":{"solver":{"provider":"probe","model":"probe","api_base":"http://127.0.0.1:1",
                 "credential_ref":"env:HOSTED_SMOKE_UNUSED_MODEL_KEY"}},
             "backends":[{"kind":"e2b","driver":"own","e2b":{
                 "api_url":api_url, "domain":domain, "envd_scheme":"https",
-                "credential_ref":"env:E2B_API_KEY","timeout_secs":600,"opencode_executable":executable
+                "credential_ref":"env:E2B_API_KEY","timeout_secs":600
             }}],
         })
         .to_string(),

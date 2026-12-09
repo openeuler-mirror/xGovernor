@@ -23,11 +23,12 @@ xg-go algorithms                    # 列出已安装的算法
 ## 发起运行
 
 ```sh
-xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
+xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 ```
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定。
+- **解题 Agent**：`--agent opencode|xiaoo` 覆盖配置文件顶层的 `agent`，也可与 `--request` 一起使用。两者都省略时，从 PATH 依次查找 OpenCode、xiaoO。指定的 Agent 无法使用时，运行会报错。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。MCTS 默认使用 `max_iters=3`、`branching=3` 和 `max_concurrent=3`，可在[配置文件](configuration.md#算法默认参数)中修改。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
 - **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
@@ -43,7 +44,7 @@ generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、�
 
 ## 实时跟随
 
-在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
+通过本机插件发起运行时，由启动该插件的 Agent 解题。在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
 通过 SSH 使用终端版 OpenCode 和本机 xg-go 时，提交新的 `/mcts <目标>` 后，输入框上方立即切换到本次任务并显示等待受理；收到运行 ID 后自动刷新 MCTS 树、出题轮次、评分脚本版本和得分。绿色标出选中路径，◆ 标出选中的节点。终态树保留在会话中。输入 `/mcts-tree RUN_ID` 可单独查看实时树或最终树，也可输入 `/mcts-tree` 选择运行。按 Esc 关闭查看窗口。
 
 OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在 xiaoO 托管会话中，`/xg-go status` 查看最近运行。HTTP 客户端为 `/sessions/turns` 请求设置 `Accept: text/event-stream`，可用 `/xg-go follow RUN_ID --after N` 从序号 N 持续接收进度和终态。普通 JSON 调用返回本次查询的画面。
@@ -87,6 +88,8 @@ xiaoO 中显式的 MCP 配置或工作区 `.mcp.json` 优先于用户配置，�
 OpenCode 在每次启动时读取这些变量；xiaoO 在安装插件时读取地址和客户端 ID，修改后需重装插件。
 
 ## 结果、导出与回放
+
+`xg-go status RUN_ID` 显示本次解题 Agent，JSON 输出使用 `agent` 字段。
 
 - `xg-go result RUN_ID`：运行结论、选中的候选和交付文件。`--json` 中的 `stop_reason` 为 `no_candidates` 时没有可交付的补丁，原因见 `limitations`。
 - 交付文件在运行目录 `~/.local/share/xg-go/runs/RUN_ID/` 下，如 `selected.patch`（选中的补丁）、`workspace.tar`，具体视任务而定。完整事件通过状态页或导出读取。

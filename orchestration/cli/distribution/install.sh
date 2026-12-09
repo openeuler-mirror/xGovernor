@@ -24,26 +24,26 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --no-plugin)
-            [ "$agent" = default ] || [ "$agent" = skip ] || fail "choose either --no-plugin or --plugin"
+            [ "$agent" = default ] || [ "$agent" = skip ] || fail "choose either --no-plugin or --agent"
             agent=skip
             ;;
-        --plugin)
-            [ "$#" -ge 2 ] || fail "--plugin requires a value"
+        --agent)
+            [ "$#" -ge 2 ] || fail "--agent requires a value"
             case "$2" in
                 opencode|xiaoo) ;;
-                *) fail "unknown plugin: $2 (choose opencode or xiaoo)" ;;
+                *) fail "unknown agent: $2 (choose opencode or xiaoo)" ;;
             esac
             case "$agent" in
                 default|"$2") agent=$2 ;;
-                skip) fail "choose either --no-plugin or --plugin" ;;
-                *) fail "choose one agent with --plugin" ;;
+                skip) fail "choose either --no-plugin or --agent" ;;
+                *) fail "choose one agent with --agent" ;;
             esac
             shift
             ;;
         --with-server) packages='xg-go xg-server' ;;
         --no-viewer) no_viewer=--no-viewer ;;
         -h|--help)
-            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--plugin opencode|xiaoo] [--no-plugin] [--with-server] [--no-viewer]'
+            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--agent opencode|xiaoo] [--no-plugin] [--with-server] [--no-viewer]'
             exit 0
             ;;
         *) fail "unknown option: $1" ;;
@@ -242,6 +242,7 @@ sys.argv[0] = sys.argv.pop(1)
 runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
 ' "$@"
     if [ "$name" = xg-go ]; then
+        go_state=$state
         sed -n '/^Removed deprecated field /p' "$log"
     fi
 done
@@ -255,6 +256,9 @@ print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
 PYTHON
 ) || show_failure "Reading xg-go configuration"
 set -- "$config" --install-version "$version" --log "$log"
+if [ "$go_state" = existing ]; then
+    set -- "$@" --upgrade
+fi
 if [ "$agent" != default ]; then
     set -- "$@" --agent "$agent"
 fi

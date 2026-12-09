@@ -41,6 +41,11 @@ pub async fn run(
     after: Option<u64>,
     limit: Option<u32>,
 ) -> Result<()> {
+    let agent = client
+        .service
+        .manager
+        .solver_agent(run)?
+        .map(|agent| format!("Agent  {}", agent.label()));
     let screen = io::stdin().is_terminal().then(Screen::open).transpose()?;
     let mut history = Vec::new();
     let observation = observe(
@@ -49,6 +54,7 @@ pub async fn run(
         after,
         limit.unwrap_or(MAX_PAGE_SIZE),
         screen.is_some(),
+        agent.as_deref(),
         &mut history,
     );
     let result = tokio::select! {
@@ -57,6 +63,9 @@ pub async fn run(
         result = observation => result,
     };
     drop(screen);
+    if let Some(agent) = agent {
+        println!("{agent}");
+    }
     if !history.is_empty() {
         println!("{}", history.join("\n"));
     }
@@ -76,6 +85,7 @@ async fn observe(
     mut after: Option<u64>,
     limit: u32,
     interactive: bool,
+    agent: Option<&str>,
     history: &mut Vec<String>,
 ) -> Result<Option<String>> {
     let mut physical = VecDeque::new();
@@ -132,7 +142,10 @@ async fn observe(
                 width: usize::from(width).max(1),
                 height: usize::from(height),
             };
-            let header = layout.rows(&page.state);
+            let mut header = layout.rows(&page.state);
+            if let Some(agent) = agent {
+                header.extend(layout.rows(agent));
+            }
             let header = &header[..header.len().min(layout.height.saturating_sub(2))];
             layout.height = layout.height.saturating_sub(header.len() + 1);
             if last_width != Some(layout.width) {
