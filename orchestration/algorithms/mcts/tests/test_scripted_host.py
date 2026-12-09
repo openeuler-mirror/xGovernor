@@ -61,18 +61,18 @@ class ScriptedHostTest(unittest.TestCase):
         self.assertEqual(job["status"], "failed")
         self.assertEqual(job["failure"]["message"], "boom")
 
-    def test_pytest_exec_receives_synthetic_summary(self) -> None:
+    def test_verification_exec_receives_check_output(self) -> None:
         host = ScriptedHost(differentiated_scores=False)
         receipt = host.exec(
             "branch-root",
-            ["bash", "-lc", "pytest testcases.py"],
+            ["bash", "--", "testcases.py"],
             cwd="/home/user/workspace/repo",
             timeout_ms=1000,
             idempotency_key="test-pytest",
         )
         job = host.jobs[receipt["job_id"]]
         self.assertEqual(job["status"], "completed")
-        self.assertIn("3 passed", job["output"])
+        self.assertIn("PASS c", job["output"])
 
 
 class MockBenchmarkRunTest(unittest.TestCase):

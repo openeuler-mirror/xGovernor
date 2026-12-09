@@ -50,7 +50,7 @@ Changes to the workspace, destination, E2B credential or signing key require a
 fresh preview.
 
 
-Runs default to internet access, including SWE-bench. An explicit network
+Runs default to internet access. An explicit network
 policy overrides the default. Forks inherit the recorded run policy.
 
 Configuration is loaded by `Configuration::load`. See the
@@ -113,11 +113,7 @@ Invalid envelopes fail execution before event persistence; they do not fall back
 to public events. Ordinary MCTS notifications are validated as extensions too.
 A dedicated event transport requires a future RPC protocol version.
 
-For prepared SWE-bench E2B roots, `backends[].e2b.image_templates` explicitly
-maps configured task image names to administrator-built E2B template IDs. The
-host registers these mappings before root preparation. Optional `swebench_python`
-selects the host Python containing the SWE-bench harness; absent prerequisites
-produce an official-evaluation `not_run` record, independent of search success.
+For prepared E2B roots, `backends[].e2b.image_templates` maps task image names to E2B template IDs.
 
 CLI queries (`status`, `result`, `list`) open the run database read-only with a
 10-second busy timeout. Writers use WAL and the same timeout. CLI and MCP

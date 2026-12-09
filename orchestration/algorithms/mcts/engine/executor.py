@@ -197,24 +197,6 @@ def author_materialize_attempts() -> int:
     return value
 
 
-def solver_materialize_attempts() -> int:
-    """Maximum Solver rescue turns before a missing PoC is treated as unscored."""
-    raw = os.environ.get("XIAOO_SOLVER_MATERIALIZE_ATTEMPTS", "3")
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            "XIAOO_SOLVER_MATERIALIZE_ATTEMPTS must be a positive integer, "
-            f"got {raw!r}"
-        ) from exc
-    if value <= 0:
-        raise RuntimeError(
-            "XIAOO_SOLVER_MATERIALIZE_ATTEMPTS must be a positive integer, "
-            f"got {raw!r}"
-        )
-    return value
-
-
 def memory_pool_enabled() -> bool:
     """Whether Solver findings go through MemoryPool instead of sync Author turns."""
     raw = os.environ.get("XIAOO_MCTS_MEMORY_POOL", "1")
@@ -597,89 +579,6 @@ class BenchmarkStrategy:
                     sources.update(item.pop("_source_nodes", []))
             self._sync_author(executor, json.dumps(versions, ensure_ascii=False), sorted(sources))
 
-    def _ensure_solver_artifact(
-        self,
-        executor: "RunExecutor",
-        child: Node,
-        solver_output: str,
-        *,
-        profile: str | None = None,
-    ) -> str:
-        """Guarantee the Solver deliverable exists in its branch before scoring.
-
-        Like the Author oracle path, a model sometimes returns the requested file
-        only as chat text.  Ask it once more with an explicit file-writing
-        contract, then fall back to materializing a fenced Python source.
-        """
-        target = getattr(self.task, "poc_sandbox_path", None)
-        if not target:
-            return solver_output
-        host = executor.host
-        require_python = target.endswith(".py")
-        data = b""
-        attempts = solver_materialize_attempts()
-        for attempt in range(1, attempts + 2):
-            executor.check()
-            try:
-                data = host.file_read(child.branch_id, target, timeout_ms=executor.operation_timeout_ms())
-            except Exception:
-                data = b""
-            valid = _is_valid_python_source(data) if require_python else bool(data.strip())
-            if valid:
-                return solver_output
-            if attempt > attempts or child.stop_reason:
-                break
-            problem = (
-                "does not exist" if not data.strip()
-                else "exists but is not syntactically valid Python"
-            )
-            contract = "syntactically valid Python" if require_python else "non-empty and task-correct"
-            check = (
-                f"Run `python3 -m py_compile {target}` before finishing."
-                if require_python
-                else f"Run `test -s {target}` before finishing."
-            )
-            rescue = (
-                f"HARD FAILURE ({attempt}): REQUIRED DELIVERABLE IS STILL INVALID. "
-                f"{target} {problem}. Create exactly {target} now with a "
-                f"file-writing tool. It must be {contract}. {check} "
-                "Do not return code only in chat."
-            )
-            executor.check()
-            executor.extension("retry", node_id=child.node_id, attempt=attempt, reason=problem)
-            with candidate_rpc("host.agent_turn"):
-                receipt = host.agent_turn(
-                    child.branch_id,
-                    rescue,
-                    timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve:rescue:{attempt}",
-                    profile=profile or self.solver_profile,
-                )
-            _turn_binding(executor, receipt, child.node_id, attempt=attempt)
-            job = executor.wait_job(receipt)
-            _branch_message(executor, job, child.node_id, attempt=attempt)
-            solver_output = _job_field(job, "output", "") or solver_output
-            child.stop_reason = _turn_stop(job)
-        if child.stop_reason:
-            raise ExpansionFailed(f"Solver stopped with {child.stop_reason} without a deliverable")
-        generated = _extract_python_source(solver_output)
-        if generated and (not require_python or _is_valid_python_source(generated.encode("utf-8"))):
-            with candidate_rpc("host.file_write"):
-                host.file_write(
-                    child.branch_id,
-                    target,
-                    generated.encode("utf-8"),
-                    timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve:materialize",
-                )
-            executor.emit("plugin.progress", {"summary": f"Materialized Solver-generated {target} from response text"})
-        elif require_python and not generated:
-            executor.emit(
-                "plugin.progress",
-                {"summary": f"{child.node_id} still has no valid Python deliverable {target}; scoring will gate it"},
-            )
-        return solver_output
-
     def _prompt(self, parent: Node) -> str:
         prior = {
             "feedback": str(parent.score),
@@ -900,10 +799,6 @@ class BenchmarkStrategy:
         harvested = harvest_triplet(job)
         child.stop_reason = _turn_stop(job)
         _branch_message(executor, job, child.node_id, query=harvested["query"])
-        child.stage = "materializing"
-        self._ensure_solver_artifact(
-            executor, child, _job_field(job, "output", ""), profile=solver_profile,
-        )
         executor.check()
         # Snapshot the product immediately after the solver turn.  Destructive
         # benchmark evaluation happens on a fork of this immutable snapshot.
@@ -1160,22 +1055,6 @@ class RunExecutor:
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:official-release",
             emit=self.emit, check=self.check,
         ):
-            poc_target = getattr(self.strategy.task, "poc_sandbox_path", None)
-            poc_filename = getattr(self.strategy.task, "poc_filename", "")
-            if poc_target and poc_filename.endswith(".py"):
-                try:
-                    data = self.host.file_read(
-                        official_branch["branch_id"], poc_target,
-                        timeout_ms=self.operation_timeout_ms(),
-                    )
-                except Exception:
-                    data = b""
-                if not _is_valid_python_source(data):
-                    self.emit(
-                        "plugin.progress",
-                        {"summary": f"Skipping official evaluation for {selected.node_id}: invalid Python PoC"},
-                    )
-                    return None
             self.official_started = True
             result = task_ops.official_evaluate(
                 self.strategy.task, selected.node_id, Path("output"),

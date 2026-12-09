@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,49 +32,6 @@ fn terminate_algorithm_group(pid: Option<u32>) {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-}
-
-fn verify_swebench_row(
-    reference: &str,
-    source: &crate::config::GitWorkspace,
-    row: &mut Value,
-) -> Result<()> {
-    fn repository_name(repository: &str) -> &str {
-        let repository = repository.trim_end_matches('/');
-        let repository = repository.strip_suffix(".git").unwrap_or(repository);
-        for prefix in [
-            "https://github.com/",
-            "http://github.com/",
-            "git@github.com:",
-            "ssh://git@github.com/",
-        ] {
-            if let Some(name) = repository.strip_prefix(prefix) {
-                return name;
-            }
-        }
-        repository
-    }
-    let repository = repository_name(&source.repository);
-    if row["instance_id"].as_str() != Some(reference)
-        || row["repo"]
-            .as_str()
-            .is_none_or(|value| !repository_name(value).eq_ignore_ascii_case(repository))
-        || source.commit.len() != 40
-        || !source.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || row["base_commit"]
-            .as_str()
-            .is_none_or(|commit| !source.commit.eq_ignore_ascii_case(commit))
-    {
-        return Err(RunError::new(
-            RunErrorCode::InvalidRequest,
-            "SWE-bench instance ID, repository, and base commit must match the configured task source",
-        ).into());
-    }
-    row["repo"] = json!(repository);
-    let fields = row.as_object_mut().expect("verified SWE row");
-    fields.remove("patch");
-    fields.remove("test_patch");
-    Ok(())
 }
 
 fn set_algorithm_environment(command: &mut Command) {
@@ -882,79 +839,7 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    async fn swebench_instance(&self) -> Result<Option<Value>> {
-        let Some((reference, source)) = self.config.swebench_identity(&self.request)? else {
-            return Ok(None);
-        };
-        let parameters = &self.request.config.algorithm.parameters;
-        let arguments = &parameters.get("task").expect("verified SWE task")["arguments"];
-        let invalid = |message| RunError::new(RunErrorCode::InvalidRequest, message);
-        let mut row = if let Some(path) = arguments["instance_file"].as_str() {
-            let path = self.directory.join(path);
-            let bytes = tokio::fs::read(path)
-                .await
-                .map_err(|_| invalid("cannot read the SWE-bench instance file"))?;
-            serde_json::from_slice(&bytes)
-                .map_err(|_| invalid("the SWE-bench instance file must contain a JSON record"))?
-        } else {
-            let mut command = Command::new(&self.config.python_executable);
-            command
-                .args([
-                    "-I",
-                    "-B",
-                    "-c",
-                    r#"
-import json, sys
-from xgovernor_tasks.common.mode import MODES
-spec = MODES.get("sweverified")
-arguments = json.loads(sys.argv[1])
-arguments.pop("verified_instance", None)
-arguments.setdefault("testbench", "sweverified")
-print(json.dumps(spec.loader()(spec, **arguments).row))
-"#,
-                ])
-                .arg(arguments.to_string())
-                .current_dir(&self.directory)
-                .kill_on_drop(true);
-            let limit = self.config.limits.task_operation_timeout_ms;
-            let started = Instant::now();
-            let output = platform_execution::with_timeout(
-                limit.map(Duration::from_millis),
-                command.output(),
-            )
-            .await
-            .map_err(|_| {
-                RunError::new(
-                    RunErrorCode::InvalidRequest,
-                    format!(
-                        "SWE-bench instance lookup reached task_operation_timeout_ms={} ms, elapsed={} ms",
-                        limit.unwrap_or_default(),
-                        started.elapsed().as_millis()
-                    ),
-                )
-            })??;
-            if !output.status.success() {
-                return Err(invalid(
-                    "cannot load the SWE-bench instance; check the dataset or instance_file",
-                )
-                .into());
-            }
-            serde_json::from_slice(&output.stdout)
-                .map_err(|_| invalid("SWE-bench instance lookup returned an invalid record"))?
-        };
-        verify_swebench_row(reference, source, &mut row)?;
-        Ok(Some(row))
-    }
-
     async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
-        let zsoft_directory = self.config.zsoft_directory_for(&self.request)?;
-        let swebench_instance = tokio::select! {
-            cancelled = wait_for_user_cancel(self.manager, &self.run_id) => {
-                cancelled?;
-                return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
-            }
-            instance = self.swebench_instance() => instance?,
-        };
         let heartbeat = Heartbeat::start(
             self.backend.clone(),
             self.context(),
@@ -962,18 +847,9 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
         )
         .await?;
         let Some(mut monitor) = heartbeat.monitor() else {
-            return self
-                .run_with_lease(
-                    root,
-                    zsoft_directory,
-                    swebench_instance,
-                    std::future::pending(),
-                )
-                .await;
+            return self.run_with_lease(root, std::future::pending()).await;
         };
-        let result = self
-            .run_with_lease(root, zsoft_directory, swebench_instance, monitor.failure())
-            .await;
+        let result = self.run_with_lease(root, monitor.failure()).await;
         if let Err(error) = monitor.stop().await {
             let message = redact_text(error.to_string(), &self.manager.secrets);
             if let Err(record_error) = self
@@ -999,8 +875,6 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
     async fn run_with_lease(
         &mut self,
         root: Option<RootDescription>,
-        zsoft_directory: Option<PathBuf>,
-        swebench_instance: Option<Value>,
         heartbeat: impl std::future::Future<Output = Box<dyn std::error::Error + Send + Sync>>,
     ) -> Result<(RunStatus, RunResult)> {
         tokio::pin!(heartbeat);
@@ -1037,8 +911,6 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             &runtime,
             &json!({
                 "request": self.request,
-                "swebench_python": self.config.swebench_python,
-                "swebench_instance": swebench_instance,
             }),
         )?;
         let mut command = Command::new(&self.config.python_executable);
@@ -1074,9 +946,6 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
             "XGOVERNOR_TASK_RUNTIME",
             format!("/proc/{}/fd/{}", std::process::id(), runtime.as_raw_fd()),
         );
-        if let Some(directory) = zsoft_directory {
-            command.env("ZSOFT_TASKS_DIR", directory);
-        }
         platform_sandbox::process_group::kill_on_parent_death(command.as_std_mut());
         let launched_at = Instant::now();
         let mut child = command.spawn()?;
@@ -1703,38 +1572,6 @@ print(json.dumps(spec.loader()(spec, **arguments).row))
     }
 
     async fn selected_patch(&self, branch_id: &str) -> Result<Vec<u8>> {
-        if let Some((instance, _)) = self.config.swebench_identity(&self.request)? {
-            if instance.contains('/')
-                || !matches!(
-                    Path::new(instance).components().next(),
-                    Some(std::path::Component::Normal(_))
-                )
-            {
-                return Err("invalid SWE-bench instance path".into());
-            }
-            let output = self.directory.join("output");
-            let mode = output.join("sweverified");
-            let directory = mode.join(instance);
-            for path in [&output, &mode, &directory] {
-                if !std::fs::symlink_metadata(path)?.is_dir() {
-                    return Err("SWE-bench task output is not a regular directory".into());
-                }
-            }
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(directory.join("artifact.patch"))
-                .map_err(|error| format!("SWE-bench task patch unavailable: {error}"))?;
-            if !file.metadata()?.is_file() {
-                return Err("SWE-bench task patch is not a regular file".into());
-            }
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            (&file).read_to_end(&mut bytes)?;
-            std::str::from_utf8(&bytes)?;
-            return Ok(bytes);
-        }
         let patch = self
             .backend
             .diff(DiffRequest {
@@ -1868,6 +1705,7 @@ async fn send(input: &mut Writer<ChildStdin>, value: Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::BackendRegistration;
+    use std::path::Path;
 
     #[test]
     fn delivered_feedback_is_redacted_without_changing_candidate_identity() {
@@ -1938,8 +1776,8 @@ mod tests {
     }
 
     const PRODUCT_PATCH: &str = concat!(
-        "diff --git a/build/x.py b/build/x.py\n",
-        "--- a/build/x.py\n+++ b/build/x.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n",
+        "diff --git a/src/x.py b/src/x.py\n",
+        "--- a/src/x.py\n+++ b/src/x.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n",
         "--- /dev/null\n+++ b/pkg/created.py\n@@ -0,0 +1 @@\n+value = 1\n",
         "diff --git a/pkg/__init__.py b/pkg/__init__.py\nnew file mode 100644\n",
     );
@@ -2129,7 +1967,7 @@ mod tests {
                 content: format!(
                     "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
                     --- /dev/null\n+++ b/build/cache.txt\n@@ -0,0 +1 @@\n+generated\n\
-                    --- /dev/null\n+++ b/testcases.py\n@@ -0,0 +1 @@\n+assert True\n"
+                    --- /dev/null\n+++ b/.xgovernor/verify.sh\n@@ -0,0 +1 @@\n+assert True\n"
                 ),
             })
         }
@@ -3362,65 +3200,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         }
     }
 
-    #[tokio::test]
-    async fn zsoft_validates_and_exports_the_task_directory() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let algorithms = root.path().join("algorithms/mcts");
-        std::fs::create_dir_all(&algorithms)?;
-        std::fs::write(
-            algorithms.join("__main__.py"),
-            "import os\nfrom pathlib import Path\ninput()\nPath('zsoft-path').write_text(os.environ['ZSOFT_TASKS_DIR'])\n",
-        )?;
-        let backend = Arc::new(TestBackend::default());
-        let manager = RunManager::open(
-            root.path().join("runs"),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: backend.capabilities(),
-            }],
-        )?;
-        let path = root.path().join("config.json");
-        let mut config_json = json!({
-            "runs_dir":"runs", "algorithms_dir":"algorithms", "models":{}
-        });
-        std::fs::write(&path, config_json.to_string())?;
-        let config = Configuration::load(&path)?;
-        let mut request = test_request("mcts");
-        request
-            .config
-            .algorithm
-            .parameters
-            .insert("task".into(), json!({"mode": "zsoft"}));
-        let service = crate::service::Service {
-            manager,
-            configuration: path.clone(),
-            executable: "unused".into(),
-        };
-        let error = crate::entry::admitted_service(&service, &config, &request)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.downcast_ref::<RunError>().unwrap().code,
-            RunErrorCode::InvalidRequest
-        );
-        assert!(error.to_string().contains("zsoft_tasks_dir"));
-
-        let tasks = root.path().join("task-bundle");
-        std::fs::create_dir(&tasks)?;
-        config_json["zsoft_tasks_dir"] = json!("task-bundle");
-        std::fs::write(&path, config_json.to_string())?;
-        let config = Configuration::load(&path)?;
-        let run_id = service.manager.start_run(request)?.run_id;
-        execute(&service.manager, &config, backend, &run_id).await?;
-        let run = service.manager.run_directory(&run_id)?;
-        assert_eq!(
-            std::fs::read_to_string(run.join("zsoft-path"))?,
-            tasks.canonicalize()?.to_str().unwrap(),
-        );
-        Ok(())
-    }
-
     fn test_python_site(root: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
         let virtualenv = root.join("venv");
         assert!(std::process::Command::new("python3")
@@ -3439,84 +3218,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         assert!(site.status.success());
         let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
         Ok((python, site))
-    }
-
-    #[tokio::test]
-    async fn swebench_loader_can_cross_the_old_deadline_and_can_be_cancelled() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let (python, site) = test_python_site(directory.path())?;
-        let common = site.join("xgovernor_tasks/common");
-        std::fs::create_dir_all(&common)?;
-        std::fs::write(
-            common.join("mode.py"),
-            r#"
-from types import SimpleNamespace
-from time import sleep
-
-def load(_spec, **_kwargs):
-    sleep(61)
-    return SimpleNamespace(row={"instance_id": "example__repo-1", "repo": "example/repo",
-         "base_commit": "a" * 40, "problem_statement": "Bearer authentication should return 401"})
-
-class Spec:
-    def loader(self):
-        return load
-
-MODES = {"sweverified": Spec()}
-"#,
-        )?;
-        let backend = Arc::new(TestBackend::default());
-        let manager = RunManager::open(
-            directory.path(),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: backend.capabilities(),
-            }],
-        )?;
-        let mut request = test_request("mcts");
-        request.code_source = CodeSource::Task {
-            task: "swe_bench".into(),
-            reference: "example__repo-1".into(),
-        };
-        request.config.algorithm.parameters.insert(
-            "task".into(),
-            json!({
-                "mode":"sweverified","arguments":{"instance_id":"example__repo-1"}
-            }),
-        );
-        let id = manager.start_run(request)?.run_id;
-        let config = serde_json::from_value(json!({
-            "runs_dir":directory.path(),"algorithms_dir":"unused","models":{},"python_executable":python,
-            "tasks":{"swe_bench":{"image":"fixture","working_directory":"/testbed",
-                "default_network_policy":"offline","instances":{"example__repo-1":{
-                    "repository":"https://github.com/example/repo.git","commit":"a".repeat(40)
-                }}
-            }}
-        }))?;
-        let mut worker = Worker::new(
-            &manager,
-            &config,
-            manager.claim(&id)?,
-            backend,
-            &id,
-            manager.run_directory(&id)?,
-        );
-        let row = worker.swebench_instance().await?.unwrap();
-        assert_eq!(
-            row["problem_statement"],
-            "Bearer authentication should return 401"
-        );
-        let cancel = async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            manager.cancel_run(CancelRequest {
-                run_id: id,
-                reason: "stop test".into(),
-            })
-        };
-        let (outcome, cancelled) = tokio::join!(worker.run(None), cancel);
-        cancelled?;
-        assert_eq!(outcome?.0, RunStatus::Cancelled);
-        Ok(())
     }
 
     #[tokio::test]
@@ -3722,66 +3423,8 @@ exec python3 "$@"
         assert!(stderr.ends_with("still initializing: [REDACTED]\n"));
     }
 
-    #[test]
-    fn swebench_requires_the_configured_instance_repository_and_commit() {
-        let commit = "a".repeat(40);
-        let source = crate::config::GitWorkspace {
-            repository: "https://github.com/example/repository.git".into(),
-            commit: commit.clone(),
-        };
-        let config: Configuration = serde_json::from_value(json!({
-            "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {},
-            "tasks": {"swe_bench": {
-                "image": "fixture", "working_directory": "/testbed",
-                "default_network_policy": "offline",
-                "instances": {"example__repository-1": source},
-            }},
-        }))
-        .unwrap();
-        let mut request = test_request("mcts");
-        request.code_source = CodeSource::Task {
-            task: "swe_bench".into(),
-            reference: "example__repository-1".into(),
-        };
-        request.config.algorithm.parameters.insert(
-            "task".into(),
-            json!({
-                "mode":"sweverified", "arguments":{"instance_id":"example__repository-2"},
-            }),
-        );
-        let error = config.swebench_identity(&request).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("must match task.arguments.instance_id"));
-        request.config.algorithm.parameters.get_mut("task").unwrap()["arguments"]["instance_id"] =
-            json!("example__repository-1");
-        assert_eq!(
-            config.swebench_identity(&request).unwrap().unwrap().0,
-            "example__repository-1",
-        );
-        let row = json!({
-            "instance_id": "example__repository-1",
-            "repo": "example/repository",
-            "base_commit": commit,
-            "patch": "hidden",
-            "test_patch": "hidden"
-        });
-        for (field, value) in [
-            ("instance_id", json!("example__repository-2")),
-            ("repo", json!("other/repository")),
-            ("base_commit", json!("b".repeat(40))),
-        ] {
-            let mut wrong = row.clone();
-            wrong[field] = value;
-            assert!(verify_swebench_row("example__repository-1", &source, &mut wrong).is_err());
-        }
-        let mut checked = row;
-        verify_swebench_row("example__repository-1", &source, &mut checked).unwrap();
-        assert!(checked.get("patch").is_none() && checked.get("test_patch").is_none());
-    }
-
     #[tokio::test]
-    async fn delivery_failure_preserves_the_exact_official_patch() {
+    async fn delivery_failure_preserves_the_selected_product_patch() {
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
@@ -3800,23 +3443,15 @@ exec python3 "$@"
         )
         .unwrap();
         let mut request = test_request("mcts");
-        request.code_source = CodeSource::Task {
-            task: "swe_bench".into(),
-            reference: "example__repo-1".into(),
-        };
-        request.config.algorithm.parameters.insert(
-            "task".into(),
-            json!({"mode":"sweverified","arguments":{"instance_id":"example__repo-1"}}),
-        );
+        request
+            .config
+            .algorithm
+            .parameters
+            .insert("task".into(), json!({"mode": "generic"}));
         let run_id = manager.start_run(request).unwrap().run_id;
         let config: Configuration = serde_json::from_value(json!({
             "runs_dir":directory.path(), "algorithms_dir":"unused", "models":{},
             "python_executable":python,
-            "tasks":{"swe_bench":{"image":"fixture","working_directory":"/testbed",
-                "default_network_policy":"offline","instances":{"example__repo-1":{
-                    "repository":"https://github.com/example/repo.git","commit":"a".repeat(40)
-                }}
-            }},
         }))
         .unwrap();
         let mut worker = Worker::new(
@@ -3828,10 +3463,6 @@ exec python3 "$@"
             manager.run_directory(&run_id).unwrap(),
         );
         worker.root = "root".into();
-        let official = worker.directory.join("output/sweverified/example__repo-1");
-        std::fs::create_dir_all(&official).unwrap();
-        let evaluated_patch = format!("{PRODUCT_PATCH}\n");
-        std::fs::write(official.join("artifact.patch"), &evaluated_patch).unwrap();
         worker.resources.branches.insert("selected".into());
         let selection = json!({"summary":"selected", "answer":"answer", "stop_reason":"node_budget",
             "selected_candidate_id":"node", "branch_id":"selected", "official_report":{"resolved":true}});
@@ -3849,7 +3480,7 @@ exec python3 "$@"
         assert_eq!(result.stop_reason, "node_budget");
         assert_eq!(
             std::fs::read_to_string(worker.directory.join("selected.patch")).unwrap(),
-            evaluated_patch
+            PRODUCT_PATCH
         );
         assert_eq!(
             result

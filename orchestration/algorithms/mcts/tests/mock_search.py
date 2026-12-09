@@ -15,7 +15,7 @@ from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node, iter_tree
 from xgovernor_sdk.protocol import notification
 from xgovernor_mcts.engine.result_builder import ResultBuilder
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
-from xgovernor_tasks.swe_bench.scorer import pytest as swe_pytest
+from xgovernor_tasks.generic.scorer import generic_test
 
 from scripted_host import ScriptedHost
 
@@ -151,9 +151,9 @@ def run_mock_search(
     host = ScriptedHost(run_id=params["run_id"])
     strategy = BenchmarkStrategy(
         MockBenchmarkTask(),
-        swe_pytest,
+        generic_test,
         oracle=None,
-        evaluation_version="mock-zsoft:v1",
+        evaluation_version="mock-generic:v1",
     )
     # The deterministic mock harness does not run a real author turn; publish
     # the oracle-ready state immediately so BenchmarkStrategy.expand() does not
@@ -161,8 +161,8 @@ def run_mock_search(
     strategy.oracle_ready.set()
     executor = MockExecutor(params, host, strategy)
     trace_lines = [
-        "▶ task  mode=mock-zsoft  strategy=mock-zsoft",
-        "▶ startup  mode=mock-zsoft",
+        "▶ task  mode=mock-generic  strategy=mock-generic",
+        "▶ startup  mode=mock-generic",
     ]
 
     executor.emit("plugin.started", {"summary": "MCTS mock search started"})
@@ -222,7 +222,7 @@ def run_mock_search(
                 "candidate_id": node.node_id,
                 "state_id": node.state_id,
                 "score": node.score,
-                "evaluation_version": "mock-zsoft:v1",
+                "evaluation_version": "mock-generic:v1",
                 "summary": node.feedback,
                 "evidence_refs": [node.node_id],
             }

@@ -1,1 +1,0 @@
-"""ZSoft task plugin."""

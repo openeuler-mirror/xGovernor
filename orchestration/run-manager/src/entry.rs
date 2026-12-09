@@ -85,8 +85,6 @@ pub async fn admitted_service(
         )
         .into());
     }
-    config.zsoft_directory_for(request)?;
-    config.swebench_identity(request)?;
     let descriptor = configured_backend(config, &request.config.backend)?;
     if descriptor.kind == BackendKind::Worktree && !select_local_worktree(service, config, request)
     {

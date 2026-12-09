@@ -27,7 +27,7 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 ```
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
-- **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定，或用 `--task NAME --ref REF` 选择配置中的评测（如 SWE-bench 实例）。
+- **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。MCTS 默认使用 `max_iters=3`、`branching=3` 和 `max_concurrent=3`，可在[配置文件](configuration.md#算法默认参数)中修改。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
 - **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
@@ -37,7 +37,7 @@ xg-go run "<目标>" [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
 
 本机 Git 仓库默认由 worktree 直接受理并返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。
 
-需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。代码来源为配置中的任务（如 SWE-bench 实例）时，命令不再确认，直接开始运行；上传本机仓库时仍需确认上传文件。
+需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。上传本机仓库时仍需确认上传文件。
 
 generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、显式 `config.algorithm.parameters.task.arguments.goal`、顶层 `content`。其中非空且互不重复的段落用空行连接，保留段落原文。
 
@@ -104,8 +104,6 @@ worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新�
 - 从终端或远程入口发起的运行在发起方退出后继续在后台运行。
 
 `xg-go cancel RUN_ID` 后，用 `status` 等到运行结束，并查看结束行的清理状态。回收未完成时，再运行一次 `xg-go reap`，期间保留运行目录和后端配置。
-
-SWE-bench 官方评测进行中取消时，可能残留评测容器。用 `docker ps -a --filter name=sweb.eval.` 检查，确认不属于其他评测后用 `docker rm -f` 删除。
 
 ### 定期回收
 

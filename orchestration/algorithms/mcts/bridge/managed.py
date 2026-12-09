@@ -35,17 +35,10 @@ def main():
     def strategy_factory(params):
         arguments = dict(task_config.get("arguments", {}))
         arguments.setdefault("goal", params["goal"])
-        if spec.id == "generic":
-            arguments["goal"] = "\n\n".join(dict.fromkeys(
-                text for text in (params["goal"], arguments["goal"], params["content"]) if text
-            ))
+        arguments["goal"] = "\n\n".join(dict.fromkeys(
+            text for text in (params["goal"], arguments["goal"], params["content"]) if text
+        ))
         arguments.setdefault("task_id", params["run_id"])
-        if spec.id == "sweverified":
-            arguments.setdefault("testbench", "sweverified")
-            arguments["official_python"] = runtime.get("swebench_python")
-            arguments["verified_instance"] = runtime["swebench_instance"]
-        if spec.id == "deepswe":
-            arguments.update(oracle_dir=Path("oracles"), root_state_id=params["root_state_id"])
         task = spec.loader()(spec, **arguments)
         return BenchmarkStrategy(task, oracle=getattr(task, "oracle_host_path", None),
                                  evaluation_version=f"{spec.id}:{spec.scorer}:v1")

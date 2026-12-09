@@ -54,7 +54,6 @@ pub struct AlgorithmConfig {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RunConfig {
     /// Effective task default or explicit override, persisted with the run.
-    /// SWE-bench defaults offline; DeepSWE defaults allow internet.
     pub network_policy: NetworkPolicy,
     pub backend: BackendSelection,
     pub requirements: ExecutionRequirements,

@@ -1224,7 +1224,7 @@ async fn admission_rejects_open_host_for_container_task() {
     .unwrap();
     let request: StartRequest = serde_json::from_value(json!({
         "start_key":"admission", "goal":"work on task", "content":"",
-        "code_source":{"kind":"task","task":"swe_bench","reference":"fixture"},
+        "code_source":{"kind":"task","task":"generic","reference":"fixture"},
         "config":{
             "network_policy":"allow_internet",
             "backend":{"selection":"explicit","backend":"worktree"},
@@ -1265,7 +1265,7 @@ async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
         "python_executable": "/bin/false",
         "models": {},
         "lease_ttl_ms": 60_000,
-        "tasks": {"swe_bench": {
+        "tasks": {"generic": {
             "image": "fixture",
             "working_directory": "/testbed",
             "default_network_policy": "allow_internet",
@@ -1292,7 +1292,7 @@ async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
         "start_key": "live-worktree",
         "goal": "exercise the worker",
         "content": "",
-        "code_source": {"kind": "task", "task": "swe_bench", "reference": "fixture"},
+        "code_source": {"kind": "task", "task": "generic", "reference": "fixture"},
         "config": {
             "network_policy": "allow_internet",
             "backend": {"selection": "explicit", "backend": "worktree"},

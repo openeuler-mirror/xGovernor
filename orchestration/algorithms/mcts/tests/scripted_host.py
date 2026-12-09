@@ -5,7 +5,6 @@ completes jobs locally instead of going through xGovernor or HTTP.
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from mock_host import FakeHostCapabilities
@@ -15,19 +14,15 @@ AGENT_OUTPUT = (
     "<reflection>mock reflection</reflection>"
     "<query></query>"
 )
-PYTEST_SUMMARY = (
-    "============================= 3 passed, 0 failed in 0.1s "
-    "=============================="
-)
+CHECK_OUTPUT = "PASS a\nPASS b\nPASS c"
 SCORE_SEQUENCE = (0.0, 0.25, 0.5, 0.75, 1.0)
-_BRANCH_NUMBER_RE = re.compile(r"(\d+)\s*$")
 
 
-def pytest_summary_for_score(score: float) -> str:
+def check_output_for_score(score: float) -> str:
     total = 4
     passed = max(0, min(total, round(score * total)))
     failed = total - passed
-    return f"{'=' * 41} {passed} passed, {failed} failed in 0.1s {'=' * 41}"
+    return "\n".join(["PASS check"] * passed + ["FAIL check"] * failed)
 
 
 class ScriptedHost(FakeHostCapabilities):
@@ -36,7 +31,7 @@ class ScriptedHost(FakeHostCapabilities):
         *,
         run_id: str = "mock-run",
         agent_output: str = AGENT_OUTPUT,
-        pytest_summary: str = PYTEST_SUMMARY,
+        check_output: str = CHECK_OUTPUT,
         exec_output: str = "",
         differentiated_scores: bool = True,
         score_sequence: tuple[float, ...] = SCORE_SEQUENCE,
@@ -44,10 +39,11 @@ class ScriptedHost(FakeHostCapabilities):
         super().__init__()
         self.run_id = run_id
         self.agent_output = agent_output
-        self.pytest_summary = pytest_summary
+        self.check_output = check_output
         self.exec_output = exec_output
         self.differentiated_scores = differentiated_scores
         self.score_sequence = score_sequence
+        self.verification_count = 0
         self.job_scripts: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self.job_events: list[dict[str, Any]] = []
 
@@ -112,13 +108,12 @@ class ScriptedHost(FakeHostCapabilities):
         for method, params in events:
             self._apply_event(job_id, method, {**params, "sequence": int(params.get("sequence", 1))})
 
-    def _pytest_output(self, branch_id: str) -> str:
+    def _check_output(self) -> str:
         if not self.differentiated_scores:
-            return self.pytest_summary
-        match = _BRANCH_NUMBER_RE.search(branch_id)
-        number = int(match.group(1)) if match else 0
-        score = self.score_sequence[number % len(self.score_sequence)]
-        return pytest_summary_for_score(score)
+            return self.check_output
+        score = self.score_sequence[self.verification_count % len(self.score_sequence)]
+        self.verification_count += 1
+        return check_output_for_score(score)
 
     def agent_turn(
         self,
@@ -172,8 +167,8 @@ class ScriptedHost(FakeHostCapabilities):
             idempotency_key=idempotency_key,
         )
         job_id = receipt["job_id"]
-        has_pytest = any("pytest" in part.split("/")[-1] for part in argv)
-        output = self._pytest_output(branch_id) if has_pytest else self.exec_output
+        is_verification = argv[-1] == "testcases.py"
+        output = self._check_output() if is_verification else self.exec_output
         self._run_job_script(
             job_id,
             [

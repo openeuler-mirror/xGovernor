@@ -1,2 +1,0 @@
-The orchestrator provides the parent branch's latest verification result below.
-Use it to continue the solution, but do not modify the Author's verification script.

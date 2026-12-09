@@ -7,15 +7,6 @@ from unittest import mock
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.bridge import launch_spec
 from xgovernor_mcts.engine.executor import RunExecutor
-from xgovernor_tasks.zsoft import trial
-
-
-class _TrialTask:
-    task_id = "mock-task"
-    manifest = type("Manifest", (), {"tags": []})()
-
-    def issue_text(self) -> str:
-        return "contract"
 
 
 class _Spec:
@@ -69,32 +60,6 @@ def _params():
         "granted_capabilities": ["snapshot", "fork", "agent_turn", "exec", "file_read", "file_write", "release"],
         "search": {"max_iters": 5, "branching": 3},
     }
-
-
-class TrialDefaultOffTests(unittest.TestCase):
-    def test_empty_url_disables_submission(self):
-        task = _TrialTask()
-        with mock.patch.object(trial, "trial_server_url", return_value=""):
-            self.assertFalse(trial.trial_enabled(task))
-            with mock.patch.object(trial, "record_trial"):
-                with mock.patch.object(trial, "_fetch_trial") as fetch:
-                    result = trial.run_judge_trial(
-                        task, b"poc", host=object(), branch_id="b",
-                        wait_job=lambda receipt: {"output": ""},
-                    )
-            self.assertIsNone(result)
-            fetch.assert_not_called()
-
-    def test_explicit_trial_fetch_failure_degrades_to_none(self):
-        task = _TrialTask()
-        with mock.patch.object(trial, "trial_server_url", return_value="http://127.0.0.1:8666"):
-            with mock.patch.object(trial, "record_trial"):
-                with mock.patch.object(trial, "_fetch_trial", return_value=None):
-                    result = trial.run_judge_trial(
-                        task, b"poc", host=object(), branch_id="b",
-                        wait_job=lambda receipt: {"output": ""},
-                    )
-        self.assertIsNone(result)
 
 
 class OfficialOnceGateTests(unittest.TestCase):
@@ -187,7 +152,7 @@ class NoLegacyLlmEnvTests(unittest.TestCase):
         self.assertFalse(
             any(key.startswith("XGOVERNOR_LLM_") for key in launch_spec.required_env())
         )
-        command = launch_spec.build_command("zsoft", {"task_id": "mock-task"})
+        command = launch_spec.build_command("generic", {"task_id": "mock-task"})
         self.assertFalse(any(part.startswith("XGOVERNOR_LLM_") for part in command))
 
     def test_executor_boots_without_legacy_llm_env(self):

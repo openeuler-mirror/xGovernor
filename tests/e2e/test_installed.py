@@ -23,7 +23,6 @@ class InstalledScenarios(unittest.TestCase):
         self.env['PATH'] = str(self.prefix / 'bin') + ':' + self.env['PATH']
         self.config = json.loads((self.home / '.config/xg-go/config.json').read_text())
         self.assertTrue(all(b['driver'] == 'own' for b in self.config['backends']))
-        self.assertTrue(self.config.get('swebench_python'), 'official harness Python is required')
         self.timeout = int(os.environ.get('XG_GO_E2E_TIMEOUT', '3000'))
 
     def call(self, *args):
@@ -74,9 +73,6 @@ class InstalledScenarios(unittest.TestCase):
         directory = Path(self.config['runs_dir']) / run_id
         for name in ['selected.patch', 'workspace.tar', 'events.jsonl', 'usage.json']:
             self.assertTrue((directory / name).is_file(), name)
-        official = list(directory.rglob('official_result.json'))
-        self.assertTrue(official, 'missing official evaluation')
-        self.assertIn(json.loads(official[0].read_text())['status'], ['passed', 'failed'])
         self.assertEqual(json.loads((directory / 'config.json').read_text())['config']['network_policy'], 'offline')
 
     def test_opencode_plugin_entry(self):

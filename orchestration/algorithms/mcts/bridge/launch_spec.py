@@ -13,7 +13,6 @@ from typing import Any, Mapping
 PLUGIN_ID = "mcts"
 ENTRYPOINT = ["python", "-m", "xgovernor_mcts.engine.main"]
 REQUIRED_ENV = (
-    "ZSOFT_TASKS_DIR",
     "PYTHONPATH",
     "XIAOO_MCTS_MAX_CONCURRENT",
 )
@@ -130,48 +129,18 @@ def build_command(
     *,
     manifest: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Build the plugin argv used by xg/harness.
-
-    ``mode`` must exist in the approved plugin manifest. ``request`` contains
-    bench-specific fields such as ``task_id`` or ``instance_id``. The returned
-    command deliberately contains no LLM credentials.
-    """
-
-    request = dict(request or {})
-    manifest = manifest or load_manifest()
-    manifest_mode(manifest, mode)
-
-    if mode == "zsoft":
-        task_id = request.get("task_id")
-        if not task_id:
-            raise LaunchSpecError("zsoft launch requires task_id")
-        return [
-            *ENTRYPOINT,
-            "--mode",
-            "zsoft",
-            "--task-id",
-            str(task_id),
-        ]
-
-    if mode == "sweverified":
-        instance_id = request.get("instance_id")
-        if not instance_id:
-            raise LaunchSpecError("sweverified launch requires instance_id")
-        split = request.get("split", "test")
-        command = [
-            *ENTRYPOINT,
-            "--mode",
-            "sweverified",
-            "--instance-id",
-            str(instance_id),
-            "--split",
-            str(split),
-        ]
-        if "testbench" in request:
-            command.extend(["--testbench", str(request["testbench"])])
-        return command
-
-    raise LaunchSpecError(f"no launch command configured for mode: {mode}")
+    """Build the command for the registered generic task."""
+    manifest_mode(manifest or load_manifest(), mode)
+    if mode != "generic":
+        raise LaunchSpecError(f"no launch command configured for mode: {mode}")
+    request = request or {}
+    if not request.get("task_id"):
+        raise LaunchSpecError("generic launch requires task_id")
+    command = [*ENTRYPOINT, "--mode", mode, "--task-id", str(request["task_id"])]
+    for key in ("goal", "task_spec"):
+        if key in request:
+            command.extend(["--" + key.replace("_", "-"), str(request[key])])
+    return command
 
 
 def resolve_profile_source(

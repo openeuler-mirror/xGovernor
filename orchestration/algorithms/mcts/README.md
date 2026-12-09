@@ -10,7 +10,7 @@ python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
 python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 ```
 
-The host starts `python3 -m xgovernor_mcts.engine.main --mode sweverified --instance-id <id>` over stdio. SWE dataset loading additionally requires `datasets`. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. The SDK provides the execution client and stdio transport. The task package provides task operations. MCTS role profiles are in `roles/tasks/`.
+The host starts `python3 -m xgovernor_mcts.engine.main --mode generic --task-id <id> --goal <goal>` over stdio. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. The SDK provides the execution client and stdio transport. The task package provides task operations. MCTS role profiles are in `roles/tasks/`.
 
 For durable runs, set `algorithms_dir` to `orchestration/algorithms` and install
 the four packages in the `python3` environment used by run management. The

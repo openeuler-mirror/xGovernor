@@ -20,39 +20,18 @@ class LaunchCommandTest(unittest.TestCase):
         self.assertIn(f"xgovernor-tasks=={tasks['version']}", plugin["dependencies"])
         self.assertNotEqual(tasks["version"], "0.1.0")
 
-    def test_zsoft_command_injects_task_id(self) -> None:
-        command = launch_spec.build_command(
-            "zsoft", {"task_id": "civetweb-002-websocket-deflate-oob"}
-        )
-        self.assertEqual(command[: len(launch_spec.ENTRYPOINT)], launch_spec.ENTRYPOINT)
-        self.assertIn("--mode", command)
-        self.assertIn("zsoft", command)
-        self.assertIn("--task-id", command)
-        self.assertIn("civetweb-002-websocket-deflate-oob", command)
-
-    def test_sweverified_command_injects_instance_and_split(self) -> None:
-        command = launch_spec.build_command(
-            "sweverified",
-            {"instance_id": "astropy__astropy-12907", "split": "train"},
-        )
-        self.assertIn("--mode", command)
-        self.assertIn("sweverified", command)
-        self.assertIn("--instance-id", command)
-        self.assertIn("astropy__astropy-12907", command)
-        self.assertIn("--split", command)
-        self.assertIn("train", command)
+    def test_generic_command(self) -> None:
+        command = launch_spec.build_command("generic", {"task_id": "repair", "goal": "fix"})
+        self.assertEqual(command, [*launch_spec.ENTRYPOINT, "--mode", "generic",
+                                   "--task-id", "repair", "--goal", "fix"])
 
     def test_unknown_mode_raises(self) -> None:
         with self.assertRaises(launch_spec.LaunchSpecError):
             launch_spec.build_command("no-such-mode", {"task_id": "x"})
 
-    def test_zsoft_requires_task_id(self) -> None:
+    def test_generic_requires_task_id(self) -> None:
         with self.assertRaises(launch_spec.LaunchSpecError):
-            launch_spec.build_command("zsoft", {})
-
-    def test_sweverified_requires_instance_id(self) -> None:
-        with self.assertRaises(launch_spec.LaunchSpecError):
-            launch_spec.build_command("sweverified", {})
+            launch_spec.build_command("generic", {})
 
 
 class RequiredEnvTest(unittest.TestCase):
@@ -60,12 +39,12 @@ class RequiredEnvTest(unittest.TestCase):
         env = launch_spec.required_env()
         self.assertEqual(
             set(env),
-            {"ZSOFT_TASKS_DIR", "PYTHONPATH", "XIAOO_MCTS_MAX_CONCURRENT"},
+            {"PYTHONPATH", "XIAOO_MCTS_MAX_CONCURRENT"},
         )
 
     def test_command_does_not_contain_llm_credentials(self) -> None:
         command = launch_spec.build_command(
-            "zsoft", {"task_id": "civetweb-002-websocket-deflate-oob"}
+            "generic", {"task_id": "repair"}
         )
         self.assertFalse(
             any(
@@ -81,7 +60,7 @@ class ManifestTest(unittest.TestCase):
         self.manifest = launch_spec.load_manifest()
 
     def test_manifest_has_builtin_modes(self) -> None:
-        self.assertEqual(set(self.manifest["modes"]), {"deepswe", "generic", "zsoft", "sweverified"})
+        self.assertEqual(set(self.manifest["modes"]), {"generic"})
 
     def test_manifest_profiles_are_complete(self) -> None:
         expected = {
@@ -92,9 +71,6 @@ class ManifestTest(unittest.TestCase):
         }
         for mode in self.manifest["modes"]:
             self.assertTrue(expected.issubset(self.manifest["modes"][mode]["profiles"]))
-        self.assertIn(
-            "trial-assessor", self.manifest["modes"]["zsoft"]["profiles"]
-        )
 
     def test_all_profile_sources_exist_on_disk(self) -> None:
         for mode, mode_config in self.manifest["modes"].items():
@@ -118,13 +94,13 @@ class ManifestTest(unittest.TestCase):
 
     def test_manifest_rejects_absolute_source(self) -> None:
         payload = copy.deepcopy(self.manifest)
-        payload["modes"]["zsoft"]["profiles"]["solver-step"]["source"] = "/etc/passwd"
+        payload["modes"]["generic"]["profiles"]["solver-step"]["source"] = "/etc/passwd"
         with self.assertRaises(launch_spec.LaunchSpecError):
             launch_spec.validate_manifest(payload)
 
     def test_manifest_rejects_parent_traversal(self) -> None:
         payload = copy.deepcopy(self.manifest)
-        payload["modes"]["zsoft"]["profiles"]["solver-step"]["source"] = (
+        payload["modes"]["generic"]["profiles"]["solver-step"]["source"] = (
             "../secret/prompts/prompt_solver_step.txt"
         )
         with self.assertRaises(launch_spec.LaunchSpecError):
@@ -132,7 +108,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_manifest_rejects_path_outside_task_plugins(self) -> None:
         payload = copy.deepcopy(self.manifest)
-        payload["modes"]["zsoft"]["profiles"]["solver-step"]["source"] = (
+        payload["modes"]["generic"]["profiles"]["solver-step"]["source"] = (
             "engine/prompts/prompt_solver_step.txt"
         )
         with self.assertRaises(launch_spec.LaunchSpecError):
@@ -140,7 +116,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_manifest_requires_xgovernor_owner(self) -> None:
         payload = copy.deepcopy(self.manifest)
-        payload["modes"]["zsoft"]["profiles"]["solver-step"]["owner"] = "plugin"
+        payload["modes"]["generic"]["profiles"]["solver-step"]["owner"] = "plugin"
         with self.assertRaises(launch_spec.LaunchSpecError):
             launch_spec.validate_manifest(payload)
 

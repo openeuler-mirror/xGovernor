@@ -239,9 +239,11 @@ impl Command {
             (CommandSource::Server, Some(repo), None, None) if Path::new(repo).is_absolute() => {
                 json!({"kind":"local_repository","path":repo})
             }
-            (CommandSource::Server, _, None, None) => return Err(invalid(
-                "specify a server code source with --repo ABSOLUTE_PATH or --task NAME --ref REF",
-            )),
+            (CommandSource::Server, _, None, None) => {
+                return Err(invalid(
+                    "specify a server code source with --repo ABSOLUTE_PATH",
+                ))
+            }
             _ => return Err(invalid("use --repo or --task NAME --ref REF")),
         };
         let algorithm = options["algorithm"].as_str();
