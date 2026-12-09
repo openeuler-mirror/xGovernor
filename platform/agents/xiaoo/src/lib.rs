@@ -1,7 +1,6 @@
 mod admission;
 mod environment;
 mod interaction;
-mod model;
 mod operations;
 mod policy;
 mod turn;
@@ -11,7 +10,6 @@ pub use environment::XiaooEnvironment;
 
 use async_trait::async_trait;
 use interaction::Form;
-use model::{Credentials, Model, ModelOptions, ACTIVE};
 use operations::TurnOperations;
 use platform_agent_support::{OperationExecutionExt, RuntimeHostError};
 use platform_contracts_agent::*;
@@ -34,8 +32,6 @@ use tokio::sync::{mpsc, Mutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 use wire::{session_id, Wire, EXPORT, FORMAT, IMPORT, PROFILE};
 
-pub const SUPPORTED_BUILD_COMMIT: &str = "9218f67e6bf83ddb30c49a2b5a88cb5f564c6969";
-pub const SUPPORTED_VERSION: &str = "0.1.0-acp.preview";
 pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
@@ -51,7 +47,6 @@ struct Settings {
     system_prompt: Option<String>,
     max_turns: Option<u32>,
     tool_policy: Option<ToolPolicy>,
-    reasoning: ModelOptions,
     discovery: Option<Value>,
 }
 
@@ -64,7 +59,6 @@ impl Default for Settings {
             system_prompt: None,
             max_turns: None,
             tool_policy: None,
-            reasoning: ModelOptions::default(),
             discovery: None,
         }
     }
@@ -82,7 +76,6 @@ impl Settings {
         }) {
             return Err(unsupported("xiaoo_discovery").into());
         }
-        settings.reasoning.validate()?;
         Ok(settings)
     }
 }
@@ -92,7 +85,6 @@ impl Settings {
 struct SessionOptions {
     role: Option<Role>,
     interactive: bool,
-    reasoning: ModelOptions,
 }
 
 impl SessionOptions {
@@ -105,20 +97,26 @@ impl SessionOptions {
         Ok(Self {
             role: (role != Role::default()).then_some(role),
             interactive,
-            reasoning: settings.reasoning.clone(),
         })
     }
 
-    fn import_params(&self, state: Value, cwd: &str) -> Value {
-        let mut params = json!({"state":state,"cwd":cwd,"mcpServers":[],"modelProfile":ACTIVE});
-        if self.role.is_some() {
-            params["roleProfile"] = json!("session");
-        }
-        params
-    }
-
-    async fn enable_interaction(&self, wire: &mut Wire, id: &str) -> Result<(), RuntimeError> {
+    async fn enable_interaction(
+        &self,
+        wire: &mut Wire,
+        id: &str,
+        response: &Value,
+    ) -> Result<(), RuntimeError> {
         if self.interactive {
+            if !response["configOptions"].as_array().is_some_and(|options| {
+                options.iter().any(|option| {
+                    option["id"] == "interaction"
+                        && option["options"].as_array().is_some_and(|values| {
+                            values.iter().any(|value| value["value"] == "interactive")
+                        })
+                })
+            }) {
+                return Err(wire::unsupported_installation("interactive form option"));
+            }
             wire.select(id, "interaction", "interactive").await?;
         }
         Ok(())
@@ -145,6 +143,7 @@ impl Snapshot {
             return Err(configuration_conflict());
         }
         if let Some(options) = envelope.get_mut("options").and_then(Value::as_object_mut) {
+            options.remove("reasoning");
             if let Some(legacy) = options.remove("alternate_models") {
                 if !legacy.as_object().is_some_and(|models| models.is_empty()) {
                     return Err(configuration_conflict());
@@ -153,9 +152,7 @@ impl Snapshot {
         }
         let snapshot = serde_json::from_value::<Self>(envelope)
             .map_err(|_| state_error("invalid xiaoO checkpoint envelope"))?;
-        if validate_conversation(&snapshot.conversation)? != ACTIVE {
-            return Err(configuration_conflict());
-        }
+        validate_conversation(&snapshot.conversation)?;
         Ok(snapshot)
     }
 }
@@ -211,18 +208,6 @@ impl XiaooRuntime {
             })
     }
 
-    async fn launch_wire(
-        &self,
-        config: String,
-        credentials: &Credentials,
-        coding: bool,
-        interactive: bool,
-    ) -> Result<(tempfile::TempDir, Wire), RuntimeError> {
-        let root = private_acp_config(&config).await?;
-        let wire = Wire::launch(self, root.path(), credentials, coding, interactive).await?;
-        Ok((root, wire))
-    }
-
     async fn launch_prepared(
         &self,
         prepared: admission::XiaooStart,
@@ -232,11 +217,9 @@ impl XiaooRuntime {
             workspace,
             binding,
             snapshot,
-            selected,
             coding,
             options,
             config,
-            credentials,
             ..
         } = prepared;
         if coding
@@ -263,12 +246,12 @@ impl XiaooRuntime {
             ));
         }
         let root = private_acp_config(&config).await?;
-        let mut wire = Wire::spawn(self, root.path(), &credentials).await?;
+        let mut wire = Wire::spawn(self, root.path()).await?;
         wire.initialize(coding, options.interactive).await?;
         let response = if let Some(snapshot) = snapshot {
             wire.exchange(
                 IMPORT,
-                options.import_params(snapshot.conversation, &logical_root),
+                json!({"state":snapshot.conversation,"cwd":logical_root,"mcpServers":[]}),
             )
             .await?
         } else {
@@ -289,29 +272,20 @@ impl XiaooRuntime {
                 )
                 .await?;
             }
-            let mut params = json!({"cwd":logical_root,"mcpServers":[]});
-            if options.role.is_some() {
-                params["_meta"][PROFILE]["roleProfile"] = json!("session");
-            }
-            wire.exchange("session/new", params).await?
+            wire.exchange("session/new", json!({"cwd":logical_root,"mcpServers":[]}))
+                .await?
         };
         let id = session_id(&response)?;
-        options.enable_interaction(&mut wire, &id).await?;
-        let reasoning = options.reasoning.default_effort().to_owned();
+        options
+            .enable_interaction(&mut wire, &id, &response)
+            .await?;
         Ok(Session {
             wire: Mutex::new(Connection {
                 wire,
                 id,
-                reasoning,
-                credentials,
-                deployment_model: selected,
                 _root: root,
             }),
             binding,
-            policy: options.role.as_ref().map_or_else(
-                || Role::default().ceiling(coding),
-                |role| role.ceiling(coding),
-            ),
             options,
             logical_root,
             coding,
@@ -322,86 +296,23 @@ impl XiaooRuntime {
             poisoned: AtomicBool::new(false),
         })
     }
-    async fn replace_deployment_model(
-        &self,
-        session: &Session,
-        current: &mut Connection,
-        selected: &ResolvedModel,
-    ) -> Result<(), RuntimeError> {
-        let model = Model::from_deployment(selected)?;
-        let (config, credentials) = model::launch_config(
-            &model,
-            &session.options.reasoning,
-            session.options.role.as_ref(),
-            session.coding,
-            session.options.interactive,
-            self.limits,
-        )?;
-        let exported = current
-            .wire
-            .exchange(EXPORT, json!({"sessionId":current.id}))
-            .await?;
-        let state = exported
-            .get("state")
-            .cloned()
-            .ok_or_else(|| state_error("ACP export omitted its state"))?;
-        if validate_conversation(&state)? != ACTIVE
-            || model::protected(&state, &current.credentials)
-            || model::protected(&state, &credentials)
-        {
-            return Err(state_error(
-                "ACP conversation cannot be transferred to the selected model",
-            ));
-        }
-        let (root, mut wire) = self
-            .launch_wire(
-                config,
-                &credentials,
-                session.coding,
-                session.options.interactive,
-            )
-            .await?;
-        let imported = wire
-            .exchange(
-                IMPORT,
-                session.options.import_params(state, &session.logical_root),
-            )
-            .await?;
-        let id = session_id(&imported)?;
-        session.options.enable_interaction(&mut wire, &id).await?;
-        current.wire.terminate().await;
-        *current = Connection {
-            wire,
-            id,
-            reasoning: session.options.reasoning.default_effort().to_owned(),
-            credentials,
-            deployment_model: selected.clone(),
-            _root: root,
-        };
-        Ok(())
-    }
 }
 
 struct Connection {
     wire: Wire,
-    credentials: Credentials,
-    deployment_model: ResolvedModel,
     _root: tempfile::TempDir,
     id: String,
-    reasoning: String,
 }
 
 struct Active {
     turn_id: String,
     cancel: CancellationToken,
     form: Form,
-    credentials: Credentials,
 }
 
 struct Session {
     binding: DeploymentBinding,
     wire: Mutex<Connection>,
-    policy: BTreeSet<String>,
     options: SessionOptions,
     logical_root: String,
     coding: bool,
@@ -428,21 +339,6 @@ impl Session {
         Ok(gate)
     }
 
-    async fn configure_turn(
-        &self,
-        connection: &mut Connection,
-        effort: &str,
-    ) -> Result<(), RuntimeError> {
-        if connection.reasoning != effort {
-            connection
-                .wire
-                .select(&connection.id, "reasoning", effort)
-                .await?;
-            connection.reasoning = effort.into();
-        }
-        Ok(())
-    }
-
     async fn export(&self) -> Result<Snapshot, RuntimeError> {
         let _gate = self.claim()?;
         let mut connection = self.wire.lock().await;
@@ -455,14 +351,7 @@ impl Session {
             .get("state")
             .cloned()
             .ok_or_else(|| state_error("ACP export omitted its state"))?;
-        if validate_conversation(&conversation)? != ACTIVE {
-            return Err(state_error("ACP export changed model profile"));
-        }
-        if model::protected(&conversation, &connection.credentials) {
-            return Err(state_error(
-                "portable conversation contains a configured credential",
-            ));
-        }
+        validate_conversation(&conversation)?;
         Ok(Snapshot {
             conversation,
             binding: Some(self.binding.clone()),
@@ -495,22 +384,9 @@ impl ExecutableProbe for XiaooRuntime {
         &self,
         deadline: Instant,
     ) -> Result<ExecutableIdentity, RuntimeError> {
-        let config = r#"
-default_model = "probe"
-
-[models.probe]
-provider = "openai-compatible"
-model = "probe"
-api_base = "https://example.invalid/v1"
-api_key_env = "XIAOO_PROBE_KEY"
-
-[delegation]
-permission = "preauthorized"
-exclusive_writer = true
-allow_interaction = false
-"#;
-        let root = private_acp_config(config).await?;
-        let mut wire = Wire::spawn(self, root.path(), &Credentials::new()).await?;
+        let config = policy::launch_config(None, true, false, AgentLimits::default())?;
+        let root = private_acp_config(&config).await?;
+        let mut wire = Wire::spawn(self, root.path()).await?;
         platform_agent_support::process::run_probe(
             &mut wire,
             deadline,
@@ -539,11 +415,7 @@ impl AgentRuntime for XiaooRuntime {
     }
 
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
-        BTreeSet::from([
-            RuntimeCapability::StateExport,
-            RuntimeCapability::ModelOverride,
-            RuntimeCapability::ReasoningControl,
-        ])
+        BTreeSet::from([RuntimeCapability::StateExport])
     }
 
     fn capabilities_for_context(
@@ -567,14 +439,6 @@ impl AgentRuntime for XiaooRuntime {
     ) -> Result<(), RuntimeError> {
         let snapshot = Snapshot::decode(state)?;
         verify_binding(snapshot.binding.as_ref(), binding).map_err(|_| configuration_conflict())
-    }
-
-    async fn describe_llm(&self, id: &str) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
-        let session = self.session(id).await?;
-        let connection = session.wire.lock().await;
-        Ok(Some(
-            Model::from_deployment(&connection.deployment_model)?.descriptor(),
-        ))
     }
 
     async fn start(
@@ -652,11 +516,13 @@ impl AgentRuntime for XiaooRuntime {
             .map_err(|_| unavailable("xiaoO turn cleanup is still in progress"))?;
         let mut connection = session.wire.lock().await;
         if connection.wire.alive() {
-            let id = connection.id.clone();
-            let _ = connection
-                .wire
-                .exchange("session/close", json!({"sessionId":id}))
-                .await;
+            if connection.wire.close_session {
+                let id = connection.id.clone();
+                let _ = connection
+                    .wire
+                    .exchange("session/close", json!({"sessionId":id}))
+                    .await;
+            }
             connection.wire.terminate().await;
         }
         let mut sessions = self.sessions.write().await;
@@ -677,27 +543,14 @@ impl AgentRuntime for XiaooRuntime {
         let gate = session.claim()?;
         verify_binding(Some(&session.binding), &request.binding)
             .map_err(|_| configuration_conflict())?;
-        let reasoning = &session.options.reasoning;
-        let effort = request
-            .reasoning_effort
-            .as_deref()
-            .map(model::reasoning_id)
-            .transpose()?
-            .unwrap_or_else(|| reasoning.default_effort())
-            .to_owned();
-        if !reasoning.supports(&effort) {
-            return Err(unsupported("reasoning_effort"));
+        let tools_off = policy::turn_tools_off(&request.ext)?;
+        if tools_off && session.coding && !session.wire.lock().await.wire.turn_tool_policy {
+            return Err(wire::unsupported_installation("turnToolPolicy"));
         }
-        let tools = policy::turn_tools(&request.ext, &session.policy)?;
-        let mut connection = session.wire.lock().await;
-        if let Some(selected) = &request.model {
-            if &connection.deployment_model != selected {
-                self.replace_deployment_model(&session, &mut connection, selected)
-                    .await?;
-            }
-        }
-        let credentials = connection.credentials.clone();
-        drop(connection);
+        let limits = self
+            .limits
+            .with_tool_environment(|name| std::env::var_os(name))
+            .map_err(|error| invalid(&error))?;
         let cancel = CancellationToken::new();
         let form = Form::new(session.options.interactive);
         {
@@ -714,14 +567,9 @@ impl AgentRuntime for XiaooRuntime {
                 turn_id: request.turn_id.clone(),
                 cancel: cancel.clone(),
                 form: form.clone(),
-                credentials,
             });
         }
         let (sender, receiver) = mpsc::channel(64);
-        let limits = self
-            .limits
-            .with_tool_environment(|name| std::env::var_os(name))
-            .map_err(|error| invalid(&error))?;
         let time_limit = self
             .limits
             .turn_timeout_s
@@ -736,22 +584,16 @@ impl AgentRuntime for XiaooRuntime {
                 limits,
                 cancel.clone(),
             ));
-            let configured = session.configure_turn(&mut connection, &effort).await;
-            let Connection {
-                wire, credentials, ..
-            } = &mut *connection;
             let mut trace = platform_agent_support::trace::TurnTraceCapture::default();
             let (mut terminal, poisoned) = turn::run(
-                wire,
+                &mut connection.wire,
                 &id,
                 &request,
                 operations,
                 cancel,
-                credentials,
                 &sender,
                 form,
-                tools,
-                configured,
+                tools_off && session.coding,
                 time_limit,
                 &mut trace,
             )
@@ -796,7 +638,7 @@ impl AgentRuntime for XiaooRuntime {
             .as_ref()
             .filter(|active| active.turn_id == request.turn_id && !active.cancel.is_cancelled())
             .ok_or_else(|| invalid("xiaoO interaction does not belong to an active turn"))?;
-        active.form.answer(request, &active.credentials)
+        active.form.answer(request)
     }
 
     async fn export_state(&self, id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
@@ -857,24 +699,20 @@ impl AgentRuntime for XiaooRuntime {
                 "checkpoint configuration differs from the running xiaoO instance",
             ));
         }
-        if model::protected(&snapshot.conversation, &connection.credentials) {
-            return Err(state_error(
-                "portable conversation contains a configured credential",
-            ));
+        if !connection.wire.close_session {
+            return Err(wire::unsupported_installation("sessionCapabilities.close"));
         }
         let response = connection
             .wire
             .exchange(
                 IMPORT,
-                session
-                    .options
-                    .import_params(snapshot.conversation, &session.logical_root),
+                json!({"state":snapshot.conversation,"cwd":session.logical_root,"mcpServers":[]}),
             )
             .await?;
         let new_id = session_id(&response)?;
         if let Err(error) = session
             .options
-            .enable_interaction(&mut connection.wire, &new_id)
+            .enable_interaction(&mut connection.wire, &new_id, &response)
             .await
         {
             session.poisoned.store(true, Ordering::Release);
@@ -894,32 +732,15 @@ impl AgentRuntime for XiaooRuntime {
             return Err(unavailable("could not switch to imported ACP identity"));
         }
         connection.id = new_id;
-        connection.reasoning = session.options.reasoning.default_effort().into();
         Ok(())
     }
 }
 
-fn validate_conversation(state: &Value) -> Result<&str, RuntimeError> {
+fn validate_conversation(state: &Value) -> Result<(), RuntimeError> {
     if state["format"] == FORMAT && state["version"] == 1 {
-        if let Some(profile) = state["modelProfile"]
-            .as_str()
-            .filter(|id| model::valid_profile_id(id))
-        {
-            return Ok(profile);
-        }
+        return Ok(());
     }
     Err(state_error("unsupported xiaoO portable conversation state"))
-}
-
-fn contains_secret(value: &Value, secret: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains(secret),
-        Value::Array(values) => values.iter().any(|value| contains_secret(value, secret)),
-        Value::Object(values) => values
-            .iter()
-            .any(|(key, value)| key.contains(secret) || contains_secret(value, secret)),
-        Value::Number(_) | Value::Bool(_) | Value::Null => value.to_string().contains(secret),
-    }
 }
 
 fn configuration_conflict() -> RuntimeError {
@@ -977,14 +798,5 @@ mod tests {
         assert_eq!(snapshot.logical_root, "/workspace");
         assert_eq!(snapshot.binding.unwrap().version, 1);
         assert_eq!(snapshot.conversation["messages"], json!([]));
-    }
-
-    #[test]
-    fn credential_scan_checks_nested_json_scalar_encodings() {
-        let data = json!({"items": [123456, true, null]});
-        for credential in ["123456", "true", "null"] {
-            assert!(contains_secret(&data, credential));
-        }
-        assert!(!contains_secret(&data, "unrelated-key"));
     }
 }

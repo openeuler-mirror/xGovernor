@@ -17,11 +17,7 @@ use platform_sandbox::{
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-fn start(
-    id: &str,
-    model: ResolvedModel,
-    state: Option<RuntimeStateSnapshot>,
-) -> RuntimeStartRequest {
+fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
     RuntimeStartRequest {
         runtime_id: id.into(),
         conversation_id: id.into(),
@@ -35,12 +31,12 @@ fn start(
         },
         state,
         binding: platform_deployment::model::deployment_binding(
-            Some(&model),
+            None,
             "docker",
             None,
             &json!({"kind":"docker"}),
         ),
-        model: Some(model),
+        model: None,
         ext: Default::default(),
     }
 }
@@ -111,18 +107,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     let owner = "xiaoo-compat";
     let options = json!({"network_mode":"none","bootstrap":true});
     let runtime = XiaooRuntime::new();
-    let model = std::env::var("DEEPSEEK_LLM_MODEL").unwrap();
     let secret = std::env::var("MODEL_API_KEY").unwrap();
-    let model_config = ResolvedModel {
-        profile: "test".into(),
-        revision: 1,
-        model: model.clone(),
-        provider: "openai-compatible".into(),
-        api: LlmApi::OpenaiCompletions,
-        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
-        capabilities: None,
-        credential: ModelCredential::new(secret.as_bytes().to_vec()),
-    };
     let original = manager
         .start_instance(
             "original".into(),
@@ -155,7 +140,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     );
     start_runtime(
         &runtime,
-        start("original", model_config.clone(), None),
+        start("original", None),
         RuntimeExecutionContext {
             operation_backend: original.clone(),
             network_policy: AgentNetworkPolicy::Offline,
@@ -169,10 +154,9 @@ async fn docker_swe_and_independent_checkpoint_restore() {
         runtime_id:"original".into(), turn_id:"fix-normalize".into(), entry:Default::default(),
         text:"Fix normalize.py so normalize_name strips surrounding whitespace, lowercases and collapses any internal whitespace to a single space. First use file_read on normalize.py, then edit it with file_edit or file_write, and run bash with /opt/miniconda3/bin/python check.py to verify. Keep check.py unchanged.".into(),
         model: None,
-        binding: start("original", model_config.clone(), None).binding,
-        reasoning_effort:None, ext:[("xiaoo".into(), json!({
-            "tool_policy":{"allow":["file_read","file_edit","file_write","bash"]}
-        }))].into(),
+        binding: start("original", None).binding,
+        reasoning_effort: None,
+        ext: Default::default(),
     }).await.unwrap();
     let mut tools = BTreeSet::new();
     let mut rejected_tools = BTreeSet::new();
@@ -275,7 +259,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
             snapshot.snapshot_id.clone(),
             options.clone(),
             AgentNetworkPolicy::Offline,
-            start(id, model_config.clone(), Some(saved.clone())),
+            start(id, Some(saved.clone())),
         )
         .await
         .unwrap();
@@ -297,7 +281,5 @@ async fn docker_swe_and_independent_checkpoint_restore() {
         .await
         .unwrap();
     assert_eq!(manager.global_active_count(), 0);
-    eprintln!(
-        "model={model} tools={tools:?} usage={usage:?} fixed_test=passed isolated_restores=2"
-    );
+    eprintln!("tools={tools:?} usage={usage:?} fixed_test=passed isolated_restores=2");
 }

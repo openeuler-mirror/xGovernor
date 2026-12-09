@@ -82,40 +82,63 @@ impl Role {
             BTreeSet::new()
         }
     }
-
-    pub fn ceiling(&self, coding: bool) -> BTreeSet<String> {
-        self.tools.clone().unwrap_or_else(|| Self::builtins(coding))
-    }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct MessagePolicy {
     tools_enabled: Option<bool>,
-    tool_policy: Option<ToolPolicy>,
 }
 
-pub(crate) fn turn_tools(
-    ext: &RuntimeExtensions,
-    ceiling: &BTreeSet<String>,
-) -> Result<Option<BTreeSet<String>>, RuntimeError> {
+pub(crate) fn turn_tools_off(ext: &RuntimeExtensions) -> Result<bool, RuntimeError> {
     let Some(value) = ext.get(EXT_NAMESPACE) else {
-        return Ok(None);
+        return Ok(false);
     };
     let options: MessagePolicy = serde_json::from_value(value.clone())
         .map_err(|_| invalid("invalid ext.xiaoo message policy"))?;
-    if let Some(policy) = &options.tool_policy {
-        policy.validate()?;
-        if policy
-            .allow
-            .as_ref()
-            .is_some_and(|allow| !allow.is_subset(ceiling))
-        {
-            return Err(unsupported("xiaoo_message_tool_outside_role"));
-        }
+    Ok(options.tools_enabled == Some(false))
+}
+
+pub(crate) fn launch_config(
+    role: Option<&Role>,
+    coding: bool,
+    interactive: bool,
+    limits: AgentLimits,
+) -> Result<String, RuntimeHostError> {
+    #[derive(Serialize)]
+    struct Delegation {
+        permission: &'static str,
+        exclusive_writer: bool,
+        allow_interaction: bool,
     }
-    if options.tools_enabled == Some(false) {
-        return Ok(Some(BTreeSet::new()));
+    #[derive(Serialize)]
+    struct Limits {
+        llm_attempt_timeout_ms: Option<u64>,
+        retry_count: Option<u32>,
     }
-    Ok(options.tool_policy.map(|policy| policy.select(ceiling)))
+    #[derive(Serialize)]
+    struct Config<'a> {
+        default_role: Option<&'static str>,
+        roles: std::collections::BTreeMap<&'static str, &'a Role>,
+        delegation: Delegation,
+        limits: Option<Limits>,
+    }
+    toml::to_string(&Config {
+        default_role: role.map(|_| "session"),
+        roles: role.map(|role| ("session", role)).into_iter().collect(),
+        delegation: Delegation {
+            permission: if coding { "preauthorized" } else { "deny" },
+            exclusive_writer: coding,
+            allow_interaction: interactive,
+        },
+        limits: (limits.model_timeout_s.is_some() || limits.transient_retries.is_some()).then_some(
+            Limits {
+                llm_attempt_timeout_ms: limits
+                    .model_timeout_s
+                    .map(|seconds| u64::from(seconds) * 1000),
+                retry_count: limits.transient_retries,
+            },
+        ),
+    })
+    .map_err(|_| invalid("could not encode xiaoO launcher configuration"))
 }

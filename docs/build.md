@@ -1,6 +1,6 @@
 # 从源码构建
 
-本文介绍如何自己构建 xg-go 和 xg-server 的安装包，以及 xiaoO 的 ACP 预览构建。使用发布方提供的安装包时不需要阅读本文。
+本文介绍如何自己构建 xg-go 和 xg-server 的安装包，以及 xiaoO 的 ACP 构建。使用发布方提供的安装包时不需要阅读本文。
 
 ## 准备
 
@@ -137,22 +137,18 @@ python3 orchestration/cli/distribution/build.py --commit "$commit" --output-dir 
 
 在 macOS 上运行仓库测试时，先执行 `export TMPDIR="$(cd "$TMPDIR" && pwd -P)"`。系统默认的临时目录经过 `/var` 符号链接，部署和工作区测试要求路径中的目录都是真实目录。
 
-## 准备 xiaoO 预览构建
+## 准备 xiaoO ACP
 
-xiaoO 解题和 xiaoO 托管会话需要 xiaoO 的 ACP 预览构建。在检出到下面提交的 xiaoO 源码目录中执行：
+在支持 ACP 与用户模型配置的 xiaoO 源码目录中构建：
 
 ```sh
-XIAOO_PREVIEW_COMMIT=9218f67e6bf83ddb30c49a2b5a88cb5f564c6969
-test "$(git rev-parse HEAD)" = "$XIAOO_PREVIEW_COMMIT" &&
-XIAOO_RELEASE_VERSION=0.1.0-acp.preview XIAOO_BUILD_COMMIT="$XIAOO_PREVIEW_COMMIT" \
-    cargo build --locked -p xiaoo-endside --bin xiaoo &&
+cargo build --locked -p xiaoo-endside --bin xiaoo &&
 XIAOO_TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')" &&
-install -Dm755 "$XIAOO_TARGET_DIR/debug/xiaoo" "$HOME/.local/bin/xiaoo" &&
-xiaoo --version &&
-xiaoo --version --verbose
+mkdir -p "$HOME/.local/bin" &&
+install -m 755 "$XIAOO_TARGET_DIR/debug/xiaoo" "$HOME/.local/bin/xiaoo"
 ```
 
-版本应为 `0.1.0-acp.preview`。用 `command -v xiaoo` 取得绝对路径，填入 xg-go 配置的 `solver_agent.executable`（见[配置参考](configuration.md#后端)）或 xg-server 的 `XGOVERNOR_XIAOO_ACP`。
+在 xiaoO 中配置模型和凭据。用 `command -v xiaoo` 取得绝对路径，填入 xg-go 的 `solver_agent.executable`（见[配置参考](configuration.md#后端)）或 xg-server 的 `XGOVERNOR_XIAOO_ACP`。准入依据为 ACP 能力。缺项写入 xGovernor 数据目录的 `xiaoo-acp.log`，默认位于 `~/.xgovernor/`。
 
 ## Cargo 镜像下载超时
 

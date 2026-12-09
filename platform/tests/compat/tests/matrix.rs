@@ -8,7 +8,7 @@ use axum::{
 };
 use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_pi::PiRuntime;
-use platform_agent_xiaoo::{XiaooRuntime, SUPPORTED_BUILD_COMMIT, SUPPORTED_VERSION};
+use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::*;
 use platform_contracts_sandbox::*;
 use platform_execution::{start_instance, start_runtime, StartInstanceError, StartupTarget};
@@ -37,7 +37,7 @@ use tokio::{
 
 const KEY: &str = "73146380";
 const ADAPTERS: [Adapter; 3] = [Adapter::OpenCode, Adapter::Xiaoo, Adapter::Pi];
-const PROBED_ADAPTERS: [Adapter; 2] = [Adapter::Xiaoo, Adapter::Pi];
+const PROBED_ADAPTERS: [Adapter; 1] = [Adapter::Pi];
 const NATIVE_PI: &str = "requires Node and the locked Pi CLI; see platform/tests/compat/README.md";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,7 @@ impl Adapter {
     fn runtime(self, dir: &Path, incompatible: bool) -> Box<dyn AgentRuntime> {
         let (name, version) = match self {
             Self::OpenCode => ("opencode", Some(MIN_OPENCODE_VERSION)),
-            Self::Xiaoo => ("xiaoo", Some(SUPPORTED_VERSION)),
+            Self::Xiaoo => ("xiaoo", Some("5.0.0-fixture")),
             Self::Pi => ("pi", None), // fake_pi shares the installation pin with the adapter.
         };
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -64,7 +64,7 @@ impl Adapter {
             json!({
                 "adapter": name,
                 "version": if incompatible { Some("0.0.0") } else { version },
-                "commit": SUPPORTED_BUILD_COMMIT,
+                "incompatible": incompatible,
                 "fake_pi": env!("CARGO_BIN_EXE_compat-fake-pi"),
                 "native_pi": native_pi,
             })
@@ -498,7 +498,11 @@ async fn static_and_installation_rejection_precede_create_and_load() {
                     )
                     .await;
                 assert!(
-                    matches!(error, RuntimeError::InvalidRequest { ref code, .. } if (code == "invalid_start") != incompatible),
+                    if adapter == Adapter::Xiaoo && incompatible {
+                        matches!(error, RuntimeError::WorkerUnavailable { .. })
+                    } else {
+                        matches!(error, RuntimeError::InvalidRequest { ref code, .. } if (code == "invalid_start") != incompatible)
+                    },
                     "{adapter:?}, {purpose:?}, incompatible={incompatible}: {error:?}"
                 );
                 assert_eq!(model.count(), 0, "{adapter:?}, {purpose:?}");
@@ -548,12 +552,12 @@ async fn native_models_accept_empty_text_on_stop_or_length() {
 async fn native_failures_precede_create_and_load() {
     check_native_pi();
     for (case, calls, purpose) in [
-        (ModelCase::Auth, [1, 1], AdmissionPurpose::NewRoot),
-        (ModelCase::Auth, [1, 1], AdmissionPurpose::SessionOpen),
-        (ModelCase::Auth, [1, 1], AdmissionPurpose::Restore),
-        (ModelCase::Forbidden, [1, 1], AdmissionPurpose::SessionOpen),
-        (ModelCase::Connection, [0, 0], AdmissionPurpose::SessionOpen),
-        (ModelCase::Timeout, [1, 1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Auth, [1], AdmissionPurpose::NewRoot),
+        (ModelCase::Auth, [1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Auth, [1], AdmissionPurpose::Restore),
+        (ModelCase::Forbidden, [1], AdmissionPurpose::SessionOpen),
+        (ModelCase::Connection, [0], AdmissionPurpose::SessionOpen),
+        (ModelCase::Timeout, [1], AdmissionPurpose::SessionOpen),
     ] {
         assert_model_rejection(case, purpose, calls).await;
     }
@@ -563,11 +567,10 @@ async fn native_failures_precede_create_and_load() {
 #[ignore = "requires Node and the locked Pi CLI"]
 async fn native_rate_limit_retries_are_bounded() {
     check_native_pi();
-    // xiaoO only sends one ACP prompt and leaves error classification to xiaoO.
-    assert_model_rejection(ModelCase::RateLimit, AdmissionPurpose::SessionOpen, [1, 2]).await;
+    assert_model_rejection(ModelCase::RateLimit, AdmissionPurpose::SessionOpen, [2]).await;
 }
 
-async fn assert_model_rejection(case: ModelCase, purpose: AdmissionPurpose, calls: [usize; 2]) {
+async fn assert_model_rejection(case: ModelCase, purpose: AdmissionPurpose, calls: [usize; 1]) {
     let mut observations = Vec::new();
     for adapter in PROBED_ADAPTERS {
         let fixture = Fixture::new(adapter, false);

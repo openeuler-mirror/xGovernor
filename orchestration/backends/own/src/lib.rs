@@ -32,6 +32,7 @@ use platform_execution::{
 use platform_sandbox::{quota::InstanceManager, worktree::WorktreeProvider};
 use runtime::{CaptureIntent, ProvisionIntent};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -1509,6 +1510,7 @@ impl ExecutionBackend for OwnBackend {
                 let mut guard = guard;
                 let mut output = String::new();
                 let mut usage_incomplete = false;
+                let mut observed_usage = None;
                 let mut expired = false;
                 let deadline = execution::with_timeout(
                     request.context.call.timeout_ms.map(Duration::from_millis),
@@ -1529,8 +1531,15 @@ impl ExecutionBackend for OwnBackend {
                             {
                                 usage_incomplete = true;
                             }
+                            Some(RuntimeEvent::Extension { namespace, payload })
+                                if namespace == "xiaoo" && payload["kind"] == "usage_observation" =>
+                            {
+                                observed_usage = Some(observed_usage_counts(&payload["observed_usage"]));
+                            }
                             Some(RuntimeEvent::Completed { outcome, usage, trace }) => {
-                                let usage = if usage_incomplete {
+                                let usage = if let Some(observed) = observed_usage.take() {
+                                    observed
+                                } else if usage_incomplete {
                                     usage_counts(usage).into_iter()
                                         .map(|(key, count)| (format!("observed_{key}"), count)).collect()
                                 } else {
@@ -1663,17 +1672,7 @@ fn failed_runtime_turn(
     let counts = if error.details["usage_complete"] != false {
         usage_counts(usage)
     } else if observed.is_object() {
-        let mut counts = BTreeMap::new();
-        for key in ["input_tokens", "output_tokens"] {
-            if let Some(count) = observed[key].as_u64() {
-                counts.insert(format!("observed_{key}"), count);
-            }
-        }
-        if !counts.is_empty() {
-            let total = counts.values().copied().fold(0u64, u64::saturating_add);
-            counts.insert("observed_total_tokens".into(), total);
-        }
-        counts
+        observed_usage_counts(observed)
     } else {
         [("observed_total_tokens".into(), usage.total_tokens)].into()
     };
@@ -1686,6 +1685,20 @@ fn failed_runtime_turn(
         };
         failed(&error.code, &message, counts)
     }
+}
+
+fn observed_usage_counts(observed: &Value) -> BTreeMap<String, u64> {
+    let mut counts = BTreeMap::new();
+    for key in ["input_tokens", "output_tokens"] {
+        if let Some(count) = observed[key].as_u64() {
+            counts.insert(format!("observed_{key}"), count);
+        }
+    }
+    if !counts.is_empty() {
+        let total = counts.values().copied().fold(0u64, u64::saturating_add);
+        counts.insert("observed_total_tokens".into(), total);
+    }
+    counts
 }
 
 fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
