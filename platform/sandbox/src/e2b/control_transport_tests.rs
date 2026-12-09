@@ -5,7 +5,7 @@ use crate::execution::OPERATION_CONTEXT;
 use base64::Engine;
 use platform_contracts_operation::{
     capability::{exec::ExecRequest, OperationExec},
-    BackendPath, OperationContext,
+    BackendPath, ExecutionState, OperationContext, OperationError,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -605,6 +605,35 @@ async fn cancelled_command_retries_the_stop_and_returns_its_signal_exit() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     state.execution.begin_turn("next").unwrap();
     endpoint.abort();
+}
+
+#[tokio::test]
+async fn e2b_rejections_before_launch_leave_the_turn_available() {
+    let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
+    let exec = E2bExec::new(state.clone());
+    let request = ExecRequest {
+        command: "/nonexistent/xgovernor-test-command".into(),
+        ..Default::default()
+    };
+    let stale = OPERATION_CONTEXT
+        .scope(operation(), exec.exec(request.clone()))
+        .await;
+    let unlaunched = exec.exec(request.clone()).await;
+    endpoint.abort();
+    let _ = endpoint.await;
+    let disconnected = exec.exec(request).await;
+    for result in [stale, unlaunched, disconnected] {
+        assert!(matches!(
+            result,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            })
+        ));
+    }
+    assert!(state.execution.unconfirmed_tags().is_empty());
+    state.execution.begin_turn("next").unwrap();
+    state.execution.drain("next", true).await.unwrap();
 }
 
 #[tokio::test]

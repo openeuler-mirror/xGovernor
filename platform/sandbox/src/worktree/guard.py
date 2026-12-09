@@ -15,7 +15,12 @@ def cancel(_signum, _frame):
 def main():
     lease, stop, receipt, timeout_ms, grace_ms, *command = sys.argv[1:]
     fd = os.open(lease, os.O_RDWR | os.O_NOFOLLOW)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        with open(receipt, "x", encoding="ascii") as result:
+            json.dump([None, False], result)
+        return
     signal.signal(signal.SIGTERM, cancel)
     parent = os.getppid()
     if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:

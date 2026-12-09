@@ -511,6 +511,76 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[tokio::test]
+    async fn acp_pre_dispatch_rejections_settle_as_tool_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let backend =
+            platform_sandbox::local::local_backend(root.clone(), None, None, None).unwrap();
+        let operations = Arc::new(TurnOperations::new(
+            backend.clone(),
+            "rejected".into(),
+            true,
+            AgentLimits::default(),
+            Default::default(),
+        ));
+        backend.begin_turn("active").await.unwrap();
+        let mut callbacks = Callbacks::new(operations.clone());
+
+        let credentials = Default::default();
+        assert!(callbacks
+            .dispatch(
+                json!(1),
+                "fs/write_text_file",
+                json!({"path":target,"content":"changed"})
+            )
+            .await
+            .is_none());
+        let (_, write) = callbacks.replies.join_next().await.unwrap().unwrap();
+        assert_eq!(write.unwrap_err().response(&credentials)["code"], -32000);
+        assert!(!target.exists());
+
+        let created = callbacks
+            .dispatch(
+                json!(2),
+                "terminal/create",
+                json!({"command":"false","args":[],"cwd":root}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(callbacks
+            .dispatch(json!(3), "terminal/wait_for_exit", created.clone())
+            .await
+            .is_none());
+        let (_, wait) = callbacks.replies.join_next().await.unwrap().unwrap();
+        assert_eq!(wait.unwrap_err().response(&credentials)["code"], -32000);
+        assert!(callbacks
+            .dispatch(json!(4), "terminal/kill", created.clone())
+            .await
+            .is_none());
+        callbacks
+            .replies
+            .join_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .unwrap();
+        callbacks
+            .dispatch(json!(5), "terminal/release", created)
+            .await
+            .unwrap()
+            .unwrap();
+
+        callbacks.settle(true).await.unwrap();
+        assert!(!operations.uncertain.load(Ordering::Acquire));
+        assert!(!operations.cancel_prompt.is_cancelled());
+        backend.finish_turn("active").await.unwrap();
+        backend.begin_turn("next").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn acp_file_and_terminal_outputs_honor_only_configured_caps() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();

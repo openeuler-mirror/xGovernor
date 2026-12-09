@@ -60,8 +60,13 @@ def run(connection, proxy):
     if not identity or identity == coalition(proxy) or list(members(identity)):
         raise RuntimeError("worktree requires its own launchd resource coalition")
     with open(lease, "r+b", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.path.exists(stop) or select.select([connection], [], [], 0)[0]:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            available = False
+        else:
+            available = True
+        if not available or os.path.exists(stop) or select.select([connection], [], [], 0)[0]:
             with open(receipt, "x", encoding="ascii") as result:
                 json.dump([None, False], result)
             connection.sendall(b"D")
@@ -72,9 +77,9 @@ def run(connection, proxy):
         try:
             child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=stdout, stderr=stderr, start_new_session=True)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             os.write(stderr, str(error).encode())
-            code = 127
+            code = None
         else:
             try:
                 while child.poll() is None:
