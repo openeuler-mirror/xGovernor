@@ -12,12 +12,31 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from xgovernor_mcts.bridge import event_validator, managed
-from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, HostJobFailed, RunExecutor
+from xgovernor_mcts.engine.mcts_coordinator import Expansion
 from test_plugin_safety_gates import _params
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
-from xgovernor_sdk.protocol import notification, request, result
+from xgovernor_sdk.protocol import ProtocolError, error, notification, request, result
+from xgovernor_sdk.host_api import FakeClock
 from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_tasks.common.benchmark_util import Evaluation
+
+
+class _RunJobs(dict):
+    def get(self, run_id, job_id=None):
+        return SimpleNamespace(**self[job_id]) if job_id else super().get(run_id)
+
+
+class _RunMockHost(ScriptedHost):
+    def __init__(self):
+        super().__init__()
+        self.jobs = _RunJobs()
+        self.stub = ExecutorStub(self)
+
+    def exec(self, *args, **kwargs):
+        receipt = super().exec(*args, **kwargs)
+        self.stub.wait_job(receipt)
+        return receipt
 
 
 class ManagedSearchTests(unittest.TestCase):
@@ -51,10 +70,11 @@ class ManagedSearchTests(unittest.TestCase):
                                    oracle_ready=oracle_ready, task=None)
         executor = RunExecutor(params, None, lambda method, data: events.append(method),
                                strategy=strategy, managed_parameters={})
-        with patch("xgovernor_mcts.engine.executor.Coordinator"):
+        with patch("xgovernor_mcts.engine.executor.Coordinator.run"):
             executor.run()
         self.assertTrue(oracle_ready.is_set())
-        self.assertEqual(events[-1], "plugin.completed")
+        self.assertEqual(events[-1], "plugin.failed")
+        self.assertNotIn("plugin.completed", events)
 
     def test_generic_outputs_use_run_directory_even_with_path_like_task_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -287,45 +307,399 @@ class ManagedSearchTests(unittest.TestCase):
             self.assertEqual(len(selections), 1)
             self.assertNotIn("passed independent evaluation", selections[0])
 
-    def test_failed_turns_keep_candidates_and_finish_without_fabricating_any(self):
-        class Jobs(dict):
-            def get(self, run_id, job_id=None):
-                return SimpleNamespace(**self[job_id]) if job_id else super().get(run_id)
+    def _run_with_fork_rejections(self, rejected, *, max_concurrent=3):
+        fork_started = threading.Barrier(3) if max_concurrent > 1 else None
+        first_rejection = threading.Event()
+        first_node = "root/c1" if fork_started is not None else "root/c0"
+        events, released = [], []
 
-        class Host(ScriptedHost):
-            def __init__(self, failed_profile):
+        def emit(method, data):
+            events.append((method, data))
+            if '"stage": "fork_failed"' in data.get("summary", ""):
+                first_rejection.set()
+
+        def host_call(method, params, *, timeout):
+            if method == "host.release":
+                released.append(params["branch_id"])
+                return result("host", {"released": True}, method=method)
+            self.assertEqual(method, "host.fork")
+            node_id = params["idempotency_key"].split(":")[1]
+            if fork_started is not None:
+                fork_started.wait(5)
+            if node_id in rejected:
+                if node_id != first_node:
+                    self.assertTrue(first_rejection.wait(5))
+                return error("host", -32603, f"creation rejected for {node_id}")
+            return result("host", {"branch_id": node_id}, method=method)
+
+        def expand(executor, parent, child, host):
+            self.assertTrue(first_rejection.wait(5))
+            return Expansion(float(child.node_id.endswith("2")), "checked", state_id=child.node_id)
+
+        params = _params()
+        params["search"]["max_iters"] = 0
+        strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
+                                   oracle_ready=threading.Event(), expand=expand)
+        run = RunExecutor(params, MockTransport(), emit, strategy=strategy,
+                          managed_parameters={"max_concurrent": max_concurrent})
+        with patch.object(run.host.peer, "call", side_effect=host_call):
+            run.run()
+        failed = {node.node_id for node in run.coordinator.root.children if node.failed}
+        self.assertEqual(failed, rejected)
+        self.assertCountEqual(released, {"root/c0", "root/c1", "root/c2"} - rejected)
+        return events
+
+    def test_rejected_search_fork_keeps_evaluated_siblings(self):
+        events = self._run_with_fork_rejections({"root/c1"})
+        prefix = "mcts.event.v1 "
+        search_events = [json.loads(data["summary"].removeprefix(prefix))
+                         for _, data in events if data.get("summary", "").startswith(prefix)]
+        scored = [event["payload"]["node_id"] for event in search_events if event["type"] == "score"]
+        self.assertCountEqual(scored, ["root/c0", "root/c2"])
+        terminal, payload = events[-1]
+        self.assertEqual(terminal, "plugin.completed")
+        self.assertEqual(payload["result"]["selected_candidate_id"], "root/c2")
+        self.assertIn(
+            "Failed node root/c1: host RPC host.fork failed: -32603 creation rejected for root/c1",
+            payload["result"]["limitations"],
+        )
+
+    def test_all_search_forks_rejected_report_first_failure(self):
+        for concurrency, first_node in ((3, "root/c1"), (1, "root/c0")):
+            with self.subTest(concurrency=concurrency):
+                events = self._run_with_fork_rejections(
+                    {"root/c0", "root/c1", "root/c2"}, max_concurrent=concurrency,
+                )
+                terminal, payload = events[-1]
+                self.assertEqual(terminal, "plugin.failed")
+                self.assertEqual(payload["failure"]["code"], "NoCandidates")
+                self.assertEqual(
+                    payload["failure"]["message"],
+                    f"No evaluated candidates. First failed node {first_node}: "
+                    f"host RPC host.fork failed: -32603 creation rejected for {first_node}",
+                )
+
+    def test_all_failed_solver_turns_report_first_observed_reason_only(self):
+        first_failure = threading.Event()
+        entered = threading.Barrier(3)
+        events = []
+
+        def emit(method, payload):
+            events.append((method, payload))
+            if '"name": "turn_failed"' in payload.get("summary", ""):
+                first_failure.set()
+
+        def expand(executor, parent, child, host):
+            child.stage = "solving"
+            entered.wait(5)
+            if child.node_id != "root/c2":
+                self.assertTrue(first_failure.wait(5))
+            raise HostJobFailed({"failure": {"code": "model", "message": f"{child.node_id} rejected\nprovider detail"}})
+
+        params = _params()
+        params["search"]["max_iters"] = 0
+        strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
+                                   oracle_ready=threading.Event(), expand=expand)
+        run = RunExecutor(params, MockTransport(), emit, strategy=strategy, managed_parameters={})
+        run.host = ScriptedHost()
+        run.run()
+
+        self.assertEqual(events[-1][0], "plugin.failed")
+        self.assertEqual(events[-1][1]["failure"], {
+            "code": "NoCandidates",
+            "message": "No evaluated candidates. First failed node root/c2: root/c2 rejected",
+        })
+        self.assertEqual({node.node_id for node in run.coordinator.root.children if node.failed},
+                         {"root/c0", "root/c1", "root/c2"})
+        self.assertNotIn("plugin.completed", [method for method, _ in events])
+
+    def test_busy_solver_release_keeps_sibling_or_preserves_original_failure(self):
+        busy = ProtocolError("host RPC host.release failed: -32009 BranchBusy: unresolved job")
+        original = HostJobFailed({"failure": {"code": "operation_result_unknown", "message": "Solver cleanup unknown"}})
+
+        cases = ((True, None), (False, None), (True, busy),
+                 (True, ProtocolError("host RPC host.release failed: -32603 rejected")))
+        for turn_failed, retry_result in cases:
+            with self.subTest(turn_failed=turn_failed, retry_result=retry_result):
+                events, attempts, finished = [], [], threading.Event()
+
+                class Host(ScriptedHost):
+                    def __init__(self):
+                        super().__init__()
+                        self.jobs = _RunJobs()
+
+                    def release(self, branch_id, *, timeout_ms, idempotency_key):
+                        if ":root/c0:release" in idempotency_key:
+                            attempts.append((idempotency_key, timeout_ms))
+                            if len(attempts) == 1:
+                                raise busy
+                            if retry_result is not None:
+                                raise retry_result
+                        super().release(branch_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key)
+                        if ":root/c1:release" in idempotency_key:
+                            finished.set()
+
+                def expand(executor, parent, child, host):
+                    child.stage = "solving"
+                    if child.node_id == "root/c0":
+                        self.assertTrue(finished.wait(5))
+                        if turn_failed:
+                            raise original
+                        return Expansion(1.0, "discarded", state_id=child.node_id)
+                    if retry_result is not None:
+                        receipt = host.agent_turn(child.branch_id, "solve", timeout_ms=None,
+                                                  idempotency_key="sibling-turn")
+                        host.jobs[receipt["job_id"]]["status"] = "running"
+                        finished.set()
+                        executor.wait_job(receipt)
+                        self.fail("in-flight sibling was not cancelled")
+                    return Expansion(1.0, "checked", state_id=child.node_id)
+
+                params = _params()
+                params["search"].update(max_iters=0, branching=2)
+                params["granted_capabilities"].append("cancel_job")
+                strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
+                                           oracle_ready=threading.Event(), expand=expand)
+                run = RunExecutor(params, MockTransport(), lambda m, d: events.append((m, d)),
+                                  strategy=strategy, managed_parameters={"max_concurrent": 2})
+                run.host = Host()
+                with patch.dict(os.environ, {"XGOVERNOR_HOST_OPERATION_TIMEOUT_MS": "1500"}), \
+                     patch("xgovernor_mcts.engine.mcts_coordinator.SystemClock", return_value=FakeClock()):
+                    run.run()
+                self.assertEqual(len(attempts), 2)
+                self.assertNotEqual(attempts[0][0], attempts[1][0])
+                self.assertEqual([timeout for _, timeout in attempts], [1500, 500])
+                terminal, payload = events[-1]
+                if retry_result is None:
+                    self.assertEqual(terminal, "plugin.completed")
+                    self.assertEqual(payload["result"]["selected_candidate_id"], "root/c1")
+                    self.assertEqual([node.node_id for node in run.coordinator.root.children if node.failed],
+                                     ["root/c0"])
+                    scored = [json.loads(data["summary"].removeprefix("mcts.event.v1 "))["payload"]["node_id"]
+                              for _, data in events if '"type": "score"' in data.get("summary", "")]
+                    self.assertEqual(scored, ["root/c1"])
+                    self.assertEqual(run.host.branches, {"branch-root"})
+                else:
+                    self.assertEqual(terminal, "plugin.failed")
+                    self.assertIsNotNone(run.coordinator.first_error)
+                    self.assertEqual(payload["failure"], {"code": "HostJobFailed", "message": str(original)})
+                    self.assertEqual(sum(method == "cancel_job" for method, _ in run.host.calls), 1)
+                summaries = "\n".join(data.get("summary", "") for _, data in events[:-1])
+                self.assertIn("release busy", summaries)
+                self.assertIn("release confirmed" if retry_result is None else "release unconfirmed", summaries)
+
+    def test_initial_author_failure_cancels_running_solvers(self):
+        author_started = threading.Event()
+        solvers_started = threading.Event()
+        solver_jobs = []
+        author_jobs = []
+        jobs_lock = threading.Lock()
+
+        class Host(_RunMockHost):
+            def agent_turn(self, *args, **kwargs):
+                receipt = super().agent_turn(*args, **kwargs)
+                job_id = receipt["job_id"]
+                self.jobs[job_id].update(status="running", usage={})
+                with jobs_lock:
+                    if kwargs["profile"] == "author-init":
+                        author_jobs.append(job_id)
+                        author_started.set()
+                    else:
+                        solver_jobs.append(job_id)
+                        if len(solver_jobs) == 2:
+                            solvers_started.set()
+                return receipt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"))
+            params = _params()
+            params["granted_capabilities"].append("cancel_job")
+            run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
+                              managed_parameters={"max_concurrent": 2})
+            host = run.host = Host()
+            run.thread.start()
+            try:
+                self.assertTrue(author_started.wait(2))
+                self.assertTrue(solvers_started.wait(2))
+                host.jobs[author_jobs[0]].update(
+                    status="failed", failure={"code": "upstream", "message": "HTTP 502\nupstream detail"},
+                )
+                run.thread.join(2)
+                self.assertFalse(run.thread.is_alive())
+            finally:
+                if run.thread.is_alive():
+                    run.cancel("test cleanup")
+                    run.thread.join(2)
+            self.assertEqual(len(solver_jobs), 2)
+            cancelled = [data["job_id"] for method, data in host.calls if method == "cancel_job"]
+            self.assertCountEqual(cancelled, solver_jobs)
+            self.assertEqual(host.branches, {"branch-root"})
+            terminal, data = events[-1]
+            self.assertEqual(terminal, "plugin.failed")
+            self.assertEqual(data["failure"]["message"], "Initial Author failed: HTTP 502")
+
+    def test_candidate_rpc_rejection_keeps_scored_siblings(self):
+        class Host(_RunMockHost):
+            def __init__(self, method, rejected_key):
                 super().__init__()
-                self.jobs = Jobs()
-                self.failed_profile = failed_profile
-                self.failed = False
-                self.stub = ExecutorStub(self)
+                self.method = method
+                self.rejected_key = rejected_key
+                self.forks = {}
+
+            def _call(self, capability, **params):
+                if capability == self.method and params.get("idempotency_key") == self.rejected_key:
+                    raise ProtocolError(f"host RPC host.{capability} failed: -32603 rejected operation")
+                super()._call(capability, **params)
 
             def agent_turn(self, *args, **kwargs):
                 receipt = super().agent_turn(*args, **kwargs)
-                if kwargs.get("profile") == self.failed_profile and not self.failed:
-                    self.failed = True
-                    self.jobs[receipt["job_id"]].update(status="failed", failure={"code": "timeout", "message": "turn timed out"}, partial_output="unfinished", usage={"total_tokens": 1})
-                else:
-                    self.stub.wait_job(receipt)
-                return receipt
-
-            def exec(self, *args, **kwargs):
-                receipt = super().exec(*args, **kwargs)
                 self.stub.wait_job(receipt)
                 return receipt
 
-        # One failed Solver must not discard its successful sibling. A failed
-        # initial Author leaves no evaluated candidate, even if Solver finished.
-        for profile, expected_count in (("solver-init", 1), ("author-init", 0)):
-            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
-                events, finished = [], []
-                strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
+            def fork(self, *args, **kwargs):
+                branch = super().fork(*args, **kwargs)
+                self.forks[branch["branch_id"]] = kwargs["idempotency_key"]
+                return branch
+
+            def exec(self, *args, **kwargs):
+                receipt = super().exec(*args, **kwargs)
+                if self.method == "exec_job" and kwargs["idempotency_key"] == self.rejected_key:
+                    self.jobs[receipt["job_id"]].update(
+                        status="failed", failure={"code": "execution", "message": "rejected operation"},
+                    )
+                return receipt
+
+        def score(host, branch, *args, wait_job):
+            wait_job(host.exec(branch, ["score"], cwd="/", timeout_ms=None,
+                               idempotency_key=f"{host.forks[branch]}:exec"))
+            return 1.0, "checked"
+
+        cases = (
+            ("agent_turn", "root/c0:solve", "solving"),
+            ("snapshot", "root/c0:solution", "snapshotting"),
+            ("fork", "root/c0:score-fork", "scoring"),
+            ("exec", "root/c0:score-fork:exec", "scoring"),
+            ("exec_job", "root/c0:score-fork:exec", "scoring"),
+            ("file_write", "root/c0/c0:oracle-v0", "preparing"),
+        )
+        for method, key, stage in cases:
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as tmp:
+                events = []
                 params = _params()
-                params["search"].update(max_iters=0, branching=2)
+                params["search"].update(max_iters=int(method == "file_write"), branching=2)
+                strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), score)
                 run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
-                                  managed_parameters={"max_concurrent": 2})
+                                  managed_parameters={"max_concurrent": 1})
+                host = run.host = Host(method, f"{params['run_id']}:{key}")
+                with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
+                    run.run()
+                self.assertEqual(events[-1][0], "plugin.completed")
+                self.assertEqual(host.branches, {"branch-root"})
+                prefix = "mcts.event.v1 "
+                failures = [json.loads(data["summary"].removeprefix(prefix))["payload"]["data"]
+                            for _, data in events if '"failed_stage"' in data.get("summary", "")]
+                self.assertEqual([(failure["stage"], failure["failed_stage"]) for failure in failures],
+                                 [("failed", stage)])
+                self.assertIn("rejected operation", failures[0]["reason"])
+                if method == "exec_job":
+                    self.assertFalse(any('"name": "turn_failed"' in data.get("summary", "")
+                                         for _, data in events))
+
+    def test_malformed_receipt_aborts_search_and_cancels_inflight_solver(self):
+        solver_started = threading.Event()
+        author_started = threading.Event()
+        solver_jobs = []
+        author_jobs = []
+
+        class Host(_RunMockHost):
+            def agent_turn(self, *args, **kwargs):
+                if kwargs["idempotency_key"].endswith("root/c0:solve"):
+                    if not solver_started.wait(3):
+                        raise AssertionError("sibling Solver did not start")
+                    if not author_started.wait(3):
+                        raise AssertionError("Author did not start")
+                    raise ProtocolError("invalid Solver receipt")
+                receipt = super().agent_turn(*args, **kwargs)
+                job_id = receipt["job_id"]
+                self.jobs[job_id].update(status="running", usage={})
+                if kwargs["profile"] == "solver-init":
+                    solver_jobs.append(job_id)
+                    solver_started.set()
+                else:
+                    author_jobs.append(job_id)
+                    author_started.set()
+                return receipt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            params = _params()
+            params["granted_capabilities"].append("cancel_job")
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"))
+            run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
+                              managed_parameters={"max_concurrent": 2})
+            host = run.host = Host()
+            run.thread.start()
+            try:
+                run.thread.join(5)
+                self.assertFalse(run.thread.is_alive())
+            finally:
+                if run.thread.is_alive():
+                    run.cancel("test cleanup")
+                    run.thread.join(3)
+            terminal, payload = events[-1]
+            self.assertEqual((terminal, payload["failure"]["message"]), ("plugin.failed", "invalid Solver receipt"))
+            cancelled = [data["job_id"] for method, data in host.calls if method == "cancel_job"]
+            self.assertCountEqual(cancelled, solver_jobs + author_jobs)
+            self.assertEqual(len(cancelled), 2)
+            self.assertFalse(any(data.get("idempotency_key", "").endswith("root/c2:fork") for _, data in host.calls))
+            self.assertEqual(host.branches, {"branch-root"})
+
+    def test_failed_solver_or_author_revision_keeps_candidates(self):
+        class Host(_RunMockHost):
+            def __init__(self, failed_profile):
+                super().__init__()
+                self.failed_profile = failed_profile
+                self.failed = False
+                self.revision_forks = []
+
+            def fork(self, parent_state_id, *, idempotency_key, **kwargs):
+                if idempotency_key.startswith("author-revision:"):
+                    self.revision_forks.append(idempotency_key)
+                    if self.failed:
+                        raise ProtocolError("host RPC host.fork failed: -32603 fork rejected\nmore details")
+                return super().fork(parent_state_id, idempotency_key=idempotency_key, **kwargs)
+
+            def agent_turn(self, *args, **kwargs):
+                receipt = super().agent_turn(*args, **kwargs)
+                profile = kwargs.get("profile")
+                job = self.jobs[receipt["job_id"]]
+                if profile == self.failed_profile and not self.failed:
+                    self.failed = True
+                    job.update(status="failed", failure={"code": "timeout", "message": "turn timed out\nmore details"},
+                               partial_output="unfinished", usage={"total_tokens": 1})
+                else:
+                    self.stub.wait_job(receipt)
+                    if self.failed_profile == "author-step" and len(self.revision_forks) < 2 and profile == "solver-init":
+                        job["output"] += "<query>check boundary cases</query>"
+                return receipt
+
+        for profile, concurrency in (("solver-init", 2), ("author-step", 1)):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                events, finished, scored = [], [], []
+
+                def score(*args, **kwargs):
+                    scored.append(strategy.oracle_version)
+                    return 1.0, "checked"
+
+                strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), score)
+                params = _params()
+                params["search"].update(max_iters=0, branching=3 if profile == "author-step" else 2)
+                run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
+                                  managed_parameters={"max_concurrent": concurrency})
                 run.host = Host(profile)
-                with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: finished.append("select") or fallback), \
+                with patch.dict(os.environ, {"XIAOO_MCTS_MEMORY_POOL": "0"}), \
+                     patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: finished.append("select") or fallback), \
                      patch.object(run, "_official_target", return_value=None), \
                      patch.object(run, "_export_final_artifact", side_effect=AssertionError("managed artifact export")), \
                      patch.object(run, "_export_final_files", side_effect=AssertionError("managed file export")), \
@@ -336,16 +710,26 @@ class ManagedSearchTests(unittest.TestCase):
                 structured = [json.loads(data["summary"].removeprefix("mcts.event.v1 "))
                               for _, data in events
                               if data.get("summary", "").startswith("mcts.event.v1 ")]
-                self.assertTrue(any(event["payload"]["data"].get("partial_output") == "unfinished"
-                                    for event in structured if event["payload"].get("name") == "turn_failed"))
                 for event in structured:
                     validator.validate(event)
                 self.assertEqual(events[-1][0], "plugin.completed")
                 result = events[-1][1]["result"]
-                self.assertEqual(len(result["candidates"]), expected_count)
-                self.assertEqual(finished, ["select", "official"] if expected_count else [])
-                self.assertTrue(any('"status": "failed"' in d.get("summary", "") for m, d in events))
-                if not expected_count:
-                    self.assertIsNone(result["selected_candidate_id"])
-                    self.assertIsNone(result["apply_plan"])
-                    self.assertIn("No candidates", result["summary"])
+                self.assertEqual(len(result["candidates"]), 1)
+                self.assertEqual(finished, ["select", "official"])
+                failed_nodes = [event["payload"]["role"] for event in structured
+                                if event["type"] == "node" and event["payload"]["status"] == "failed"]
+                if profile == "solver-init":
+                    self.assertEqual(failed_nodes, ["solver"])
+                    self.assertTrue(any(event["payload"]["data"].get("partial_output") == "unfinished"
+                                        for event in structured if event["payload"].get("name") == "turn_failed"))
+                    self.assertEqual(scored, [0])
+                else:
+                    failed_rounds = [event["payload"]["data"] for event in structured
+                                     if event["payload"].get("name") == "author_round"
+                                     and event["payload"]["data"]["phase"] == "failed"]
+                    self.assertEqual([(r["round"], r["revision"], r["reason"]) for r in failed_rounds], [
+                        (1, 0, "turn timed out"), (2, 0, "host RPC host.fork failed: -32603 fork rejected"),
+                    ])
+                    self.assertEqual(failed_nodes, [])
+                    self.assertEqual(len(set(run.host.revision_forks)), 2)
+                    self.assertEqual(scored, [0, 0, 0])

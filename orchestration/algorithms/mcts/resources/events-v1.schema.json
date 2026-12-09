@@ -185,6 +185,7 @@
             "parent_choice",
             "retry",
             "evaluation",
+            "evaluation_failed",
             "epoch",
             "challenge_started",
             "challenge_result",
@@ -246,6 +247,8 @@
               "error_class": {"type": "string"},
               "node_id": {"type": "string"},
               "stage": {"type": "string"},
+              "failed_stage": {"type": "string"},
+              "reason": {"type": "string"},
               "state_ref": {"type": "string"}
             }
           }}}
@@ -333,6 +336,18 @@
           }}}
         },
         {
+          "if": {"properties": {"name": {"const": "evaluation_failed"}}},
+          "then": {"properties": {"data": {
+            "required": ["node_id", "revision", "purpose", "reason"],
+            "properties": {
+              "node_id": {"type": "string"},
+              "revision": {"type": "integer"},
+              "purpose": {"enum": ["parent_retest", "epoch_retest", "challenge_retest"]},
+              "reason": {"type": "string"}
+            }
+          }}}
+        },
+        {
           "if": {"properties": {"name": {"const": "epoch"}}},
           "then": {"properties": {"data": {
             "required": ["revision", "node_count", "rescore_ms"],
@@ -361,6 +376,7 @@
               "parent_id": {"type": "string"},
               "success": {"type": "boolean"},
               "mode": {"enum": ["all_pass", "any_pass"]},
+              "reason": {"type": "string"},
               "passed_nodes": {"type": "array", "items": {"type": "string"}}
             }
           }}}

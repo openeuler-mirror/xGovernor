@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from xgovernor_mcts import limits
+from xgovernor_mcts.engine.branch_release import release_branch
 
 import threading
 from typing import Any, Callable
@@ -27,6 +28,9 @@ class HostMergeClient:
         author_state_id: Callable[[], str | None],
         profile: str = "memory-merge",
         timeout_ms: Callable[[], int | None] | None = None,
+        emit=None,
+        check=None,
+        on_release_failure=None,
     ) -> None:
         self.host = host
         self.wait_job = wait_job
@@ -34,8 +38,13 @@ class HostMergeClient:
         self.author_state_id = author_state_id
         self.profile = profile
         self.timeout_ms = timeout_ms or limits.host_operation_ms
+        self.emit = emit
+        self.check = check
+        self.on_release_failure = on_release_failure
 
     def complete(self, messages: list[dict[str, str]]) -> str:
+        if self.check is not None:
+            self.check()
         state_id = self.author_state_id()
         if not state_id:
             raise RuntimeError("memory merge requires an author state")
@@ -47,7 +56,11 @@ class HostMergeClient:
             idempotency_key=operation_key(state_id, f"{self.run_id}:{self.profile}:fork", messages),
         )
         branch_id = branch["branch_id"]
-        try:
+        with release_branch(
+            self.host, branch_id, timeout_ms=timeout,
+            idempotency_key=operation_key(branch_id, f"{self.run_id}:{self.profile}:release"),
+            emit=self.emit, check=self.check, on_failure=self.on_release_failure,
+        ):
             receipt = self.host.agent_turn(
                 branch_id,
                 user,
@@ -57,12 +70,6 @@ class HostMergeClient:
             )
             job = self.wait_job(receipt)
             return _job_output(job)
-        finally:
-            self.host.release(
-                branch_id,
-                timeout_ms=30_000,
-                idempotency_key=operation_key(branch_id, f"{self.run_id}:{self.profile}:release"),
-            )
 
 
 class AuthorWorker:
@@ -80,6 +87,7 @@ class AuthorWorker:
         self.poll_interval = poll_interval
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self.error: Exception | None = None
         self._thread = threading.Thread(
             target=self._run,
             name=f"mcts-author-{executor.context.run_id}",
@@ -111,7 +119,11 @@ class AuthorWorker:
             if self._stop.is_set() and not self._has_pending():
                 return
             if self._has_pending():
-                self.strategy._consume_memory(self.executor)
+                try:
+                    self.strategy._consume_memory(self.executor)
+                except Exception as exc:
+                    self.error = exc
+                    return
             else:
                 self._wake.wait(self.poll_interval)
                 self._wake.clear()

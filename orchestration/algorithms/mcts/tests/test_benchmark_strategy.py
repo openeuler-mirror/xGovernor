@@ -120,7 +120,10 @@ class BenchmarkStrategyTests(unittest.TestCase):
             executor.context = ExecutorStub(host).context
             executor.operation_timeout_ms = lambda: 1000
             executor.managed_parameters = {}
+            executor.coordinator = None
+            executor._initial_author_failure = None
             executor.tokens = 0
+            executor.check = lambda: None
             notifications = []
             executor._emit = lambda method, data: notifications.append((method, data))
             executor.wait_job = lambda receipt: {"job_id": receipt["job_id"], "output": "Invalid reply: db_password=fixture-author-value"}

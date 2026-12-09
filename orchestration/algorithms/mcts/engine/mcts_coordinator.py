@@ -5,12 +5,15 @@ import math
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
 from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
+from .branch_release import RecoveredBranchBusy, release_branch
 from .fork_policy import ForkContext, ForkDecision, is_write_event
+from .mcts_protocol import host_rpc_rejected
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
@@ -18,6 +21,17 @@ class ExpansionFailed(RuntimeError):
 
 class ExpansionStopped(RuntimeError):
     """A path that could not finish after an incomplete Agent turn."""
+
+
+@contextmanager
+def candidate_rpc(*methods: str):
+    """A rejected operation confined to a private candidate branch."""
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, RecoveredBranchBusy) or any(host_rpc_rejected(exc, method) for method in methods):
+            raise ExpansionFailed(str(exc)) from exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -58,22 +72,34 @@ class Node:
     visible_text: str = ''
     failed: bool = False
     stop_reason: str | None = None
+    stage: str = "preparing"
     evaluations: dict[int, tuple[float, str, bool | None]] = field(default_factory=dict)
+    retest_failures: dict[int, str] = field(default_factory=dict)
 
     def record_evaluation(self, version: int | None, score: float, feedback: str,
                           passed: bool | None) -> None:
         if version is None:
             self.score, self.feedback = score, feedback
         else:
+            self.retest_failures.pop(version, None)
             self.evaluations[version] = (score, feedback, passed)
             self.use_latest_evaluation()
 
-    def use_latest_evaluation(self) -> None:
+    def use_latest_evaluation(self, version: int | None = None) -> None:
         if self.evaluations:
-            version = max(self.evaluations)
+            if version is None:
+                version = max(self.evaluations)
             score, feedback, _ = self.evaluations[version]
             self.oracle_version, self.score, self.feedback = version, score, feedback
             self.pytest_output = feedback
+
+    def record_retest_failure(self, revision: int, error: ExpansionFailed, purpose: str, observe) -> None:
+        lines = str(error).strip().splitlines()
+        reason = lines[0] if lines else type(error).__name__
+        self.retest_failures[revision] = reason
+        if observe:
+            observe("evaluation_failed", node_id=self.node_id, revision=revision,
+                    purpose=purpose, reason=reason)
 
     def uct(self, c: float = 1.0) -> float:
         if self.visits == 0: return float('inf')
@@ -155,7 +181,9 @@ class Coordinator:
                  max_concurrent: int = 1, run: RunContext | None = None,
                  should_fork: ForkDecision | None = None, search_policy: str = "default",
                  fork_policy: str = "fixed", challenge: bool = False,
-                 challenge_mode: str = "any_pass", observe=None):
+                 challenge_mode: str = "any_pass", observe=None,
+                 abort_requested: Callable[[], bool] | None = None, emit=None, check=None,
+                 on_completed=None):
         run_context = run_context or run
         if run_context is None: raise ValueError("run_context is required")
         self.root, self.host, self.run_context, self.step = root, host, run_context, step
@@ -165,7 +193,15 @@ class Coordinator:
             raise ValueError("max_concurrent must be positive")
         self.max_concurrent = max_concurrent
         self.expansion_count = 0
+        self.first_node_failure: tuple[str, ExpansionFailed] | None = None
+        self._node_failure_lock = threading.Lock()
+        self.first_error: BaseException | None = None
+        self._error_lock = threading.Lock()
         self.observe = observe
+        self.abort_requested = abort_requested
+        self.emit = emit
+        self.check = check
+        self.on_completed = on_completed
         self.should_fork = should_fork
         self.search_policy = search_policy
         self.fork_policy = fork_policy
@@ -177,9 +213,10 @@ class Coordinator:
         self._path_counts: dict[str, int] = {}
         self._epoch_lock = threading.Lock()
         self.latest_revision: int | None = None
+        self.required_revision: int | None = None
         self._pending_epoch_revision: int | None = None
         self.epoch_in_progress = False
-        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None]] | None = None
+        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None, int]] | None = None
         self.on_challenge: Callable[[int], None] | None = None
         self._next_batch_counter = 0
         self.batch_scores: dict[int, list[tuple[str, float]]] = {}
@@ -216,6 +253,8 @@ class Coordinator:
         return parent
 
     def _fork_child(self, child, state_id):
+        if self._stop_requested():
+            raise ExpansionStopped("search stopped before forking")
         edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
         if child.search_round is not None:
             edge["round"] = child.search_round
@@ -227,90 +266,76 @@ class Coordinator:
             return self.host.fork(state_id, timeout_ms=self.timeout_ms,
                                   idempotency_key=f"{self.run_context.run_id}:{child.node_id}:fork")
         except Exception as exc:
+            message = str(exc)
+            failure = ExpansionFailed(message) if host_rpc_rejected(exc, "host.fork") else None
+            if failure is not None:
+                self.record_node_failure(child, failure)
             if self.observe:
-                self.observe("node_stage", stage="fork_failed", error_class=type(exc).__name__, **edge)
+                self.observe("node_stage", stage="fork_failed", error_class=type(exc).__name__,
+                             reason=message, **edge)
+            if failure is not None:
+                raise failure from exc
             raise
 
     def _run_serial(self) -> Node:
         for _ in range(self.max_expansions):
-            if self.run_context.cancelled: break
+            if self._stop_requested(): break
             parent = self._choose_parent()
             if parent is None or not parent.state_id: break
             for i in range(self.branching):
-                if self.run_context.cancelled: break
+                if self._stop_requested(): break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
                 child.search_round = self.expansion_count + 1
-                branch = self._fork_child(child, parent.state_id)
-                child.branch_id = branch['branch_id']
                 try:
-                    exp = self.step(parent, child, self.host)
-                    snap = ({'state_id': exp.state_id} if exp.state_id else
-                            self.host.snapshot(child.branch_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:snapshot'))
-                    child.state_id = snap['state_id']
-                    child.solution, child.query = exp.output, exp.query
-                    child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
-                    parent.children.append(child); backprop(child, exp.score)
+                    job = _Job(parent, child)
+                    self._attach_completed(job, self._execute_job(job))
                 except ExpansionStopped:
                     pass
-                except ExpansionFailed as exc:
-                    child.failed, child.feedback = True, str(exc)
+                except ExpansionFailed:
                     parent.children.append(child)
-                finally:
-                    self.host.release(child.branch_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:release')
             self.expansion_count += 1
         return best_node(self.root)
 
     def _run_concurrent(self) -> Node:
         queue: deque[_Job] = deque()
         futures: dict[Future, _Job] = {}
-        first_error: BaseException | None = None
         pool = ThreadPoolExecutor(
             max_workers=self.max_concurrent,
             thread_name_prefix="mcts-expand",
         )
         try:
             while True:
-                self._drain_epoch_if_ready(queue, futures)
-                if first_error is None and self._stop_requested():
+                if self._stop_requested():
                     queue.clear()
-
-                if first_error is None:
+                else:
+                    self._drain_epoch_if_ready(queue, futures)
                     self._append_requested_sibling(queue, futures)
                 self._pump(pool, queue, futures)
                 if not futures and not queue:
-                    if first_error is None and self._reserve(queue):
+                    if self._reserve(queue):
                         continue
                     break
                 if not futures:
-                    if first_error is not None:
-                        break
                     continue
 
                 done, _ = wait(tuple(futures), timeout=.02 if self._event_driven else None, return_when=FIRST_COMPLETED)
                 for future in done:
                     job = futures.pop(future)
+                    job.parent.pending_children -= 1
                     try:
                         result = future.result()
                     except ExpansionStopped:
-                        job.parent.pending_children = max(0, job.parent.pending_children - 1)
                         continue
-                    except ExpansionFailed as exc:
-                        job.child.failed, job.child.feedback = True, str(exc)
+                    except ExpansionFailed:
                         job.parent.children.append(job.child)
-                        job.parent.pending_children = max(0, job.parent.pending_children - 1)
                         continue
                     except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
-                        job.parent.pending_children = max(
-                            0, job.parent.pending_children - 1
-                        )
+                        self.record_error(exc)
+                        continue
+                    if self.first_error is not None:
                         continue
                     self._attach_completed(job, result)
-                    job.parent.pending_children = max(
-                        0, job.parent.pending_children - 1
-                    )
-                    if (self.fork_policy == "pre_write"
+                    if (not self._stop_requested() and self.fork_policy == "pre_write"
                             and job.parent.parent is None
                             and job.parent.node_id not in self._pre_write_done):
                         self._pre_write_done.add(job.parent.node_id)
@@ -322,10 +347,12 @@ class Coordinator:
                             sibling.batch_id = job.child.batch_id
                             queue.append(_Job(job.parent, sibling))
                             job.parent.pending_children += 1
+        except BaseException as exc:
+            self.record_error(exc)
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
-        if first_error is not None:
-            raise first_error
+        if self.first_error is not None:
+            raise self.first_error
         return best_node(self.root)
 
     def _reserve(self, queue: deque[_Job]) -> bool:
@@ -384,7 +411,9 @@ class Coordinator:
         with self._epoch_lock:
             if self.latest_revision is None or revision > self.latest_revision:
                 self.latest_revision = revision
-            self._pending_epoch_revision = None
+            self.required_revision = revision
+            if self._pending_epoch_revision is not None and self._pending_epoch_revision <= revision:
+                self._pending_epoch_revision = None
 
     def _drain_epoch_if_ready(self, queue, futures) -> None:
         with self._epoch_lock:
@@ -403,6 +432,7 @@ class Coordinator:
     def _rebuild_epoch(self, revision: int) -> None:
         if self.rescore_fn is None:
             return
+        self.required_revision = revision
         nodes = [
             node for node in iter_tree(self.root)
             if node is not self.root and not node.failed and node.state_id
@@ -410,18 +440,21 @@ class Coordinator:
         if not nodes:
             return
         started = time.monotonic()
+        scored = 0
         for node in nodes:
             try:
-                score, feedback, passed = self.rescore_fn(node, revision)
-            except Exception:
+                score, feedback, passed, scored_revision = self.rescore_fn(node, revision)
+            except ExpansionFailed as exc:
+                node.record_retest_failure(revision, exc, "epoch_retest", self.observe)
                 continue
-            node.record_evaluation(revision, float(score), str(feedback), passed)
+            node.record_evaluation(scored_revision, float(score), str(feedback), passed)
+            scored += scored_revision == revision
         recompute_values(self.root)
         if self.observe:
             self.observe(
                 "epoch",
                 revision=revision,
-                node_count=len(nodes),
+                node_count=scored,
                 rescore_ms=round((time.monotonic() - started) * 1000, 1),
             )
 
@@ -502,32 +535,72 @@ class Coordinator:
         queue: deque[_Job],
         futures: dict[Future, _Job],
     ) -> None:
-        while len(futures) < self.max_concurrent and queue:
+        while len(futures) < self.max_concurrent and queue and not self._stop_requested():
             job = queue.popleft()
             futures[pool.submit(self._execute_job, job)] = job
 
     def _execute_job(self, job: _Job):
         parent, child = job.parent, job.child
-        branch = self._fork_child(child, child.solver_input.state_id if child.solver_input else parent.state_id)
-        child.branch_id = branch['branch_id']
         try:
-            exp = self.step(parent, child, self.host)
-            snap = (
-                {'state_id': exp.state_id}
-                if exp.state_id
-                else self.host.snapshot(
-                    child.branch_id,
-                    timeout_ms=self.timeout_ms,
+            branch = self._fork_child(child, child.solver_input.state_id if child.solver_input else parent.state_id)
+            child.branch_id = branch['branch_id']
+            with release_branch(
+                self.host, child.branch_id, timeout_ms=self.timeout_ms,
+                idempotency_key=f'{self.run_context.run_id}:{child.node_id}:release',
+                emit=self.emit, check=self.check, clock=self.clock, discard_on_busy=True,
+            ):
+                try:
+                    exp = self.step(parent, child, self.host)
+                    snap = {'state_id': exp.state_id} if exp.state_id else self._snapshot_child(child)
+                except (ExpansionFailed, ExpansionStopped):
+                    raise
+                except BaseException as exc:
+                    self.record_error(exc)
+                    raise
+            return job, exp, snap
+        except RecoveredBranchBusy as exc:
+            failure = ExpansionFailed(str(exc))
+            self.record_node_failure(child, failure)
+            if self.observe:
+                self.observe("node_stage", node_id=child.node_id, stage="failed",
+                             failed_stage="releasing", reason=str(exc), error_class=type(exc).__name__)
+            raise failure from exc
+        except ExpansionFailed as exc:
+            self.record_node_failure(child, exc)
+            raise
+        except ExpansionStopped:
+            raise
+        except BaseException as exc:
+            self.record_error(exc)
+            raise
+
+    def _snapshot_child(self, child: Node):
+        try:
+            with candidate_rpc("host.snapshot"):
+                return self.host.snapshot(
+                    child.branch_id, timeout_ms=self.timeout_ms,
                     idempotency_key=f'{self.run_context.run_id}:{child.node_id}:snapshot',
                 )
-            )
-            return job, exp, snap
-        finally:
-            self.host.release(
-                child.branch_id,
-                timeout_ms=self.timeout_ms,
-                idempotency_key=f'{self.run_context.run_id}:{child.node_id}:release',
-            )
+        except Exception as exc:
+            if isinstance(exc, ExpansionFailed):
+                self.record_node_failure(child, exc)
+            if self.observe:
+                self.observe("node_stage", node_id=child.node_id, stage="failed", failed_stage="snapshotting",
+                             error_class=type(exc).__name__, reason=str(exc))
+            raise
+
+    def record_error(self, error: BaseException) -> None:
+        with self._error_lock:
+            if self.first_error is None:
+                self.first_error = error
+
+    def record_node_failure(self, child: Node, error: ExpansionFailed) -> None:
+        with self._node_failure_lock:
+            if child.failed:
+                return
+            child.failed, child.feedback = True, str(error)
+            if self.first_node_failure is None:
+                self.first_node_failure = child.node_id, error
 
     def _attach_completed(self, job: _Job, result) -> None:
         parent, child = job.parent, job.child
@@ -537,6 +610,8 @@ class Coordinator:
         child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
         parent.children.append(child)
         backprop(child, exp.score)
+        if self.on_completed:
+            self.on_completed(parent, child, exp)
         self._record_batch_score(child)
         if self._batch_saturated(child.batch_id):
             self._maybe_challenge(child.batch_id)
@@ -574,7 +649,9 @@ class Coordinator:
             self.challenge_satisfied = True
 
     def _stop_requested(self) -> bool:
-        return self.run_context.cancelled or self.challenge_satisfied
+        return self.first_error is not None or self.run_context.cancelled or self.challenge_satisfied or (
+            self.abort_requested is not None and self.abort_requested()
+        )
 
     def batch_nodes(self, batch_id: int):
         parent: Node | None = None

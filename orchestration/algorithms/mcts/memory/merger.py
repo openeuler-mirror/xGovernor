@@ -123,7 +123,7 @@ class SemanticMerger:
         complete: Callable[[list[dict[str, str]]], str],
         *,
         max_attempts: int | None = None,
-        backoff_secs: float = 1.0,
+        backoff_secs: float = limits.RETRY_BACKOFF_SECS,
         sleep: Callable[[float], None] = time.sleep,
         attempt_recorder: MergeAttemptRecorder | None = None,
     ) -> None:

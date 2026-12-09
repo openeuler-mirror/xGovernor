@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import jsonschema
 
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_mcts.bridge.memory_host import AuthorWorker
 from xgovernor_sdk.rpc_transport import MockTransport
+from xgovernor_sdk.protocol import ProtocolError
 
 from test_plugin_safety_gates import _params
 
@@ -148,6 +152,29 @@ class ChallengeRunExecutorTests(unittest.TestCase):
                          managed_parameters={"challenge": True, "fork_policy": "pre_write"})
         self.assertTrue(ex.challenge)
 
+    def test_background_author_protocol_error_fails_run(self):
+        events = []
+        strategy = SimpleNamespace(
+            prepare=lambda _: None, oracle_ready=threading.Event(),
+            _memory=SimpleNamespace(has_unfetched=lambda: True, is_merge_pending=lambda: False),
+            _consume_memory=Mock(side_effect=ProtocolError("invalid revision reply")),
+        )
+
+        def start(executor):
+            strategy._author_worker = AuthorWorker(strategy, executor)
+            strategy._author_worker.start()
+
+        strategy._author_init = start
+        strategy.stop_author_worker = lambda _: strategy._author_worker.stop()
+        executor = RunExecutor(_params(), MockTransport(), lambda m, d: events.append((m, d)),
+                               strategy=strategy, managed_parameters={})
+        with patch.object(Coordinator, "run"):
+            executor.run()
+        self.assertEqual(events[-1][0], "plugin.failed")
+        self.assertEqual(events[-1][1]["failure"], {
+            "code": "ProtocolError", "message": "invalid revision reply",
+        })
+
 
 class RunChallengeTests(unittest.TestCase):
     """run_challenge must force an author revision and rescore the whole tree,
@@ -173,6 +200,8 @@ class RunChallengeTests(unittest.TestCase):
         executor.search_policy = "default"
         executor.challenge_mode = "any_pass"
         executor.events = []
+        executor.emit = Mock()
+        executor.check = Mock()
 
         def extension(name, **data):
             executor.events.append((name, data))
@@ -192,6 +221,7 @@ class RunChallengeTests(unittest.TestCase):
         def fake_sync_author(executor, query, triggers, *, reason):
             self.assertEqual(reason, "Full-score challenge")
             strategy._published_oracle = (1, b"verify-v2", "state-author")
+            return True
         strategy._sync_author = fake_sync_author
         strategy._rescore_all = lambda executor, root, revision: ["root/c0", "root/c1"]
 
@@ -214,13 +244,14 @@ class RunChallengeTests(unittest.TestCase):
 
         strategy = self._strategy()
         strategy._challenge_evidence = lambda executor, root: "evidence"
-        strategy._sync_author = lambda executor, query, triggers, **kwargs: None  # no revision
+        strategy._sync_author = lambda executor, query, triggers, **kwargs: True  # no revision
         executor = self._executor(coordinator, strategy)
 
         success, passed = strategy.run_challenge(executor, 7)
         self.assertFalse(success)
         self.assertEqual(passed, [])
         self.assertFalse(coordinator.challenge_satisfied)
+
 
 
 if __name__ == "__main__":
