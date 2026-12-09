@@ -220,6 +220,9 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             preset,
             confirm_workspace,
         } => {
+            if let Some(preset) = preset {
+                direct.splice(..0, ["--preset".into(), preset]);
+            }
             let command = Command::words(direct, true)?;
             let agent = agent.as_deref().map(str::parse).transpose()?;
             service.manager = service
@@ -245,17 +248,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 )
                 .await?
             } else {
-                if let Some(preset) = preset {
-                    direct.splice(..0, ["--preset".into(), preset]);
-                }
-                start::command(
-                    &client,
-                    Command::words(direct, true)?,
-                    algorithm.as_deref(),
-                    true,
-                    !args.json,
-                )
-                .await?
+                start::command(&client, command, algorithm.as_deref(), true, !args.json).await?
             };
             if human {
                 output::run(&value);
