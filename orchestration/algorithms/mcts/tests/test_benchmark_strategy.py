@@ -12,12 +12,10 @@ from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from mock_host import FakeHostCapabilities
 from xgovernor_tasks.common.benchmark_util import Evaluation
-from xgovernor_tasks.swe_bench.scorer import pytest as swe_pytest
+from xgovernor_tasks.generic.scorer import generic_test
 
 
-# Deliberately synthetic scorer output.  It verifies the pass-rate parser only;
-# it is not produced by a model, benchmark instance, or real pytest process.
-SYNTHETIC_PYTEST_SUMMARY = "================ 3 passed, 1 failed in 0.2s ================"
+CHECK_OUTPUT = "PASS a\nPASS b\nPASS c\nFAIL d"
 
 
 @dataclass
@@ -97,8 +95,8 @@ class ExecutorStub:
             self.host.jobs[receipt["job_id"]].update(status="completed", output=output, usage={"total_tokens": 7})
             return self.host.jobs[receipt["job_id"]]
         command = " ".join(payload)
-        output = "" if "pytest" not in command else SYNTHETIC_PYTEST_SUMMARY
-        code = 0 if "pytest" not in command else 1
+        output = "" if "testcases.py" not in command else CHECK_OUTPUT
+        code = 0 if "testcases.py" not in command else 1
         self.host.jobs[receipt["job_id"]].update(status="completed", output=output, exit_code=code, usage={})
         return self.host.jobs[receipt["job_id"]]
 
@@ -136,12 +134,10 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertIn("fixture-author-value", str(notifications))
             self.assertIn("fixture-read-value", str(notifications))
 
-    def test_last_repair_files_written_before_cutoff_are_used(self):
+    def test_author_oracle_written_on_last_repair_is_used(self):
         with tempfile.TemporaryDirectory() as tmp:
             oracle = Path(tmp) / "testcases.py"
             task = Task(oracle)
-            task.poc_sandbox_path = "/home/user/workspace/repo/answer.py"
-            product = b"answer = 42\n"
             host = ScriptedHost()
             executor = ExecutorStub(host)
             wait_job = executor.wait_job
@@ -152,33 +148,21 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     return wait_job(receipt)
                 if not prompt.startswith("HARD FAILURE"):
                     return {"output": "need a repair turn"}
-                target = ("/home/user/workspace/repo/testcases.py"
-                          if profile == "author-init" else task.poc_sandbox_path)
-                host.files[branch_id, target] = (b"def test_answer(): assert True\n"
-                                                 if profile == "author-init" else product)
+                host.files[branch_id, "/home/user/workspace/repo/testcases.py"] = b"def test_answer(): assert True"
                 return {"output": "written"}
 
             executor.wait_job = complete
             strategy = BenchmarkStrategy(task, lambda *a, **kw: (1.0, "checked"), oracle=oracle)
-            with patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=1), \
-                 patch("xgovernor_mcts.engine.executor.solver_materialize_attempts", return_value=1):
+            with patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=1):
                 strategy.initialize(executor)
-                root = Node("root", state_id=strategy.search_root_state_id)
-                branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="child")
-                child = Node("root/c0", branch_id=branch["branch_id"], parent=root)
-                candidate = strategy.expand(executor, root, child, host)
 
             self.assertIn(b"def test_answer()", oracle.read_bytes())
-            self.assertEqual(candidate.score, 1.0)
-            self.assertEqual(host.snapshots[candidate.state_id][task.poc_sandbox_path], product)
-            self.assertEqual(sum(method == "agent_turn" for method, _ in host.calls), 4)
 
     def test_incomplete_solver_requires_a_scored_workspace_deliverable(self):
         for has_file in (False, True):
             with self.subTest(has_file=has_file), tempfile.TemporaryDirectory() as tmp:
                 oracle = Path(tmp) / "testcases.py"
                 task = Task(oracle)
-                task.poc_sandbox_path = "/home/user/workspace/repo/answer.py"
                 host = ScriptedHost()
                 executor = ExecutorStub(host)
                 strategy = BenchmarkStrategy(task, lambda *a, **kw: Evaluation(1.0, "checked", True), oracle=oracle)
@@ -189,8 +173,6 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     kind, branch_id, prompt, profile = host.job_data[receipt["job_id"]]
                     if kind != "agent" or profile != "solver-init":
                         return original_wait(receipt)
-                    if has_file:
-                        host.files[branch_id, task.poc_sandbox_path] = b"answer = 42"
                     return {"output": "```python\nanswer = 42\n```", "outcome": "model_output_limit"}
 
                 executor.wait_job = complete
@@ -204,18 +186,17 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     self.assertEqual(candidate.score, 1.0)
                     self.assertEqual(child.stop_reason, "model_output_limit")
                 else:
-                    with self.assertRaisesRegex(RuntimeError, "without a deliverable"):
+                    with patch.object(host, "diff", return_value=""), self.assertRaisesRegex(RuntimeError, "without a product change"):
                         strategy.expand(executor, root, child, host)
-                    self.assertNotIn((child.branch_id, task.poc_sandbox_path), host.files)
                 strategy.stop_author_worker(executor)
 
-    def test_author_solver_and_pytest_scoring_use_isolated_branches(self):
+    def test_author_solver_and_generic_scoring_use_isolated_branches(self):
         with tempfile.TemporaryDirectory() as tmp:
             oracle = Path(tmp) / "testcases.py"
             task = Task(oracle)
             host = ScriptedHost()
             executor = ExecutorStub(host)
-            strategy = BenchmarkStrategy(task, swe_pytest, oracle=oracle, evaluation_version="sweverified:pytest:v1")
+            strategy = BenchmarkStrategy(task, generic_test, oracle=oracle, evaluation_version="generic:v1")
             strategy.initialize(executor)
             root = Node("root", state_id=strategy.search_root_state_id)
             child_branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="child")
@@ -232,37 +213,10 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertEqual(len(solver), 1)
             self.assertNotIn(":evaluate", str(calls))
             execs = [args for name, args in calls if name == "exec"]
-            self.assertTrue(any("run_in_instance.sh" in " ".join(args["argv"]) for args in execs))
+            self.assertTrue(any(args["argv"][-1] == "testcases.py" for args in execs))
             self.assertTrue(all(args["branch_id"] != child.branch_id for args in execs))
             score_branch = next(args["branch_id"] for name, args in calls if name == "file_write" and args["path"].endswith("testcases.py"))
             self.assertNotEqual(score_branch, child.branch_id)
-
-    def test_oracle_version_change_forces_parent_retest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oracle = Path(tmp) / "testcases.py"
-            task = Task(oracle)
-            host = ScriptedHost()
-            executor = ExecutorStub(host)
-            strategy = BenchmarkStrategy(task, swe_pytest, oracle=oracle)
-            strategy.initialize(executor)
-            root = Node("root", state_id=strategy.search_root_state_id)
-            first_branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="first-child")
-            first = Node("root/c0", parent=root, branch_id=first_branch["branch_id"])
-            result = strategy.expand(executor, root, first, host)
-            first.state_id, first.score, first.feedback = result.state_id, result.score, result.feedback
-            first.oracle_version = result.oracle_version
-
-            oracle.write_bytes(b"# xiaoo-testcases-version: 1\ndef test_updated(): assert True\n")
-            strategy._published_oracle = (1, oracle.read_bytes(), strategy.author_state_id)
-            second_branch = host.fork(first.state_id, timeout_ms=1000, idempotency_key="second-child")
-            second = Node("root/c0/c0", parent=first, branch_id=second_branch["branch_id"])
-            strategy.expand(executor, first, second, host)
-
-            pytest_runs = [args for name, args in host.calls if name == "exec" and "pytest" in " ".join(args["argv"])]
-            self.assertEqual(len(pytest_runs), 3)  # first candidate, parent retest, new candidate
-            self.assertEqual(first.oracle_version, 1)
-            solver_prompts = [args["input"] for name, args in host.calls if name == "agent_turn" and args.get("profile") == "solver-step"]
-            self.assertIn("Test result", solver_prompts[-1])
 
     def test_revision_during_scoring_keeps_the_observed_script_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -318,26 +272,13 @@ class BenchmarkStrategyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "completed job result"):
             BenchmarkBranch(host, "branch-root", bad_wait).exec("pytest testcases.py")
 
-    def test_zsoft_search_reward_keeps_preflight_verify_formula(self):
-        from xgovernor_tasks.zsoft.scorer import parse_verify_output, score_attempt
-        ratio, _ = parse_verify_output("PASS trigger\nPASS cleanup\nFAIL negative-control")
-        self.assertAlmostEqual(ratio, 2 / 3)
-        score, evidence = score_attempt(0, ratio, "verify evidence")
-        self.assertAlmostEqual(score, 0.85 + 0.15 * (2 / 3))
-        self.assertIn("preflight=trigger", evidence)
-        self.assertIn("verify=0.67", evidence)
-        score, _ = score_attempt(1, 0.5)
-        self.assertAlmostEqual(score, 0.475)
-        score, _ = score_attempt(3, 0.5)
-        self.assertAlmostEqual(score, 0.05)
-
     def test_oracle_version_change_forces_parent_retest(self):
         with tempfile.TemporaryDirectory() as tmp:
             oracle = Path(tmp) / "testcases.py"
             task = Task(oracle)
             host = ScriptedHost()
             executor = ExecutorStub(host)
-            strategy = BenchmarkStrategy(task, swe_pytest, oracle=oracle)
+            strategy = BenchmarkStrategy(task, generic_test, oracle=oracle)
             strategy.initialize(executor)
             root = Node("root", state_id=strategy.search_root_state_id)
             first_branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="first-child")
@@ -350,24 +291,11 @@ class BenchmarkStrategyTests(unittest.TestCase):
             second_branch = host.fork(first.state_id, timeout_ms=1000, idempotency_key="second-child")
             second = Node("root/c0/c0", parent=first, branch_id=second_branch["branch_id"])
             strategy.expand(executor, first, second, host)
-            pytest_runs = [args for name, args in host.calls if name == "exec" and "pytest" in " ".join(args["argv"])]
-            self.assertEqual(len(pytest_runs), 3)
+            verification_runs = [args for name, args in host.calls if name == "exec" and args["argv"][-1] == "testcases.py"]
+            self.assertEqual(len(verification_runs), 3)
             self.assertEqual(first.oracle_version, 1)
             prompts = [args["input"] for name, args in host.calls if name == "agent_turn" and args.get("profile") == "solver-step"]
             self.assertIn("benchmark evidence", prompts[-1])
-
-    def test_zsoft_search_reward_keeps_preflight_verify_formula(self):
-        from xgovernor_tasks.zsoft.scorer import parse_verify_output, score_attempt
-        ratio, _ = parse_verify_output("PASS trigger\nPASS cleanup\nFAIL negative-control")
-        self.assertAlmostEqual(ratio, 2 / 3)
-        score, evidence = score_attempt(0, ratio, "verify evidence")
-        self.assertAlmostEqual(score, 0.85 + 0.15 * (2 / 3))
-        self.assertIn("preflight=trigger", evidence)
-        self.assertIn("verify=0.67", evidence)
-        score, _ = score_attempt(1, 0.5)
-        self.assertAlmostEqual(score, 0.475)
-        score, _ = score_attempt(3, 0.5)
-        self.assertAlmostEqual(score, 0.05)
 
 
 if __name__ == "__main__":

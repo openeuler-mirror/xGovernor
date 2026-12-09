@@ -13,7 +13,6 @@ PRODUCT = "answer.txt"
 
 class Task:
     paths = WORKTREE_PATHS
-    poc_sandbox_path = PRODUCT
 
     def init_solver(self):
         return "write the product"

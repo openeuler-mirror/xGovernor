@@ -15,7 +15,7 @@
       "type": "object",
       "required": ["mode"],
       "properties": {
-        "mode": {"enum": ["generic", "sweverified", "zsoft", "deepswe"]},
+        "mode": {"enum": ["generic"]},
         "arguments": {"type": "object"}
       },
       "additionalProperties": false

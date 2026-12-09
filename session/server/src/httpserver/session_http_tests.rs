@@ -1319,7 +1319,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
         let hosted = SessionRunApplication::open(
             sessions.clone(),
             &config,
-            PathBuf::from("/bin/true"),
+            PathBuf::from("/usr/bin/true"),
             &database,
             Vec::new(),
         )
@@ -1461,7 +1461,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     for flags in [
         "--x",
         "--param branching=1 --param branching=2",
-        r#"--param task={"mode":"sweverified","arguments":{"instance_id":"fixture"}}"#,
+        r#"--param task={"mode":"unsupported"}"#,
     ] {
         retired["text"] = json!(format!("/xg-go {flags} {command}"));
         let (_, rejected) = send(restarted.clone(), turns, retired.clone()).await;

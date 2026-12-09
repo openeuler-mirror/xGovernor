@@ -12,8 +12,6 @@ from typing import Any, Callable, Iterator, NamedTuple
 
 REPO_DIR = "/home/user/workspace/repo"
 REPO_TESTCASES = f"{REPO_DIR}/testcases.py"
-ENSURE_INSTANCE = "/home/user/workspace/ensure_instance.sh"
-RUN_IN_INSTANCE = "/home/user/workspace/run_in_instance.sh"
 TESTCASES_VERSION_MARKER = "# xiaoo-testcases-version:"
 _TESTCASES_VERSION_RE = re.compile(r"^\s*#\s*xiaoo-testcases-version:\s*(\d+)\s*$", re.M)
 
@@ -47,35 +45,10 @@ def wait_completed(receipt: dict[str, Any], wait_job: Callable[[Any], Any]) -> A
     return wait_job(receipt)
 
 
-def parse_pytest_pass_rate(stdout: str, stderr: str = "") -> float:
-    """passed/(passed+failed+errors), excluding skipped and xfailed tests."""
-    text = f"{stdout}\n{stderr}"
-    summaries = re.findall(r"=+\s*(.*?)\s+in\s+[\d.]+s\s*=+", text, re.S)
-    blob = summaries[-1] if summaries else text
-    def count(name: str) -> int:
-        match = re.search(rf"(\d+)\s+{name}\b", blob)
-        return int(match.group(1)) if match else 0
-    passed, failed = count("passed"), count("failed")
-    match = re.search(r"(\d+)\s+errors?\b", blob)
-    errors = int(match.group(1)) if match else 0
-    total = passed + failed + errors
-    return passed / total if total else 0.0
-
-
-def format_pytest_output(result: Any) -> str:
-    return completed_output(result)
-
-
 class Evaluation(NamedTuple):
     score: float
     evidence: str
     passed: bool
-
-
-def score_pytest(result: Any) -> Evaluation:
-    text = format_pytest_output(result)
-    score = parse_pytest_pass_rate(text)
-    return Evaluation(score, text, completed_exit_code(result) == 0 and score == 1)
 
 
 def harvest_tag(result: Any, tag: str) -> str:
@@ -109,17 +82,6 @@ def login_script(script: str) -> list[str]:
     """Run a script with the login environment and its own exit status."""
     # Replacing the login shell keeps its logout hooks out of the task result.
     return ["bash", "-lc", 'exec /bin/bash -c "$1"', "bash", script]
-
-
-def ensure_instance(host, branch_id: str, *, wait_job: Callable[[Any], Any]) -> Any:
-    receipt = host.exec(branch_id, ["bash", "-lc", ENSURE_INSTANCE], cwd="/home/user/workspace", timeout_ms=limits.evaluation_ms(swebench=True), idempotency_key=operation_key(branch_id, "instance:ensure"))
-    return wait_completed(receipt, wait_job)
-
-
-def run_solver_pytest(host, branch_id: str, *, wait_job: Callable[[Any], Any], oracle: str = "testcases.py") -> Any:
-    ensure_instance(host, branch_id, wait_job=wait_job)
-    receipt = host.exec(branch_id, ["bash", "-lc", f"{RUN_IN_INSTANCE} pytest {oracle}"], cwd=REPO_DIR, timeout_ms=limits.evaluation_ms(swebench=True), idempotency_key=operation_key(branch_id, "pytest", oracle))
-    return wait_completed(receipt, wait_job)
 
 
 def read_testcases_version(data_or_path: bytes | str | Path) -> int | None:

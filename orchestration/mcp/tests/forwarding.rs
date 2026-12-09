@@ -284,7 +284,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
             goal: "Fix the task".into(),
             content: "Task description".into(),
             code_source: CodeSource::Task {
-                task: "swe_bench".into(),
+                task: "generic".into(),
                 reference: "example".into(),
             },
             config: RunConfig {
@@ -307,7 +307,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
                         ("max_concurrent".into(), json!(1)),
                         (
                             "task".into(),
-                            json!({"mode":"sweverified","arguments":{"instance_id":"example"}}),
+                            json!({"mode":"generic","arguments":{"task_id":"example"}}),
                         ),
                     ]
                     .into_iter()

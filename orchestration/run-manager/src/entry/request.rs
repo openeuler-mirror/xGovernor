@@ -1,9 +1,9 @@
-use orchestration_contract::execution::Isolation;
-use orchestration_contract::run::{CodeSource, RunError, RunErrorCode, StartRequest};
+use orchestration_contract::execution::{Isolation, NetworkPolicy};
+use orchestration_contract::run::{RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-use crate::config::{task_registration, Configuration, TaskRegistration};
+use crate::config::{task_requirements, Configuration};
 
 fn invalid_start(message: &str) -> RunError {
     RunError::new(RunErrorCode::InvalidRequest, message)
@@ -19,9 +19,19 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
         ));
     }
     if matches!(&request.code_source, orchestration_contract::run::CodeSource::Task { task, .. }
-        if task_registration(task).is_none())
+        if task != "generic")
     {
         return Err(invalid_start("unknown task name"));
+    }
+    if request.config.algorithm.namespace == "mcts"
+        && request
+            .config
+            .algorithm
+            .parameters
+            .get("task")
+            .is_some_and(|task| task["mode"] != "generic")
+    {
+        return Err(invalid_start("MCTS task mode must be generic"));
     }
     Ok(())
 }
@@ -56,12 +66,11 @@ pub fn normalize_start_request(
         .transpose()?
         .or(parameters);
     let task = value["code_source"]["task"].as_str().unwrap_or("generic");
-    let registration = task_registration(task).ok_or_else(|| invalid_start("unknown task name"))?;
     let network = deployment
         .and_then(|config| config.task(task))
         .map(|task| task.network)
-        .unwrap_or(registration.network);
-    let defaults = mcts_parameters(registration, &value["code_source"]["reference"]);
+        .unwrap_or(NetworkPolicy::AllowInternet);
+    let defaults = mcts_parameters();
     let isolation = if value["code_source"]["kind"] == "local_repository" {
         Isolation::Workspace
     } else {
@@ -79,7 +88,7 @@ pub fn normalize_start_request(
         .or_insert_with(|| json!(network));
     config
         .entry("requirements")
-        .or_insert_with(|| json!(registration.requirements(isolation)));
+        .or_insert_with(|| json!(task_requirements(isolation)));
     if let Some(algorithm) = config.get("algorithm") {
         if name.is_some_and(|name| algorithm["namespace"].as_str() != Some(name)) {
             return Err(invalid_start(
@@ -120,30 +129,6 @@ pub fn normalize_start_request(
     effective.append(&mut algorithm.parameters);
     algorithm.parameters = effective;
 
-    if algorithm.namespace == "mcts" {
-        let parameters = &mut algorithm.parameters;
-        if let (CodeSource::Task { reference, .. }, "sweverified") =
-            (&request.code_source, registration.mode)
-        {
-            let task = parameters.entry("task".into()).or_insert_with(
-                || json!({"mode":"sweverified","arguments":{"instance_id":reference}}),
-            );
-            if task["mode"] != "sweverified"
-                || task["arguments"]["instance_id"].as_str() != Some(reference)
-            {
-                return Err(invalid_start(
-                    "SWE-bench code source requires sweverified mode and a matching instance_id",
-                ));
-            }
-        } else if parameters
-            .get("task")
-            .is_some_and(|task| task["mode"] == "sweverified")
-        {
-            return Err(invalid_start(
-                "sweverified mode requires a SWE-bench code source",
-            ));
-        }
-    }
     validate_start_request(&request)?;
     if let Some(deployment) = deployment {
         deployment.limits.validate_run_input(&request)?;
@@ -151,16 +136,12 @@ pub fn normalize_start_request(
     Ok(request)
 }
 
-fn mcts_parameters(task: &TaskRegistration, reference: &Value) -> Map<String, Value> {
-    let mut spec = json!({"mode": task.mode});
-    if let Some(argument) = task.reference_argument {
-        spec["arguments"] = json!({(argument): reference});
-    }
+fn mcts_parameters() -> Map<String, Value> {
     Map::from_iter([
         ("max_iters".into(), json!(3)),
         ("branching".into(), json!(3)),
         ("max_concurrent".into(), json!(3)),
-        ("task".into(), spec),
+        ("task".into(), json!({"mode": "generic"})),
     ])
 }
 
@@ -287,7 +268,7 @@ mod tests {
     fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
         let raw = json!({
             "start_key":"key", "goal":"fix", "content":"",
-            "code_source":{"kind":"task","task":"swe-bench","reference":"dataset__repo-1"},
+            "code_source":{"kind":"task","task":"generic","reference":"dataset__repo-1"},
             "config":{}, "approval":{},
         });
         let mut deployment: Configuration = serde_json::from_value(json!({
@@ -302,7 +283,7 @@ mod tests {
         assert_eq!(request.config.algorithm.namespace, "mcts");
         assert_eq!(
             request.config.algorithm.parameters["task"]["mode"],
-            "sweverified"
+            "generic"
         );
         assert_eq!(request.config.network_policy, NetworkPolicy::AllowInternet);
         let mut generic = raw.clone();
@@ -347,17 +328,12 @@ mod tests {
                 RunErrorCode::InvalidRequest
             );
         }
-        for task in [
-            json!({"mode":"generic"}),
-            json!({"mode":"sweverified","arguments":{"instance_id":"another-instance"}}),
-        ] {
-            let mut conflicting = raw.clone();
-            conflicting["algorithm_parameters"] = json!({"task":task});
-            assert_eq!(
-                normalize(conflicting, &deployment).unwrap_err().code,
-                RunErrorCode::InvalidRequest
-            );
-        }
+        let mut unsupported = raw.clone();
+        unsupported["algorithm_parameters"] = json!({"task":{"mode":"unsupported"}});
+        assert_eq!(
+            normalize(unsupported, &deployment).unwrap_err().code,
+            RunErrorCode::InvalidRequest
+        );
         let mut unknown = raw.clone();
         unknown["code_source"]["task"] = json!("unregistered");
         assert_eq!(

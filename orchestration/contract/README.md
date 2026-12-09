@@ -67,10 +67,7 @@ partial root. Package bytes must not enter durable mutation arguments, logs or
 run records; persist only their digest and manifest/confirmation identity. The
 worker prepares the approved snapshot again from the local repository before
 upload. Archive bytes are held in memory for the operation and discarded when
-consumed. Initial task root
-descriptions live in run-manager configuration, including the SWE-bench
-image naming rule and the `/testbed` path. An independent task layer will
-supply them later. SWE-bench and DeepSWE default to internet access.
+consumed. The run-manager configuration provides the initial task root description.
 
 `RenewRunLease` establishes the lease before root provisioning and renews it
 periodically with positive `ttl_ms`. Each renewal uses a new idempotency key;

@@ -5,8 +5,6 @@ import os
 from xgovernor_sdk.limits import transient_retries as transient_retries
 
 DEFAULT_EVALUATION_SECONDS = 180
-DEFAULT_SWEBENCH_EVALUATION_SECONDS = 1800
-EVALUATION_CLEANUP_SECONDS = 60
 
 
 def _integer(name: str, default: int | None = None, *, minimum: int = 1) -> int | None:
@@ -22,17 +20,12 @@ def _integer(name: str, default: int | None = None, *, minimum: int = 1) -> int 
     return value
 
 
-def evaluation_seconds(*, swebench: bool = False) -> int:
-    default = DEFAULT_SWEBENCH_EVALUATION_SECONDS if swebench else DEFAULT_EVALUATION_SECONDS
-    return _integer("XGOVERNOR_EVALUATION_TIMEOUT_SECS", default)
+def evaluation_seconds() -> int:
+    return _integer("XGOVERNOR_EVALUATION_TIMEOUT_SECS", DEFAULT_EVALUATION_SECONDS)
 
 
-def evaluation_ms(*, swebench: bool = False) -> int:
-    return evaluation_seconds(swebench=swebench) * 1000
-
-
-def evaluation_wrapper_seconds(evaluation_timeout: int) -> int:
-    return evaluation_timeout + EVALUATION_CLEANUP_SECONDS
+def evaluation_ms() -> int:
+    return evaluation_seconds() * 1000
 
 
 def operation_ms() -> int | None:

@@ -1,9 +1,4 @@
-"""Task-plugin helpers that operate on HostCapabilities only.
-
-These helpers are the P2 migration target for SWE/ZSoft scorers. They keep
-task code unaware of 宿主 JSON-RPC runtime/session IDs and are easy to exercise
-with ``FakeHostCapabilities``.
-"""
+"""Task-plugin helpers that operate on HostCapabilities only."""
 
 from __future__ import annotations
 

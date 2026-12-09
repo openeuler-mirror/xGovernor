@@ -9,17 +9,18 @@
 | `runs_dir` | 必填。运行记录与交付文件的存储目录。安装器写入安装目录下的 `runs`。 |
 | `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
 | `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
-| `swebench_python` | 仅在运行 SWE-bench 评测时需要。填写评测所用 Python 的绝对路径。 |
 | `models` | 用 xiaoO 解题时填写，以部署自选别名区分模型，后端默认引用 `solver`。 |
 | `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
 | `backends` | 默认空数组。记录可选执行后端与各自配置。 |
-| `tasks` | 仅在运行 SWE-bench 或 DeepSWE 评测时需要，安装生成的配置不包含此项。未配置时使用下文“任务和镜像”中的默认设置。 |
+| `tasks` | 可选。可通过 `tasks.generic.default_network_policy` 配置 generic 任务的默认网络策略。 |
 | `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
 | `export_max_bytes` | 可选字节上限，适用于工作区归档和 CLI 导出中的补丁，缺省不限。 |
 | `limits` | 可选。与作业、宿主、评测和产物相关的限制。见[限制与上限](#限制与上限)。 |
 | `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
 
 相对路径以配置文件所在目录为基准。
+
+从带内置评测任务的版本升级时，请删除旧配置顶层的 `swebench_python` 和 `zsoft_tasks_dir`。MCTS 当前只接受 `generic` 任务模式。
 
 ### 配置生效时点
 
@@ -114,7 +115,7 @@
 | 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 分别设模型请求和命令的秒数。模型请求时限用于 xiaoO 解题的每次非流式尝试。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
 | Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
 | 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
-| 评测 | `limits.evaluation_timeout_s` 统一覆盖。Generic 和 ZSoft 缺省 180 秒，SWE-bench pytest 和官方评测缺省 1,800 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
+| 评测 | `limits.evaluation_timeout_s` 统一覆盖。generic 缺省 180 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
 | 暂态重试 | `limits.transient_retries`，缺省重试 3 次。xg-server 可用 `XGOVERNOR_TRANSIENT_RETRIES`。 |
 | 启动请求与执行记录 | `limits.goal_max_bytes`、`limits.context_max_bytes`、`limits.recording_max_bytes`。 |
 | 本地工作区上传和差异 | `limits.workspace` 中可设置 `archive_max_bytes`、`content_max_bytes`、`file_max_bytes`、`max_files`、`git_index_max_bytes`、`git_auxiliary_file_max_bytes`、`git_metadata_max_bytes`、`git_max_entries`、`git_max_depth`、`diff_max_bytes` 和 `diff_max_files`。 |
@@ -140,49 +141,6 @@ xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent �
 | `XGOVERNOR_AGENT_TERMINAL_OUTPUT_BYTES` | 终端输出字节数，与工具输出额度取较小值。 |
 
 模型请求时限应用到 Pi 的提供方请求和 xiaoO 的非流式模型尝试，命令时限应用到 Bash。
-
-## 任务和镜像
-
-运行 SWE-bench 或 DeepSWE 评测时，在配置中添加 `tasks.<name>`，填写 `image`（可含 `{reference}`）、`working_directory`，以及可选的 `default_network_policy` 和 `instances`。每个实例提供 HTTPS `repository` 和完整的 Git `commit`。未添加时，使用下表中的默认设置。
-
-| 任务 | 默认镜像规则 | 默认目录 | 默认网络 |
-| --- | --- | --- | --- |
-| `swe_bench` | `swebench/sweb.eval.x86_64.{reference}:latest` | `/testbed` | `allow_internet` |
-| `deepswe` | `deepswe/{reference}:latest` | `/testbed` | `allow_internet` |
-
-SWE-bench 请求用 `code_source.kind: "task"` 加任务名和实例 ID（CLI 为 `--task swe_bench --ref <实例 ID>`）。E2B 需把镜像名映射到预装了仓库、提交和测试依赖的模板（`image_templates`）。任务分支沿用运行的网络策略，可在请求中显式设置 `config.network_policy: "offline"`。官方评测在宿主上运行，需配置 `swebench_python`、Docker 和实例镜像。详见 [SWE-bench 任务](../orchestration/tasks/swe_bench/README.md)。
-
-ZSoft 是可选任务模式，需另行提供任务包，在配置顶层设置 `"zsoft_tasks_dir": "/path/to/zsoft-l1/tasks"`。详见[任务模块](../orchestration/tasks/README.md)。
-
-### 宿主官方评测的离线数据集
-
-官方评测离线读取 SWE-bench 数据集，需事先下载到 worker 账户的 `~/.cache/huggingface`：Verified 用 `SWE-bench/SWE-bench_Verified`，Lite 用 `princeton-nlp/SWE-bench_Lite`，split 默认 `test`。worker 会清空环境变量，终端中设置的 `HF_HOME` 不起作用；需要代理时，在启动 xg-go 或 xg-server 的环境中设置 `HTTPS_PROXY` 等标准代理变量，worker 会传给评测。
-
-下面的命令以 worker 账户先联网下载一次，再离线读取一次确认缓存可用。把账户、Python 路径和实例 ID 换成自己的；需要代理时，第一次调用写成 `read_instance HTTPS_PROXY="$HTTPS_PROXY"`。
-
-```sh
-worker_user=xg-runner
-swebench_python=/opt/swebench/bin/python
-dataset=SWE-bench/SWE-bench_Verified
-split=test
-instance_id=your-instance-id
-
-read_instance() {
-    sudo -u "$worker_user" -- env -i PATH=/usr/local/bin:/usr/bin:/bin "$@" \
-        "$swebench_python" -I -B - "$dataset" "$split" "$instance_id" <<'PY'
-import sys
-from swebench.harness.utils import load_swebench_dataset
-
-dataset, split, instance_id = sys.argv[1:]
-rows = [row for row in load_swebench_dataset(dataset, split) if row["instance_id"] == instance_id]
-if len(rows) != 1:
-    raise SystemExit(f"Expected one row for {instance_id} in {dataset} ({split})")
-print(f"Read {instance_id} from {dataset} ({split})")
-PY
-}
-
-read_instance && read_instance HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
-```
 
 ## xg-server 环境变量
 

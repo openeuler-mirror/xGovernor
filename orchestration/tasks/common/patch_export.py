@@ -113,7 +113,6 @@ def main() -> None:
     from .mode import MODES
 
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    mode = {"swe_bench": "sweverified", "swe-bench": "sweverified", "deep_swe": "deepswe"}.get(mode, mode)
     spec = MODES.all().get(mode) if mode else None
     patch = sys.stdin.buffer.read().decode("utf-8")
     sys.stdout.buffer.write(task_patch(spec, patch).encode("utf-8"))

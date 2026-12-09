@@ -349,7 +349,7 @@ mod tests {
             let run_root = root.0.join(scenario);
             let config: Configuration = serde_json::from_value(json!({
                 "runs_dir": run_root, "algorithms_dir": root.0, "models": {},
-                "tasks": {"swe_bench": {
+                "tasks": {"generic": {
                     "image": "fixture-image", "working_directory": "/testbed",
                     "default_network_policy": "offline",
                     "instances": {"example": {
@@ -376,7 +376,7 @@ mod tests {
             let run = runs
                 .start_run(serde_json::from_value(json!({
                     "start_key": scenario, "goal": "repair", "content": "",
-                    "code_source": {"kind": "task", "task": "swe_bench", "reference": "example"},
+                    "code_source": {"kind": "task", "task": "generic", "reference": "example"},
                     "config": {
                         "network_policy": "offline", "backend": {"selection": "auto"},
                         "requirements": {"capabilities": [], "isolation": "none",

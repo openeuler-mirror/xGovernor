@@ -157,6 +157,7 @@ impl Record {
 
     fn observer_event(&self, raw: &str, secrets: &[String]) -> Result<RunEvent> {
         let mut event = crate::redaction::stored_event(raw, secrets)?;
+        // Historical ZSoft runs still require restricted observer views.
         let summary_only = self
             .request
             .config

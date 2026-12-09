@@ -30,10 +30,6 @@ pub struct Configuration {
     pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
-    #[serde(default)]
-    pub swebench_python: Option<PathBuf>,
-    #[serde(default)]
-    pub zsoft_tasks_dir: Option<PathBuf>,
     /// Private signing key for local workspace approvals (file:/absolute/path).
     #[serde(default)]
     pub workspace_approval_key_ref: Option<String>,
@@ -44,7 +40,7 @@ pub struct Configuration {
     pub record_execution: bool,
     #[serde(default)]
     pub backends: Vec<BackendDescriptor>,
-    #[serde(default = "default_tasks")]
+    #[serde(default)]
     pub tasks: BTreeMap<String, TaskDescriptor>,
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
@@ -82,10 +78,7 @@ impl Configuration {
         {
             config.python_executable = parent.join(&config.python_executable);
         }
-        for directory in [&mut config.package_directory, &mut config.zsoft_tasks_dir]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(directory) = &mut config.package_directory {
             if directory.is_relative() {
                 *directory = parent.join(&directory);
             }
@@ -98,36 +91,6 @@ impl Configuration {
             return Err("lease ttl must be at least 300ms".into());
         }
         Ok(config)
-    }
-
-    pub(crate) fn zsoft_directory_for(&self, request: &StartRequest) -> Result<Option<PathBuf>> {
-        let algorithm = &request.config.algorithm;
-        let zsoft_source =
-            matches!(&request.code_source, CodeSource::Task { task, .. } if task == "zsoft");
-        let zsoft_mode = algorithm.namespace == "mcts"
-            && algorithm
-                .parameters
-                .get("task")
-                .and_then(|task| task["mode"].as_str())
-                == Some("zsoft");
-        if !zsoft_source && !zsoft_mode {
-            return Ok(None);
-        }
-        let directory = self.zsoft_tasks_dir.as_ref().ok_or_else(|| {
-            RunError::new(
-                RunErrorCode::InvalidRequest,
-                "ZSoft requires zsoft_tasks_dir in the xg-go configuration",
-            )
-        })?;
-        let invalid = |_| {
-            RunError::new(
-                RunErrorCode::InvalidRequest,
-                "zsoft_tasks_dir must point to a readable ZSoft tasks directory",
-            )
-        };
-        let directory = directory.canonicalize().map_err(invalid)?;
-        std::fs::read_dir(&directory).map_err(invalid)?;
-        Ok(Some(directory))
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -362,77 +325,15 @@ fn default_lease() -> u64 {
 fn default_python() -> PathBuf {
     "python3".into()
 }
-pub(crate) struct TaskRegistration {
-    aliases: &'static [&'static str],
-    pub mode: &'static str,
-    pub reference_argument: Option<&'static str>,
-    pub network: NetworkPolicy,
-    image: Option<&'static str>,
-}
-
-impl TaskRegistration {
-    pub fn requirements(&self, isolation: Isolation) -> ExecutionRequirements {
-        use Capability::*;
-        ExecutionRequirements {
-            capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
-            isolation,
-            joint_snapshots: true,
-            independent_branches: true,
-            can_reset_history: true,
-        }
+pub(crate) fn task_requirements(isolation: Isolation) -> ExecutionRequirements {
+    use Capability::*;
+    ExecutionRequirements {
+        capabilities: [PrepareRoot, Snapshot, Fork, AgentTurn, Exec, Diff].into(),
+        isolation,
+        joint_snapshots: true,
+        independent_branches: true,
+        can_reset_history: true,
     }
-}
-
-const TASKS: &[TaskRegistration] = &[
-    TaskRegistration {
-        aliases: &["generic"],
-        mode: "generic",
-        reference_argument: None,
-        network: NetworkPolicy::AllowInternet,
-        image: None,
-    },
-    TaskRegistration {
-        aliases: &["swe_bench", "swe-bench", "sweverified"],
-        mode: "sweverified",
-        reference_argument: Some("instance_id"),
-        network: NetworkPolicy::AllowInternet,
-        image: Some("swebench/sweb.eval.x86_64.{reference}:latest"),
-    },
-    TaskRegistration {
-        aliases: &["deepswe", "deep_swe"],
-        mode: "deepswe",
-        reference_argument: Some("task_id"),
-        network: NetworkPolicy::AllowInternet,
-        image: Some("deepswe/{reference}:latest"),
-    },
-    TaskRegistration {
-        aliases: &["zsoft"],
-        mode: "zsoft",
-        reference_argument: Some("task_id"),
-        network: NetworkPolicy::AllowInternet,
-        image: None,
-    },
-];
-
-pub(crate) fn task_registration(name: &str) -> Option<&'static TaskRegistration> {
-    TASKS.iter().find(|task| task.aliases.contains(&name))
-}
-
-fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
-    TASKS
-        .iter()
-        .filter_map(|task| {
-            Some((
-                task.aliases[0].into(),
-                TaskDescriptor {
-                    image: task.image?.into(),
-                    working_directory: "/testbed".into(),
-                    network: task.network,
-                    instances: BTreeMap::new(),
-                },
-            ))
-        })
-        .collect()
 }
 
 pub(crate) const PACKAGE_TEMPLATE: &str = "base";
@@ -440,10 +341,7 @@ pub(crate) const PACKAGE_ROOT: &str = "/home/user/workspace/repo";
 
 impl Configuration {
     pub(crate) fn task(&self, name: &str) -> Option<&TaskDescriptor> {
-        self.tasks.get(name).or_else(|| {
-            let task = task_registration(name)?;
-            self.tasks.get(task.aliases[0])
-        })
+        self.tasks.get(name)
     }
 
     /// Prepare a content fixture for an injected execution backend. Live uploads
@@ -498,49 +396,6 @@ impl Configuration {
             self.limits.workspace,
         )
         .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
-    }
-
-    /// A managed SWE solve and its official evaluation share one instance.
-    pub(crate) fn swebench_identity<'a>(
-        &'a self,
-        request: &'a StartRequest,
-    ) -> Result<Option<(&'a str, &'a GitWorkspace)>> {
-        let algorithm = &request.config.algorithm;
-        if algorithm.namespace != "mcts"
-            || algorithm
-                .parameters
-                .get("task")
-                .and_then(|task| task["mode"].as_str())
-                != Some("sweverified")
-        {
-            return Ok(None);
-        }
-        let mismatch = |message| RunError::new(RunErrorCode::InvalidRequest, message);
-        let CodeSource::Task { task, reference } = &request.code_source else {
-            return Err(mismatch(
-                "SWE-bench requires a task code source with an instance reference",
-            )
-            .into());
-        };
-        let requested = algorithm
-            .parameters
-            .get("task")
-            .and_then(|task| task["arguments"]["instance_id"].as_str());
-        if !task_registration(task).is_some_and(|task| task.mode == "sweverified")
-            || requested != Some(reference.as_str())
-        {
-            return Err(mismatch(
-                "SWE-bench code_source.reference must match task.arguments.instance_id",
-            )
-            .into());
-        }
-        let source = self
-            .task(task)
-            .and_then(|task| task.instances.get(reference))
-            .ok_or_else(|| {
-                mismatch("SWE-bench instance repository and base commit are not configured")
-            })?;
-        Ok(Some((reference, source)))
     }
 
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {

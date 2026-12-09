@@ -257,7 +257,7 @@ class AgentProfile:
 
 
 def load_agent_profiles(
-    mode: str = "sweverified", *, prompt_repo: str = SANDBOX_REPO
+    mode: str = "generic", *, prompt_repo: str = SANDBOX_REPO
 ) -> dict[str, AgentProfile]:
     """Load prompt text and tool flags for every profile in ``mode``."""
     manifest = load_manifest()
