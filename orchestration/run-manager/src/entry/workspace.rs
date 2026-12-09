@@ -583,8 +583,7 @@ mod tests {
     #[tokio::test]
     async fn approval_binds_signing_key_credential_and_actual_upload_options() {
         use orchestration_backend_own::OwnBackend;
-        use platform_agent_xiaoo::{XiaooRuntime, SUPPORTED_BUILD_COMMIT, SUPPORTED_VERSION};
-        use platform_contracts_agent::{LlmApi, ModelCredential, ResolvedModel};
+        use platform_agent_xiaoo::XiaooRuntime;
         use platform_sandbox::{
             e2b::E2bProvider,
             quota::{InstanceManager, InstanceManagerConfig},
@@ -686,40 +685,27 @@ for line in sys.stdin:
         coding = params["clientCapabilities"].get("terminal")
         result = {
             "protocolVersion": 1,
-            "agentInfo": {"name": "xiaoo", "version": "@VERSION@"},
-            "_meta": {"org.openeuler.xiaoo/build": {"commit": "@BUILD@"}},
+            "agentInfo": {"name": "xiaoo", "version": "5.0.0-fixture"},
             "agentCapabilities": {"loadSession": True, "_meta": {"org.openeuler.xiaoo/acp": {
                 "version": 1, "mode": "controlled-coding" if coding else "controlled-text",
                 "turnToolPolicy": True,
-                "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1]},
+                "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1], "writeVersions": [1]},
             }}},
         }
     elif request["method"] == "session/new":
         result = {"sessionId": "fixture"}
     else:
         assert request["method"] == "session/prompt" and params["sessionId"] == "fixture"
-        assert os.environ["XGOVERNOR_ACP_MODEL_KEY"] == "fixture-model-key"
+        assert "XGOVERNOR_ACP_MODEL_KEY" not in os.environ
         send(method="session/update", params={"sessionId": "fixture", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"},
         }})
         result = {"stopReason": "end_turn"}
     send(id=request["id"], result=result)
-"#
-            .replace("@VERSION@", SUPPORTED_VERSION)
-            .replace("@BUILD@", SUPPORTED_BUILD_COMMIT),
+"#,
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let model = ResolvedModel {
-            profile: "fixture".into(),
-            revision: 1,
-            provider: "openai".into(),
-            model: "fixture".into(),
-            api: LlmApi::OpenaiCompletions,
-            api_base: "https://models.invalid/v1".into(),
-            capabilities: None,
-            credential: ModelCredential::new(b"fixture-model-key".to_vec()),
-        };
         let backend = |options: Value| {
             let provider = Arc::new(E2bProvider::new());
             let manager = Arc::new(InstanceManager::new(
@@ -743,7 +729,7 @@ for line in sys.stdin:
                 ]
                 .into(),
                 f.request.config.network_policy,
-                Some(model.clone()),
+                None,
                 Default::default(),
             )
             .unwrap();

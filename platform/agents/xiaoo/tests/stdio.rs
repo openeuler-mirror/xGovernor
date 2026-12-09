@@ -10,40 +10,21 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duratio
 const KEY: &str = "fixture-model-secret";
 
 fn fixture(path: &Path, version: &str) {
-    fixture_build(path, version, platform_agent_xiaoo::SUPPORTED_BUILD_COMMIT);
-}
-
-fn fixture_build(path: &Path, version: &str, commit: &str) {
-    fs::write(
-        path,
-        SCRIPT
-            .replace("@VERSION@", version)
-            .replace("@COMMIT@", commit),
-    )
-    .unwrap();
+    fs::write(path, SCRIPT.replace("@VERSION@", version)).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 const SCRIPT: &str = r#"#!/usr/bin/python3
-import json, os, sys, tomllib, urllib.request
+import json, os, sys, tomllib
 assert sys.argv[1:3] == ["acp", "--config"] and len(sys.argv) == 4
 assert os.path.isabs(sys.argv[3])
 session = f"session-{os.getpid()}"
 config = tomllib.load(open(sys.argv[3], "rb"))
 coding = config["delegation"]["exclusive_writer"]
 interactive = False
-model = config["default_model"]
-assert set(config["models"]) == {model}
-selected = config["models"][model]
-expected_key = "fixture-model-secret"
-if selected["provider"] == "openai":
-    name = selected["model"]
-    assert selected["api_base"] == f"https://{name}.models.invalid/v1"
-    expected_key = f"{name}-{expected_key}"
-keys = [key for key in os.environ if key.startswith("XGOVERNOR_ACP_MODEL_KEY")]
-assert keys == ([] if model == "probe" else ["XGOVERNOR_ACP_MODEL_KEY"])
-assert model == "probe" or os.environ["XGOVERNOR_ACP_MODEL_KEY"] == expected_key
-reasoning = "default"
+model = "default"
+assert "default_model" not in config and "models" not in config
+assert "XGOVERNOR_ACP_MODEL_KEY" not in os.environ
 profile = "org.openeuler.xiaoo/acp"
 history = []
 export_blocked = False
@@ -60,11 +41,11 @@ for line in sys.stdin:
     p = req["params"]
     method = req["method"]
     if method == "initialize":
-        result = {"protocolVersion": 1, "_meta":{"org.openeuler.xiaoo/build":{"commit":"@COMMIT@"}}, "agentInfo": {"name": "xiaoo", "version": "@VERSION@"},
-                  "agentCapabilities": {"loadSession": True, "_meta": {"org.openeuler.xiaoo/acp": {
+        result = {"protocolVersion": 1, "agentInfo": {"name": "xiaoo", "version": "@VERSION@"},
+                  "agentCapabilities": {"sessionCapabilities": {"close": {}}, "_meta": {"org.openeuler.xiaoo/acp": {
                       "mode": "controlled-coding" if coding else "controlled-text", "version": 1,
                       "turnToolPolicy": True, "elicitationForm": "elicitation" in p["clientCapabilities"],
-                      "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1]}}}}}
+                      "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1], "writeVersions": [1]}}}}}
         if config["delegation"]["allow_interaction"]:
             assert p["clientCapabilities"]["elicitation"] == {"form":{}}
         else:
@@ -73,14 +54,17 @@ for line in sys.stdin:
         assert (p["cwd"].startswith("/") if coding else p["cwd"] == "/workspace") and p["mcpServers"] == []
         if "session" in config["roles"]:
             assert config["roles"]["session"] == {"system_prompt":"Be brief.","max_turns":3,"tools":["bash","file_read"]}
-            assert (p.get("roleProfile") if method.endswith("import") else p["_meta"][profile]["roleProfile"]) == "session"
+            assert config["default_role"] == "session"
+        assert "roleProfile" not in p and "roleProfile" not in p.get("_meta", {}).get(profile, {})
         if method.endswith("import"):
             history = p["state"]["messages"]
-            model = p["modelProfile"]
-            reasoning = config["models"][model].get("default_reasoning", "default")
+            assert "modelProfile" not in p
             interactive = False
         workspace = p["cwd"]
         result = {"sessionId": session}
+        if config["delegation"]["allow_interaction"]:
+            result["configOptions"] = [{"id":"interaction","type":"select","currentValue":"unattended",
+                "options":[{"value":"unattended"},{"value":"interactive"}]}]
     else:
         assert p["sessionId"] == session
         if method == "session/close":
@@ -90,12 +74,6 @@ for line in sys.stdin:
             if option == "interaction":
                 assert config["delegation"]["allow_interaction"] and value == "interactive"
                 interactive = True
-            elif option == "model":
-                model = value
-                reasoning = config["models"][model].get("default_reasoning", "default")
-            elif option == "reasoning":
-                assert value in config["models"][model].get("reasoning_efforts", ["default"])
-                reasoning = value
             else:
                 raise AssertionError(option)
             result = {"configOptions":[{"id":option,"currentValue":value}]}
@@ -109,27 +87,8 @@ for line in sys.stdin:
             text = p["prompt"][0]["text"]
             previous = ",".join(item["blocks"][0]["text"] for item in history)
             stop, status, output = "end_turn", "complete", 3
-            if text == "Reply with OK.":
-                config = tomllib.load(open(sys.argv[3], "rb"))
-                url = config["models"]["active"]["api_base"]
-                request = urllib.request.Request(url, data=b"{}", headers={
-                    "Authorization": "Bearer " + os.environ["XGOVERNOR_ACP_MODEL_KEY"]})
-                try:
-                    with urllib.request.urlopen(request, timeout=3) as response:
-                        for line in response:
-                            if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
-                                choice = json.loads(line[6:])["choices"][0]
-                                if thought := choice["delta"].get("reasoning_content"):
-                                    update("agent_thought_chunk", thought)
-                                if choice["finish_reason"] == "length":
-                                    stop = "max_tokens"
-                except urllib.error.HTTPError:
-                    send(id=req["id"], error={"code":-32000,"message":"prompt failed"})
-                    continue
-            elif text == "settings":
-                update("agent_message_chunk", config["models"][model]["model"] + "/" + reasoning)
-            elif text == "tools":
-                update("agent_message_chunk", json.dumps(p["_meta"][profile]["allowedTools"], separators=(",", ":")))
+            if text == "tools":
+                update("agent_message_chunk", json.dumps(p.get("_meta", {}).get(profile, {}).get("allowedTools"), separators=(",", ":")))
             elif text == "form":
                 if not interactive:
                     send(id=req["id"], error={"code":-32000,"message":"interaction_required"})
@@ -149,11 +108,6 @@ for line in sys.stdin:
                 assert reply["id"] == "large" and reply["result"]["content"] == "z" * 1000000
                 update("agent_message_chunk", "callback received")
                 history.append({"role":"user","blocks":[{"type":"text","text":text}]})
-            elif text == "fragmented reply":
-                update("agent_message_chunk", "answer fixture-model-")
-                update("agent_thought_chunk", "thought fixture-model-")
-                update("agent_message_chunk", "secret answer-end")
-                update("agent_thought_chunk", "secret thought-end")
             elif text == "identity":
                 update("agent_message_chunk", session)
             elif text.startswith("foreign-session:"):
@@ -174,31 +128,15 @@ for line in sys.stdin:
                     status = "partial"
                 else:
                     history.append({"role":"user","blocks":[{"type":"text","text":text}]})
-            result = {"stopReason":stop, "_meta":{"org.openeuler.xiaoo/usage":{
-                "version":1, "inputTokens":7,"outputTokens":output,"status":status}}}
+            result = {"stopReason":stop}
+            if text != "unknown-usage":
+                result["_meta"] = {"org.openeuler.xiaoo/usage":{
+                    "version":1, "inputTokens":7,"outputTokens":output,"status":status}}
     send(id=req["id"], result=result)
 "#;
 
-fn resolved_model(name: &str) -> ResolvedModel {
-    ResolvedModel {
-        profile: name.into(),
-        revision: 1,
-        provider: "openai-compatible".into(),
-        model: name.into(),
-        api: LlmApi::OpenaiCompletions,
-        api_base: "http://127.0.0.1:1/v1/chat/completions".into(),
-        capabilities: None,
-        credential: ModelCredential::new(KEY.as_bytes().to_vec()),
-    }
-}
-
 fn test_binding() -> DeploymentBinding {
-    platform_deployment::model::deployment_binding(
-        Some(&resolved_model("scripted")),
-        "local",
-        None,
-        &json!({"kind":"local"}),
-    )
+    platform_deployment::model::deployment_binding(None, "local", None, &json!({"kind":"local"}))
 }
 
 fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
@@ -214,7 +152,7 @@ fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
             metadata: Value::Null,
         },
         state,
-        model: Some(resolved_model("scripted")),
+        model: None,
         binding: test_binding(),
         ext: [("xiaoo".into(), json!({"tools_enabled":false}))].into(),
     }
@@ -278,15 +216,8 @@ async fn stdio_turn_cancel_and_independent_restores() {
         )
         .unwrap(),
     };
-    let old = dir.path().join("old-acp");
-    fixture(&old, "0.0.1");
-    let rejected = XiaooRuntime::with_executable(&old)
-        .start(start("old", None), context())
-        .await;
-    assert!(matches!(rejected, Err(RuntimeError::InvalidRequest { .. })));
-
     let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fixture(&binary, "4.0.0-fixture");
     let runtime = XiaooRuntime::with_executable(binary);
     runtime
         .start(start("original", None), context())
@@ -302,19 +233,23 @@ async fn stdio_turn_cancel_and_independent_restores() {
                 output_tokens: 3,
                 total_tokens: 10
             },
-            ..
+            trace: Some(trace)
         }
+        if trace.steps.iter().any(|step| {
+            step.kind == RuntimeStepKind::Reply && step.text_excerpt.as_deref() == Some("ready")
+        })
     ));
     let (_, cancelled) = turn(&runtime, "original", "wait").await;
-    assert!(matches!(
-        cancelled,
-        RuntimeEvent::Failed { error, .. } if error.code == "cancelled"
-            && error.details["observed_usage"]["input_tokens"] == 7
-            && error.details["observed_usage"]["output_tokens"].is_null()
-    ));
+    assert!(matches!(cancelled, RuntimeEvent::Failed { error, .. } if error.code == "cancelled"));
     let (_, incomplete) = turn(&runtime, "original", "unknown-usage").await;
-    assert!(matches!(incomplete, RuntimeEvent::Failed { error, .. }
-        if error.code == "provider_usage_incomplete"));
+    assert!(matches!(
+        incomplete,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            usage,
+            ..
+        } if usage == RuntimeUsage::default()
+    ));
     let saved = runtime.export_state("original").await.unwrap();
     assert!(!saved.state.to_string().contains(KEY));
     runtime.stop("original").await.unwrap();
@@ -382,7 +317,7 @@ async fn caller_deadline_stops_the_native_turn() {
 
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fixture(&binary, "4.0.0-fixture");
     let solver = XiaooRuntime::with_caller_deadline(&binary);
     let session = Arc::new(XiaooRuntime::with_executable(&binary));
 
@@ -471,20 +406,20 @@ async fn caller_deadline_stops_the_native_turn() {
 }
 
 #[tokio::test]
-async fn rejects_old_build_even_with_the_current_preview_version() {
+async fn missing_required_capability_is_logged_without_exposing_details() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
-    fixture_build(
-        &binary,
-        platform_agent_xiaoo::SUPPORTED_VERSION,
-        "2eb9bf13d892a22c2fb71a55360b1d758ece0499",
-    );
+    fixture(&binary, "4.1.0-fixture");
+    let script = fs::read_to_string(&binary)
+        .unwrap()
+        .replace("\"writeVersions\": [1]", "\"writeVersions\": []");
+    fs::write(&binary, script).unwrap();
     let runtime = XiaooRuntime::with_executable(binary);
     let operation_backend =
         platform_sandbox::local::local_backend(dir.path().into(), None, None, None).unwrap();
     let result = runtime
         .start(
-            start("old-build", None),
+            start("missing-capability", None),
             RuntimeExecutionContext {
                 operation_backend,
                 network_policy: AgentNetworkPolicy::Offline,
@@ -492,75 +427,16 @@ async fn rejects_old_build_even_with_the_current_preview_version() {
         )
         .await;
     assert!(
-        matches!(result, Err(RuntimeError::InvalidRequest { message, .. })
-        if message == "unsupported xiaoO ACP preview build")
+        matches!(result, Err(RuntimeError::WorkerUnavailable { message, .. })
+        if message == "The installed xiaoO version is not supported by xg-go.")
     );
-}
-
-#[tokio::test]
-async fn split_credentials_are_redacted_in_answer_and_reasoning_consumers() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
-    let runtime = XiaooRuntime::with_executable(binary);
-    let backend =
-        platform_sandbox::local::local_backend(dir.path().into(), None, None, None).unwrap();
-    runtime
-        .start(
-            start("split", None),
-            RuntimeExecutionContext {
-                network_policy: AgentNetworkPolicy::Offline,
-                operation_backend: backend,
-            },
-        )
-        .await
-        .unwrap();
-    let mut events = runtime
-        .submit_turn(RuntimeTurnRequest {
-            runtime_id: "split".into(),
-            turn_id: "split".into(),
-            text: "fragmented reply".into(),
-            entry: Default::default(),
-            model: None,
-            binding: test_binding(),
-            reasoning_effort: None,
-            ext: Default::default(),
-        })
-        .await
-        .unwrap();
-    let mut answer = String::new();
-    let mut thought = String::new();
-    while let Some(event) = events.recv().await {
-        match event {
-            RuntimeEvent::OutputDelta { delta, .. } => answer.push_str(&delta),
-            RuntimeEvent::Extension { payload, .. } if payload["kind"] == "reasoning_delta" => {
-                thought.push_str(payload["delta"].as_str().unwrap());
-            }
-            RuntimeEvent::Completed { trace, .. } => {
-                let trace = trace.expect("ACP trace");
-                assert_eq!(trace.coverage, RuntimeTraceCoverage::Partial);
-                let excerpts: Vec<_> = trace
-                    .steps
-                    .iter()
-                    .filter_map(|step| step.text_excerpt.as_deref())
-                    .collect();
-                assert_eq!(
-                    excerpts,
-                    [
-                        "answer ",
-                        "thought ",
-                        "[redacted] answer-end",
-                        "[redacted] thought-end"
-                    ]
-                );
-                break;
-            }
-            event => panic!("unexpected event {event:?}"),
-        }
-    }
-    assert_eq!(answer, "answer [redacted] answer-end");
-    assert_eq!(thought, "thought [redacted] thought-end");
-    runtime.stop("split").await.unwrap();
+    let log_dir = std::env::var_os("XGOVERNOR_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".xgovernor")
+        });
+    let log = fs::read_to_string(log_dir.join("xiaoo-acp.log")).unwrap();
+    assert!(log.contains("Missing required ACP capability: writeVersions"));
 }
 
 fn request(runtime: &str, text: &str) -> RuntimeTurnRequest {
@@ -639,7 +515,7 @@ fn coding_fixture(root: &Path) -> RuntimeExecutionContext {
 async fn large_callback_survives_backpressure_and_subscription_closure() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fixture(&binary, "4.0.0-fixture");
     fs::write(dir.path().join("large.txt"), "z".repeat(1_000_000)).unwrap();
     let runtime = XiaooRuntime::with_executable(binary);
     let mut spec = start("backpressure", None);
@@ -693,7 +569,7 @@ async fn large_callback_survives_backpressure_and_subscription_closure() {
 async fn form_waits_for_the_matching_answer_only_when_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fixture(&binary, "4.0.0-fixture");
     let runtime = XiaooRuntime::with_executable(binary);
     for (id, enabled) in [("interactive", true), ("unattended", false)] {
         let mut spec = start(id, None);
@@ -774,10 +650,10 @@ async fn form_waits_for_the_matching_answer_only_when_enabled() {
 }
 
 #[tokio::test]
-async fn message_tools_narrow_the_role_without_mutating_it() {
+async fn a_turn_can_disable_tools_without_mutating_the_role() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
+    fixture(&binary, "4.0.0-fixture");
     let runtime = XiaooRuntime::with_executable(binary);
     let mut spec = start("role", None);
     spec.ext = [(
@@ -793,21 +669,7 @@ async fn message_tools_narrow_the_role_without_mutating_it() {
         .await
         .unwrap();
     let mut turn = request("role", "tools");
-    turn.ext = [(
-        "xiaoo".into(),
-        json!({"tool_policy":{"allow":["file_write"]}}),
-    )]
-    .into();
-    assert!(matches!(runtime.submit_turn(turn.clone()).await,
-        Err(RuntimeError::UnsupportedCapability { capability }) if capability == "xiaoo_message_tool_outside_role"));
-    for (policy, expected) in [
-        (json!({"tool_policy":{"deny":["bash"]}}), r#"["file_read"]"#),
-        (json!({"tools_enabled":false}), "[]"),
-        (
-            json!({"tool_policy":{"allow":["bash","file_read"]}}),
-            r#"["bash","file_read"]"#,
-        ),
-    ] {
+    for (policy, expected) in [(json!({"tools_enabled":false}), "[]"), (json!({}), "null")] {
         turn.ext.insert("xiaoo".into(), policy);
         let (output, terminal) =
             terminal_output(runtime.submit_turn(turn.clone()).await.unwrap()).await;
@@ -815,140 +677,6 @@ async fn message_tools_narrow_the_role_without_mutating_it() {
         assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
     }
     runtime.stop("role").await.unwrap();
-}
-
-#[tokio::test]
-async fn selected_model_and_turn_reasoning_follow_the_approved_profile_across_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
-    let runtime = XiaooRuntime::with_executable(binary);
-    let context = || RuntimeExecutionContext {
-        network_policy: AgentNetworkPolicy::Offline,
-        operation_backend: platform_sandbox::local::local_backend(
-            dir.path().into(),
-            None,
-            None,
-            None,
-        )
-        .unwrap(),
-    };
-    let mut spec = start("model", None);
-    spec.ext.insert(
-        "xiaoo".into(),
-        json!({
-            "tools_enabled":false,
-            "reasoning":{"reasoning_efforts":["default","high"]}
-        }),
-    );
-    runtime.start(spec, context()).await.unwrap();
-    let mut change = request("model", "settings");
-    change.model = Some(resolved_model("other"));
-    let mut unbound = change.clone();
-    unbound.binding.deployment_digest.clear();
-    assert!(matches!(
-        runtime.submit_turn(unbound).await,
-        Err(RuntimeError::Conflict { .. })
-    ));
-    change.reasoning_effort = Some("high".into());
-    let (output, terminal) = terminal_output(runtime.submit_turn(change).await.unwrap()).await;
-    assert_eq!(output, "other/high");
-    assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
-    let state = runtime.export_state("model").await.unwrap();
-    assert_eq!(state.state["conversation"]["modelProfile"], "active");
-    let (output, _) = turn(&runtime, "model", "settings").await;
-    assert_eq!(output, "other/default");
-    let restore = start("restored", Some(state));
-    runtime.start(restore, context()).await.unwrap();
-    assert_eq!(
-        runtime
-            .describe_llm("restored")
-            .await
-            .unwrap()
-            .unwrap()
-            .model,
-        "scripted"
-    );
-    let (output, _) = turn(&runtime, "restored", "settings").await;
-    assert_eq!(output, "scripted/default");
-    runtime.stop("restored").await.unwrap();
-    runtime.stop("model").await.unwrap();
-}
-
-#[tokio::test]
-async fn deployment_model_switch_imports_history_with_one_credential() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("xiaoo");
-    fixture(&binary, platform_agent_xiaoo::SUPPORTED_VERSION);
-    let runtime = XiaooRuntime::with_executable(binary);
-    let context = || RuntimeExecutionContext {
-        network_policy: AgentNetworkPolicy::Offline,
-        operation_backend: platform_sandbox::local::local_backend(
-            dir.path().into(),
-            None,
-            None,
-            None,
-        )
-        .unwrap(),
-    };
-    let model = |name: &str| ResolvedModel {
-        profile: name.into(),
-        revision: 1,
-        provider: "openai".into(),
-        model: name.into(),
-        api: LlmApi::OpenaiCompletions,
-        api_base: format!("https://{name}.models.invalid/v1"),
-        capabilities: None,
-        credential: ModelCredential::new(format!("{name}-{KEY}").into_bytes()),
-    };
-    let original = model("solver");
-    let binding = platform_deployment::model::deployment_binding(
-        Some(&original),
-        "docker",
-        Some("isolated"),
-        &json!({"kind":"docker"}),
-    );
-    let mut request_start = start("managed", None);
-    request_start
-        .ext
-        .insert("xiaoo".into(), json!({"tools_enabled":false}));
-    request_start.model = Some(original.clone());
-    request_start.binding = binding.clone();
-    runtime
-        .start(request_start.clone(), context())
-        .await
-        .unwrap();
-    let mut first = request("managed", "model history");
-    first.binding = binding.clone();
-    let (_, terminal) = terminal_output(runtime.submit_turn(first).await.unwrap()).await;
-    assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
-    let mut selected = request("managed", "settings");
-    selected.model = Some(model("other"));
-    selected.binding = binding.clone();
-    let (output, terminal) = terminal_output(runtime.submit_turn(selected).await.unwrap()).await;
-    assert_eq!(output, "other/default");
-    assert!(matches!(terminal, RuntimeEvent::Completed { .. }));
-    let snapshot = runtime.export_state("managed").await.unwrap();
-    assert_eq!(snapshot.state["binding"], json!(binding));
-    assert_eq!(
-        snapshot.state["conversation"]["messages"][0]["blocks"][0]["text"],
-        "model history"
-    );
-    assert!(snapshot.state.get("model").is_none());
-    assert!(!snapshot.state.to_string().contains(KEY));
-    runtime.stop("managed").await.unwrap();
-    request_start.state = Some(snapshot);
-    runtime.start(request_start, context()).await.unwrap();
-    assert_eq!(
-        runtime
-            .describe_llm("managed")
-            .await
-            .unwrap()
-            .unwrap()
-            .model,
-        "solver"
-    );
-    runtime.stop("managed").await.unwrap();
 }
 
 #[tokio::test]
@@ -1026,89 +754,4 @@ async fn killing_the_worker_terminates_the_private_acp_process() {
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn model_probe_sends_one_prompt_and_leaves_native_failures_unclassified() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut cases: Vec<Value> = serde_json::from_str(include_str!(
-        "../../support/tests/fixtures/model_probe_cases.json"
-    ))
-    .unwrap();
-    cases.push(json!({"name":"rate limit","status":429,"body":""}));
-    for case in cases {
-        let status = case["status"].as_u64().unwrap();
-        let body = case["body"].as_str().unwrap().to_owned();
-        let content_type = case["content_type"]
-            .as_str()
-            .unwrap_or("text/plain")
-            .to_owned();
-        let root = tempfile::tempdir().unwrap();
-        let executable = root.path().join("xiaoo");
-        let script = SCRIPT
-            .replace("@VERSION@", platform_agent_xiaoo::SUPPORTED_VERSION)
-            .replace("@COMMIT@", platform_agent_xiaoo::SUPPORTED_BUILD_COMMIT)
-            .replace(
-                "if text == \"Reply with OK.\":",
-                "if text == \"Reply with OK.\":\n                with open(sys.argv[0] + '.prompts', 'a') as count:\n                    count.write('prompt\\n')",
-            );
-        fs::write(&executable, script).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/probe", listener.local_addr().unwrap());
-        let model = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 1024];
-            assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        });
-        let runtime = XiaooRuntime::with_executable(&executable);
-        let mut request = start("probe", None);
-        request.model.as_mut().unwrap().api_base = url;
-        let driver = runtime.agent_driver().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let material = driver
-            .prepare_start(
-                &AdmissionRequest {
-                    purpose: AdmissionPurpose::SessionOpen,
-                    restore_mode: None,
-                    start: &request,
-                },
-                None,
-                deadline,
-            )
-            .await
-            .unwrap()
-            .material;
-        let result = driver.probe_model(material.as_ref(), deadline).await;
-        if status == 200 {
-            assert!(matches!(result, ModelProbeResult::Verified), "{result:?}");
-        } else {
-            assert!(
-                matches!(
-                    result,
-                    ModelProbeResult::Rejected {
-                        kind: ProbeRejection::Unclassified,
-                        ..
-                    }
-                ),
-                "{result:?}"
-            );
-        }
-        model.await.unwrap();
-        assert_eq!(
-            fs::read_to_string(executable.with_extension("prompts")).unwrap(),
-            "prompt\n"
-        );
-    }
 }

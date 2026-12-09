@@ -56,18 +56,15 @@ impl Form {
     pub fn answer(
         &self,
         request: RuntimeInteractionRequest,
-        credentials: &Credentials,
     ) -> Result<(), RuntimeError> {
         let answer = match request.answer {
             RuntimeInteractionAnswer::Data(value)
-                if value.is_object()
-                    && value.to_string().len() <= 32 * 1024
-                    && !model::protected(&value, credentials) =>
+                if value.is_object() && value.to_string().len() <= 32 * 1024 =>
             {
                 json!({"action":"accept","content":value})
             }
             RuntimeInteractionAnswer::Cancelled => json!({"action":"decline"}),
-            _ => return Err(invalid("xiaoO requires a non-secret form object or decline").into()),
+            _ => return Err(invalid("xiaoO requires a form object or decline").into()),
         };
         let mut pending = self.pending.lock().expect("form lock poisoned");
         if pending

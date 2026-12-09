@@ -208,7 +208,7 @@ impl RunManager {
     pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
         Self {
             local_entry: true,
-            ..self.with_secrets(crate::worker::configured_secrets(config, false))
+            ..self.with_secrets(crate::worker::configured_secrets(config))
         }
     }
 
@@ -217,10 +217,8 @@ impl RunManager {
         config: &crate::config::Configuration,
         run_id: &str,
     ) -> Result<Self> {
-        let with_model = self
-            .solver_identity(run_id)?
-            .is_some_and(|solver| solver.kind.uses_deployment_model());
-        Ok(self.with_secrets(crate::worker::configured_secrets(config, with_model)))
+        self.solver_identity(run_id)?;
+        Ok(self.with_configuration(config))
     }
 
     pub(crate) fn with_secrets(&self, secrets: Vec<String>) -> Self {

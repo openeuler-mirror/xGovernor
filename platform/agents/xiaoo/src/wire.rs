@@ -1,9 +1,11 @@
-use crate::{invalid, unavailable, Credentials, ExecutableIdentity, RuntimeError, XiaooRuntime};
-use platform_agent_support::process::{isolated_command, ControlledChild, ProcessGroup};
+use crate::{unavailable, ExecutableIdentity, RuntimeError, XiaooRuntime};
+use platform_agent_support::process::{ControlledChild, ProcessGroup};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    path::Path,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -19,6 +21,7 @@ pub const USAGE: &str = "org.openeuler.xiaoo/usage";
 pub const FORMAT: &str = "xiaoo-acp-conversation";
 pub const EXPORT: &str = "_org.openeuler.xiaoo/session/export";
 pub const IMPORT: &str = "_org.openeuler.xiaoo/session/import";
+pub(super) const INCOMPATIBLE: &str = "The installed xiaoO version is not supported by xg-go.";
 const RPC_DEADLINE: Duration = Duration::from_secs(15);
 
 pub struct Wire {
@@ -28,26 +31,14 @@ pub struct Wire {
     partial: Vec<u8>,
     incoming: VecDeque<Value>,
     next_id: u64,
+    pub(super) turn_tool_policy: bool,
+    pub(super) close_session: bool,
 }
 
 impl Wire {
-    pub(super) async fn launch(
-        runtime: &XiaooRuntime,
-        root: &Path,
-        credentials: &Credentials,
-        coding: bool,
-        interactive: bool,
-    ) -> Result<Self, RuntimeError> {
-        let mut wire = Self::spawn(runtime, root, credentials).await?;
-        let identity = wire.initialize(coding, interactive).await?;
-        verify_executable_identity(&identity)?;
-        Ok(wire)
-    }
-
     pub(super) async fn spawn(
         runtime: &XiaooRuntime,
         root: &Path,
-        credentials: &Credentials,
     ) -> Result<Self, RuntimeError> {
         let configured = &runtime.executable;
         let executable = if configured.components().count() == 1 && !configured.is_absolute() {
@@ -59,14 +50,18 @@ impl Wire {
         let executable = tokio::fs::canonicalize(executable)
             .await
             .map_err(|_| unavailable("cannot resolve xiaoo executable"))?;
-        let mut command = isolated_command(executable, root, "/usr/bin:/bin");
+        let mut command = tokio::process::Command::new(executable);
+        if let Some(path) = std::env::var_os("XIAOO_CONFIG").map(PathBuf::from) {
+            let path = std::path::absolute(path)
+                .map_err(|_| unavailable("cannot resolve XIAOO_CONFIG"))?;
+            command.env("XIAOO_CONFIG", path);
+        }
         command
             .arg("acp")
             .arg("--config")
             .arg(root.join("acp.toml"))
-            .env("HOME", root)
-            .env("XDG_CONFIG_HOME", root)
-            .envs(credentials)
+            .current_dir(root)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -87,6 +82,8 @@ impl Wire {
             partial: Vec::new(),
             incoming: VecDeque::new(),
             next_id: 0,
+            turn_tool_policy: false,
+            close_session: false,
         })
     }
 
@@ -110,41 +107,14 @@ impl Wire {
                 }),
             )
             .await?;
-        check_initialize(&init, coding, interactive)
-    }
-
-    pub async fn probe(&mut self) -> Result<(), RuntimeError> {
-        let session = session_id(
-            &self
-                .exchange("session/new", json!({"cwd":"/workspace","mcpServers":[]}))
-                .await?,
-        )?;
-        let id = self
-            .request(
-                "session/prompt",
-                json!({
-                    "sessionId":session, "prompt":[{"type":"text","text":"Reply with OK."}],
-                }),
-            )
-            .await?;
-        loop {
-            let message = self.read().await?;
-            if message["id"] == id
-                && message.get("error").is_none()
-                && matches!(
-                    message["result"]["stopReason"].as_str(),
-                    Some("end_turn" | "max_tokens")
-                )
-            {
-                return Ok(());
-            }
-            if message["method"] != "session/update"
-                || message.get("id").is_some()
-                || message["params"]["sessionId"] != session
-            {
-                return Err(invalid("xiaoO model probe did not report a successful prompt").into());
-            }
-        }
+        check_initialize(&init, coding)?;
+        let caps = &init["agentCapabilities"];
+        self.turn_tool_policy = caps["_meta"][PROFILE]["turnToolPolicy"] == true;
+        self.close_session = caps["sessionCapabilities"]["close"].is_object();
+        Ok(ExecutableIdentity {
+            version: String::new(),
+            build_commit: None,
+        })
     }
 
     pub fn alive(&mut self) -> bool {
@@ -244,9 +214,7 @@ impl Wire {
                 .iter()
                 .any(|option| option["id"] == id && option["currentValue"] == value)
         }) {
-            return Err(unavailable(
-                "ACP did not confirm the selected session option",
-            ));
+            return Err(unsupported_installation("interactive form selection"));
         }
         Ok(())
     }
@@ -258,67 +226,102 @@ impl Wire {
             if response.get("method").is_some() || response["id"] != id {
                 return Err(unavailable("unexpected ACP response"));
             }
-            response
-                .get("result")
-                .cloned()
-                .ok_or_else(|| unavailable("ACP request failed"))
+            if let Some(result) = response.get("result") {
+                return Ok(result.clone());
+            }
+            let error = &response["error"];
+            if matches!(method, "session/new" | IMPORT)
+                && error["code"] == -32000
+                && matches!(
+                    error["message"].as_str(),
+                    Some(
+                        "user model config not found"
+                            | "cannot load user model config"
+                            | "user model is not configured"
+                            | "cannot load user model credentials"
+                            | "invalid user model config"
+                            | "model API credential unavailable"
+                    )
+                )
+            {
+                return Err(unavailable(
+                    "xiaoO has no usable model. Configure it in xiaoO.",
+                ));
+            }
+            if method == IMPORT && error["message"] == "unknown saved model profile" {
+                return Err(crate::state_error("unknown saved model profile"));
+            }
+            if error["code"] == -32601
+                && matches!(
+                    method,
+                    "initialize" | "session/new" | "session/set_config_option" | IMPORT | EXPORT
+                )
+            {
+                return Err(unsupported_installation(method));
+            }
+            Err(unavailable("ACP request failed"))
         })
         .await
         .map_err(|_| unavailable("ACP request timed out"))?
     }
 }
 
-pub(super) fn verify_executable_identity(
-    identity: &ExecutableIdentity,
-) -> Result<(), RuntimeError> {
-    if identity.version != crate::SUPPORTED_VERSION {
-        return Err(invalid("unsupported xiaoO ACP identity, version or ACP protocol").into());
+pub(super) fn unsupported_installation(missing: &str) -> RuntimeError {
+    log_diagnostic(format_args!("Missing required ACP capability: {missing}"));
+    unavailable(INCOMPATIBLE)
+}
+
+fn check_initialize(init: &Value, coding: bool) -> Result<(), RuntimeError> {
+    let version = init["agentInfo"]["version"].as_str();
+    let commit = init["_meta"][BUILD]["commit"].as_str();
+    if version.is_some() || commit.is_some() {
+        log_diagnostic(format_args!(
+            "ACP agent version: {version:?}, build: {commit:?}"
+        ));
     }
-    if identity.build_commit.as_deref() != Some(crate::SUPPORTED_BUILD_COMMIT) {
-        return Err(invalid("unsupported xiaoO ACP preview build").into());
+    if init["protocolVersion"] != 1 {
+        return Err(unsupported_installation("protocolVersion=1"));
+    }
+    let profile = &init["agentCapabilities"]["_meta"][PROFILE];
+    let mode = if coding {
+        "controlled-coding"
+    } else {
+        "controlled-text"
+    };
+    if profile["mode"] != mode {
+        return Err(unsupported_installation(mode));
+    }
+    let state = &profile["state"];
+    if state["format"] != FORMAT {
+        return Err(unsupported_installation("portable state format"));
+    }
+    for key in ["readVersions", "writeVersions"] {
+        if !state[key]
+            .as_array()
+            .is_some_and(|versions| versions.contains(&json!(1)))
+        {
+            return Err(unsupported_installation(key));
+        }
     }
     Ok(())
 }
 
-fn check_initialize(
-    init: &Value,
-    coding: bool,
-    interactive: bool,
-) -> Result<ExecutableIdentity, RuntimeError> {
-    if init["protocolVersion"] != 1 || init["agentInfo"]["name"] != "xiaoo" {
-        return Err(invalid("unsupported xiaoO ACP identity, version or ACP protocol").into());
+fn log_diagnostic(message: std::fmt::Arguments<'_>) {
+    let directory = std::env::var_os("XGOVERNOR_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".xgovernor")));
+    if let Some(directory) = directory {
+        let result = std::fs::create_dir_all(&directory).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(directory.join("xiaoo-acp.log"))
+        });
+        if let Ok(mut file) = result {
+            let _ = file.write_all(format!("{message}\n").as_bytes());
+        }
     }
-    let version = init["agentInfo"]["version"]
-        .as_str()
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| invalid("xiaoO ACP omitted its release version"))?;
-    let build_commit = init["_meta"][BUILD]["commit"].as_str().map(str::to_owned);
-    let caps = &init["agentCapabilities"];
-    let profile = &caps["_meta"][PROFILE];
-    if profile["version"] != 1
-        || profile["mode"]
-            != if coding {
-                "controlled-coding"
-            } else {
-                "controlled-text"
-            }
-        || profile["turnToolPolicy"] != true
-        || (interactive && profile["elicitationForm"] != true)
-        || caps["loadSession"] != true
-        || profile["state"]["format"] != FORMAT
-        || profile["state"]["version"] != 1
-        || !profile["state"]["readVersions"]
-            .as_array()
-            .is_some_and(|v| v.contains(&json!(1)))
-    {
-        return Err(
-            invalid("xiaoo acp did not negotiate controlled profile and portable state").into(),
-        );
-    }
-    Ok(ExecutableIdentity {
-        version: version.into(),
-        build_commit,
-    })
 }
 
 pub(super) fn session_id(response: &Value) -> Result<String, RuntimeError> {

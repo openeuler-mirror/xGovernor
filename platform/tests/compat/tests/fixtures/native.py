@@ -33,7 +33,7 @@ def xiaoo():
     config_file = Path(sys.argv[3])
     config = tomllib.loads(config_file.read_text())
     coding = config["delegation"]["exclusive_writer"]
-    model = config["default_model"]
+    assert "models" not in config
     profile = "org.openeuler.xiaoo/acp"
 
     def send(**fields):
@@ -44,46 +44,22 @@ def xiaoo():
         method = request["method"]
         if method == "initialize":
             result = {
-                "protocolVersion": 1,
-                "_meta": {"org.openeuler.xiaoo/build": {"commit": settings["commit"]}},
+                "protocolVersion": 0 if settings["incompatible"] else 1,
                 "agentInfo": {"name": "xiaoo", "version": settings["version"]},
                 "agentCapabilities": {"loadSession": True, "_meta": {profile: {
                     "mode": "controlled-coding" if coding else "controlled-text",
                     "version": 1, "turnToolPolicy": True, "elicitationForm": False,
-                    "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1]},
+                    "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1], "writeVersions": [1]},
                 }}},
             }
         elif method == "session/new":
-            if fail_start and model != "probe":
+            if fail_start:
                 record(config_file.parent)
                 send(id=request["id"], error={"code": -32000, "message": "fixture session rejected"})
                 continue
             result = {"sessionId": "fixture"}
         elif method == "session/prompt":
-            assert not coding
-            endpoint = config["models"][model]["api_base"].rstrip("/")
-            upstream = Request(endpoint + "/chat/completions", data=b"{}", headers={
-                "Authorization": "Bearer " + os.environ["XGOVERNOR_ACP_MODEL_KEY"],
-                "Content-Type": "application/json",
-            })
-            try:
-                stop = None
-                for frame in frames(upstream):
-                    if "error" in frame:
-                        send(id=request["id"], error=frame["error"])
-                        break
-                    choice = frame["choices"][0]
-                    if text := choice["delta"].get("content"):
-                        send(method="session/update", params={"sessionId": "fixture", "update": {
-                            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
-                    if reason := choice.get("finish_reason"):
-                        stop = {"stop": "end_turn", "length": "max_tokens"}[reason]
-                else:
-                    assert stop is not None
-                    send(id=request["id"], result={"stopReason": stop})
-            except OSError:
-                send(id=request["id"], error={"code": -32000, "message": "prompt failed"})
-            continue
+            raise AssertionError("xiaoO admission must not send a prompt")
         else:
             assert method == "session/close"
             result = {}
