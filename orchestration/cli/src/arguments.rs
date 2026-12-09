@@ -36,6 +36,9 @@ enum Action {
         /// Installed algorithm name. Defaults to mcts when the request omits it.
         #[arg(short, long)]
         algorithm: Option<String>,
+        /// MCTS search level. Custom uses algorithm_parameters.mcts in the active config.
+        #[arg(long, value_parser = ["Low", "Medium", "High", "Custom"], ignore_case = true, conflicts_with = "request")]
+        preset: Option<String>,
         /// Non-interactive approval of the displayed local workspace manifest SHA-256.
         #[arg(long, requires = "request")]
         confirm_workspace: Option<String>,

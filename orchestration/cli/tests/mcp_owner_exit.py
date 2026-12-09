@@ -80,11 +80,12 @@ def exercise(root, cli, installer, native_fixture):
     algorithm.parent.mkdir(parents=True)
     algorithm.write_text(ALGORITHM)
     (root / "xg-go").symlink_to(cli)
+    _, body = Path(native_fixture).read_bytes().split(b"\n", 1)
     for agent, version in (("opencode", "2.3.0"), ("xiaoo", "5.0.0-fixture")):
         directory = root / f"{agent}-bin"
         directory.mkdir()
         executable = directory / agent
-        executable.write_bytes(Path(native_fixture).read_bytes())
+        executable.write_bytes(b"#!" + os.fsencode(sys.executable) + b"\n" + body)
         executable.chmod(0o700)
         (directory / "settings.json").write_text(json.dumps(
             dict(adapter=agent, version=version, incompatible=False)
@@ -131,8 +132,9 @@ def exercise(root, cli, installer, native_fixture):
             # Freeze the worker so only the EOF handler can publish cancellation.
             os.kill(worker, signal.SIGSTOP)
             try:
-                stat = Path(f"/proc/{worker}/stat")
-                until(lambda: stat.read_text().rsplit(")", 1)[1].split()[0] == "T")
+                until(lambda: subprocess.check_output(
+                    ["ps", "-o", "stat=", "-p", str(worker)], text=True
+                ).strip().startswith("T"))
                 eof.stdin.close()
                 assert eof.wait(timeout=20) == 0
                 assert state(runs, disconnected, "cancelling")["summary"] == reason

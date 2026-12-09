@@ -23,16 +23,26 @@ xg-go algorithms                    # 列出已安装的算法
 ## 发起运行
 
 ```sh
-xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [--param KEY=VALUE]...
+xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [--preset LEVEL] [--param KEY=VALUE]...
 ```
 
 - **目标**：用自然语言描述要完成的任务，引号和标点原样保留。目标以 `-` 开头时，在它前面加 `--`。
 - **代码来源**：默认是当前目录的 Git 仓库，也可用 `--repo PATH` 指定。
 - **解题 Agent**：`--agent opencode|xiaoo` 覆盖配置文件顶层的 `agent`，也可与 `--request` 一起使用。两者都省略时，从 PATH 依次查找 OpenCode、xiaoO。指定的 Agent 无法使用时，运行会报错。
 - **算法和参数**：默认算法为 MCTS。`--param` 覆盖算法参数，例如 `--param max_iters=1 --param branching=2`。MCTS 默认使用 `max_iters=3`、`branching=3` 和 `max_concurrent=3`，可在[配置文件](configuration.md#算法默认参数)中修改。参数说明见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
+- **搜索档次**：`xg-go run "修复解析错误" --preset Low`。Agent 启动 MCTS 前会询问 Low、Medium、High 或 Custom；已经指定档次、搜索参数或要求使用默认配置时，直接沿用。Custom 使用当前配置文件的 `algorithm_parameters.mcts`。省略档次也沿用当前配置。
+
+| 档次 | 每批分支 `branching` | 迭代预算 `max_iters` | 并发 `max_concurrent` | `fork_policy` | `search_policy` |
+| --- | ---: | ---: | ---: | --- | --- |
+| Low | 2 | 2 | 3 | `fixed` | `default` |
+| Medium | 3 | 3 | 4 | `fixed` | `default` |
+| High | 3 | 5 | 4 | `fixed` | `versioned` |
+
+三档都使用 `challenge=false` 和 `challenge_mode=any_pass`。同一次请求仍可覆盖单项，例如 `--preset High --param max_concurrent=2`。
+
 - **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
-  - `--param fork_policy=pre_write`：第一层从“首次写之前”的状态分叉；`fixed` 固定分 `branching` 个，`dynamic` 由 fork judge 决定是否继续分叉（需 host `job_progress`，否则回退 `fixed`）。
+  - `fixed` 在每批开始时创建 `branching` 个求解分支。可用 `--param fork_policy=pre_write` 尝试复用第一层的读取前缀。它依赖宿主上报求解者的写工具事件，无法识别 shell 命令中的写入。缺少事件时，调度器会在首个求解分支正常完成且搜索仍在继续时从根补建其余分支。`dynamic` 由 fork judge 决定是否继续分叉，缺少宿主的 `job_progress` 能力时回退到 `fixed`。
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 

@@ -215,10 +215,14 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             request,
             agent,
             detach,
-            direct,
+            mut direct,
             algorithm,
+            preset,
             confirm_workspace,
         } => {
+            if let Some(preset) = preset {
+                direct.splice(..0, ["--preset".into(), preset]);
+            }
             let command = Command::words(direct, true)?;
             let agent = agent.as_deref().map(str::parse).transpose()?;
             service.manager = service
