@@ -70,7 +70,6 @@ pub fn normalize_start_request(
         .and_then(|config| config.task(task))
         .map(|task| task.network)
         .unwrap_or(NetworkPolicy::AllowInternet);
-    let defaults = mcts_parameters();
     let isolation = if value["code_source"]["kind"] == "local_repository" {
         Isolation::Workspace
     } else {
@@ -117,16 +116,24 @@ pub fn normalize_start_request(
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
     let algorithm = &mut request.config.algorithm;
+    let configured =
+        deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace));
     let mut effective = BTreeMap::new();
     if algorithm.namespace == "mcts" {
-        effective.extend(defaults);
+        effective.extend(mcts_parameters());
     }
-    if let Some(configured) =
-        deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace))
+    for mut layer in configured
+        .cloned()
+        .into_iter()
+        .chain([std::mem::take(&mut algorithm.parameters)])
     {
-        effective.extend(configured.clone());
+        if algorithm.namespace == "mcts" {
+            if let Some(preset) = layer.remove("preset") {
+                effective.extend(mcts_preset(&preset)?);
+            }
+        }
+        effective.append(&mut layer);
     }
-    effective.append(&mut algorithm.parameters);
     algorithm.parameters = effective;
 
     validate_start_request(&request)?;
@@ -143,6 +150,32 @@ fn mcts_parameters() -> Map<String, Value> {
         ("max_concurrent".into(), json!(3)),
         ("task".into(), json!({"mode": "generic"})),
     ])
+}
+
+/// Expand the entry-point shorthand before persisting or validating the engine parameters.
+fn mcts_preset(value: &Value) -> Result<Map<String, Value>, RunError> {
+    let name = value.as_str().unwrap_or_default();
+    let (branching, max_iters, max_concurrent, fork_policy, search_policy) =
+        match name.to_ascii_lowercase().as_str() {
+            "low" => (2, 2, 3, "fixed", "default"),
+            "medium" => (3, 3, 4, "fixed", "default"),
+            "high" => (3, 5, 4, "fixed", "versioned"),
+            "custom" => return Ok(Map::new()),
+            _ => {
+                return Err(invalid_start(
+                    "MCTS preset must be Low, Medium, High, or Custom",
+                ))
+            }
+        };
+    Ok(Map::from_iter([
+        ("branching".into(), json!(branching)),
+        ("max_iters".into(), json!(max_iters)),
+        ("max_concurrent".into(), json!(max_concurrent)),
+        ("fork_policy".into(), json!(fork_policy)),
+        ("search_policy".into(), json!(search_policy)),
+        ("challenge".into(), json!(false)),
+        ("challenge_mode".into(), json!("any_pass")),
+    ]))
 }
 
 #[cfg(test)]

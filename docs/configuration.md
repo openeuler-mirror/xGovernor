@@ -33,10 +33,12 @@
 ```json
 {
   "algorithm_parameters": {
-    "mcts": {"max_iters": 4, "branching": 3, "max_concurrent": 2}
+    "mcts": {"preset": "Medium", "max_concurrent": 2}
   }
 }
 ```
+
+MCTS 的 `preset` 接受 Low、Medium、High 和 Custom，忽略大小写。每层先展开档次，再应用该层的单项参数。本次请求选择的档次优先于部署配置；运行记录保存展开后的参数。命令行使用 `--preset Custom` 时沿用当前配置文件的 `algorithm_parameters.mcts`（上例为 Medium，并发为 2）。配置文件默认在 `~/.config/xg-go/config.json`，也可以用 `xg-go --config <路径> run --preset Custom "<目标>"` 指定。未配置的参数沿用默认值。
 
 ### 模型与凭据
 

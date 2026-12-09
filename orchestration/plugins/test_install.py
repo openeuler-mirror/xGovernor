@@ -119,7 +119,11 @@ class PluginOwnershipTest(unittest.TestCase):
                     self.assertEqual(prompt("xg-go"), generic)
                     mcts = prompt("mcts")
                     self.assertIn('Pass "mcts" as the algorithm by prepending "--algorithm mcts"', mcts)
+                    self.assertIn("algorithm_parameters.preset", body)
                     for installed_prompt in (generic, mcts):
+                        self.assertIn("ask the user to choose Low", installed_prompt)
+                        self.assertIn("--preset LEVEL", installed_prompt)
+                        self.assertIn("Custom (use the active xg-go configuration)", installed_prompt)
                         self.assertIn("Search is unnecessary for this request because it needs no code changes.",
                                       installed_prompt)
                         self.assertIn("Do not call any xg-go tool on that turn", installed_prompt)

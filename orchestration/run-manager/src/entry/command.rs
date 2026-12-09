@@ -59,7 +59,7 @@ impl Command {
             "cancel" => json!({"reason":"user requested cancellation"}),
             "result" => json!({}),
             _ => json!({"algorithm":null,"repo":null,"task":null,"ref":null,
-                "confirm":null,"goal":null,"content":null}),
+                "confirm":null,"goal":null,"content":null,"preset":null}),
         };
         let (mut options, mut parameters, mut text) = (Map::new(), Map::new(), Vec::new());
         let mut words = words.into_iter();
@@ -77,7 +77,9 @@ impl Command {
                 text.extend(tail);
                 break;
             }
+            let inline_preset = word.strip_prefix("--preset=");
             let key = match word {
+                _ if inline_preset.is_some() => "preset".into(),
                 "-a" => "algorithm".into(),
                 "--after" => "after_sequence".into(),
                 _ if word.starts_with("--") => word[2..].replace('-', "_"),
@@ -96,8 +98,8 @@ impl Command {
                     "unknown option {word}; use -- to separate the goal from options"
                 )));
             }
-            let value = words
-                .next()
+            let value = inline_preset
+                .or_else(|| words.next())
                 .ok_or_else(|| invalid(format!("{word} requires a value")))?;
             if param {
                 let (key, value) = value
@@ -250,15 +252,20 @@ impl Command {
         if matches!((hint, algorithm), (Some(a), Some(b)) if a != b) {
             return Err(invalid("--algorithm conflicts with algorithm"));
         }
+        let mut parameters = self.parameters;
+        if let Some(preset) = options["preset"].as_str() {
+            if algorithm.or(hint).unwrap_or("mcts") != "mcts" {
+                return Err(invalid("--preset applies only to MCTS"));
+            }
+            if parameters.insert("preset".into(), json!(preset)).is_some() {
+                return Err(invalid("repeated algorithm parameter preset"));
+            }
+        }
         let wire = json!({"start_key":"command", "goal":options["goal"].as_str().unwrap_or(&self.text),
             "content":options["content"].as_str().unwrap_or(""), "code_source":code_source,
             "config":{}, "approval":{}});
-        let request = normalize_start_request(
-            wire,
-            algorithm.or(hint),
-            Some(self.parameters),
-            Some(config),
-        )?;
+        let request =
+            normalize_start_request(wire, algorithm.or(hint), Some(parameters), Some(config))?;
         Ok((request, options["confirm"].as_str().map(str::to_owned)))
     }
 }

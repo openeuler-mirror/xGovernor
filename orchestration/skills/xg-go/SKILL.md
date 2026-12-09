@@ -7,8 +7,10 @@ Use xg-go for code changes in a Git repository when several approaches are worth
 
 Handle questions, explanations, translations, chat, and read-only analysis directly, and use ordinary editing tools for small edits by default. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions.
 
+Before a new MCTS run (including the default algorithm), ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
+
 Pass the user's command to `xg_go_command` as `{"command":"..."}`.
-Use `GOAL [--algorithm NAME] [--param KEY=VALUE]...`.
+Use `GOAL [--algorithm NAME] [--preset LEVEL] [--param KEY=VALUE]...`.
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the workspace.

@@ -33,6 +33,10 @@ Task arguments go to the task loader. The generic task uses the run goal.
 
 ## MCTS run parameters
 
+The xg-go entry point accepts `--preset Low|Medium|High|Custom` (case-insensitive) or
+`algorithm_parameters.preset` in a start request. It expands the selected preset
+before sending the run to MCTS. Custom uses the active xg-go configuration. See the [preset table](../../../docs/usage.md).
+
 Search behavior is controlled by run parameters; the authoritative schema is
 [run-config-v1.schema.json](resources/run-config-v1.schema.json), which rejects
 unknown fields. Beyond the `task` object, the search-related parameters are:
@@ -43,7 +47,7 @@ unknown fields. Beyond the `task` object, the search-related parameters are:
 | `branching` | int, required | `>= 1` | Number of children frozen per expansion batch. |
 | `max_concurrent` | int, default `3` | `>= 1` | Maximum concurrently running solver jobs. |
 | `search_policy` | string, default `default` | `default`, `versioned` | `versioned` rescores the whole tree with the newest oracle after each Author/oracle revision and rebuilds UCT; `default` keeps the legacy per-node evaluation without a global rebuild. |
-| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` forks `branching` siblings statically. `dynamic` lets the fork judge decide whether to keep exploring; it requires the host `job_progress` capability, otherwise it falls back to `fixed`. `pre_write` forks first-depth siblings from the state captured just before the first write (read-prefix fork). |
+| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` starts one solver at the root and schedules siblings on a recognized write-tool event. |
 | `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
 | `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
 
@@ -53,6 +57,13 @@ Combination rules:
   `fork_policy=pre_write`; otherwise it is disabled with a progress note.
 - `fork_policy=dynamic` downgrades to `fixed` when the host does not grant
   `job_progress`.
+
+**Known read-prefix limitation.** A live `pre_write` fork requires solver tool events
+from the host. The worktree backend did not grant `job_progress` in run
+`6229a867-bbe6-45b2-8569-19ee1cb4712a`. Shell writes also escape detection because
+the coordinator matches tool names such as `edit`, `write`, and `apply_patch`.
+Without a matching event, it schedules the remaining siblings from the root once
+the first solver finishes successfully, provided the search is still active.
 
 The first stdio version transports structured events in the existing progress
 summary with the prefix

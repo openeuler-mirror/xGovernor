@@ -229,8 +229,9 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         Action::Run {
             request,
             detach,
-            direct,
+            mut direct,
             algorithm,
+            preset,
             confirm_workspace,
         } => {
             let client = start::McpEntry { service, config };
@@ -253,6 +254,9 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 )
                 .await?
             } else {
+                if let Some(preset) = preset {
+                    direct.splice(..0, ["--preset".into(), preset]);
+                }
                 start::command(
                     &client,
                     Command::words(direct, true)?,
