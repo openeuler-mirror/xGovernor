@@ -189,6 +189,7 @@ struct Inner {
     locks: Mutex<HashMap<String, Arc<BranchLock>>>,
     turns: TurnGate,
     turn_traces: Mutex<HashMap<String, RuntimeTurnTrace>>,
+    turn_activity: Mutex<HashMap<String, TurnActivity>>,
     snapshots: SnapshotAccess,
     run_gate: Arc<RwLock<()>>,
     reclaim_gate: AsyncMutex<()>,
@@ -410,6 +411,7 @@ impl OwnBackend {
                 store,
                 locks: Mutex::new(HashMap::new()),
                 turn_traces: Mutex::new(HashMap::new()),
+                turn_activity: Mutex::new(HashMap::new()),
                 turns: TurnGate::default(),
                 snapshots: SnapshotAccess::default(),
                 run_gate: Arc::new(RwLock::new(())),
@@ -1265,6 +1267,9 @@ impl ExecutionBackend for OwnBackend {
             _ => Err(internal("invalid cancel result")),
         }
     }
+    fn take_turn_activity(&self, job_id: &str) -> Option<TurnActivity> {
+        self.0.turn_activity.lock().unwrap().remove(job_id)
+    }
     async fn wait_job(&self, c: CallContext, job: &str) -> BackendResult<JobState> {
         self.check(&c, None)?;
         let deadline = c
@@ -1509,6 +1514,14 @@ impl ExecutionBackend for OwnBackend {
             tokio::spawn(async move {
                 let mut guard = guard;
                 let mut output = String::new();
+                let mut tools = BTreeMap::new();
+                let publish = |tools: &BTreeMap<String, String>| {
+                    worker.0.turn_activity.lock().unwrap().insert(job_id.clone(), TurnActivity {
+                        model: worker.0.llm.as_ref().map(|model| model.model.clone()),
+                        tools: tools.values().cloned().collect(),
+                    });
+                };
+                publish(&tools);
                 let mut usage_incomplete = false;
                 let mut observed_usage = None;
                 let mut expired = false;
@@ -1525,6 +1538,14 @@ impl ExecutionBackend for OwnBackend {
                         }
                         event = events.recv() => match event {
                             Some(RuntimeEvent::OutputDelta { delta, .. }) => output.push_str(&delta),
+                            Some(RuntimeEvent::ToolActivity { activity_id, phase, name, .. }) => {
+                                match phase {
+                                    platform_contracts_agent::RuntimeToolActivityPhase::Begin => { tools.insert(activity_id, name); }
+                                    platform_contracts_agent::RuntimeToolActivityPhase::End => { tools.remove(&activity_id); }
+                                }
+                                publish(&tools);
+                            }
+
                             Some(RuntimeEvent::Extension { namespace, payload })
                                 if namespace == "opencode" && payload["kind"] == "usage_observation"
                                     && payload["status"] == "incomplete" =>
@@ -1583,6 +1604,7 @@ impl ExecutionBackend for OwnBackend {
                         }
                     }
                 };
+                worker.0.turn_activity.lock().unwrap().remove(&job_id);
                 if let Some(mut trace) = trace {
                     if matches!(&state, JobState::Failed(_)) {
                         trace.coverage = RuntimeTraceCoverage::Partial;

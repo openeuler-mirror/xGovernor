@@ -1296,6 +1296,16 @@ impl<'a> Worker<'a> {
             .map(|(id, _)| id.clone())
             .collect();
         for job in jobs {
+            if let Some(activity) = self.backend.take_turn_activity(&job) {
+                self.event(EventPayload::Extension {
+                    namespace: "agent".into(),
+                    name: "turn_activity".into(),
+                    version: "1".into(),
+                    schema: "urn:xgovernor:agent:turn-activity:1".into(),
+                    data: json!({"job_id": job, "model": activity.model, "tools": activity.tools}),
+                })
+                .await?;
+            }
             let (method, payload, usage) = match self.poll_job_with_trace(&job).await? {
                 Some(JobState::Completed(value)) => (
                     "host.job.completed",
@@ -1908,6 +1918,12 @@ mod tests {
         async fn release(&self, _: ReleaseRequest) -> BackendResult<Released> {
             unreachable!()
         }
+        fn take_turn_activity(&self, job_id: &str) -> Option<TurnActivity> {
+            (self.large_payloads && job_id == "selector").then(|| TurnActivity {
+                model: Some("fixture-model".into()),
+                tools: vec!["read".into()],
+            })
+        }
         async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
             if self.large_payloads {
                 assert_eq!(job, "selector");
@@ -2144,6 +2160,19 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
         assert_eq!(result.limitations.len(), 10);
         let directory = manager.run_directory(&id)?;
         let events = std::fs::read_to_string(directory.join("events.jsonl"))?;
+        let activity = events
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|event| event["payload"]["name"] == "turn_activity")
+            .expect("worker publishes the current turn activity");
+        assert_eq!(
+            activity["payload"]["data"],
+            json!({
+                "job_id": "selector", "model": "fixture-model", "tools": ["read"]
+            })
+        );
         assert!(events.contains("Authorization: Bearer [REDACTED]"));
         let stderr = std::fs::read_to_string(directory.join("algorithm.stderr"))?;
         assert!(stderr.contains("stderr-head") && stderr.contains("stderr-tail"));

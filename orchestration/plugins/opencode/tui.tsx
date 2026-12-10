@@ -6,7 +6,7 @@ import Replay from "./replay.mjs"
 const cli = ["xg-go"]
 const exec = promisify(execFile)
 const statuses = { prepared: "就绪", running: "进行中", completed: "完成", cancelled: "已取消", failed: "失败" }
-const extensions = new Set(["author_round", "expansion", "oracle", "node_stage", "evaluation", "turn_failed"])
+const extensions = new Set(["author_round", "expansion", "oracle", "node_stage", "evaluation", "branch_message", "turn_failed"])
 
 async function query(args, signal) {
   const { stdout } = await exec(cli[0], [...cli.slice(1), ...args, "--json"], {
@@ -20,6 +20,7 @@ const dashed = {
   horizontal: "┄", vertical: "┆", topT: "┬", bottomT: "┴", leftT: "├", rightT: "┤", cross: "┼",
 }
 const spinning = new Set(["running", "forking", "solving", "scoring", "retrying"])
+const bold = 1, underline = 8 // OpenTUI text attributes
 const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 function Frame(props) {
@@ -47,7 +48,7 @@ function diagram(state) {
     const status = statuses[node.status] || Replay.STAGE_TEXT[node.status] || node.status
     const label = [status, score && "分数 " + Replay.formatNumber(score.value), version,
       selected.has(id) && "◆ 选中"].filter(Boolean).join(" · ")
-    const width = Math.max(Bun.stringWidth(id) + 8, Bun.stringWidth(label) + (active ? 2 : 0) + 4)
+    const width = Math.max(Bun.stringWidth(id + "  [● 查看中]") + 8, Bun.stringWidth(label) + (active ? 2 : 0) + 4)
     widths[pos.depth] = Math.max(widths[pos.depth] || 0, width)
     // Replay visits children first. Keep the parent on its first branch so
     // even the top of a tall, scrollable tree shows its root.
@@ -82,12 +83,90 @@ function diagram(state) {
       lines.push({ x, y, text: (y === mid ? "─" : " ") + joint + (right ? "-->" : "") })
     }
   }
-  return { cards: [...cards.values()], offsets, widths, lines, width: Math.max(1, width - 5),
+  return { nodes: state.nodes, cards: [...cards.values()], offsets, widths, lines, width: Math.max(1, width - 5),
     height: Math.max(1, leaves * 4 - 1) }
+}
+
+// Job activity can reach the event log before the algorithm binds it to a node.
+function recordActivity(current, turns, event) {
+  const { namespace, name, data, version } = event.payload
+  if (event.type === "execution" && event.payload.status === "terminal") {
+    const turn = turns.get(event.payload.job_id)
+    if (turn) turn.finished = true
+    return Boolean(turn)
+  }
+  if (event.type !== "extension" || version !== "1" || typeof data?.job_id !== "string") return false
+  if (namespace === "mcts" && name === "turn_binding") {
+    current.set(data.node_id, data.job_id)
+    return true
+  }
+  if (namespace !== "agent" || !["turn_activity", "turn_trace", "turn_step"].includes(name)) return false
+  if (!turns.has(data.job_id)) turns.set(data.job_id, {})
+  const turn = turns.get(data.job_id)
+  if (name === "turn_activity") turn.activity = data
+  else {
+    // Step traces are published when the job settles.
+    turn.finished = true
+    if (name === "turn_step" && data.kind === "reply" && data.text_excerpt && data.seq > (turn.replySeq ?? -1)) {
+      turn.reply = data.text_excerpt
+      turn.replySeq = data.seq
+    }
+  }
+  return true
+}
+
+function nodeDetail(node, turn, runStatus, result, live) {
+  const nodeEnded = Replay.TERMINAL.has(node.status) || node.status?.endsWith("_failed")
+  if (nodeEnded || Replay.TERMINAL.has(runStatus)) {
+    if ((node.id === "root" || result?.result?.selected_candidate_id === node.id) && result) {
+      const outcome = result.failure?.message || result.result?.answer || result.result?.summary
+      if (outcome) return "最终结果 · " + outcome
+    }
+    if (node.failure || ["failed", "interrupted", "cancelled"].includes(node.status) || node.status?.endsWith("_failed")) {
+      return "最终结果 · " + (node.failure || Replay.STATUS_TEXT[node.status] || "失败")
+    }
+    if (!nodeEnded && ["failed", "interrupted", "cancelled"].includes(runStatus)) {
+      return "最终结果 · " + Replay.STATUS_TEXT[runStatus]
+    }
+    const answer = node.messages.at(-1)?.summary?.trim() || turn?.reply?.trim()
+    const solution = answer?.match(/<solution>([\s\S]*?)(?:<\/solution>|$)/)?.[1]?.trim()
+    const score = Replay.nodeScore(node)
+    return "最终结果 · " + (solution || answer || (score && "分数 " + Replay.formatNumber(score.value)) ||
+      Replay.STATUS_TEXT[node.status] || Replay.STATUS_TEXT[runStatus] || "未记录结果")
+  }
+  if (!live) return "已脱离 · " + (Replay.STAGE_TEXT[node.status] || statuses[node.status] || node.status)
+  if (turn?.activity && !turn.finished) {
+    const activity = turn.activity
+    return "LLM · " + (activity.model || "当前调用") + "\nTool · " +
+      (activity.tools.filter(Boolean).join("、") || "无")
+  }
+  if (node.status === "solving" || node.status === "running") {
+    return turn?.finished ? "等待节点结果…" : "等待调用状态…"
+  }
+  return Replay.STAGE_TEXT[node.status] || statuses[node.status] || node.status || "等待运行…"
 }
 
 function Tree(props) {
   const [graph, setGraph] = createSignal()
+  const [inspectedId, setInspectedId] = createSignal()
+  const [hoveredId, setHoveredId] = createSignal()
+  const [runStatus, setRunStatus] = createSignal()
+  const [result, setResult] = createSignal()
+  const [trace, setTrace] = createSignal()
+  const [expanded, setExpanded] = createSignal(false)
+  const detail = createMemo(() => {
+    const node = graph()?.nodes.get(inspectedId())
+    return node && trace() && nodeDetail(node, trace().turns.get(trace().current.get(node.id)), runStatus(), result(), props.live)
+  })
+  props.registerInspector?.({ detail })
+  const inlineDetail = () => !props.sidebarVisible && detail()
+  // The session view folds a finished tree into a one-line summary. The
+  // /mcts-tree dialog opts out so an explicitly opened run stays fully visible.
+  const ended = () => Boolean(props.collapsible && graph()?.cards.length && Replay.TERMINAL.has(runStatus()))
+  const collapsed = () => ended() && !expanded()
+  const summary = () => treeSummary(runStatus(), graph()?.cards.length || 0)
+  const treeHeight = () => Math.min(graph()?.height || 1,
+    inlineDetail() ? Math.max(3, Math.floor(props.height / 2)) : props.height)
   const [running, setRunning] = createSignal(false)
   const [frame, setFrame] = createSignal(0)
   createEffect(() => {
@@ -102,6 +181,8 @@ function Tree(props) {
   createEffect(() => {
     const id = props.id
     const live = props.live
+    const current = new Map(), turns = new Map()
+    setTrace({ current, turns })
     const state = Replay.project({ events: [] })
     const controller = new AbortController()
     let timer
@@ -110,6 +191,11 @@ function Tree(props) {
       try {
         const page = await query(["status", id, "--after-sequence", String(cursor), "--limit", "128"], controller.signal)
         if (controller.signal.aborted) return
+        let traceChanged = false
+        for (const event of page.events) {
+          if (event.sequence > cursor && recordActivity(current, turns, event)) traceChanged = true
+        }
+        if (traceChanged) setTrace({ current, turns })
         const events = page.events.filter(e => e.sequence > cursor &&
           (["node", "score", "selection"].includes(e.type) ||
             (e.type === "extension" && e.payload.namespace === "mcts" && extensions.has(e.payload.name))))
@@ -117,6 +203,7 @@ function Tree(props) {
         cursor = page.next_sequence
         setError("")
         const terminal = Replay.TERMINAL.has(page.run.status)
+        if (!page.has_more) setRunStatus(page.run.status)
         setRunning(!terminal)
         const phase = Replay.STATUS_TEXT[page.run.status] || page.run.status
         setHeader(page.has_more ? "载入历史…" : !terminal && !live ? "已脱离 · " + phase : phase)
@@ -127,6 +214,10 @@ function Tree(props) {
           if (round) setAuthor("出题者 · 第 " + state.authorRounds.length + " 轮 · " +
             (round.failed ? "失败" : round.end ? "完成" : "进行中") +
             (round.version == null ? "" : " · v" + round.version))
+        }
+        if (terminal && !page.has_more) {
+          const final = await query(["result", id], controller.signal)
+          if (!controller.signal.aborted) setResult(final)
         }
         if (page.has_more || (live && !terminal))
           timer = setTimeout(refresh, page.has_more ? 0 : 2000)
@@ -140,25 +231,41 @@ function Tree(props) {
     onCleanup(() => { controller.abort(); clearTimeout(timer) })
   })
   return <box flexDirection="column" flexShrink={0}>
-    <text fg={props.fg}>MCTS 树 · {header()} · {props.id}</text>
-    <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
-    <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>
-    <scrollbox height={Math.min(props.height, graph()?.height || 1)} scrollX>
-      <Show when={graph()?.cards.length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
-        <box width={graph().width} height={graph().height} flexShrink={0}>
-          <For each={graph().lines}>{line =>
-            <text position="absolute" left={line.x} top={line.y} fg={props.fg}>{line.text}</text>}
-          </For>
-          <For each={graph().cards}>{card =>
-            <box position="absolute" left={graph().offsets[card.depth]} top={card.y}
-              width={graph().widths[card.depth]} height={3} border borderStyle="rounded"
-              borderColor={card.selected ? "#329665" : props.fg} paddingX={1} title={" " + card.id + " "}>
-              <text fg={props.fg} wrapMode="none">{card.active && props.live && running() ? frames[frame()] + " " : ""}{card.label}</text>
-            </box>}
-          </For>
-        </box>
+    <Show when={ended()} fallback={
+      <text fg={props.fg}>MCTS 树 · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
+    }>
+      <box onMouseDown={event => { if (event.button === 0) setExpanded(current => !current) }}>
+        <text fg={props.fg}>{summary()}{expanded() ? " · 点击收起" : " · 点击展开回溯"}</text>
+      </box>
+    </Show>
+    <Show when={!collapsed()}>
+      <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
+      <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>
+      <scrollbox height={treeHeight()} scrollX>
+        <Show when={graph()?.cards.length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
+          <box width={graph().width} height={graph().height} flexShrink={0}>
+            <For each={graph().lines}>{line =>
+              <text position="absolute" left={line.x} top={line.y} fg={props.fg}>{line.text}</text>}
+            </For>
+            <For each={graph().cards}>{card =>
+              <box position="absolute" left={graph().offsets[card.depth]} top={card.y}
+                onMouseOver={() => setHoveredId(card.id)}
+                onMouseOut={() => setHoveredId(current => current === card.id ? undefined : current)}
+                onMouseDown={event => { if (event.button === 0) setInspectedId(current => current === card.id ? undefined : card.id) }}
+                width={graph().widths[card.depth]} height={3} border borderStyle={inspectedId() === card.id ? "double" : "rounded"}
+                borderColor={card.selected ? "#329665" : props.fg} paddingX={1} title={" " + card.id + (inspectedId() === card.id ? "  [● 查看中] " : hoveredId() === card.id ? "  [→ 打开] " : "  [详情 ›] ")}>
+                <text selectable={false} fg={props.fg} attributes={inspectedId() === card.id ? bold : hoveredId() === card.id ? underline : 0} wrapMode="none">{card.active && props.live && running() ? frames[frame()] + " " : ""}{card.label}</text>
+              </box>}
+            </For>
+          </box>
+        </Show>
+      </scrollbox>
+      <Show when={inlineDetail()}>
+        <scrollbox height={Math.max(2, props.height - treeHeight())}>
+          <text fg={props.fg}>{detail()}</text>
+        </scrollbox>
       </Show>
-    </scrollbox>
+    </Show>
   </box>
 }
 
@@ -233,10 +340,39 @@ function sessionTree(messages) {
   }
 }
 
+const summaryStatuses = {
+  accepted: "已接受", running: "运行中", cancelling: "取消中", completed: "已完成",
+  cancelled: "已取消", failed: "失败", interrupted: "中断",
+}
+
+// A finished session run folds into this one-line summary (已完成 · N 节点)
+// instead of leaving the full search tree in every later conversation turn.
+// `nodes` is the number of cards drawn in the tree.
+function treeSummary(status, nodes) {
+  const text = summaryStatuses[status] || (typeof status === "string" && status ? status : "已完成")
+  return text + " · " + (Number.isFinite(nodes) ? nodes : 0) + " 节点"
+}
+
 export default {
   id: "xg-go-view",
   setup(context) {
     const local = process.env.XG_GO_MCP_URL === undefined
+    const [sidebarSession, setSidebarSession] = createSignal()
+    const [inspector, setInspector] = createSignal()
+    if (local) context.ui.slot({
+      append: "sidebar.content",
+      render(input) {
+        createEffect(() => {
+          const session = input.sessionID
+          setSidebarSession(session)
+          onCleanup(() => setSidebarSession(current => current === session ? undefined : current))
+        })
+        const selected = () => inspector()?.session === input.sessionID ? inspector() : undefined
+        return <Show when={selected()?.detail()}>
+          <text fg={context.theme.text.base}>{selected().detail()}</text>
+        </Show>
+      },
+    })
     if (local) context.keymap.layer(() => ({
       mode: "global",
       commands: [{
@@ -277,7 +413,14 @@ export default {
         return <Show when={id() || (local && view()?.pending) || active()}>
           <Frame fg={context.theme.text.base}>
           <Show when={local && view()?.pending}>{label => <text fg={context.theme.text.base}>MCTS 树 · {label()}</text>}</Show>
-          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />}</Show>
+          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} collapsible
+            sidebarVisible={sidebarSession() === input.sessionID}
+            registerInspector={source => {
+              const entry = { ...source, session: input.sessionID }
+              setInspector(entry)
+              onCleanup(() => setInspector(current => current === entry ? undefined : current))
+            }}
+            height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />}</Show>
           <Show when={active()?.id} keyed>{() => <FollowPanel fg={context.theme.text.base} page={active()?.state.metadata} maxHeight={id() ? 3 : Infinity} />}</Show>
           </Frame>
         </Show>

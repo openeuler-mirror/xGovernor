@@ -51,3 +51,27 @@ test("preserves waiting when the /mcts turn called an xg-go tool without a recei
   }] };
   assert.equal(sessionTree([slash, assistant, idle]).pending, "等待任务受理…");
 });
+
+test("node inspector switches from live tool activity to the selected node's final result", () => {
+  const helpers = source.slice(source.indexOf("function recordActivity("), source.indexOf("function Tree("));
+  const { recordActivity, nodeDetail } = compileFunction(helpers + "\nreturn { recordActivity, nodeDetail }",
+    ["Replay", "statuses"])(require("../static/replay.js"), {});
+  const current = new Map(), turns = new Map();
+  const add = (namespace, name, data) => recordActivity(current, turns, {
+    type: "extension", payload: { namespace, name, version: "1", data: { job_id: "j", ...data } },
+  });
+  const node = { id: "child", status: "solving", messages: [], scores: [] };
+  const detail = (status = "running", result) => nodeDetail(node, turns.get(current.get(node.id)), status, result, true);
+  add("agent", "turn_activity", { model: "demo", tools: ["read", "bash"] });
+  assert.equal(detail(), "等待调用状态…");
+  add("mcts", "turn_binding", { node_id: "child" });
+  assert.equal(detail(), "LLM · demo\nTool · read、bash");
+  add("agent", "turn_activity", { model: "demo", tools: [] });
+  assert.equal(detail(), "LLM · demo\nTool · 无");
+  add("agent", "turn_trace", {});
+  assert.equal(detail(), "等待节点结果…");
+  node.status = "completed";
+  node.messages.push({summary: "<solution>Fixed</solution><query>old question</query>"});
+  assert.equal(detail(), "最终结果 · Fixed");
+  assert.equal(detail("completed", {result: {selected_candidate_id: "child", answer: "Delivered"}}), "最终结果 · Delivered");
+});
