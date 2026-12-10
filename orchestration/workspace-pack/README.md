@@ -25,7 +25,7 @@ and its Git administration directories.
 | Ignored untracked file | Omit; tracked files remain candidates even if ignored |
 | Sensitive path | Block and report; ordinary confirmation cannot include it |
 | Any symlink, including outside, absolute or cyclic targets | Block without dereferencing; intermediate directories also use `O_NOFOLLOW` |
-| Submodule/gitlink | Block; no recursive clone or materialization |
+| Submodule/gitlink | Include checked-out files recursively under the same rules; report uninitialized paths for confirmation |
 | LFS pointer | Block; no automatic download |
 | Binary containing NUL | Include unchanged and warn; this is a heuristic, not a complete binary classifier |
 | File larger than 5 MiB | Include and warn |

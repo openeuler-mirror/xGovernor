@@ -24,7 +24,7 @@ use orchestration_contract::{
     run::*,
 };
 use platform_sandbox::worktree::WorktreeProvider;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -133,7 +133,10 @@ async fn admitted_service_on_path(
     })
 }
 
-/// Where to obtain consent for uploading a local repository.
+const SUBMODULE_HINT: &str =
+    "Run git submodule update --init to check out the listed paths, or confirm to continue without them.";
+
+/// Where to obtain consent for starting a local repository run.
 pub enum WorkspaceConsent<'a> {
     Preview,
     Binding(&'a str),
@@ -184,20 +187,9 @@ pub async fn start(
 ) -> Result<Value> {
     validate_start_request(&request)?;
     config.limits.validate_run_input(&request)?;
-    if request.start_key.starts_with("hosted-") {
-        return Err(RunError::new(
-            RunErrorCode::InvalidRequest,
-            "start key uses a reserved namespace",
-        )
-        .into());
-    }
     let worktree = select_local_worktree(service, config, &request);
     if worktree {
-        if !matches!(
-            consent,
-            WorkspaceConsent::Preview | WorkspaceConsent::Prompt(_)
-        ) || request.approval.workspace.is_some()
-        {
+        if request.approval.workspace.is_some() {
             return Err(RunError::new(
                 RunErrorCode::WorkspaceApprovalMismatch,
                 "worktree does not use upload confirmation",
@@ -217,6 +209,20 @@ pub async fn start(
     if let Some(path) = &local {
         request.code_source = CodeSource::LocalRepository { path: path.clone() };
     }
+    if let (true, WorkspaceConsent::Binding(token)) = (worktree, &consent) {
+        command::Confirmation {
+            token: Some(token),
+            start_key: None,
+        }
+        .bind_for(&mut request, true)?;
+    }
+    if request.start_key.starts_with("hosted-") {
+        return Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            "start key uses a reserved namespace",
+        )
+        .into());
+    }
     if let Some(existing) = service.manager.find_start(&request.start_key)? {
         let previous = service.manager.request(&existing.run_id)?;
         let mut retry = request.clone();
@@ -226,7 +232,7 @@ pub async fn start(
             }
             let approval = previous.approval.workspace.as_ref();
             let confirmed = match consent {
-                WorkspaceConsent::Binding(token) => {
+                WorkspaceConsent::Binding(token) if !worktree => {
                     approval.is_some_and(|value| value.manifest_ref == token)
                 }
                 _ => true,
@@ -252,8 +258,37 @@ pub async fn start(
         let _ = service.spawn_accepted(existing.clone());
         return Ok(serde_json::to_value(existing)?);
     }
+    if worktree {
+        let path = local.expect("local worktree path");
+        let missing = WorktreeProvider::uninitialized_submodules(&path).map_err(|error| {
+            RunError::new(
+                RunErrorCode::InvalidRequest,
+                format!("could not inspect submodules: {error}"),
+            )
+        })?;
+        if !missing.is_empty() {
+            let mut receipt = command::confirmation(&request, None);
+            receipt["backend"] = json!("worktree");
+            receipt["uninitialized_submodules"] = json!(missing);
+            receipt["submodule_hint"] = json!(SUBMODULE_HINT);
+            match consent {
+                WorkspaceConsent::Preview => return Ok(receipt),
+                WorkspaceConsent::Prompt(prompt) => {
+                    prompt(&confirmation_view(
+                        &receipt,
+                        config,
+                        &request.config.backend,
+                    ))?;
+                }
+                WorkspaceConsent::Binding(_) => {}
+            }
+        }
+        let service = admitted_service(service, config, &request).await?;
+        let accepted = service.manager.start_worktree(request, &missing)?;
+        return Ok(serde_json::to_value(service.spawn_accepted(accepted)?)?);
+    }
     let service = admitted_service(service, config, &request).await?;
-    if worktree || local.is_none() {
+    if local.is_none() {
         return Ok(serde_json::to_value(service.start_run(request)?)?);
     }
     let path = local.expect("local upload path");

@@ -380,13 +380,21 @@ impl RunManager {
         })
     }
 
+    pub(crate) fn start_worktree(
+        &self,
+        request: StartRequest,
+        missing: &[String],
+    ) -> Result<StartResponse> {
+        self.start_checked(request, None, missing, &mut false)
+    }
+
     pub(crate) fn accept(
         &self,
         request: StartRequest,
         hosted_root: Option<crate::entry::hosted::HostedRoot>,
     ) -> std::result::Result<StartResponse, HostedStartError> {
         let mut commit_attempted = false;
-        self.start_checked(request, hosted_root, &mut commit_attempted)
+        self.start_checked(request, hosted_root, &[], &mut commit_attempted)
             .map_err(|error| {
                 if commit_attempted {
                     HostedStartError::Uncertain(error)
@@ -419,6 +427,7 @@ impl RunManager {
         &self,
         request: StartRequest,
         hosted_root: Option<crate::entry::hosted::HostedRoot>,
+        missing: &[String],
         commit_attempted: &mut bool,
     ) -> Result<StartResponse> {
         crate::entry::validate_start_request(&request)?;
@@ -502,11 +511,17 @@ impl RunManager {
         } else {
             select_backend(&request, &self.backends)?
         };
+        let mut summary = "accepted; awaiting worker".to_owned();
+        if !missing.is_empty() {
+            summary.push_str(". Uninitialized submodules omitted ");
+            summary.push_str(&serde_json::to_string(missing)?);
+            summary = crate::redaction::text(summary, &self.secrets);
+        }
         let record = Record {
             summary: RunSummary {
                 run_id: Uuid::new_v4().to_string(),
                 status: RunStatus::Accepted,
-                summary: "accepted; awaiting worker".into(),
+                summary,
                 backend: Some(backend),
                 cleanup: CleanupStatus::Pending,
                 source_session: request.source_session.clone(),

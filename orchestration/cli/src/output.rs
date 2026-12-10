@@ -33,6 +33,7 @@ pub fn preview(value: &Value) -> String {
             "Backend: {}",
             workspace["workspace_approval"]["backend"]
                 .as_str()
+                .or_else(|| value["backend"].as_str())
                 .unwrap_or("auto")
         ),
     ];
@@ -50,6 +51,21 @@ pub fn preview(value: &Value) -> String {
         }));
         if files.len() > VISIBLE_FILES {
             lines.push(format!("  … {} more files", files.len() - VISIBLE_FILES));
+        }
+    }
+    if let Some(paths) = workspace["uninitialized_submodules"]
+        .as_array()
+        .or_else(|| manifest["uninitialized_submodules"].as_array())
+    {
+        lines.push("Uninitialized submodules:".into());
+        lines.extend(
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|path| format!("  {}", first_line(path))),
+        );
+        if let Some(hint) = workspace["submodule_hint"].as_str() {
+            lines.push(hint.into());
         }
     }
     lines.join("\n")

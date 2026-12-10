@@ -363,12 +363,15 @@ pub(super) fn admit(
         &proof_directory(config)?.join(&approval.manifest_ref),
         &preview,
     )?;
-    let response = json!({
+    let mut response = json!({
         "status": "workspace_confirmation_required",
         "message": "The selected provider will receive all included files. Path exclusions do not scan file contents for secrets.",
         "manifest": package.manifest(),
         "workspace_approval": approval,
     });
+    if !package.manifest().uninitialized_submodules.is_empty() {
+        response["submodule_hint"] = json!(super::SUBMODULE_HINT);
+    }
     if let WorkspaceConsent::Prompt(prompt) = consent {
         drop(package);
         prompt(&super::confirmation_view(

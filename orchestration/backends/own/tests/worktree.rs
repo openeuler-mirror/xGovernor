@@ -1150,6 +1150,21 @@ async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
     assert!(provider.list_instances().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn diff_excludes_git_files_in_the_candidate() {
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    fs::create_dir(workspace.join("nested")).unwrap();
+    fs::write(workspace.join("nested/.git"), "gitdir: elsewhere\n").unwrap();
+    fs::write(workspace.join("nested/source.txt"), "candidate\n").unwrap();
+    let patch = backend.diff(request).await.unwrap();
+    assert!(patch.content.contains("nested/source.txt"));
+    assert!(!patch.content.contains("nested/.git"));
+}
+
 #[test]
 fn workspace_diff_reader_rejects_invalid_paths_and_symlinks() {
     use std::os::unix::fs::symlink;

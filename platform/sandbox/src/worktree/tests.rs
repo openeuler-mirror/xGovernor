@@ -111,6 +111,152 @@ async fn make_snapshot(provider: &WorktreeProvider, root: &ProviderInstance) -> 
         .unwrap()
 }
 
+fn commit_fixture(directory: &Path) -> String {
+    git_at(directory, &["add", "--all"]);
+    git_at(
+        directory,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    git_at(directory, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn worktree_expands_checked_out_and_new_nested_repositories() {
+    let fixture = Fixture::new();
+    let source = &fixture.config.source_repository;
+    let submodule = fixture._root.path().join("module");
+    let leaf = fixture._root.path().join("leaf");
+    for repo in [&submodule, &leaf] {
+        fs::create_dir(repo).unwrap();
+        git_at(repo, &["init", "-q"]);
+        fs::write(repo.join("file.txt"), "initial").unwrap();
+        commit_fixture(repo);
+    }
+    let add = |root: &Path, remote: &Path, name: &str| {
+        git_at(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                remote.to_str().unwrap(),
+                name,
+            ],
+        );
+    };
+    add(&submodule, &leaf, "leaf");
+    commit_fixture(&submodule);
+    add(source, &submodule, "modules/outer");
+    add(source, &leaf, "missing");
+    add(source, &leaf, "converted");
+    let head = commit_fixture(source);
+    git_at(source, &["submodule", "deinit", "-f", "--", "missing"]);
+    git_at(
+        source,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--",
+            "modules/outer",
+        ],
+    );
+    git_at(source, &["rm", "-fq", "--", "converted"]);
+    fs::write(source.join("converted"), "ordinary replacement").unwrap();
+    git_at(source, &["add", "converted"]);
+    fs::write(source.join("tracked.txt"), "root worktree edit").unwrap();
+    fs::remove_file(source.join("removed.txt")).unwrap();
+    fs::write(source.join("new.txt"), "root untracked file").unwrap();
+    let module = source.join("modules/outer");
+    fs::write(module.join("file.txt"), "user edit").unwrap();
+    fs::write(module.join(".gitignore"), "file.txt\nignored.txt\n").unwrap();
+    fs::write(module.join("ignored.txt"), "ignored").unwrap();
+    let extra = source.join("unregistered");
+    fs::create_dir(&extra).unwrap();
+    git_at(&extra, &["init", "-q"]);
+    fs::write(extra.join("file.txt"), "uncommitted repository").unwrap();
+    let provider = fixture.provider();
+    assert_eq!(
+        WorktreeProvider::uninitialized_submodules(source).unwrap(),
+        ["missing"]
+    );
+    let checkout = provider.snapshot_checkout(head).await.unwrap();
+    let mut request = fixture.create_request();
+    request.provider_options = json!({"commit": checkout});
+    let root = provider.create(request).await.unwrap();
+    let branch = workspace(&root);
+    assert_eq!(
+        fs::read_to_string(branch.join("tracked.txt")).unwrap(),
+        "root worktree edit"
+    );
+    assert!(!branch.join("removed.txt").exists());
+    assert_eq!(
+        fs::read_to_string(branch.join("new.txt")).unwrap(),
+        "root untracked file"
+    );
+    assert_eq!(
+        fs::read_to_string(branch.join("modules/outer/file.txt")).unwrap(),
+        "user edit"
+    );
+    assert_eq!(
+        fs::read_to_string(branch.join("modules/outer/leaf/file.txt")).unwrap(),
+        "initial"
+    );
+    assert!(branch.join("unregistered/file.txt").is_file());
+    assert!(branch.join("converted").is_file());
+    for path in [
+        "missing",
+        "modules/outer/.git",
+        "modules/outer/ignored.txt",
+        "unregistered/.git",
+    ] {
+        assert!(!branch.join(path).exists(), "{path}");
+    }
+    fs::write(branch.join("tracked.txt"), "root branch edit").unwrap();
+    git_at(&branch, &["clone", "-q", leaf.to_str().unwrap(), "cloned"]);
+    let snapshot = make_snapshot(&provider, &root).await;
+    let restored = provider
+        .load(load_request(&snapshot, "after-clone"))
+        .await
+        .unwrap();
+    let restored = workspace(&restored);
+    assert_eq!(
+        fs::read_to_string(restored.join("tracked.txt")).unwrap(),
+        "root branch edit"
+    );
+    assert_eq!(
+        fs::read_to_string(restored.join("cloned/file.txt")).unwrap(),
+        "initial"
+    );
+    assert!(!restored.join("cloned/.git").exists());
+    git_at(
+        source,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    assert!(WorktreeProvider::uninitialized_submodules(source)
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn snapshot_preserves_current_tracked_and_nonignored_files_across_independent_restores() {
     let fixture = Fixture::new();
