@@ -153,12 +153,18 @@ function Tree(props) {
   const [runStatus, setRunStatus] = createSignal()
   const [result, setResult] = createSignal()
   const [trace, setTrace] = createSignal()
+  const [expanded, setExpanded] = createSignal(false)
   const detail = createMemo(() => {
     const node = graph()?.nodes.get(inspectedId())
     return node && trace() && nodeDetail(node, trace().turns.get(trace().current.get(node.id)), runStatus(), result(), props.live)
   })
   props.registerInspector?.({ detail })
   const inlineDetail = () => !props.sidebarVisible && detail()
+  // The session view folds a finished tree into a one-line summary. The
+  // /mcts-tree dialog opts out so an explicitly opened run stays fully visible.
+  const ended = () => Boolean(props.collapsible && graph()?.cards.length && Replay.TERMINAL.has(runStatus()))
+  const collapsed = () => ended() && !expanded()
+  const summary = () => treeSummary(runStatus(), graph()?.cards.length || 0)
   const treeHeight = () => Math.min(graph()?.height || 1,
     inlineDetail() ? Math.max(3, Math.floor(props.height / 2)) : props.height)
   const [running, setRunning] = createSignal(false)
@@ -225,32 +231,40 @@ function Tree(props) {
     onCleanup(() => { controller.abort(); clearTimeout(timer) })
   })
   return <box flexDirection="column" flexShrink={0}>
-    <text fg={props.fg}>MCTS 树 · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
-    <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
-    <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>
-    <scrollbox height={treeHeight()} scrollX>
-      <Show when={graph()?.cards.length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
-        <box width={graph().width} height={graph().height} flexShrink={0}>
-          <For each={graph().lines}>{line =>
-            <text position="absolute" left={line.x} top={line.y} fg={props.fg}>{line.text}</text>}
-          </For>
-          <For each={graph().cards}>{card =>
-            <box position="absolute" left={graph().offsets[card.depth]} top={card.y}
-              onMouseOver={() => setHoveredId(card.id)}
-              onMouseOut={() => setHoveredId(current => current === card.id ? undefined : current)}
-              onMouseDown={event => { if (event.button === 0) setInspectedId(current => current === card.id ? undefined : card.id) }}
-              width={graph().widths[card.depth]} height={3} border borderStyle={inspectedId() === card.id ? "double" : "rounded"}
-              borderColor={card.selected ? "#329665" : props.fg} paddingX={1} title={" " + card.id + (inspectedId() === card.id ? "  [● 查看中] " : hoveredId() === card.id ? "  [→ 打开] " : "  [详情 ›] ")}>
-              <text selectable={false} fg={props.fg} attributes={inspectedId() === card.id ? bold : hoveredId() === card.id ? underline : 0} wrapMode="none">{card.active && props.live && running() ? frames[frame()] + " " : ""}{card.label}</text>
-            </box>}
-          </For>
-        </box>
-      </Show>
-    </scrollbox>
-    <Show when={inlineDetail()}>
-      <scrollbox height={Math.max(2, props.height - treeHeight())}>
-        <text fg={props.fg}>{detail()}</text>
+    <Show when={ended()} fallback={
+      <text fg={props.fg}>MCTS 树 · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
+    }>
+      <box onMouseDown={event => { if (event.button === 0) setExpanded(current => !current) }}>
+        <text fg={props.fg}>{summary()}{expanded() ? " · 点击收起" : " · 点击展开回溯"}</text>
+      </box>
+    </Show>
+    <Show when={!collapsed()}>
+      <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
+      <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>
+      <scrollbox height={treeHeight()} scrollX>
+        <Show when={graph()?.cards.length} fallback={<text fg={props.fg}>等待节点事件…</text>}>
+          <box width={graph().width} height={graph().height} flexShrink={0}>
+            <For each={graph().lines}>{line =>
+              <text position="absolute" left={line.x} top={line.y} fg={props.fg}>{line.text}</text>}
+            </For>
+            <For each={graph().cards}>{card =>
+              <box position="absolute" left={graph().offsets[card.depth]} top={card.y}
+                onMouseOver={() => setHoveredId(card.id)}
+                onMouseOut={() => setHoveredId(current => current === card.id ? undefined : current)}
+                onMouseDown={event => { if (event.button === 0) setInspectedId(current => current === card.id ? undefined : card.id) }}
+                width={graph().widths[card.depth]} height={3} border borderStyle={inspectedId() === card.id ? "double" : "rounded"}
+                borderColor={card.selected ? "#329665" : props.fg} paddingX={1} title={" " + card.id + (inspectedId() === card.id ? "  [● 查看中] " : hoveredId() === card.id ? "  [→ 打开] " : "  [详情 ›] ")}>
+                <text selectable={false} fg={props.fg} attributes={inspectedId() === card.id ? bold : hoveredId() === card.id ? underline : 0} wrapMode="none">{card.active && props.live && running() ? frames[frame()] + " " : ""}{card.label}</text>
+              </box>}
+            </For>
+          </box>
+        </Show>
       </scrollbox>
+      <Show when={inlineDetail()}>
+        <scrollbox height={Math.max(2, props.height - treeHeight())}>
+          <text fg={props.fg}>{detail()}</text>
+        </scrollbox>
+      </Show>
     </Show>
   </box>
 }
@@ -326,6 +340,19 @@ function sessionTree(messages) {
   }
 }
 
+const summaryStatuses = {
+  accepted: "已接受", running: "运行中", cancelling: "取消中", completed: "已完成",
+  cancelled: "已取消", failed: "失败", interrupted: "中断",
+}
+
+// A finished session run folds into this one-line summary (已完成 · N 节点)
+// instead of leaving the full search tree in every later conversation turn.
+// `nodes` is the number of cards drawn in the tree.
+function treeSummary(status, nodes) {
+  const text = summaryStatuses[status] || (typeof status === "string" && status ? status : "已完成")
+  return text + " · " + (Number.isFinite(nodes) ? nodes : 0) + " 节点"
+}
+
 export default {
   id: "xg-go-view",
   setup(context) {
@@ -386,7 +413,7 @@ export default {
         return <Show when={id() || (local && view()?.pending) || active()}>
           <Frame fg={context.theme.text.base}>
           <Show when={local && view()?.pending}>{label => <text fg={context.theme.text.base}>MCTS 树 · {label()}</text>}</Show>
-          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live}
+          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} collapsible
             sidebarVisible={sidebarSession() === input.sessionID}
             registerInspector={source => {
               const entry = { ...source, session: input.sessionID }
