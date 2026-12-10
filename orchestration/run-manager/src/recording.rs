@@ -206,6 +206,10 @@ macro_rules! record_calls {
                 }
             )+
 
+            fn take_turn_activity(&self, job_id: &str) -> Option<TurnActivity> {
+                self.inner.take_turn_activity(job_id)
+            }
+
             async fn wait_job(&self, context: CallContext, job_id: &str) -> BackendResult<JobState> {
                 let call = self.call("wait_job", json!({"context": context, "job_id": job_id}));
                 let result = self.inner.wait_job(context, job_id).await;

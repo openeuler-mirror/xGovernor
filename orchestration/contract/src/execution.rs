@@ -515,6 +515,13 @@ pub type BackendResult<T> = Result<T, BackendError>;
 /// Backend boundary; implementations enforce authorization, ownership, finite
 /// deadlines and idempotency, including when used without a stdio dispatcher.
 /// Per branch, mutations and snapshots are exclusive (BranchBusy on conflict).
+/// Latest observed tools for a running agent turn, sampled for the progress UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnActivity {
+    pub model: Option<String>,
+    pub tools: Vec<String>,
+}
+
 /// Snapshots jointly capture Agent/environment state; forks have independent
 /// mutable identities. Releasing a stopped live branch preserves its snapshots
 /// and is repeatable. Run cleanup waits for jobs to stop before releasing them.
@@ -554,6 +561,10 @@ pub trait ExecutionBackend: Send + Sync {
     async fn file_write(&self, request: FileWriteRequest) -> BackendResult<FileWritten>;
     async fn diff(&self, request: DiffRequest) -> BackendResult<Content>;
     async fn release(&self, request: ReleaseRequest) -> BackendResult<Released>;
+    /// Consume the newest changed snapshot, if the backend reports live activity.
+    fn take_turn_activity(&self, _job_id: &str) -> Option<TurnActivity> {
+        None
+    }
     /// Bounded wait/query. This is host-side; algorithms receive host.job.*.
     async fn wait_job(&self, context: CallContext, job_id: &str) -> BackendResult<JobState>;
     /// Read-only bounded lookup. Never substitute a fresh mutation to discover
