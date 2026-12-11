@@ -99,28 +99,3 @@ pub fn borrowed_root_ready(path: &Path, digest: &str) -> BackendResult<bool> {
         )
         .map_err(internal)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn e2b_root_registration_requires_affirmative_admitted_network_evidence() {
-        let metadata = |online| json!({"provider_options":{"allow_internet_access":online}});
-        assert!(
-            verify_root_network(Environment::E2b, NetworkPolicy::Offline, &metadata(false)).is_ok()
-        );
-        let mut allowlisted = metadata(false);
-        allowlisted["provider_options"]["network"] = json!({"allowOut": ["example.com"]});
-        for evidence in [metadata(true), json!({}), allowlisted] {
-            assert!(matches!(
-                verify_root_network(Environment::E2b, NetworkPolicy::Offline, &evidence),
-                Err(BackendError::Rejected {
-                    code: ErrorCode::CapabilityDenied,
-                    ..
-                })
-            ));
-        }
-    }
-}

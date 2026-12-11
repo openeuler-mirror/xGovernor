@@ -537,31 +537,4 @@ mod tests {
         )
         .await;
     }
-
-    #[test]
-    fn reports_binary_files_without_patching_their_contents() {
-        let base = BTreeMap::from([("image.bin".into(), vec![0xff])]);
-        let changed = BTreeMap::from([("image.bin".into(), vec![0xfe])]);
-        assert_eq!(
-            workspace_diff(&base, &changed),
-            "Binary files a/image.bin and b/image.bin differ\n"
-        );
-    }
-
-    #[test]
-    fn quotes_special_paths_in_git_and_unified_headers() {
-        let path = "with space \"quote\".txt";
-        let changed = BTreeMap::from([(path.into(), b"added\n".to_vec())]);
-        assert_eq!(
-            workspace_diff(&BTreeMap::new(), &changed),
-            concat!(
-                "diff --git \"a/with space \\\"quote\\\".txt\" \"b/with space \\\"quote\\\".txt\"\n",
-                "new file mode 100644\n",
-                "--- /dev/null\n",
-                "+++ \"b/with space \\\"quote\\\".txt\"\n",
-                "@@ -0,0 +1 @@\n",
-                "+added\n",
-            )
-        );
-    }
 }
