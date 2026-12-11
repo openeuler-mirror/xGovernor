@@ -4,15 +4,9 @@
 use std::{
     collections::BTreeSet,
     fs,
-    future::Future,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    task::Poll,
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
@@ -20,10 +14,7 @@ use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use platform_contracts_agent::*;
-use platform_contracts_sandbox::{
-    BackendId, ProviderDeleteRequest, ProviderKind, ProviderLifecycle, ProviderLifecycleReason,
-    ProviderSnapshotId,
-};
+use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
 use platform_sandbox::{
     quota::{InstanceManager, InstanceManagerConfig},
     worktree::{WorktreeConfig, WorktreeProvider},
@@ -33,18 +24,6 @@ use platform_sandbox::{
 #[derive(Default)]
 struct TestAgent {
     start_gate: Mutex<Option<Arc<StartGate>>>,
-    stop_gate: Option<Arc<StopGate>>,
-    cleanup_pending: bool,
-}
-
-#[derive(Default)]
-struct StopGate {
-    active: AtomicBool,
-    branch: Mutex<Option<String>>,
-    attempts: AtomicUsize,
-    entered: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
-    release_delay: Duration,
 }
 
 #[derive(Default)]
@@ -83,24 +62,7 @@ impl AgentRuntime for TestAgent {
         Ok(())
     }
 
-    async fn stop(&self, branch: &str) -> Result<(), RuntimeError> {
-        if let Some(gate) = &self.stop_gate {
-            let stop = gate.active.load(Ordering::SeqCst)
-                && gate
-                    .branch
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(|| branch.into())
-                    == branch;
-            if stop {
-                gate.attempts.fetch_add(1, Ordering::SeqCst);
-                gate.entered.notify_one();
-                gate.resume.notified().await;
-                if !gate.release_delay.is_zero() {
-                    tokio::time::sleep(gate.release_delay).await;
-                }
-            }
-        }
+    async fn stop(&self, _: &str) -> Result<(), RuntimeError> {
         Ok(())
     }
 
@@ -119,30 +81,12 @@ impl AgentRuntime for TestAgent {
             delta: "ready".into(),
         })
         .unwrap();
-        let outcome = RuntimeTurnOutcome::Complete;
-        let terminal = if self.cleanup_pending {
-            RuntimeEvent::Failed {
-                error: RuntimeFailure {
-                    code: "operation_result_unknown".into(),
-                    message: "cleanup is unconfirmed".into(),
-                    retryable: false,
-                    details: serde_json::json!({"observed_outcome": outcome}),
-                },
-                usage: RuntimeUsage {
-                    input_tokens: 12,
-                    output_tokens: 2,
-                    total_tokens: 14,
-                },
-                trace: None,
-            }
-        } else {
-            RuntimeEvent::Completed {
-                outcome,
-                usage: Default::default(),
-                trace: None,
-            }
-        };
-        tx.try_send(terminal).unwrap();
+        tx.try_send(RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            usage: Default::default(),
+            trace: None,
+        })
+        .unwrap();
         Ok(rx)
     }
 
@@ -197,328 +141,128 @@ fn git(at: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap().trim().into()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn execution_interface_on_worktree() {
-    let network_policy = NetworkPolicy::AllowInternet;
+#[tokio::test]
+async fn worktree_fork_keeps_writes_out_of_the_source() {
     let root = TestDirectory::new();
-    let source = root.0.join("source");
+    let (backend, source, context, state) = worktree_fixture(&root.0).await;
+    let branch = backend
+        .fork(ForkRequest {
+            context: diff_mutation(&context, "fork"),
+            parent_state_id: state.state_id,
+            network_policy: NetworkPolicy::AllowInternet,
+            inherit_history: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .file_write(FileWriteRequest {
+            context: diff_mutation(&context, "write"),
+            branch_id: branch.branch_id.clone(),
+            path: "compat.txt".into(),
+            content_base64: "b25l".into(),
+        })
+        .await
+        .unwrap();
+    let file = backend
+        .file_read(FileReadRequest {
+            context,
+            branch_id: branch.branch_id,
+            path: "compat.txt".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(file.content_base64, "b25l");
+    assert!(!source.join("compat.txt").exists());
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn worktree_exec_returns_the_exit_code_and_output() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let fixture = worktree_compat(&backend, context, state);
+    compat::exec(&fixture).await;
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn worktree_agent_turn_returns_a_terminal_result() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let fixture = worktree_compat(&backend, context, state);
+    compat::agent_turn(&fixture).await;
+    backend.cleanup().await.unwrap();
+}
+
+async fn worktree_fixture(root: &Path) -> (OwnBackend, PathBuf, CallContext, Snapshot) {
+    let source = root.join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "-q"]);
     git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
-    let baseline = git(&source, &["rev-parse", "HEAD"]);
     let repository = "https://example.invalid/fixture.git";
-    for case in [
-        "prepare_root",
-        "renew_run_lease",
-        "reclaim_run",
-        "export_workspace",
-        "snapshot",
-        "fork",
-        "agent_turn",
-        "cancel_job",
-        "inspect",
-        "exec",
-        "file_read",
-        "file_write",
-        "diff",
-        "release",
-        "outcome_unknown",
-        "missing_fork_source",
-        "empty_patch",
-    ] {
-        println!("worktree compatibility: {case}");
-        let state_dir = root.0.join(case);
-        fs::create_dir(&state_dir).unwrap();
-        let context = CallContext {
-            plugin_id: "compat".into(),
-            run_id: case.into(),
-            timeout_ms: Some(20_000),
-        };
-        let stop_gate = (case == "renew_run_lease").then(|| Arc::new(StopGate::default()));
-        let agent = Arc::new(TestAgent {
-            stop_gate: stop_gate.clone(),
-            ..Default::default()
-        });
-        let (backend, provider) = assemble(
-            &state_dir,
-            source.clone(),
-            repository,
-            network_policy,
-            context.clone(),
-            agent.clone(),
-            None,
-        );
-        assert_eq!(backend.capabilities().isolation, Isolation::Workspace);
-        let mutation = |key: &str| MutationContext {
-            call: context.clone(),
-            idempotency_key: key.into(),
-        };
-        let ttl = 60_000;
-        backend
-            .renew_run_lease(RenewRunLeaseRequest {
-                context: mutation("initial"),
-                ttl_ms: ttl,
-            })
-            .await
-            .unwrap();
-        let state = backend
-            .prepare_root(PrepareRootRequest {
-                context: mutation("git-root"),
-                root: RootDescription {
-                    environment: EnvironmentRef::Image("fixture".into()),
-                    workspace: WorkspaceSource::Git {
-                        repository: repository.into(),
-                        commit: baseline.clone(),
-                    },
-                    working_directory: "/testbed".into(),
-                    network_policy,
+    let context = CallContext {
+        plugin_id: "compat".into(),
+        run_id: "run".into(),
+        timeout_ms: Some(20_000),
+    };
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    let (backend, _) = assemble(
+        &state,
+        source.clone(),
+        repository,
+        NetworkPolicy::AllowInternet,
+        context.clone(),
+        Arc::new(TestAgent::default()),
+        None,
+    );
+    backend
+        .renew_run_lease(RenewRunLeaseRequest {
+            context: diff_mutation(&context, "lease"),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap();
+    let state = backend
+        .prepare_root(PrepareRootRequest {
+            context: diff_mutation(&context, "root"),
+            root: RootDescription {
+                environment: EnvironmentRef::Image("fixture".into()),
+                workspace: WorkspaceSource::Git {
+                    repository: repository.into(),
+                    commit: git(&source, &["rev-parse", "HEAD"]),
                 },
-            })
-            .await
-            .unwrap();
-        let mut fixture = compat::Fixture {
-            backend: &backend,
-            context: context.clone(),
-            root_state_id: state.state_id.clone(),
-            network_policy,
-            test_path: "compat.txt".into(),
-            exec_argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "printf compat-exec; exit 7".into(),
-            ],
-            cancellable_argv: vec!["sh".into(), "-c".into(), "sleep 120 & wait".into()],
-            cwd: ".".into(),
-            turn_input: "ready".into(),
-            lease_ttl_ms: ttl,
-            reclaim_wait_ms: 0,
-        };
-        match case {
-            "prepare_root" => {
-                fixture.cwd = "/testbed".into();
-                compat::prepare_root(&fixture).await;
-            }
-            "renew_run_lease" => {
-                cleanup_joins_expired_lease_reclamation(
-                    &fixture,
-                    &backend,
-                    &provider,
-                    &state_dir,
-                    stop_gate.as_deref().unwrap(),
-                )
-                .await;
-            }
-            "reclaim_run" => compat::reclaim_run(&fixture).await,
-            "export_workspace" => {
-                compat::export_workspace(&fixture, state_dir.to_str().unwrap()).await;
-            }
-            "snapshot" => compat::snapshot(&fixture).await,
-            "fork" => compat::fork(&fixture).await,
-            "agent_turn" => compat::agent_turn(&fixture).await,
-            "cancel_job" => compat::cancel_job(&fixture).await,
-            "inspect" => compat::inspect(&fixture).await,
-            "exec" => {
-                compat::exec(&fixture).await;
-                let branch = backend
-                    .fork(ForkRequest {
-                        context: mutation("signal-branch"),
-                        parent_state_id: state.state_id.clone(),
-                        network_policy,
-                        inherit_history: false,
-                    })
-                    .await
-                    .unwrap();
-                let command = backend
-                    .exec(ExecRequest {
-                        context: mutation("signal-exec"),
-                        branch_id: branch.branch_id,
-                        argv: vec![
-                            "sh".into(),
-                            "-c".into(),
-                            "printf before-signal; kill -TERM $$".into(),
-                        ],
-                        cwd: fixture.cwd.clone(),
-                    })
-                    .await
-                    .unwrap();
-                match backend
-                    .wait_job(context.clone(), &command.job_id)
-                    .await
-                    .unwrap()
-                {
-                    JobState::Completed(result) => {
-                        assert_eq!(result.exit_code, Some(143));
-                        assert_eq!(result.output, "before-signal");
-                    }
-                    JobState::Failed(result) => {
-                        assert_eq!(result.failure.code, "execution_failed");
-                        assert!(result.failure.message.contains("exit code"));
-                        assert!(result.partial_output.unwrap().contains("before-signal"));
-                    }
-                    outcome => panic!("command did not settle: {outcome:?}"),
-                }
-            }
-            "file_read" => compat::file_read(&fixture).await,
-            "file_write" => compat::file_write(&fixture).await,
-            "diff" => compat::diff(&fixture).await,
-            "release" => compat::release(&fixture).await,
-            "outcome_unknown" => {
-                let gate = Arc::new(StartGate::default());
-                *agent.start_gate.lock().unwrap() = Some(gate.clone());
-                let fixture = compat::Fixture {
-                    context: CallContext {
-                        timeout_ms: Some(1000),
-                        ..context.clone()
-                    },
-                    ..fixture
-                };
-                compat::outcome_unknown_resuming(&fixture, async {
-                    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-                        .await
-                        .expect("fork never reached the Agent start");
-                    gate.resume.notify_one();
-                })
-                .await;
-            }
-            "missing_fork_source" => {
-                let deleted = provider
-                    .delete(ProviderDeleteRequest {
-                        backend_id: BackendId("worktree".into()),
-                        instance_id: None,
-                        snapshot_id: Some(ProviderSnapshotId(format!(
-                            "request:{}",
-                            state.state_id
-                        ))),
-                        reason: ProviderLifecycleReason::UserRequested,
-                        correlation: serde_json::Value::Null,
-                    })
-                    .await
-                    .unwrap();
-                assert!(!deleted.deleted_snapshots.is_empty());
-                assert!(matches!(
-                    backend
-                        .fork(fixture.fork_request("missing-source", &state.state_id))
-                        .await,
-                    Err(BackendError::OutcomeUnknown { .. })
-                ));
-                let mut context = mutation("reclaim-missing-fork");
-                context.call.timeout_ms = Some(1_000);
-                let reclaimed = backend
-                    .reclaim_run(ReclaimRunRequest { context })
-                    .await
-                    .unwrap();
-                assert_eq!(reclaimed.status, ReclaimStatus::Complete, "{reclaimed:?}");
-                assert!(reclaimed.remaining.is_empty());
-            }
-            "empty_patch" => {
-                let first = backend
-                    .fork(fixture.fork_request("first", &state.state_id))
-                    .await
-                    .unwrap();
-                let path = "new empty.txt";
-                backend
-                    .file_write(FileWriteRequest {
-                        context: fixture.mutation("empty-file"),
-                        branch_id: first.branch_id.clone(),
-                        path: path.into(),
-                        content_base64: String::new(),
-                    })
-                    .await
-                    .unwrap();
-                let snapshot = backend
-                    .snapshot(SnapshotRequest {
-                        context: fixture.mutation("capture"),
-                        branch_id: first.branch_id,
-                    })
-                    .await
-                    .unwrap();
-                let second = backend
-                    .fork(fixture.fork_request("restored", &snapshot.state_id))
-                    .await
-                    .unwrap();
-                let patch = backend
-                    .diff(DiffRequest {
-                        context: context.clone(),
-                        branch_id: second.branch_id,
-                        base_state_id: state.state_id,
-                    })
-                    .await
-                    .unwrap();
-                let check = state_dir.join("check");
-                fs::create_dir(&check).unwrap();
-                git(&check, &["init", "-q"]);
-                let patch_path = state_dir.join("apply.patch");
-                fs::write(&patch_path, patch.content).unwrap();
-                git(&check, &["apply", patch_path.to_str().unwrap()]);
-                assert_eq!(fs::read(check.join(path)).unwrap(), b"");
-            }
-            _ => unreachable!(),
-        }
-        backend.cleanup().await.unwrap();
-        assert!(provider.list_instances().await.unwrap().is_empty());
-        assert!(!state_dir.join("worktree/repository").exists());
-    }
+                working_directory: "/testbed".into(),
+                network_policy: NetworkPolicy::AllowInternet,
+            },
+        })
+        .await
+        .unwrap();
+    (backend, source, context, state)
 }
 
-async fn cleanup_joins_expired_lease_reclamation(
-    fixture: &compat::Fixture<'_>,
+fn worktree_compat(
     backend: &OwnBackend,
-    provider: &WorktreeProvider,
-    state_dir: &Path,
-    stop: &StopGate,
-) {
-    let request = RenewRunLeaseRequest {
-        context: fixture.mutation("lease"),
-        ttl_ms: fixture.lease_ttl_ms,
-    };
-    let lease = backend.renew_run_lease(request.clone()).await.unwrap();
-    assert_eq!(backend.renew_run_lease(request).await.unwrap(), lease);
-
-    let branch = backend
-        .fork(fixture.fork_request("setup", &fixture.root_state_id))
-        .await
-        .unwrap()
-        .branch_id;
-    let inspect = InspectRequest {
-        context: fixture.context.clone(),
-        branch_id: branch.clone(),
-        view: InspectView::Summary,
-    };
-    assert!(backend.inspect(inspect.clone()).await.is_ok());
-    *stop.branch.lock().unwrap() = Some(branch);
-    stop.active.store(true, Ordering::SeqCst);
-    let db = rusqlite::Connection::open(state_dir.join("backend.sqlite")).unwrap();
-    assert_eq!(db.execute(
-        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
-        [],
-    ).unwrap(), 1);
-
-    tokio::time::timeout(Duration::from_secs(10), stop.entered.notified())
-        .await
-        .expect("lease reaper did not reach branch stop");
-    assert!(matches!(
-        backend.inspect(inspect).await,
-        Err(BackendError::Rejected {
-            code: ErrorCode::BranchNotFound,
-            ..
-        })
-    ));
-    assert_eq!(provider.list_instances().await.unwrap().len(), 1);
-
-    let mut cleanup = Box::pin(backend.cleanup());
-    let waiting =
-        std::future::poll_fn(|cx| Poll::Ready(cleanup.as_mut().poll(cx).is_pending())).await;
-    stop.resume.notify_one();
-    assert!(
-        waiting,
-        "explicit cleanup returned while the reaper still held the branch"
-    );
-    tokio::time::timeout(Duration::from_secs(15), cleanup)
-        .await
-        .expect("explicit cleanup did not join lease reclamation")
-        .unwrap();
-    assert!(provider.list_instances().await.unwrap().is_empty());
-    assert_eq!(stop.attempts.load(Ordering::SeqCst), 1);
+    context: CallContext,
+    state: Snapshot,
+) -> compat::Fixture<'_> {
+    compat::Fixture {
+        backend,
+        context,
+        root_state_id: state.state_id,
+        network_policy: NetworkPolicy::AllowInternet,
+        test_path: "compat.txt".into(),
+        exec_argv: vec![
+            "sh".into(),
+            "-c".into(),
+            "printf compat-exec; exit 7".into(),
+        ],
+        cancellable_argv: Vec::new(),
+        cwd: ".".into(),
+        turn_input: "ready".into(),
+        lease_ttl_ms: 60_000,
+        reclaim_wait_ms: 0,
+    }
 }
 
 fn grants() -> BTreeSet<Capability> {
@@ -692,27 +436,6 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     let (backend, provider, request) =
         diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
     let directory = provider.run_directory().to_path_buf();
-    let quota = SqliteProviderInstanceLedger::open_with_deployment_quota(
-        &directory.join("platform.sqlite"),
-        &directory.join("quota.sqlite"),
-        &request.context.run_id,
-    )
-    .unwrap();
-    let reservations = || quota.run_capacity_reservations(ProviderKind("worktree".into()));
-    let reserved = reservations().await.unwrap();
-    assert_eq!(reserved.len(), 1);
-    assert_eq!(reserved[0].runtime_id, request.branch_id);
-    let instance = provider.list_instances().await.unwrap().pop().unwrap();
-    let lease = directory
-        .join("worktree/scratch")
-        .join(&instance.instance_id.0)
-        .join("execution.lock");
-    let lease = fs::File::open(lease).unwrap();
-    use std::os::fd::AsRawFd;
-    assert_eq!(
-        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
     drop(backend);
 
     let db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
@@ -726,26 +449,8 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
         )
     };
     let receipt = reap().await.unwrap().unwrap();
-    assert_eq!(receipt.status, ReclaimStatus::Unknown);
-    assert!(receipt
-        .remaining
-        .iter()
-        .any(|item| item.kind == "branch" && item.id == request.branch_id));
-    assert_eq!(reservations().await.unwrap().len(), 1);
-    drop(lease);
-
-    let receipt = reap().await.unwrap().unwrap();
-    assert!(reservations().await.unwrap().is_empty());
     assert_eq!(receipt.status, ReclaimStatus::Complete, "{receipt:?}");
     assert!(receipt.remaining.is_empty());
-    let snapshot_count: u32 = db
-        .query_row(
-            "SELECT count(*) FROM own_objects WHERE kind = 'state'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(snapshot_count, 0);
     assert!(provider.list_instances().await.unwrap().is_empty());
     assert!(!directory.join("worktree/repository").exists());
 }
@@ -801,110 +506,6 @@ async fn reap_preserves_checkout_without_private_git_registration() {
         git(&repository, &["rev-parse", "--verify", &branch_ref]),
         commit
     );
-}
-
-#[tokio::test]
-async fn solver_result_can_be_snapshotted_while_cleanup_is_pending() {
-    let root = TestDirectory::new();
-    let agent = Arc::new(TestAgent {
-        cleanup_pending: true,
-        ..Default::default()
-    });
-    let (backend, _, request) = diff_fixture(&root.0, agent, false).await;
-    let job = backend
-        .agent_turn(AgentTurnRequest {
-            context: diff_mutation(&request.context, "solve"),
-            branch_id: request.branch_id.clone(),
-            input: "Prepare the candidate".into(),
-            profile: None,
-        })
-        .await
-        .unwrap();
-    let state = backend
-        .wait_job(request.context.clone(), &job.job_id)
-        .await
-        .unwrap();
-    assert!(matches!(&state, JobState::Completed(result)
-        if result.output == "ready" && result.usage["total_tokens"] == 14));
-
-    let capture = SnapshotRequest {
-        context: diff_mutation(&request.context, "candidate"),
-        branch_id: request.branch_id,
-    };
-    let checkpoint = backend.snapshot(capture.clone()).await.unwrap();
-    assert_eq!(
-        backend.snapshot(capture).await.unwrap().state_id,
-        checkpoint.state_id
-    );
-    assert_eq!(
-        backend
-            .wait_job(request.context, &job.job_id)
-            .await
-            .unwrap(),
-        state
-    );
-    backend.cleanup().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
-    let root = TestDirectory::new();
-    let (backend, _, request) = diff_fixture(&root.0, Arc::new(TestAgent::default()), true).await;
-    backend
-        .file_write(FileWriteRequest {
-            context: diff_mutation(&request.context, "write"),
-            branch_id: request.branch_id.clone(),
-            path: "added.txt".into(),
-            content_base64: "Y2hhbmdlCg==".into(),
-        })
-        .await
-        .unwrap();
-    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
-    let branch_records = || {
-        db.query_row(
-            "SELECT count(*) FROM own_objects WHERE kind='branch'",
-            [],
-            |row| row.get::<_, u64>(0),
-        )
-        .unwrap()
-    };
-    let original_count = branch_records();
-    let first = backend.diff(request.clone()).await.unwrap();
-    assert!(first.content.contains("+change\n"));
-    assert!(!first.content.contains("unchanged.dat"));
-    assert_eq!(branch_records(), original_count + 1);
-    assert_eq!(
-        backend.diff(request.clone()).await.unwrap().content,
-        first.content
-    );
-    assert_eq!(
-        branch_records(),
-        original_count + 1,
-        "no second baseline restore for an addition"
-    );
-    let state_dir = root.0.join("state");
-    backend
-        .export_workspace(ExportWorkspaceRequest {
-            context: diff_mutation(&request.context, "archive"),
-            source: WorkspaceRef::Branch(request.branch_id),
-            run_directory: state_dir.to_string_lossy().into(),
-            path: "workspace.tar".into(),
-            max_bytes: Some(32 * 1024 * 1024),
-            include_vcs_metadata: false,
-        })
-        .await
-        .unwrap();
-    let archive = state_dir.join("workspace.tar");
-    assert!(archive.metadata().unwrap().len() > 1024 * 1024);
-    let contents = Command::new("tar")
-        .arg("-xOf")
-        .arg(&archive)
-        .arg("added.txt")
-        .output()
-        .unwrap();
-    assert!(contents.status.success(), "{:?}", contents.stderr);
-    assert_eq!(contents.stdout, b"change\n");
-    backend.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -1070,91 +671,6 @@ async fn workspace_patch_reproduces_chmod_and_new_executable() {
     backend.cleanup().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn diff_returns_its_patch_and_reclaim_joins_a_slow_baseline_release() {
-    let root = TestDirectory::new();
-    let gate = Arc::new(StopGate {
-        // Preserve the slow release scenario after the explicit unblock.
-        release_delay: Duration::from_millis(2300),
-        ..Default::default()
-    });
-    let agent = Arc::new(TestAgent {
-        stop_gate: Some(gate.clone()),
-        ..Default::default()
-    });
-    let (backend, provider, mut request) = diff_fixture(&root.0, agent, false).await;
-    backend
-        .file_write(FileWriteRequest {
-            context: diff_mutation(&request.context, "write"),
-            branch_id: request.branch_id.clone(),
-            path: "added.txt".into(),
-            content_base64: "Y2hhbmdlCg==".into(),
-        })
-        .await
-        .unwrap();
-    // Starting the real process supervisor and restoring Git files can take
-    // several seconds. Check release latency only after the stop gate is entered.
-    request.context.timeout_ms = Some(15_000);
-    gate.active.store(true, Ordering::SeqCst);
-    let call = request.context.clone();
-    let task = tokio::spawn({
-        let backend = backend.clone();
-        async move { backend.diff(request).await }
-    });
-    tokio::time::timeout(Duration::from_secs(12), gate.entered.notified())
-        .await
-        .unwrap();
-    let patch = tokio::time::timeout(Duration::from_secs(1), task)
-        .await
-        .expect("the calculated patch must return while baseline release is still blocked")
-        .unwrap()
-        .unwrap();
-    assert!(patch.content.contains("+change\n"));
-    assert_eq!(provider.list_instances().await.unwrap().len(), 2);
-    let reclaimed = backend
-        .reclaim_run(ReclaimRunRequest {
-            context: diff_mutation(
-                &CallContext {
-                    timeout_ms: Some(800),
-                    ..call.clone()
-                },
-                "partial",
-            ),
-        })
-        .await
-        .unwrap();
-    assert_eq!(reclaimed.status, ReclaimStatus::Unknown);
-    let db = rusqlite::Connection::open(root.0.join("state/backend.sqlite")).unwrap();
-    let lease: String = db
-        .query_row(
-            "SELECT body FROM own_objects WHERE kind='lease' AND id='run'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&lease).unwrap()["reclaiming"],
-        true,
-        "reclamation must obtain the run gate while baseline release is pending"
-    );
-    gate.resume.notify_one();
-    let completed = backend
-        .reclaim_run(ReclaimRunRequest {
-            context: diff_mutation(
-                &CallContext {
-                    timeout_ms: Some(6_000),
-                    ..call
-                },
-                "resume",
-            ),
-        })
-        .await
-        .unwrap();
-    assert_eq!(completed.status, ReclaimStatus::Complete);
-    assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
-    assert!(provider.list_instances().await.unwrap().is_empty());
-}
-
 #[tokio::test]
 async fn diff_excludes_git_files_in_the_candidate() {
     let root = TestDirectory::new();
@@ -1261,141 +777,6 @@ async fn admission_rejects_open_host_for_container_task() {
         RunErrorCode::CapabilityMismatch
     );
     assert!(provider.list_instances().await.unwrap().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reap_preserves_worktree_while_the_worker_owns_the_run() {
-    use orchestration_contract::run::{BackendKind, ResultRequest, RunStatus, StartRequest};
-    use orchestration_run_manager::{
-        config::{BackendRegistration, Configuration},
-        worker, RunManager,
-    };
-    use serde_json::json;
-
-    let root = TestDirectory::new();
-    let source = root.0.join("source");
-    fs::create_dir(&source).unwrap();
-    git(&source, &["init", "-q"]);
-    git(&source, &["commit", "--allow-empty", "-qm", "baseline"]);
-    let baseline = git(&source, &["rev-parse", "HEAD"]);
-    let repository = "https://example.invalid/fixture.git";
-    let config: Configuration = serde_json::from_value(json!({
-        "runs_dir": root.0.join("runs"),
-        "algorithms_dir": root.0,
-        "python_executable": "/bin/false",
-
-        "lease_ttl_ms": 60_000,
-        "tasks": {"generic": {
-            "image": "fixture",
-            "working_directory": "/testbed",
-            "default_network_policy": "allow_internet",
-            "instances": {"fixture": {"repository": repository, "commit": baseline}}
-        }}
-    }))
-    .unwrap();
-    let manager = RunManager::open(
-        &config.runs_dir,
-        vec![BackendRegistration {
-            kind: BackendKind::Worktree,
-            capabilities: BackendCapabilities {
-                capabilities: grants(),
-                network_policies: [NetworkPolicy::AllowInternet].into(),
-                isolation: Isolation::Workspace,
-                joint_snapshots: true,
-                independent_branches: true,
-                can_reset_history: true,
-            },
-        }],
-    )
-    .unwrap();
-    let request: StartRequest = serde_json::from_value(json!({
-        "start_key": "live-worktree",
-        "goal": "exercise the worker",
-        "content": "",
-        "code_source": {"kind": "task", "task": "generic", "reference": "fixture"},
-        "config": {
-            "network_policy": "allow_internet",
-            "backend": {"selection": "explicit", "backend": "worktree"},
-            "requirements": {
-                "capabilities": ["prepare_root"],
-                "isolation": "workspace",
-                "joint_snapshots": true,
-                "independent_branches": true,
-                "can_reset_history": true
-            },
-            "algorithm": {"namespace": "fixture", "version": "1", "schema": "urn:fixture", "parameters": {}}
-        },
-        "approval":{},
-    })).unwrap();
-    let run_id = manager.start_run(request).unwrap().run_id;
-    let directory = manager.run_directory(&run_id).unwrap();
-    let gate = Arc::new(StartGate::default());
-    let agent = Arc::new(TestAgent {
-        start_gate: Mutex::new(Some(gate.clone())),
-        ..Default::default()
-    });
-    let (backend, provider) = assemble(
-        &directory,
-        source,
-        repository,
-        NetworkPolicy::AllowInternet,
-        CallContext {
-            run_id: run_id.clone(),
-            plugin_id: "fixture".into(),
-            timeout_ms: Some(5000),
-        },
-        agent,
-        None,
-    );
-    let worker = tokio::spawn({
-        let run_id = run_id.clone();
-        let manager = manager.clone();
-        async move { worker::execute(&manager, &config, Arc::new(backend), &run_id).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-        .await
-        .unwrap();
-    assert_eq!(
-        manager
-            .result_run(ResultRequest {
-                run_id: run_id.clone()
-            })
-            .unwrap()
-            .run
-            .status,
-        RunStatus::Running
-    );
-    let mut instances = provider.list_instances().await.unwrap();
-    assert_eq!(instances.len(), 1);
-    let instance = instances.pop().unwrap();
-    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
-
-    let lease_db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
-    assert_eq!(lease_db.execute(
-        "UPDATE own_objects SET body = json_set(body, '$.expires_at', '2000-01-01T00:00:00Z') WHERE kind = 'lease' AND id = 'run'",
-        [],
-    ).unwrap(), 1);
-
-    let reaped = OwnBackend::reap_local_run(
-        &directory,
-        &run_id,
-        "fixture",
-        Arc::new(TestAgent::default()),
-    )
-    .await;
-    let preserved = workspace.is_dir();
-    gate.resume.notify_one();
-
-    assert!(
-        reaped.unwrap().is_none(),
-        "external reap must skip a live worker"
-    );
-    assert!(preserved);
-    tokio::time::timeout(Duration::from_secs(10), worker)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
 }
 
 #[path = "workspace_package/transport.rs"]

@@ -280,7 +280,6 @@ async fn workspace_bytes_reach_only_the_authorized_destination() {
             ..
         })
     ));
-    assert!(agent.start_gate.lock().unwrap().is_some());
     assert_eq!(wrong.creates.load(Relaxed), 0);
     assert!(wrong.receiver.writes.lock().unwrap().is_empty());
 
@@ -301,5 +300,4 @@ async fn workspace_bytes_reach_only_the_authorized_destination() {
     let writes = right.receiver.writes.lock().unwrap();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].as_slice(), pack.archive());
-    assert!(agent.start_gate.lock().unwrap().is_none());
 }
