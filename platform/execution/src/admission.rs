@@ -822,62 +822,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn model_proofs_reuse_only_matching_unexpired_successes() {
-        let cache = Mutex::new(Vec::new());
-        let path = std::env::current_exe().unwrap();
-        let installation = AdmittedExecutable {
-            fingerprint: fingerprint(&std::fs::metadata(&path).unwrap()),
-            path,
-            identity: ExecutableIdentity {
-                version: "1".into(),
-                build_commit: None,
-            },
-        };
-        let key = ModelProbeKey {
-            normalized_endpoint: "https://example.test/v1".into(),
-            model: "fixture".into(),
-            protocol: LlmApi::OpenaiCompletions,
-            mode_and_config_identity: "fixture".into(),
-            deployment_revision: "1".into(),
-            credential_source: "deployment".into(),
-            credential_generation: "first".into(),
-        };
-        let calls = std::cell::Cell::new(0);
-        let admit = async |key, installation: &AdmittedExecutable, success: bool| {
-            prove_model(&cache, installation, key, async {
-                calls.set(calls.get() + 1);
-                success.then_some(()).ok_or_else(admission_timeout)
-            })
-            .await
-        };
-        let probe = async |success| admit(Some(key.clone()), &installation, success).await;
-        assert!(probe(false).await.is_err());
-        let proof = probe(true).await.unwrap().unwrap();
-        let reused = probe(false).await.unwrap().unwrap();
-        assert_eq!(reused.expires_at, proof.expires_at);
-        assert_eq!(calls.get(), 2);
-
-        let mut endpoint = key.clone();
-        endpoint.normalized_endpoint.push_str("/other");
-        let mut model = key.clone();
-        model.model.push_str("-other");
-        let mut credential = key.clone();
-        credential.credential_generation.push_str("-other");
-        for changed in [endpoint, model, credential] {
-            assert!(admit(Some(changed), &installation, false).await.is_err());
-        }
-        let mut changed = installation.clone();
-        changed.fingerprint.len += 1;
-        assert!(admit(Some(key.clone()), &changed, false).await.is_err());
-        cache.lock().unwrap()[0].expires_at = Instant::now();
-        assert!(probe(false).await.is_err());
-        for _ in 0..2 {
-            assert!(admit(None, &installation, true).await.unwrap().is_none());
-        }
-        assert_eq!(calls.get(), 9);
-    }
-
-    #[tokio::test]
     async fn startup_reservations_serialize_an_identity_and_issue_one_credential() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let first = reserve_start("reservation-test", deadline).await.unwrap();

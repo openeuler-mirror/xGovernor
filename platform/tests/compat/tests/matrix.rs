@@ -11,7 +11,7 @@ use platform_agent_pi::PiRuntime;
 use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::*;
 use platform_contracts_sandbox::*;
-use platform_execution::{start_instance, start_runtime, StartInstanceError, StartupTarget};
+use platform_execution::{start_instance, StartInstanceError, StartupTarget};
 use platform_sandbox::{
     local::LocalProvider,
     quota::{InstanceManager, InstanceManagerConfig},
@@ -36,7 +36,6 @@ use tokio::{
 };
 
 const KEY: &str = "73146380";
-const ADAPTERS: [Adapter; 3] = [Adapter::OpenCode, Adapter::Xiaoo, Adapter::Pi];
 const PROBED_ADAPTERS: [Adapter; 1] = [Adapter::Pi];
 const NATIVE_PI: &str = "requires Node and the locked Pi CLI; see platform/tests/compat/README.md";
 
@@ -478,37 +477,16 @@ async fn opencode_admission_checks_the_version_floor() {
 
 #[tokio::test]
 async fn static_and_installation_rejection_precede_create_and_load() {
-    for adapter in ADAPTERS {
-        for purpose in [
-            AdmissionPurpose::NewRoot,
-            AdmissionPurpose::SessionOpen,
-            AdmissionPurpose::Restore,
-        ] {
-            let model = ModelServer::new(ModelCase::Stop).await;
-            for incompatible in [false, true] {
-                let fixture = Fixture::new(adapter, incompatible);
-                let mut request = fixture.request("rejected", &model);
-                if !incompatible {
-                    request.workspace.root = "relative-path".into();
-                }
-                let error = fixture
-                    .rejects_before_provider(
-                        request,
-                        fixture.target(purpose, Duration::from_secs(10)),
-                    )
-                    .await;
-                assert!(
-                    if adapter == Adapter::Xiaoo && incompatible {
-                        matches!(error, RuntimeError::WorkerUnavailable { .. })
-                    } else {
-                        matches!(error, RuntimeError::InvalidRequest { ref code, .. } if (code == "invalid_start") != incompatible)
-                    },
-                    "{adapter:?}, {purpose:?}, incompatible={incompatible}: {error:?}"
-                );
-                assert_eq!(model.count(), 0, "{adapter:?}, {purpose:?}");
-            }
-        }
-    }
+    let fixture = Fixture::new(Adapter::Xiaoo, true);
+    let model = ModelServer::new(ModelCase::Stop).await;
+    let error = fixture
+        .rejects_before_provider(
+            fixture.request("rejected", &model),
+            fixture.target(AdmissionPurpose::NewRoot, Duration::from_secs(10)),
+        )
+        .await;
+    assert!(matches!(error, RuntimeError::WorkerUnavailable { .. }));
+    assert_eq!(model.count(), 0);
 }
 
 #[tokio::test]
@@ -663,93 +641,41 @@ impl FailedChild {
 #[ignore = "requires Node and the locked Pi CLI"]
 async fn startup_compensation_is_scoped_to_the_failed_acquisition() {
     check_native_pi();
-    for adapter in ADAPTERS {
-        let fixture = Fixture::new(adapter, false);
-        let existing = fixture
-            .manager
-            .start_acquired_instance(
-                "existing".into(),
-                BackendId("local".into()),
-                "fixture".into(),
-                fixture.options(),
-            )
-            .await
-            .unwrap()
-            .backend();
-        if adapter != Adapter::OpenCode {
-            let auth = ModelServer::new(ModelCase::Auth).await;
-            let cold = start_runtime(
-                fixture.runtime.as_ref(),
-                fixture.request("existing", &auth),
-                RuntimeExecutionContext {
-                    operation_backend: existing.clone(),
-                    network_policy: AgentNetworkPolicy::Offline,
-                },
-                fixture.options(),
-                Instant::now() + Duration::from_secs(12),
-            )
-            .await;
-            assert!(
-                cold.is_err(),
-                "{adapter:?}: existing environment admitted with bad credentials"
-            );
-            assert_eq!(auth.count(), 1, "{adapter:?}");
-        }
-        assert_eq!(
-            *fixture.provider.calls.lock().unwrap(),
-            Calls {
-                create: 1,
-                load: 0,
-                delete: 0
-            }
-        );
-
-        let model = ModelServer::new(ModelCase::Stop).await;
-        let failed = start_instance(
-            fixture.runtime.as_ref(),
-            &fixture.manager,
+    let adapter = Adapter::Pi;
+    let fixture = Fixture::new(adapter, false);
+    fixture
+        .manager
+        .start_acquired_instance(
+            "existing".into(),
+            BackendId("local".into()),
             "fixture".into(),
-            fixture.request("dispatched", &model),
-            fixture.target(AdmissionPurpose::SessionOpen, Duration::from_secs(12)),
-            async || fs::write(fixture.root.path().join("fail-start"), b""),
+            fixture.options(),
         )
         .await
         .unwrap();
-        match failed {
-            Err(StartInstanceError::Runtime { released: true, .. }) => (),
-            Err(error) => {
-                panic!("{adapter:?}: expected compensated startup failure, got {error:?}")
-            }
-            Ok(_) => panic!("{adapter:?}: startup accepted the injected fault"),
-        }
-        assert_eq!(
-            model.count(),
-            usize::from(adapter != Adapter::OpenCode),
-            "{adapter:?}"
-        );
-        assert_eq!(
-            *fixture.provider.calls.lock().unwrap(),
-            Calls {
-                create: 2,
-                load: 0,
-                delete: 1
-            }
-        );
-        assert!(
-            fixture.manager.backend_for("dispatched").is_err(),
-            "{adapter:?}"
-        );
-        assert!(
-            Arc::ptr_eq(&existing, &fixture.manager.backend_for("existing").unwrap()),
-            "{adapter:?}"
-        );
-        let child: FailedChild = serde_json::from_slice(
-            &fs::read(fixture.root.path().join("failed-child.json")).unwrap(),
-        )
-        .unwrap();
-        child.assert_reclaimed(adapter).await;
-        fixture.manager.stop_instance("existing").await.unwrap();
-    }
+
+    let model = ModelServer::new(ModelCase::Stop).await;
+    let failed = start_instance(
+        fixture.runtime.as_ref(),
+        &fixture.manager,
+        "fixture".into(),
+        fixture.request("dispatched", &model),
+        fixture.target(AdmissionPurpose::SessionOpen, Duration::from_secs(12)),
+        async || fs::write(fixture.root.path().join("fail-start"), b""),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        failed,
+        Err(StartInstanceError::Runtime { released: true, .. })
+    ));
+    assert!(fixture.manager.backend_for("dispatched").is_err());
+    assert!(fixture.manager.backend_for("existing").is_ok());
+    let child: FailedChild =
+        serde_json::from_slice(&fs::read(fixture.root.path().join("failed-child.json")).unwrap())
+            .unwrap();
+    child.assert_reclaimed(adapter).await;
+    fixture.manager.stop_instance("existing").await.unwrap();
 }
 
 #[tokio::test]

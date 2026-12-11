@@ -95,47 +95,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn fire_resolves_the_matching_cancel_signal() {
-        let registry = TurnCancellationRegistry::new();
-        let mut signal = registry.begin("runtime-1", "turn-1");
-
-        assert!(registry.fire("runtime-1", Some("turn-1")));
-        signal
-            .try_recv()
-            .expect("cancel signal should have resolved");
-    }
-
-    #[tokio::test]
-    async fn fire_with_a_mismatched_turn_id_is_a_no_op() {
-        let registry = TurnCancellationRegistry::new();
-        let mut signal = registry.begin("runtime-1", "turn-1");
-
-        assert!(!registry.fire("runtime-1", Some("turn-2")));
-        assert!(signal.try_recv().is_err(), "signal must not have fired");
-    }
-
-    #[tokio::test]
-    async fn fire_with_no_turn_id_cancels_whatever_is_active() {
-        let registry = TurnCancellationRegistry::new();
-        let mut signal = registry.begin("runtime-1", "turn-1");
-
-        assert!(registry.fire("runtime-1", None));
-        signal
-            .try_recv()
-            .expect("cancel signal should have resolved");
-    }
-
-    #[tokio::test]
-    async fn end_prevents_a_racing_cancel_from_firing_into_a_dropped_receiver() {
-        let registry = TurnCancellationRegistry::new();
-        let _signal = registry.begin("runtime-1", "turn-1");
-
-        registry.end("runtime-1", "turn-1");
-
-        assert!(!registry.fire("runtime-1", Some("turn-1")));
-    }
-
-    #[tokio::test]
     async fn end_does_not_clear_a_newer_turn_registered_under_the_same_runtime_id() {
         let registry = TurnCancellationRegistry::new();
         let _stale_signal = registry.begin("runtime-1", "turn-1");

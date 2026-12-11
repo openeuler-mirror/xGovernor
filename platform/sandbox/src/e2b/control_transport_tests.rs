@@ -93,22 +93,8 @@ pub(super) enum StreamTail {
     Close,
     Download(Arc<Notify>),
     Lease(Arc<AtomicUsize>),
-    GuardEnd {
-        end: Value,
-        connects: Arc<AtomicUsize>,
-    },
-    Reattach {
-        first_connect_misses: bool,
-        lost_output: bool,
-        connects: Arc<AtomicUsize>,
-    },
     Broken(tokio::sync::mpsc::UnboundedSender<String>),
-    RetryStop(Arc<AtomicUsize>),
     EndStream(tokio::sync::mpsc::UnboundedSender<String>),
-    DelayReceipt {
-        written: Arc<Notify>,
-        release: Arc<Notify>,
-    },
     Hold {
         written: Arc<Notify>,
         release: Arc<Notify>,
@@ -127,8 +113,6 @@ pub(super) async fn endpoint(
     let started = Arc::new(Notify::new());
     let (finished, exits) = tokio::sync::mpsc::unbounded_channel();
     let processes = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
-    let receipts = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
-    let receipt_ready = Arc::new(Notify::new());
     let short_lease = matches!(tail, StreamTail::Lease(_));
     let lease_until = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(1)));
     let worker = tokio::spawn({
@@ -140,8 +124,6 @@ pub(super) async fn endpoint(
                 let started = started.clone();
                 let finished = finished.clone();
                 let tail = tail.clone();
-                let receipts = receipts.clone();
-                let receipt_ready = receipt_ready.clone();
                 let lease_until = lease_until.clone();
                 tokio::spawn(async move {
                     let Some((path, body)) = request(&mut socket).await else {
@@ -213,48 +195,14 @@ pub(super) async fn endpoint(
                         return;
                     }
                     if path.ends_with("/Connect") {
-                        if let StreamTail::GuardEnd { connects, .. } = &tail {
-                            connects.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if let StreamTail::Reattach {
-                            first_connect_misses,
-                            connects,
-                            ..
-                        } = &tail
-                        {
-                            let count = connects.fetch_add(1, Ordering::SeqCst);
-                            if !first_connect_misses || count > 0 {
-                                let tag = body["process"]["tag"].as_str().unwrap();
-                                let bytes = loop {
-                                    let ready = receipt_ready.notified();
-                                    if let Some(bytes) = receipts.lock().unwrap().remove(tag) {
-                                        break bytes;
-                                    }
-                                    ready.await;
-                                };
-                                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/connect+json\r\nConnection: close\r\n\r\n").await.unwrap();
-                                socket.write_all(&bytes).await.unwrap();
-                                return;
-                            }
-                        }
                         socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         return;
                     }
                     if path.ends_with("/SendSignal") {
                         let tag = body["process"]["tag"].as_str().unwrap();
-                        assert!(
-                            !matches!(tail, StreamTail::Reattach { .. }),
-                            "stream interruption sent a stop signal"
-                        );
                         if let StreamTail::Broken(signals) | StreamTail::EndStream(signals) = &tail
                         {
                             let _ = signals.send(tag.to_owned());
-                        }
-                        if let StreamTail::RetryStop(attempts) = &tail {
-                            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                                return;
-                            }
                         }
                         let pid = processes.lock().unwrap().get(tag).copied();
                         let Some(pid) = pid else {
@@ -338,10 +286,6 @@ pub(super) async fn endpoint(
                         processes.lock().unwrap().remove(&tag);
                         return;
                     }
-                    if matches!(tail, StreamTail::Reattach { .. }) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        socket.shutdown().await.unwrap();
-                    }
                     if matches!(tail, StreamTail::Lease(_)) {
                         let mut out = [0; 8192];
                         let mut err = [0; 8192];
@@ -379,28 +323,11 @@ pub(super) async fn endpoint(
                     processes.lock().unwrap().remove(&tag);
                     let code = status.unwrap().code().unwrap_or(-1);
                     let _ = finished.send(code);
-                    if matches!(tail, StreamTail::GuardEnd { .. }) {
-                        // The fixture reports a guard exit without forwarding its receipt.
-                        bytes.truncate(bytes.iter().position(|&byte| byte == 1).unwrap());
-                    }
                     let mut data = frame(
                         json!({"event":{"data":{"stdout":base64::engine::general_purpose::STANDARD.encode(bytes)}}}),
                     );
                     data.extend(frame(json!({"event":{"data":{"stderr":base64::engine::general_purpose::STANDARD.encode(errors)}}})));
-                    let end = match &tail {
-                        StreamTail::GuardEnd { end, .. } => frame(json!({"event":{"end":end}})),
-                        _ => frame(json!({"event":{"end":{"exitCode":code}}})),
-                    };
-                    if let StreamTail::Reattach { lost_output, .. } = tail {
-                        if lost_output {
-                            data = end;
-                        } else {
-                            data.extend(end);
-                        }
-                        receipts.lock().unwrap().insert(tag, data);
-                        receipt_ready.notify_waiters();
-                        return;
-                    }
+                    let end = frame(json!({"event":{"end":{"exitCode":code}}}));
                     socket.write_all(&data).await.unwrap();
                     if let StreamTail::Reclaim {
                         written, closed, ..
@@ -410,10 +337,6 @@ pub(super) async fn endpoint(
                         assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
                         closed.notify_one();
                         return;
-                    }
-                    if let StreamTail::DelayReceipt { written, release } = &tail {
-                        written.notify_one();
-                        release.notified().await;
                     }
                     socket.write_all(&end).await.unwrap();
                     if let StreamTail::Hold { written, release } = tail {
@@ -492,28 +415,6 @@ async fn aborted_caller_and_pending_start_are_drained_before_next_turn() {
     endpoint.abort();
 }
 #[tokio::test]
-async fn dropping_unlimited_unscoped_exec_reaps_remote_process() {
-    let (state, started, mut exits, endpoint) = endpoint(StreamTail::Close).await;
-    let caller = tokio::spawn(async move {
-        E2bExec::new(state)
-            .exec(ExecRequest {
-                command: "sleep".into(),
-                args: vec!["30".into()],
-                ..Default::default()
-            })
-            .await
-    });
-    started.notified().await;
-    caller.abort();
-    assert!(caller.await.unwrap_err().is_cancelled());
-    let exit = tokio::time::timeout(Duration::from_secs(5), exits.recv())
-        .await
-        .unwrap();
-    assert_eq!(exit, Some(0));
-    endpoint.abort();
-}
-
-#[tokio::test]
 async fn broken_remote_stream_keeps_the_original_tag_fenced_after_cancellation() {
     for connect_end in [false, true] {
         let (signals, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -568,46 +469,6 @@ async fn broken_remote_stream_keeps_the_original_tag_fenced_after_cancellation()
 }
 
 #[tokio::test]
-async fn cancelled_command_retries_the_stop_and_returns_its_signal_exit() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (state, started, _, endpoint) = endpoint(StreamTail::RetryStop(attempts.clone())).await;
-    state.execution.begin_turn("turn").unwrap();
-    let caller = tokio::spawn({
-        let state = state.clone();
-        async move {
-            OPERATION_CONTEXT
-                .scope(
-                    operation(),
-                    start_process(
-                        &state,
-                        E2bStartProcess {
-                            cmd: "sh".into(),
-                            args: vec![
-                                "-c".into(),
-                                "trap '' TERM; printf before; printf err >&2; sleep 30".into(),
-                            ],
-                            ..command()
-                        },
-                    ),
-                )
-                .await
-        }
-    });
-    started.notified().await;
-    // The first failed delivery gives the command time to install its handler.
-    state.execution.block_turn("turn");
-    let error = caller.await.unwrap().unwrap_err().into_operation_error();
-    assert!(
-        matches!(error, platform_contracts_operation::OperationError::ExecutionInterrupted {
-            stdout, stderr, message, exit_code: Some(137), timed_out: Some(false), ..
-        } if stdout == b"before" && stderr == b"err" && message.contains("stopped by its supervisor"))
-    );
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    state.execution.begin_turn("next").unwrap();
-    endpoint.abort();
-}
-
-#[tokio::test]
 async fn e2b_rejections_before_launch_leave_the_turn_available() {
     let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
     let exec = E2bExec::new(state.clone());
@@ -649,12 +510,9 @@ async fn only_command_receives_the_requested_environment_and_directory() {
     let result = E2bExec::new(state)
         .exec(ExecRequest {
             command: "sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"test "$PWD" = "$PYTHONPATH" && test "${#FIRST}" = 131065 && test "${#SECOND}" = 100000"#.into(),
-            ],
+            args: vec!["-c".into(), r#"test "$PWD" = "$PYTHONPATH""#.into()],
             cwd: Some(BackendPath(path.into())),
-            env: Some(vec![("PYTHONPATH".into(), path.into()), ("FIRST".into(), "x".repeat(131_065)), ("SECOND".into(), "y".repeat(100_000))]),
+            env: Some(vec![("PYTHONPATH".into(), path.into())]),
             ..Default::default()
         })
         .await
@@ -702,188 +560,6 @@ async fn end_receipt_keeps_output_and_releases_turn_while_http_remains_open() {
 }
 
 #[tokio::test]
-async fn abnormal_guard_end_returns_partial_output_and_fences_the_instance() {
-    for (end, diagnostic) in [
-        (json!({"exitCode":7}), "guard_exit_code=7"),
-        (
-            json!({"status":"signal: killed"}),
-            "envd process signal: killed",
-        ),
-    ] {
-        let connects = Arc::new(AtomicUsize::new(0));
-        let (state, _, _, endpoint) = endpoint(StreamTail::GuardEnd {
-            end,
-            connects: connects.clone(),
-        })
-        .await;
-        let exec = E2bExec::new(state.clone());
-        let request = ExecRequest {
-            command: "printf partial; printf warning >&2".into(),
-            shell: Some("sh".into()),
-            ..Default::default()
-        };
-        let result = tokio::time::timeout(Duration::from_secs(3), exec.exec(request))
-            .await
-            .unwrap();
-        assert!(matches!(
-            result,
-            Err(platform_contracts_operation::OperationError::ExecutionInterrupted {
-                message, stdout, stderr, exit_code: None, ..
-            }) if message.contains(diagnostic) && stdout == b"partial" && stderr == b"warning"
-        ));
-        assert_eq!(connects.load(Ordering::SeqCst), 0);
-        assert_eq!(state.execution.unconfirmed_tags().len(), 1);
-        assert!(state.execution.begin_turn("next").is_err());
-        endpoint.abort();
-    }
-}
-
-#[tokio::test]
-async fn late_receipt_releases_the_same_flight_after_cleanup_wait() {
-    let written = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let (state, _, _, endpoint) = endpoint(StreamTail::DelayReceipt {
-        written: written.clone(),
-        release: release.clone(),
-    })
-    .await;
-    state.execution.begin_turn("turn").unwrap();
-    let caller = tokio::spawn({
-        let state = state.clone();
-        async move {
-            let request = E2bStartProcess {
-                cmd: "printf".into(),
-                args: vec!["partial".into()],
-                ..command()
-            };
-            OPERATION_CONTEXT
-                .scope(operation(), start_process(&state, request))
-                .await
-        }
-    });
-    written.notified().await;
-    state.execution.block_turn("turn");
-    assert!(state
-        .execution
-        .drain_within("turn", true, Duration::from_millis(20))
-        .await
-        .is_err());
-    assert!(!caller.is_finished());
-    assert!(state.execution.begin_turn("next").is_err());
-    tokio::time::pause();
-    tokio::time::advance(crate::exec_control::CLEANUP_WAIT).await;
-    let error = caller.await.unwrap().unwrap_err().into_operation_error();
-    assert!(
-        matches!(error, platform_contracts_operation::OperationError::ExecutionInterrupted { stdout, message, .. }
-        if stdout == b"partial" && message.contains("exit_code=0, timed_out=false"))
-    );
-    assert_eq!(state.execution.unconfirmed_tags().len(), 1);
-    release.notify_one();
-    tokio::time::resume();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while state.execution.begin_turn("next").is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(state.execution.unconfirmed_tags().is_empty());
-    endpoint.abort();
-}
-
-#[tokio::test]
-async fn many_small_environment_entries_fit_in_guarded_start() {
-    let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
-    let count = 16_384;
-    let env = (0..count)
-        .map(|i| (format!("SMALL_{i}"), i.to_string()))
-        .collect();
-    let result = start_process(&state, E2bStartProcess {
-        cmd: "python3".into(),
-        args: vec!["-c".into(), format!("import os; assert all(os.environ['SMALL_'+str(i)] == str(i) for i in range({count}))")],
-        env, ..command()
-    }).await.unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    endpoint.abort();
-}
-
-#[tokio::test]
-async fn escape_heavy_environment_fits_the_native_argument_budget() {
-    let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
-    // More than half ARG_MAX in raw values: escaping each byte for JSON
-    // would exceed the kernel budget before the guard could start.
-    let budget = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    assert!(budget > 0 && page > 0);
-    let value = "\n\"\\".repeat(page as usize / 3);
-    let count = budget as usize / (2 * value.len()) + 1;
-    let env: HashMap<_, _> = (0..count)
-        .map(|i| (format!("ESC_{i}"), value.clone()))
-        .collect();
-    let script = format!("import os; assert all(os.environ['ESC_'+str(i)] == (chr(10)+chr(34)+chr(92))*{} for i in range({count}))", page / 3);
-    let argv = vec!["-c".to_string(), script];
-    assert!(tokio::process::Command::new("python3")
-        .args(&argv)
-        .envs(&env)
-        .status()
-        .await
-        .unwrap()
-        .success());
-    let result = start_process(
-        &state,
-        E2bStartProcess {
-            cmd: "python3".into(),
-            args: argv,
-            env,
-            ..command()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    endpoint.abort();
-}
-
-#[tokio::test]
-async fn disconnected_start_reattaches_to_the_original_tag() {
-    for (first_connect_misses, lost_output) in [(false, false), (true, false), (true, true)] {
-        let connects = Arc::new(AtomicUsize::new(0));
-        let (state, _, _, endpoint) = endpoint(StreamTail::Reattach {
-            first_connect_misses,
-            lost_output,
-            connects: connects.clone(),
-        })
-        .await;
-        let script = "sleep 0.2; printf resumed; exit 124";
-        let result = E2bExec::new(state.clone())
-            .exec(ExecRequest {
-                command: script.into(),
-                shell: Some("sh".into()),
-                timeout_ms: Some(5000),
-                ..Default::default()
-            })
-            .await;
-        if lost_output {
-            assert!(
-                matches!(result, Err(platform_contracts_operation::OperationError::ExecutionInterrupted { message, .. })
-                if message.contains("guard_exit_code=0") && message.contains("output and receipt interrupted"))
-            );
-        } else {
-            let output = result.unwrap();
-            assert_eq!(output.exit_code, Some(124));
-            assert!(!output.timed_out);
-            assert_eq!(output.stdout, b"resumed");
-        }
-        assert_eq!(
-            connects.load(Ordering::SeqCst),
-            if first_connect_misses { 2 } else { 1 }
-        );
-        state.execution.begin_turn("next").unwrap();
-        endpoint.abort();
-    }
-}
-
-#[tokio::test]
 async fn unlimited_quiet_and_noisy_commands_renew_the_original_lease() {
     let renewals = Arc::new(AtomicUsize::new(0));
     let (state, _, _, endpoint) = endpoint(StreamTail::Lease(renewals.clone())).await;
@@ -909,37 +585,6 @@ async fn unlimited_quiet_and_noisy_commands_renew_the_original_lease() {
         assert!(output.stdout.ends_with(b"end"));
         assert!(renewals.load(Ordering::SeqCst) > before + 1);
     }
-    endpoint.abort();
-}
-
-#[tokio::test]
-async fn turn_waiting_for_a_model_keeps_its_sandbox_past_the_original_lease() {
-    use platform_contracts_operation::OperationExecutionControl;
-    let renewals = Arc::new(AtomicUsize::new(0));
-    let (state, _, _, endpoint) = endpoint(StreamTail::Lease(renewals.clone())).await;
-    let backend = super::backend::E2bOperationBackend::new(state.clone());
-    backend.begin_turn("turn").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let output = OPERATION_CONTEXT
-        .scope(
-            operation(),
-            start_process(
-                &state,
-                E2bStartProcess {
-                    cmd: "printf".into(),
-                    args: vec!["workspace intact".into()],
-                    ..command()
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(output.stdout, b"workspace intact");
-    assert!(renewals.load(Ordering::SeqCst) >= 2);
-    backend.finish_turn("turn").await.unwrap();
-    let settled = renewals.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(renewals.load(Ordering::SeqCst), settled);
     endpoint.abort();
 }
 

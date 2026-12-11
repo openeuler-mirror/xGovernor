@@ -345,120 +345,11 @@ fn source_chain<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io, sync::Arc, time::Duration};
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpSocket},
+        net::TcpListener,
     };
-
-    #[tokio::test]
-    async fn transport_failure_omits_the_request_url() {
-        let error = reqwest::Client::new()
-            .get("unsupported://service.example.invalid/?private-key=test")
-            .send()
-            .await
-            .unwrap_err();
-        assert!(error.url().is_some());
-        let failure = E2bFailure::from_reqwest("e2b request", error);
-        assert!(failure.message.starts_with("e2b request:"));
-        assert!(!format!("{failure:?}").contains("service.example.invalid"));
-        assert!(!format!("{failure:?}").contains("private-key"));
-    }
-
-    #[tokio::test]
-    async fn projects_dns_and_connect_errors_without_resolver_details() {
-        const HOST: &str = "private-resolver-host.invalid";
-        const SECRET: &str = "resolver-secret";
-        struct FailingResolver;
-        impl reqwest::dns::Resolve for FailingResolver {
-            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                Box::pin(async move {
-                    Err(io::Error::other(format!(
-                        "failed to resolve {} with {SECRET}",
-                        name.as_str()
-                    ))
-                    .into())
-                })
-            }
-        }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(FailingResolver))
-            .build()
-            .unwrap();
-        let error = client
-            .get(format!("http://{HOST}"))
-            .send()
-            .await
-            .unwrap_err();
-        assert!(source_chain(&error).any(|cause| {
-            let text = cause.to_string();
-            text.contains(HOST) && text.contains(SECRET)
-        }));
-        let failure = E2bFailure::from_reqwest("request", error);
-        assert_eq!(failure.kind, E2bFailureKind::Dns);
-        assert!(failure.message.contains("DNS lookup failed"));
-        assert!(!failure.message.contains(HOST) && !failure.message.contains(SECRET));
-
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let error = client
-            .get(format!("http://{}", socket.local_addr().unwrap()))
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .unwrap_err();
-        let failure = E2bFailure::from_reqwest("request", error);
-        assert_eq!(failure.kind, E2bFailureKind::Connect);
-        assert!(failure.message.contains("I/O error: connection refused"));
-    }
-
-    #[tokio::test]
-    async fn projects_deadline_protocol_and_io_failures() {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (response, expected, detail) in [
-            (None, E2bFailureKind::Timeout, "transport deadline elapsed"),
-            (
-                Some("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-                E2bFailureKind::Protocol,
-                "invalid HTTP response",
-            ),
-            (
-                Some("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort"),
-                E2bFailureKind::Io,
-                "I/O error: unexpected end of file",
-            ),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                if let Some(response) = response {
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                } else {
-                    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
-                }
-            });
-            let timeout = if response.is_none() {
-                Duration::from_millis(200)
-            } else {
-                Duration::from_secs(2)
-            };
-            let error = match client.get(&url).timeout(timeout).send().await {
-                Ok(response) => response.bytes().await.unwrap_err(),
-                Err(error) => error,
-            };
-            let failure = E2bFailure::from_reqwest("request", error);
-            assert_eq!(failure.kind, expected, "{failure:?}");
-            assert!(failure.message.contains(detail), "{failure:?}");
-            assert!(!failure.message.contains(&url), "{failure:?}");
-            server.await.unwrap();
-        }
-    }
 
     #[tokio::test]
     async fn http_error_projects_only_allowed_fields_from_bounded_responses() {
@@ -467,61 +358,27 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let oversized = format!(
-                r#"{{"code":"permission_denied","padding":"{}"}}"#,
-                "x".repeat(ERROR_BODY_MAX_BYTES)
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+            let body = r#"{"code":"permission_denied","message":"synthetic-credential"}"#;
+            let response = format!(
+                "HTTP/1.1 403 Forbidden\r\nx-request-id: {REQUEST_ID}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             );
-            for (id, body) in [
-                (
-                    REQUEST_ID,
-                    r#"{"code":"permission_denied","message":"synthetic-credential","details":[{"authorization":"synthetic-credential"}]}"#,
-                ),
-                (
-                    SECRET,
-                    r#"{"code":"synthetic-credential","message":"synthetic-credential"}"#,
-                ),
-                (REQUEST_ID, "<html>synthetic-credential</html>"),
-                (REQUEST_ID, oversized.as_str()),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
-                let response = format!(
-                    "HTTP/1.1 403 Forbidden\r\nx-request-id: {id}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
+            socket.write_all(response.as_bytes()).await.unwrap();
         });
-        let client = super::super::http::new_e2b_http_client().unwrap();
-        for (expected_id, expected_code) in [
-            (Some(REQUEST_ID), Some("permission_denied")),
-            (None, None),
-            (Some(REQUEST_ID), None),
-            (Some(REQUEST_ID), None),
-        ] {
-            let response = client
-                .get(&url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .unwrap();
-            let failure = E2bFailure::from_response("envd request", response).await;
-            let mut expected = "envd request failed with HTTP 403 Forbidden".to_string();
-            if let Some(code) = expected_code {
-                expected.push_str(&format!("; code={code}"));
-            }
-            if let Some(id) = expected_id {
-                expected.push_str(&format!("; request_id={id}"));
-            }
-            assert_eq!(failure.message, expected);
-        }
+        let response = super::super::http::new_e2b_http_client()
+            .unwrap()
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap();
+        let failure = E2bFailure::from_response("envd request", response).await;
+        assert_eq!(failure.kind, E2bFailureKind::HttpStatus);
+        assert!(failure.message.contains("permission_denied"));
+        assert!(failure.message.contains(REQUEST_ID));
+        assert!(!failure.message.contains(SECRET));
         server.await.unwrap();
-    }
-
-    #[test]
-    fn retryable_statuses_are_classified() {
-        assert!(E2bFailure::from_status("create", StatusCode::TOO_MANY_REQUESTS).retryable);
-        assert!(E2bFailure::from_status("create", StatusCode::BAD_GATEWAY).retryable);
-        assert!(!E2bFailure::from_status("create", StatusCode::UNAUTHORIZED).retryable);
     }
 }

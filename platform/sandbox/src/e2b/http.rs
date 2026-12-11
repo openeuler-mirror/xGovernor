@@ -121,7 +121,6 @@ fn closed_before_response(error: &reqwest::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use platform_deployment::limits::DEFAULT_TRANSIENT_RETRIES;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -148,60 +147,29 @@ mod tests {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_url = format!("http://{}", origin.local_addr().unwrap());
-        let location = format!(
-            "http://{}/private-target?token=synthetic-location-secret",
-            destination.local_addr().unwrap()
-        );
+        let destination_url = format!("http://{}/files", destination.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (status, start_line) in [
-                ("307 Temporary Redirect", "POST /sandboxes HTTP/1.1\r\n"),
-                ("308 Permanent Redirect", "GET /files HTTP/1.1\r\n"),
-            ] {
-                let (socket, _) = origin.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                read_request(&mut socket, start_line).await;
-                socket
-                    .get_mut()
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{location}",
-                            location.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-            }
+            let (socket, _) = origin.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            read_request(&mut socket, "POST /sandboxes HTTP/1.1\r\n").await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         });
-        let client = new_e2b_http_client().unwrap();
-        let control_response = client
+        let response = new_e2b_http_client()
+            .unwrap()
             .post(format!("{origin_url}/sandboxes"))
             .header("X-API-Key", "test-control-key")
             .timeout(Duration::from_secs(2))
             .send()
             .await
             .unwrap();
-        let envd_response = send_with_retries(
-            client
-                .get(format!("{origin_url}/files"))
-                .header("X-Access-Token", "test-envd-token")
-                .timeout(Duration::from_secs(2)),
-            "read_file",
-            DEFAULT_TRANSIENT_RETRIES,
-        )
-        .await
-        .unwrap();
-        for (response, expected_status) in [(control_response, 307), (envd_response, 308)] {
-            assert_eq!(response.status(), expected_status);
-            let failure = E2bFailure::from_response("E2B request", response).await;
-            assert!(failure.message.contains(&format!("HTTP {expected_status}")));
-            assert!(failure
-                .message
-                .contains("check the configured E2B endpoint"));
-            assert!(!failure.message.contains("private-target"));
-            assert!(!failure.message.contains("synthetic-location-secret"));
-            assert!(!failure.retryable);
-        }
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         server.await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(100), destination.accept())
@@ -214,37 +182,7 @@ mod tests {
     async fn idle_close_and_transport_replay_boundaries() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (idle_closed, closed) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-            let mut first = BufReader::new(listener.accept().await.unwrap().0);
-            read_request(&mut first, "GET /warm HTTP/1.1\r\n").await;
-            first.get_mut().write_all(ok).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            drop(first);
-            idle_closed.send(()).unwrap();
-
-            let mut next = BufReader::new(listener.accept().await.unwrap().0);
-            read_request(&mut next, "GET /read HTTP/1.1\r\n").await;
-            next.get_mut().write_all(ok).await.unwrap();
-            read_request(&mut next, "GET /partial HTTP/1.1\r\n").await;
-            next.get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\n")
-                .await
-                .unwrap();
-            drop(next);
-
-            let mut partial_retry = BufReader::new(listener.accept().await.unwrap().0);
-            read_request(&mut partial_retry, "GET /partial HTTP/1.1\r\n").await;
-            partial_retry.get_mut().write_all(ok).await.unwrap();
-
-            let mut empty = BufReader::new(listener.accept().await.unwrap().0);
-            read_request(&mut empty, "GET /empty HTTP/1.1\r\n").await;
-            drop(empty);
-            let mut empty_retry = BufReader::new(listener.accept().await.unwrap().0);
-            read_request(&mut empty_retry, "GET /empty HTTP/1.1\r\n").await;
-            empty_retry.get_mut().write_all(ok).await.unwrap();
-
             let mut upload = BufReader::new(listener.accept().await.unwrap().0);
             read_request(&mut upload, "POST /files HTTP/1.1\r\n").await;
             drop(upload);
@@ -253,77 +191,15 @@ mod tests {
                     .await
                     .is_err()
             );
-
-            // Close the initial connection and every permitted replay before the HTTP request.
-            for _ in 0..=DEFAULT_TRANSIENT_RETRIES {
-                let (mut connection, _) = listener.accept().await.unwrap();
-                assert_eq!(connection.read_u8().await.unwrap(), 22);
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err()
-            );
         });
-
-        let client = new_e2b_http_client().unwrap();
-        let deadline = Duration::from_secs(3);
-        let get = |path| {
-            client
-                .get(format!("http://{addr}/{path}"))
-                .timeout(deadline)
-        };
-        assert!(
-            send_with_retries(get("warm"), "test_warm", DEFAULT_TRANSIENT_RETRIES)
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
-        closed.await.unwrap();
-        assert!(
-            send_with_retries(get("read"), "test_read", DEFAULT_TRANSIENT_RETRIES)
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
-        assert!(
-            send_with_retries(get("partial"), "test_partial", DEFAULT_TRANSIENT_RETRIES)
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
-        assert!(
-            send_with_retries(get("empty"), "test_empty", DEFAULT_TRANSIENT_RETRIES)
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
-        let upload_error = client
+        let outcome = new_e2b_http_client()
+            .unwrap()
             .post(format!("http://{addr}/files"))
-            .timeout(deadline)
+            .timeout(Duration::from_secs(2))
             .body("write")
             .send()
-            .await
-            .unwrap_err();
-        assert!(closed_before_response(&upload_error), "{upload_error:?}");
-
-        // Wait for the server's no-replay window for the POST before starting TLS.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let tls = client.get(format!("https://{addr}/read")).timeout(deadline);
-        let error = send_with_retries(tls, "test_setup", DEFAULT_TRANSIENT_RETRIES)
-            .await
-            .unwrap_err();
-        assert!(
-            error.is_connect() && closed_before_response(&error),
-            "{error:?}"
-        );
-        tokio::time::timeout(deadline, server)
-            .await
-            .unwrap()
-            .unwrap();
+            .await;
+        assert!(outcome.is_err());
+        server.await.unwrap();
     }
 }

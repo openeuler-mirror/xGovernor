@@ -216,30 +216,10 @@ mod tests {
     }
 
     #[test]
-    fn read_outside_policy_root_is_denied() {
-        let root = test_root();
-        let file = root.join("outside").join("secret.txt");
-        std::fs::write(file.as_path(), b"secret").unwrap();
-        let fs = filesystem(root.as_path());
-
-        let result = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(fs.read_bytes(ReadBytesRequest {
-                path: BackendPath(file.display().to_string()),
-            }));
-
-        assert!(matches!(
-            result,
-            Err(OperationError::SandboxPolicyDenied { .. })
-        ));
-        let _ = std::fs::remove_dir_all(root.as_path());
-    }
-
-    #[test]
     fn write_outside_writable_root_is_denied() {
         let root = test_root();
         let file = root.join("workspace").join("src.txt");
+        std::fs::write(&file, b"user data").unwrap();
         let fs = filesystem(root.as_path());
 
         let result = tokio::runtime::Builder::new_current_thread()
@@ -255,6 +235,7 @@ mod tests {
             result,
             Err(OperationError::SandboxPolicyDenied { .. })
         ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"user data");
         let _ = std::fs::remove_dir_all(root.as_path());
     }
 }

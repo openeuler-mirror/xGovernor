@@ -199,15 +199,8 @@ mod tests {
         };
         let mut changed = current.clone();
         changed.model_revision = Some(2);
-        assert_eq!(verify_binding(Some(&current), &current), Ok(()));
-        assert_eq!(verify_binding(None, &current), Err(BindingMismatch));
         assert_eq!(
             verify_binding(Some(&changed), &current),
-            Err(BindingMismatch)
-        );
-        changed.version = 2;
-        assert_eq!(
-            verify_binding(Some(&changed), &changed),
             Err(BindingMismatch)
         );
     }

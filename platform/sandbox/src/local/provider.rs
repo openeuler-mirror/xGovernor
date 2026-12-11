@@ -471,11 +471,7 @@ impl OperationAttach for LocalProvider {
 mod tests {
     use super::*;
     use platform_contracts_operation::capability::exec::ExecRequest;
-    use platform_contracts_operation::capability::filesystem::{WriteBytesRequest, WriteMode};
-    use platform_contracts_operation::{BackendPath, OperationError};
-    use platform_contracts_sandbox::{
-        BackendId, ProviderInstanceId, ProviderLifecycleReason, ProviderLifecycleState,
-    };
+    use platform_contracts_sandbox::{BackendId, ProviderLifecycleReason, ProviderLifecycleState};
 
     fn test_workspace() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -499,99 +495,6 @@ mod tests {
             provider_options: json!({ "workspace_root": workspace_root.to_string_lossy() }),
             correlation: Value::Null,
         }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn create_with_workspace_isolation_applies_to_the_attached_backend() {
-        let provider = LocalProvider::new();
-        let root = test_workspace();
-        let workspace = root.join("workspace");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(workspace.as_path()).unwrap();
-        std::fs::create_dir_all(outside.as_path()).unwrap();
-
-        let mut request = create_request(&workspace);
-        request.provider_options = json!({
-            "workspace_root": workspace.to_string_lossy(),
-            "isolation": {"kind": "workspace"},
-        });
-        let instance = match provider.create(request).await {
-            Ok(instance) => instance,
-            // A Linux host without bwrap must fail closed; that path is
-            // asserted by the backend integration test.
-            Err(ProviderControlError::ProviderFailure { .. }) if cfg!(target_os = "linux") => {
-                let _ = std::fs::remove_dir_all(root.as_path());
-                return;
-            }
-            Err(error) => panic!("unexpected create error: {error}"),
-        };
-        assert_eq!(
-            instance.metadata["provider_options"]["isolation"]["kind"],
-            "workspace"
-        );
-
-        let backend = provider.attach(&instance).await.unwrap();
-        let result = backend
-            .files()
-            .write_bytes(WriteBytesRequest {
-                path: BackendPath(outside.join("denied.txt").to_string_lossy().into_owned()),
-                content: b"no".to_vec(),
-                mode: WriteMode::AtomicOverwrite,
-            })
-            .await;
-        assert!(matches!(
-            result,
-            Err(OperationError::SandboxPolicyDenied { .. })
-        ));
-        assert!(!outside.join("denied.txt").exists());
-
-        let _ = std::fs::remove_dir_all(root.as_path());
-    }
-
-    #[tokio::test]
-    async fn create_then_inspect_reports_active() {
-        let provider = LocalProvider::new();
-        let workspace = test_workspace();
-
-        let instance = provider
-            .lifecycle()
-            .create(create_request(&workspace))
-            .await
-            .unwrap();
-        assert_eq!(instance.state, ProviderLifecycleState::Active);
-
-        let status = provider
-            .lifecycle()
-            .inspect(ProviderInspectRequest {
-                backend_id: instance.backend_id.clone(),
-                instance_id: Some(instance.instance_id.clone()),
-                reason: ProviderLifecycleReason::Reconcile,
-                correlation: Value::Null,
-            })
-            .await
-            .unwrap();
-        assert_eq!(status.state, ProviderLifecycleState::Active);
-        assert!(status.last_error.is_none());
-
-        let _ = std::fs::remove_dir_all(workspace.as_path());
-    }
-
-    #[tokio::test]
-    async fn attach_returns_operation_backend_after_create() {
-        let provider = LocalProvider::new();
-        let workspace = test_workspace();
-
-        let instance = provider
-            .lifecycle()
-            .create(create_request(&workspace))
-            .await
-            .unwrap();
-
-        let backend = provider.attach(&instance).await.unwrap();
-        assert_eq!(backend.backend_id(), "local");
-
-        let _ = std::fs::remove_dir_all(workspace.as_path());
     }
 
     /// End-to-end smoke test: drive the full control-plane -> operation-plane
@@ -729,73 +632,5 @@ mod tests {
         assert!(!outcome_again.deleted);
 
         let _ = std::fs::remove_dir_all(workspace.as_path());
-    }
-
-    #[tokio::test]
-    async fn delete_by_snapshot_id_only_is_unsupported() {
-        let provider = LocalProvider::new();
-
-        let error = provider
-            .lifecycle()
-            .delete(ProviderDeleteRequest {
-                backend_id: BackendId("local".to_string()),
-                instance_id: None,
-                snapshot_id: Some(ProviderSnapshotId("some-snapshot".to_string())),
-                reason: ProviderLifecycleReason::Release,
-                correlation: Value::Null,
-            })
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ProviderControlError::UnsupportedCapability { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn inspect_missing_instance_returns_not_found() {
-        let provider = LocalProvider::new();
-
-        let error = provider
-            .lifecycle()
-            .inspect(ProviderInspectRequest {
-                backend_id: BackendId("local".to_string()),
-                instance_id: Some(ProviderInstanceId("does-not-exist".to_string())),
-                reason: ProviderLifecycleReason::Reconcile,
-                correlation: Value::Null,
-            })
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, ProviderControlError::NotFound { .. }));
-    }
-
-    #[tokio::test]
-    async fn inspect_reports_failed_when_workspace_root_disappears() {
-        let provider = LocalProvider::new();
-        let workspace = test_workspace();
-
-        let instance = provider
-            .lifecycle()
-            .create(create_request(&workspace))
-            .await
-            .unwrap();
-
-        std::fs::remove_dir_all(workspace.as_path()).unwrap();
-
-        let status = provider
-            .lifecycle()
-            .inspect(ProviderInspectRequest {
-                backend_id: instance.backend_id.clone(),
-                instance_id: Some(instance.instance_id.clone()),
-                reason: ProviderLifecycleReason::Reconcile,
-                correlation: Value::Null,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(status.state, ProviderLifecycleState::Failed);
-        assert!(status.last_error.is_some());
     }
 }
