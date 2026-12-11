@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from install import COMMAND, FILES, STATE, install
+from install import COMMAND, FILES, PANEL, STATE, install
 import install_support
 
 
@@ -39,49 +39,48 @@ class InstallationTest(unittest.TestCase):
                 install(root)
             self.assertFalse(skill.exists())
 
-    def test_recover_interrupted_command_upgrade(self):
-        legacy_files = {name: source for name, source in FILES.items() if name != COMMAND}
+    def test_recover_interrupted_configuration_update(self):
         replace = install_support._replace
         for uninstall in (False, True):
             with self.subTest(uninstall=uninstall), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                command = root / COMMAND
                 state = root / STATE
-                with patch.dict(FILES, legacy_files, clear=True):
-                    install(root)
+                panel = root / PANEL
+                config = root / "updated.json"
+                install(root)
+                original_panel = panel.read_bytes()
 
                 def interrupt(path, data, **kwargs):
-                    if path == state and command.exists():
+                    if path == state and panel.read_bytes() != original_panel:
                         raise KeyboardInterrupt
                     replace(path, data, **kwargs)
 
                 with patch.object(install_support, "_replace", side_effect=interrupt):
                     with self.assertRaises(KeyboardInterrupt):
-                        install(root)
-                self.assertEqual(command.read_bytes(), FILES[COMMAND].read_bytes())
-                self.assertIn(str(command), json.loads(state.read_bytes())["pending"])
+                        install(root, config=config)
+                self.assertIn(str(config).encode(), panel.read_bytes())
+                self.assertIn(str(panel), json.loads(state.read_bytes())["pending"])
 
                 install(root, uninstall=uninstall)
                 if not uninstall:
-                    self.assertEqual(command.read_bytes(), FILES[COMMAND].read_bytes())
-                    self.assertIn(str(command), json.loads(state.read_bytes())["objects"])
+                    self.assertEqual(panel.read_bytes(), original_panel)
                     install(root, uninstall=True)
                 self.assertTrue(all(not path.exists() for path in (state, *(root / name for name in FILES))))
 
-    def test_legacy_uninstall_preserves_user_command(self):
-        legacy_files = {name: source for name, source in FILES.items() if name != COMMAND}
+    def test_incomplete_installation_manifest_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.dict(FILES, legacy_files, clear=True):
-                install(root)
+            install(root)
+            state = root / STATE
+            manifest = json.loads(state.read_bytes())
             command = root / COMMAND
-            command.parent.mkdir()
-            command.write_text("User command\n")
-            with self.assertRaisesRegex(ValueError, "Preserving"):
-                install(root)
-            install(root, uninstall=True)
-            self.assertEqual(command.read_text(), "User command\n")
-            self.assertFalse((root / STATE).exists())
+            del manifest["objects"][str(command)]
+            state.write_text(json.dumps(manifest))
+            original = command.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Unsupported plugin manifest"):
+                install(root, uninstall=True)
+            self.assertEqual(command.read_bytes(), original)
+            self.assertEqual(json.loads(state.read_bytes()), manifest)
 
     def test_algorithm_commands_are_owned_and_follow_reinstall(self):
         with tempfile.TemporaryDirectory() as temporary:

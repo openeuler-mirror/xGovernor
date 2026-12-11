@@ -99,8 +99,14 @@ def read_deployment(prefix):
     paths = deployment["paths"]
     if deployment["owner_uid"] != os.geteuid() or Path(paths["prefix"]) != prefix:
         raise ValueError("Deployment manifest does not belong to this installation")
-    if "files" not in deployment or "created_dirs" not in deployment:
-        raise ValueError("This deployment lacks a file-level manifest")
+    required = ("files", "created_dirs")
+    if deployment["name"] == "xg-go":
+        required += ("integration_files",)
+    for field in required:
+        if field not in deployment or (field == "integration_files" and not isinstance(deployment[field], dict)):
+            raise ValueError(
+                f"Unsupported deployment manifest ({field}); use the original release or install into a new prefix."
+            )
     return deployment
 
 
@@ -118,7 +124,7 @@ def command_link():
 
 def owned_integration_files(deployment):
     owned = set()
-    for entry, state in deployment.get("integration_files", {}).items():
+    for entry, state in deployment["integration_files"].items():
         try:
             if file_state(Path(entry)) == state:
                 owned.add(entry)
@@ -181,7 +187,7 @@ def deployment_dirs(prefix, deployment):
     if deployment["name"] == "xg-go":
         config = Path(paths["config"])
         allowed.update((*config.parents, Path(paths["credentials"])))
-        allowed.update(parent for entry in deployment.get("integration_files", {}) for parent in Path(entry).parents)
+        allowed.update(parent for entry in deployment["integration_files"] for parent in Path(entry).parents)
     directories = [Path(path) for path in deployment["created_dirs"]]
     for path in directories:
         if path in (Path("/"), Path.home()) or (path not in allowed and not path.is_relative_to(prefix)):
@@ -265,7 +271,9 @@ def uninstall(prefix):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
-    files += external_files(deployment) + list(map(Path, owned_integration_files(deployment)))
+    files += external_files(deployment)
+    if deployment["name"] == "xg-go":
+        files += list(map(Path, owned_integration_files(deployment)))
     for path in files:
         validate_file(path)
     if deployment["name"] == "xg-go":
@@ -504,7 +512,7 @@ def install(source, prefix, config, distribution, upgrade, journal, retired, loc
         old_dirs = []
         old_files = set()
 
-    owned = owned_integration_files(deployment)
+    owned = owned_integration_files(deployment) if upgrade and name == "xg-go" else set()
     create_journal(journal)
     staged = journal / "payload"
     staged.mkdir()
@@ -621,7 +629,9 @@ def main(*, upgrade_existing=False):
                 parser.error("Unsupported bundle")
             if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == Path.home():
                 parser.error("Installation prefix must be a dedicated directory separate from the bundle")
-            if distribution["machine"] != os.uname().machine or distribution.get("platform", "linux") != sys.platform:
+            if "platform" not in distribution:
+                parser.error("Unsupported release manifest (platform); use a bundle from the current release.")
+            if distribution["machine"] != os.uname().machine or distribution["platform"] != sys.platform:
                 parser.error("Bundle OS or architecture does not match this host")
             if name == "xg-go" and distribution["python"] != list(sys.version_info[:2]):
                 parser.error("Bundle requires the same Python major/minor version used to build its wheels")

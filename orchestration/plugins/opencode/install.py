@@ -30,7 +30,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     root = (config_dir or default).expanduser().absolute()
     sources = {root / name: source for name, source in FILES.items()}
     installation = Installation(root, "opencode", sources, uninstall=uninstall,
-                                added_paths=(root / COMMAND, root / REMOTE, root / PANEL, root / REPLAY), dynamic=lambda p: command_file(root / "commands", p))
+                                dynamic=lambda path: command_file(root / "commands", path))
     if not installation.active:
         return
     targets = installation.owned_paths if uninstall else sources
@@ -42,14 +42,12 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
 
     contents = {path: source.read_bytes() for path, source in sources.items()}
     # The viewer ships a browser/CommonJS module. OpenCode's TUI loader imports ESM.
-    if root / REPLAY in contents:
-        contents[root / REPLAY] = (b"export default (() => {\nconst module = { exports: {} };\n"
-                                   + contents[root / REPLAY] + b"\nreturn module.exports;\n})();\n")
-    if root / PANEL in contents:
-        cli = [launch_command(), *launch_args(config)[:-1]]
-        contents[root / PANEL] = contents[root / PANEL].replace(
-            b'const cli = ["xg-go"]', f"const cli = {json.dumps(cli)}".encode(), 1,
-        )
+    contents[root / REPLAY] = (b"export default (() => {\nconst module = { exports: {} };\n"
+                               + contents[root / REPLAY] + b"\nreturn module.exports;\n})();\n")
+    cli = [launch_command(), *launch_args(config)[:-1]]
+    contents[root / PANEL] = contents[root / PANEL].replace(
+        b'const cli = ["xg-go"]', f"const cli = {json.dumps(cli)}".encode(), 1,
+    )
     skill = root / "skills/xg-go/SKILL.md"
     contents[skill] = render_skill(sources[skill], algorithms)
     plugin = root / "plugins/xg-go.js"

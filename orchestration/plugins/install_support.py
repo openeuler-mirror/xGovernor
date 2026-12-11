@@ -89,7 +89,7 @@ def _digest(data: bytes) -> str:
 
 
 class Installation:
-    def __init__(self, root: Path, platform: str, paths, *, uninstall: bool, added_paths=(), dynamic=lambda _: False):
+    def __init__(self, root: Path, platform: str, paths, *, uninstall: bool, dynamic=lambda _: False):
         self.dynamic = dynamic
         self.uninstall = uninstall
         self.platform = platform
@@ -97,7 +97,6 @@ class Installation:
         self.original_state = read(self.state_path)
         self.originals = {}
         self.paths = tuple(paths)
-        self.previous_paths = tuple(path for path in self.paths if path not in added_paths)
         self.state, self.owned_paths = self._manifest(self.original_state)
         if self.state is not None and "pending" in self.state:
             self.original_state = self._restore_pending()
@@ -106,16 +105,21 @@ class Installation:
     def _manifest(self, data):
         if data is None:
             return None, self.paths
-        state = json.loads(data)
+        try:
+            state = json.loads(data)
+        except (UnicodeError, ValueError):
+            state = None
         if (isinstance(state, dict) and state.get("platform") == self.platform
                 and isinstance(state.get("objects"), dict)
                 and all(isinstance(digest, str) for digest in state["objects"].values())):
             paths = tuple(Path(path) for path in state["objects"])
             if (state["objects"].keys() == {str(path) for path in paths}
-                    and set(self.previous_paths) <= set(paths)
+                    and set(self.paths) <= set(paths)
                     and all(path in self.paths or self.dynamic(path) for path in paths)):
                 return state, paths
-        raise ValueError("Unrecognized xg-go installation manifest")
+        raise ValueError(
+            f"Unsupported plugin manifest ({STATE} objects); use the original release or start with a new integration."
+        )
 
     def _restore_pending(self) -> bytes | None:
         pending = self.state["pending"]

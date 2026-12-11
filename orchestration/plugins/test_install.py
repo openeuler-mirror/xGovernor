@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import install_support
 from dsh.install import install as install_dsh
-from opencode.install import COMMAND, PANEL, REMOTE, REPLAY, FILES as OPENCODE_FILES
+from opencode.install import COMMAND, PANEL, REMOTE, REPLAY
 from opencode.install import install as install_opencode
 from xiaoo.install import install as install_xiaoo
 
@@ -136,14 +136,12 @@ class PluginOwnershipTest(unittest.TestCase):
 
     def test_install_recovers_at_write_boundaries(self):
         platforms = (
-            (install_opencode, "plugins/xg-go.js", None, False),
-            (install_opencode, "plugins/xg-go.js", None, True),
-            (install_xiaoo, "mcp.json", b'{"mcpServers":{"other":{"command":"other"}}}', False),
-            (install_dsh, "cordis.patch.yml", b"# Keep the comment\n- id: other", False),
+            (install_opencode, "plugins/xg-go.js", None),
+            (install_xiaoo, "mcp.json", b'{"mcpServers":{"other":{"command":"other"}}}'),
+            (install_dsh, "cordis.patch.yml", b"# Keep the comment\n- id: other"),
         )
         replace = install_support._replace
-        legacy_files = {name: source for name, source in OPENCODE_FILES.items() if name not in (COMMAND, PANEL, REMOTE, REPLAY)}
-        for install, filename, original, upgrade in platforms:
+        for install, filename, original in platforms:
             with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HOME=directory):
                 home = Path(directory)
                 root = home / "platform"
@@ -169,13 +167,7 @@ class PluginOwnershipTest(unittest.TestCase):
                 def snapshot():
                     return tuple(install_support.read(path) for path in targets)
 
-                def prepare_upgrade():
-                    if upgrade:
-                        with patch.dict(OPENCODE_FILES, legacy_files, clear=True):
-                            install(root)
-
                 before = snapshot()
-                prepare_upgrade()
                 before_files = {path: install_support.read(path) for path in files}
                 install(root)
                 self.assertEqual(set(json.loads(state.read_bytes())["objects"]), owned)
@@ -183,14 +175,12 @@ class PluginOwnershipTest(unittest.TestCase):
                 install(root, uninstall=True)
                 self.assertEqual(snapshot(), before)
 
-                # The legacy fixtures already have the current plugin and Skill bytes.
-                writes = (state, root / PANEL, root / COMMAND, root / REMOTE, root / REPLAY, state) if upgrade else (state, *files, state)
+                writes = (state, *files, state)
                 for boundary in range(1, len(writes)):
                     for uninstall in (False, True):
                         with self.subTest(
-                            platform=filename, upgrade=upgrade, boundary=boundary, uninstall=uninstall,
+                            platform=filename, boundary=boundary, uninstall=uninstall,
                         ):
-                            prepare_upgrade()
                             interruption = OSError if boundary == 2 else KeyboardInterrupt
 
                             def interrupt(path, data, **kwargs):
