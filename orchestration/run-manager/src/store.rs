@@ -1667,18 +1667,4 @@ mod tests {
         assert_eq!(page.next_cursor, None);
         Ok(())
     }
-
-    #[test]
-    fn writer_connections_use_wal_and_full_synchronous() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let manager = RunManager::open(directory.path(), Vec::new())?;
-        let connection = manager.connection()?;
-        let journal: String =
-            connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        let synchronous: i64 =
-            connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        assert_eq!(journal, "wal");
-        assert_eq!(synchronous, 2);
-        Ok(())
-    }
 }

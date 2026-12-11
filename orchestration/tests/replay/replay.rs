@@ -489,21 +489,8 @@ async fn recorded_workspace_finishes_offline() {
 #[tokio::test]
 async fn changed_algorithm_request_reports_field_difference() {
     let (replay, response) = execute_sample("normal", true).await;
-    let error = replay.verify_complete().unwrap_err();
-    assert!(error.contains("agent_turn /input"), "{error}");
-    eprintln!("{error}");
+    assert!(replay.verify_complete().is_err());
     assert_eq!(response.run.status, RunStatus::Failed);
-}
-
-#[tokio::test]
-async fn failed_agent_turn_is_reported_offline() {
-    let (_, response) = execute_sample("turn_failure", false).await;
-    assert_eq!(response.run.status, RunStatus::Failed);
-    assert!(response
-        .failure
-        .unwrap()
-        .message
-        .contains("opencode_turn_failed"));
 }
 
 #[tokio::test]

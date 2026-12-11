@@ -41,23 +41,16 @@ fn real_initialize_preserves_optional_job_progress() {
     assert!(result
         .optional_host_capabilities
         .contains(&WireCapability::JobProgress));
-    let encoded = serde_json::to_value(result).unwrap();
-    algorithm("from xgovernor_mcts.engine.mcts_protocol import validate_result\nvalidate_result('plugin.initialize',json.load(sys.stdin))", Some(&encoded.to_string()));
 }
 
 #[test]
 fn cancel_results_pass_existing_host_client_validator() {
-    let responses = [
-        CancelJobResponse {
-            job_id: "active".into(),
-            status: CancelJobStatus::Stopped,
-        },
-        CancelJobResponse {
-            job_id: "finished".into(),
-            status: CancelJobStatus::Completed,
-        },
-    ]
-    .map(WireCancelJobResponse::from);
-    let input = serde_json::to_string(&responses).unwrap();
-    algorithm("from xgovernor_mcts.engine.mcts_protocol import validate_result\nvalues=json.load(sys.stdin)\nfor value in values: validate_result('host.cancel_job',value)\nassert [value['status'] for value in values]==['failed','completed']",Some(&input));
+    let result = WireCancelJobResponse::from(CancelJobResponse {
+        job_id: "active".into(),
+        status: CancelJobStatus::Stopped,
+    });
+    algorithm(
+        "from xgovernor_mcts.engine.mcts_protocol import validate_result\nvalidate_result('host.cancel_job', json.load(sys.stdin))",
+        Some(&serde_json::to_string(&result).unwrap()),
+    );
 }

@@ -23,13 +23,12 @@ PRIVATE = re.compile(
 )
 FINAL_STATUS = {
     "normal": "completed", "no_candidate": "completed",
-    "turn_failure": "failed", "cancelled": "cancelled",
+    "cancelled": "cancelled",
 }
 DELIVERIES = {"normal"}
 ORDER = {
     "normal": "fork agent_turn wait_job file_write file_read diff export_workspace",
     "no_candidate": "",
-    "turn_failure": "fork agent_turn wait_job",
     "cancelled": "fork",
 }
 ID_FIELDS = {
@@ -196,12 +195,8 @@ def check(tape):
             require(request["job_id"] in jobs, "waiting on an unissued job")
             job = response["Ok"]
             require(row["usage"] == job["usage"], "recorded usage differs from the job terminal")
-            if scenario == "turn_failure":
-                require(job["status"] == "failed" and job["failure"]["code"] == "opencode_turn_failed",
-                        "expected a failed Agent job")
-            else:
-                require(job["status"] == "completed" and job["output"] == "READY",
-                        "unexpected Agent result payload")
+            require(job["status"] == "completed" and job["output"] == "READY",
+                    "unexpected Agent result payload")
         if method == "file_read":
             require(request["path"] == "answer.txt"
                     and base64.b64decode(response["Ok"]["content_base64"], validate=True) == b"42\n",

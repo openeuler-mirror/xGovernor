@@ -1,6 +1,4 @@
 //! Reusable execution-interface cases. Call each with a fresh run fixture.
-#[cfg(feature = "test-support")]
-pub mod memory;
 
 use orchestration_contract::execution::*;
 

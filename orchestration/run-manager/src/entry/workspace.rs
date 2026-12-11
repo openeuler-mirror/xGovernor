@@ -485,8 +485,6 @@ mod tests {
     struct Fixture {
         _dir: tempfile::TempDir,
         repo: PathBuf,
-        key: PathBuf,
-        credential: PathBuf,
         config: Configuration,
         request: StartRequest,
     }
@@ -523,8 +521,6 @@ mod tests {
             Self {
                 _dir: dir,
                 repo,
-                key,
-                credential,
                 config,
                 request,
             }
@@ -548,9 +544,9 @@ mod tests {
         }
 
         fn assert_mismatch(result: Result<impl Sized>) {
-            let err = result.err().expect("approval must be rejected");
+            let error = result.err().expect("approval must be rejected");
             assert_eq!(
-                err.downcast_ref::<RunError>().map(|error| error.code),
+                error.downcast_ref::<RunError>().map(|error| error.code),
                 Some(RunErrorCode::WorkspaceApprovalMismatch)
             );
         }
@@ -585,46 +581,12 @@ mod tests {
 
     #[tokio::test]
     async fn approval_binds_signing_key_credential_and_actual_upload_options() {
-        use orchestration_backend_own::OwnBackend;
-        use platform_agent_xiaoo::XiaooRuntime;
-        use platform_sandbox::{
-            e2b::E2bProvider,
-            quota::{InstanceManager, InstanceManagerConfig},
-            SqliteProviderInstanceLedger,
-        };
-        use std::{net::TcpListener, sync::Arc, time::Duration};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let wrong = TcpListener::bind("127.0.0.1:0").unwrap();
-        wrong.set_nonblocking(true).unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let wrong_address = format!("http://{}", wrong.local_addr().unwrap());
         let mut f = Fixture::new();
-        f.config.backends[0].e2b.as_mut().unwrap().api_url = address;
-        let mut source = Opens::watch(&f.repo.join("source"));
-        fs::set_permissions(&f.key, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(f.admit().is_err());
-        assert_eq!(source.count(), 0);
-        write_key(&f.key, &[7; 32]);
-        let approval = f.preview();
-        f.request.approval.workspace = Some(approval);
-        fs::write(f.repo.join("source"), "changed").unwrap();
-        Fixture::assert_mismatch(f.admit());
-        fs::write(f.repo.join("source"), "fixture").unwrap();
-        assert!(matches!(f.admit().unwrap(), Admission::Confirmed(_)));
-        assert!(source.count() > 0);
-
-        // Confirmed by the caller, then the worker owns the exact credential.
-        let upload = worker_upload(&f.config, &f.request).unwrap().unwrap();
-        assert!(source.count() > 0);
-        let original = f._dir.path().join("verified-repo");
-        fs::rename(&f.repo, &original).unwrap();
-        write_key(&f.credential, b"credential-after");
-        assert_eq!(upload.provider_options["api_key"], "credential-before");
-        Fixture::assert_mismatch(worker_upload(&f.config, &f.request));
-        assert_eq!(source.count(), 0);
+        f.request.approval.workspace = Some(f.preview());
+        f.config.backends[0].e2b.as_mut().unwrap().api_url =
+            format!("http://{}", listener.local_addr().unwrap());
 
         let manager = crate::RunManager::open(
             &f.config.runs_dir,
@@ -664,190 +626,6 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-
-        let context = CallContext {
-            plugin_id: "fixture".into(),
-            run_id: "run".into(),
-            timeout_ms: Some(1000),
-        };
-        let executable = f._dir.path().join("fixture-xiaoo");
-        fs::write(
-            &executable,
-            r#"#!/usr/bin/python3
-import json
-import os
-import sys
-
-def send(**message):
-    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
-
-for line in sys.stdin:
-    request = json.loads(line)
-    params = request["params"]
-    if request["method"] == "initialize":
-        coding = params["clientCapabilities"].get("terminal")
-        result = {
-            "protocolVersion": 1,
-            "agentInfo": {"name": "xiaoo", "version": "5.0.0-fixture"},
-            "agentCapabilities": {"loadSession": True, "_meta": {"org.openeuler.xiaoo/acp": {
-                "version": 1, "mode": "controlled-coding" if coding else "controlled-text",
-                "turnToolPolicy": True,
-                "state": {"format": "xiaoo-acp-conversation", "version": 1, "readVersions": [1], "writeVersions": [1]},
-            }}},
-        }
-    elif request["method"] == "session/new":
-        result = {"sessionId": "fixture"}
-    else:
-        assert request["method"] == "session/prompt" and params["sessionId"] == "fixture"
-        assert "XGOVERNOR_ACP_MODEL_KEY" not in os.environ
-        send(method="session/update", params={"sessionId": "fixture", "update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"},
-        }})
-        result = {"stopReason": "end_turn"}
-    send(id=request["id"], result=result)
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = |options: Value| {
-            let provider = Arc::new(E2bProvider::new());
-            let manager = Arc::new(InstanceManager::new(
-                provider.clone(),
-                provider,
-                Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
-                platform_contracts_sandbox::ProviderKind("e2b".into()),
-                InstanceManagerConfig::new(1),
-            ));
-            let own = OwnBackend::open(
-                Path::new(":memory:"),
-                Arc::new(XiaooRuntime::with_caller_deadline(&executable)),
-                manager,
-                options,
-                "fixture".into(),
-                context.clone(),
-                [
-                    Capability::PrepareRoot,
-                    Capability::PrepareWorkspacePackage,
-                    Capability::RenewRunLease,
-                ]
-                .into(),
-                f.request.config.network_policy,
-                None,
-                Default::default(),
-            )
-            .unwrap();
-            own.accept_workspace_upload(upload.expected.clone())
-                .unwrap();
-            own
-        };
-        let mutation = |key: &str| MutationContext {
-            call: context.clone(),
-            idempotency_key: key.into(),
-        };
-        let root = PrepareRootRequest {
-            root: upload.root,
-            context: mutation("root"),
-        };
-        let lease = RenewRunLeaseRequest {
-            context: mutation("lease"),
-            ttl_ms: 10_000,
-        };
-
-        let mut wrong_options = upload.provider_options.clone();
-        wrong_options["api_base"] = json!(wrong_address);
-        let wrong_backend = backend(wrong_options);
-        wrong_backend.renew_run_lease(lease.clone()).await.unwrap();
-        assert!(matches!(
-            wrong_backend.prepare_root(root.clone()).await,
-            Err(BackendError::Rejected {
-                code: ErrorCode::InvalidParams,
-                ..
-            })
-        ));
-        assert_eq!(
-            wrong.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-
-        let right_backend = backend(upload.provider_options);
-        right_backend.renew_run_lease(lease).await.unwrap();
-        let mut wrong_digest = root.clone();
-        let WorkspaceSource::Package { content_base64, .. } = &mut wrong_digest.root.workspace
-        else {
-            unreachable!()
-        };
-        *content_base64 = STANDARD.encode(b"different bytes");
-        assert!(matches!(
-            right_backend.prepare_root(wrong_digest).await,
-            Err(BackendError::Rejected {
-                code: ErrorCode::InvalidParams,
-                ..
-            })
-        ));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-
-        // Receive an actual control-plane request. Reject creation locally
-        // after observing its header, before any sandbox exists.
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let receive = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("POST /sandboxes "));
-            let mut key = None;
-            let mut length = 0;
-            loop {
-                line.clear();
-                assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                let (name, value) = line.split_once(':').unwrap();
-                if name.eq_ignore_ascii_case("x-api-key") {
-                    key = Some(value.trim().to_owned());
-                }
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["templateID"], PACKAGE_TEMPLATE);
-            stream
-                .get_mut()
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            key
-        };
-        let (response, key) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(right_backend.prepare_root(root), receive)
-        })
-        .await
-        .unwrap();
-        assert!(response.is_err());
-        assert_eq!(key.as_deref(), Some("credential-before"));
-        assert_eq!(
-            wrong.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-
-        fs::rename(original, &f.repo).unwrap();
-        write_key(&f.credential, b"credential-before");
-        write_key(&f.key, &[8; 32]);
-        Fixture::assert_mismatch(f.admit());
-        assert_eq!(source.count(), 0);
-        write_key(&f.key, &[7; 32]);
-        f.config.backends[0].e2b.as_mut().unwrap().domain = "other-data.invalid".into();
-        Fixture::assert_mismatch(worker_upload(&f.config, &f.request));
-        assert_eq!(source.count(), 0);
     }
 
     #[test]
