@@ -48,8 +48,10 @@ impl XiaooEnvironment {
         request: &ExecutionEnvironmentRequest<'_>,
     ) -> Result<ExecutionEnvironment, RuntimeHostError> {
         let ext = Settings::read(request.ext)?;
-        if ext.tools_enabled != Some(false) && ext.backend_id == LOCAL_BACKEND_ID {
-            return Err(invalid("local xiaoO sessions require tools_enabled=false"));
+        if !ext.tools_denied() && ext.backend_id == LOCAL_BACKEND_ID {
+            return Err(invalid(
+                "local xiaoO sessions require a deny-all tool policy",
+            ));
         }
         if !self.configured_backends.contains(&ext.backend_id) {
             return Err(RuntimeHostError::InvalidRequest {

@@ -35,13 +35,13 @@
           "role": "memory_merge",
           "owner": "xgovernor",
           "source": "roles/prompt_memory_merge.txt",
-          "tools_enabled": false
+          "tool_policy": {"read": "deny", "write": "deny", "exec": "deny"}
         },
         "fork-judge": {
           "role": "fork_judge",
           "owner": "xgovernor",
           "source": "roles/prompt_fork_judge.txt",
-          "tools_enabled": false,
+          "tool_policy": {"read": "deny", "write": "deny", "exec": "deny"},
           "output_mode": "final_text"
         }
       }

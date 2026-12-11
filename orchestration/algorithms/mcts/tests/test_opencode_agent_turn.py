@@ -94,6 +94,22 @@ class _WaitHost:
 
 
 class AgentTurnExecTests(unittest.TestCase):
+    def test_memory_merge_disables_session_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = FakeSessionApi()
+            adapter = OpenCodeAdapter(session_api=sessions, profiles=load_agent_profiles("generic"))
+            waiter = _WaitHost(adapter)
+            state = adapter.create_root_snapshot(repo=str(_init_repo(root)), output_dir=str(root / "out"))
+            branch = adapter.fork(state, timeout_ms=1000, idempotency_key="fork")["branch_id"]
+            receipt = adapter.agent_turn(
+                branch, "Merge findings", timeout_ms=1000, idempotency_key="merge", profile="memory-merge",
+            )
+            waiter.wait_job(receipt)
+            permissions = sessions.sessions[adapter.branches[branch].session_id].permissions
+            self.assertIn({"action": "*", "resource": "*", "effect": "deny"}, permissions)
+            self.assertTrue(all(rule["effect"] == "deny" for rule in permissions))
+
     def test_selector_reads_latest_text_from_current_turn(self) -> None:
         final = '{"evaluations": []}'
         with tempfile.TemporaryDirectory() as tmp:

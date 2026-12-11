@@ -2,11 +2,15 @@ use crate::{schema::*, Client, Limits, Permissions};
 use async_trait::async_trait;
 use platform_agent_support::OperationExecutionExt;
 use platform_contracts_agent::*;
+use platform_execution::ToolPolicyContext;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
 };
 use tokio::{
     process::Command,
@@ -15,12 +19,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod operations;
+mod state;
 use operations::AcpOperations;
+pub use state::AcpStateTransfer;
 
 /// Configures the Agent process launched for each execution instance.
 pub trait AcpAgent: Send + Sync {
     fn kind(&self) -> &str;
     fn command(&self, cwd: &Path, instance: &str) -> Result<Command, RuntimeError>;
+    fn state_transfer(&self) -> Option<AcpStateTransfer> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -28,11 +37,13 @@ struct ActiveTurn {
     session: SessionId,
     id: String,
     cancel: CancellationToken,
+    policy: ToolPolicyContext,
 }
 
 #[derive(Default)]
 struct AcpPermissions {
     turn: StdMutex<Option<ActiveTurn>>,
+    rejected: AtomicBool,
 }
 
 #[async_trait]
@@ -41,18 +52,40 @@ impl Permissions for AcpPermissions {
         &self,
         request: RequestPermissionRequest,
     ) -> Result<RequestPermissionResponse, Error> {
-        if !self
+        let turn = self
             .turn
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|turn| turn.session == request.session_id)
-        {
-            return Err(Error::invalid_params());
-        }
-        let option = match request.tool_call.fields.kind {
-            None | Some(ToolKind::Other) => PermissionOptionKind::RejectOnce,
-            _ => PermissionOptionKind::AllowOnce,
+            .clone()
+            .filter(|turn| turn.session == request.session_id)
+            .ok_or_else(Error::invalid_params)?;
+        let fields = request.tool_call.fields;
+        let decide = |category| {
+            turn.policy.decide(ToolPermission {
+                category,
+                title: fields.title.unwrap_or_default(),
+                paths: fields
+                    .locations
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|location| location.path.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        };
+        let decision = match fields.kind {
+            Some(ToolKind::Read | ToolKind::Search) => decide(ToolCategory::Read).await,
+            Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
+                decide(ToolCategory::Write).await
+            }
+            Some(ToolKind::Execute) => decide(ToolCategory::Exec).await,
+            Some(ToolKind::Think | ToolKind::SwitchMode | ToolKind::Fetch) => {
+                PermissionDecision::Allow
+            }
+            _ => PermissionDecision::Reject,
+        };
+        let option = match decision {
+            PermissionDecision::Allow => PermissionOptionKind::AllowOnce,
+            PermissionDecision::Reject => PermissionOptionKind::RejectOnce,
         };
         let allowed = request
             .options
@@ -62,6 +95,19 @@ impl Permissions for AcpPermissions {
         Ok(RequestPermissionResponse::new(
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(allowed.option_id)),
         ))
+    }
+
+    fn written(&self, request: &RequestPermissionRequest, outcome: &RequestPermissionOutcome) {
+        let RequestPermissionOutcome::Selected(selected) = outcome else {
+            return;
+        };
+        let rejected = request.options.iter().any(|option| {
+            option.option_id == selected.option_id
+                && option.kind == PermissionOptionKind::RejectOnce
+        });
+        if rejected {
+            self.rejected.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -122,7 +168,15 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
     }
 
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
-        BTreeSet::new()
+        if self.agent.state_transfer().is_some() {
+            [RuntimeCapability::StateExport].into()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    fn supports_tool_policy(&self) -> bool {
+        true
     }
 
     async fn start(
@@ -130,11 +184,16 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        if request.state.is_some() {
-            return Err(RuntimeError::UnsupportedCapability {
-                capability: "state_import".into(),
-            });
-        }
+        let state = if let Some(state) = &request.state {
+            let transfer = self
+                .agent
+                .state_transfer()
+                .ok_or_else(|| unsupported_state("state_import"))?;
+            state.validate(self.runtime_kind(), 1)?;
+            Some((transfer, &state.state))
+        } else {
+            None
+        };
         let permissions = Arc::<AcpPermissions>::default();
         let operations = Arc::new(AcpOperations {
             backend: context.operation_backend,
@@ -143,6 +202,13 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         });
         let cwd = operations.cwd();
         let mut command = self.agent.command(cwd, &request.runtime_id)?;
+        let restore = match state {
+            Some((transfer, state)) => Some(
+                state::Restore::prepare(transfer, &self.agent, cwd, &request.runtime_id, state)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut client = Client::spawn(
             &mut command,
             Limits::default(),
@@ -161,11 +227,16 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             )
             .await
             .map_err(unavailable)?;
-        let id = client
-            .new_session(NewSessionRequest::new(cwd))
-            .await
-            .map_err(unavailable)?
-            .session_id;
+        let id = match restore {
+            Some(restore) => restore.load(&mut client, cwd).await?,
+            None => {
+                client
+                    .new_session(NewSessionRequest::new(cwd))
+                    .await
+                    .map_err(unavailable)?
+                    .session_id
+            }
+        };
         self.sessions.lock().await.insert(
             request.runtime_id,
             Arc::new(Session {
@@ -213,7 +284,9 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
         let session = self.session(&request.runtime_id).await?;
         let client = session.idle()?;
+        let policy = ToolPolicyContext::from_turn(&request)?;
         let turn = ActiveTurn {
+            policy,
             session: session.id.clone(),
             id: request.turn_id,
             cancel: CancellationToken::new(),
@@ -224,7 +297,9 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             .begin_turn(&turn.id)
             .await
             .map_err(unavailable)?;
-        *session.operations.permissions.turn.lock().unwrap() = Some(turn.clone());
+        let permissions = &session.operations.permissions;
+        permissions.rejected.store(false, Ordering::Release);
+        *permissions.turn.lock().unwrap() = Some(turn.clone());
         let (events, receiver) = mpsc::channel(64);
         tokio::spawn(run_turn(session, client, turn, request.text, events));
         Ok(receiver)
@@ -251,6 +326,31 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             turn.cancel.cancel();
         }
         Ok(())
+    }
+
+    async fn export_state(&self, id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
+        let session = self.session(id).await?;
+        let transfer = self
+            .agent
+            .state_transfer()
+            .ok_or_else(|| unsupported_state("state_export"))?;
+        let mut client = session.idle()?;
+        let state = transfer
+            .export(
+                &self.agent,
+                &mut client,
+                session.operations.cwd(),
+                id,
+                &session.id,
+            )
+            .await?;
+        RuntimeStateSnapshot::try_new(self.runtime_kind(), 1, &state)
+    }
+}
+
+fn unsupported_state(capability: &str) -> RuntimeError {
+    RuntimeError::UnsupportedCapability {
+        capability: capability.into(),
     }
 }
 
@@ -286,7 +386,6 @@ async fn run_turn(
     if !settled {
         client.terminate().await;
     }
-    drop(client);
     if !text.is_empty() {
         let _ = events
             .send(RuntimeEvent::OutputDelta {
@@ -296,6 +395,14 @@ async fn run_turn(
             })
             .await;
     }
+    let policy_rejected = settled
+        && !cancelled
+        && session
+            .operations
+            .permissions
+            .rejected
+            .load(Ordering::Acquire);
+    drop(client);
     let mut usage = RuntimeUsage::default();
     let outcome = reply.ok().and_then(|reply| {
         if let Some(report) = reply.usage {
@@ -307,6 +414,9 @@ async fn run_turn(
         }
         Some(match reply.stop_reason {
             _ if cancelled => RuntimeTurnOutcome::Cancelled,
+            StopReason::EndTurn | StopReason::Cancelled if policy_rejected => {
+                RuntimeTurnOutcome::PolicyRejected
+            }
             StopReason::EndTurn => RuntimeTurnOutcome::Complete,
             StopReason::Cancelled => RuntimeTurnOutcome::Cancelled,
             StopReason::MaxTokens => RuntimeTurnOutcome::ModelOutputLimit,

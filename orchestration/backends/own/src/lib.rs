@@ -1474,7 +1474,20 @@ impl ExecutionBackend for OwnBackend {
                 "runtime profiles are not configured",
             ));
         }
+        if r.tool_policy
+            .is_some_and(|policy| policy != Default::default())
+            && !self.0.runtime.supports_tool_policy()
+        {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "runtime does not support categorized tool policy",
+            ));
+        }
         let b = self.clone();
+        let broker = execution::PERMISSION_BROKER
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         let request = r.clone();
         let result = self.mutation(&r.context, "host.agent_turn", &r, async move {
             b.branch(&request.branch_id)?;
@@ -1489,14 +1502,18 @@ impl ExecutionBackend for OwnBackend {
                 pending: None,
             };
             b.0.store.put("job", &job, &record)?;
+            let mut ext = RuntimeExtensions::new();
+            if let Some(policy) = request.tool_policy {
+                ext.insert("tool_policy".into(), serde_json::json!({"policy":policy,"run_id":request.context.call.run_id}));
+            }
             let input = RuntimeTurnRequest {
                 runtime_id: request.branch_id.clone(), turn_id: job.clone(),
                 text: request.input, entry: Default::default(), model: None,
                 binding: b.agent_binding(b.0.llm.as_ref()),
-                reasoning_effort: None, ext: Default::default(),
+                reasoning_effort: None, ext,
             };
-            let mut events = match execution::submit_turn(
-                &b.0.turns, b.0.runtime.as_ref(), input,
+            let mut events = match execution::PERMISSION_BROKER.scope(
+                broker, execution::submit_turn(&b.0.turns, b.0.runtime.as_ref(), input),
             ).await {
                 Ok(events) => events,
                 Err(reason) => {
@@ -1635,6 +1652,7 @@ fn completed_turn(
 ) -> JobState {
     let truncated = outcome == RuntimeTurnOutcome::ModelOutputLimit;
     let outcome = match outcome {
+        RuntimeTurnOutcome::PolicyRejected => Some(AgentTurnOutcome::PolicyRejected),
         RuntimeTurnOutcome::MaxTurns => Some(AgentTurnOutcome::MaxTurns),
         RuntimeTurnOutcome::ModelOutputLimit => Some(AgentTurnOutcome::ModelOutputLimit),
         _ => None,

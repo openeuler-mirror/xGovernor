@@ -9,6 +9,7 @@ pub struct Limits {
     pub git_clone_timeout_ms: Option<u64>,
     pub e2b_bootstrap: platform_deployment::limits::BootstrapLimits,
     pub transient_retries: Option<u32>,
+    pub permission_timeout_ms: Option<u64>,
     pub host_operation_timeout_ms: Option<u64>,
     pub evaluation_timeout_s: Option<u64>,
     pub task_operation_timeout_ms: Option<u64>,
@@ -37,6 +38,7 @@ impl Limits {
         self.agent().validate()?;
         self.workspace.validate()?;
         if [
+            self.permission_timeout_ms,
             self.host_operation_timeout_ms,
             self.recording_max_bytes,
             self.git_clone_timeout_ms,

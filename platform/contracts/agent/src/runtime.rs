@@ -35,6 +35,9 @@ pub trait AgentRuntime: Send + Sync {
 
     fn runtime_kind(&self) -> &str;
     fn capabilities(&self) -> BTreeSet<RuntimeCapability>;
+    fn supports_tool_policy(&self) -> bool {
+        false
+    }
 
     /// Validate a deployment-resolved model before allocating execution resources.
     fn validate_model(&self, model: Option<&crate::ResolvedModel>) -> Result<(), RuntimeError> {

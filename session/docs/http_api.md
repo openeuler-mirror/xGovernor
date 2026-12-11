@@ -248,10 +248,14 @@
 | `output_delta`          | `stream_id`、`sequence`、`delta`                                                                  | 增量文本输出                                                   |
 | `tool_activity`         | `activity_id`、`phase`（begin/end）、`name`、`status`（running/succeeded/failed/cancelled）、`summary?` | 归一化工具活动                                                  |
 | `interaction_requested` | `interaction_id`、`interaction_kind`、`prompt`、`options[]`、`ext`                                  | runtime 请求用户交互；用 §4 的 interactions 路由应答                  |
-| `turn_completed`        | `outcome`（complete/max_turns/model_output_limit/cancelled）、`usage`                                | 软终态                                                      |
+| `turn_completed`        | `outcome`、`usage` | 本轮对话已结束，查看 `outcome` 了解原因。 |
 | `turn_failed`           | `error{code,message,retryable,details}`、`usage`                                                 | 硬终态。含服务端合成的 `event_stream_closed`（runtime 事件流未发终态即关闭时兜底） |
 | `extension`             | `namespace`、`payload`                                                                           | runtime 专有事件的命名空间透传，客户端按 `runtime_kind` 决定是否解释           |
 
+
+收到 `turn_completed` 时，`outcome` 为 `policy_rejected` 表示工具请求被拒绝。该工具没有执行，本轮对话就此结束。
+
+其他结束原因包括正常完成（`complete`）、达到轮数上限（`max_turns`）、达到模型输出上限（`model_output_limit`）和取消（`cancelled`）。
 
 每个被接受的 turn 的完整事件流以 `turn_completed` 或 `turn_failed` 收尾。服务在发送终态前保存会话状态。
 

@@ -43,7 +43,6 @@ const STATE_SCHEMA_VERSION: u32 = 2;
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     backend_id: String,
-    tools_enabled: Option<bool>,
     allow_interaction: Option<bool>,
     system_prompt: Option<String>,
     max_turns: Option<u32>,
@@ -55,7 +54,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             backend_id: String::new(),
-            tools_enabled: None,
             allow_interaction: None,
             system_prompt: None,
             max_turns: None,
@@ -66,6 +64,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn tools_denied(&self) -> bool {
+        self.tool_policy
+            .as_ref()
+            .is_some_and(ToolPolicy::denies_all)
+    }
+
     fn read(ext: &RuntimeExtensions) -> Result<Self, RuntimeHostError> {
         let Some(value) = ext.get(EXT_NAMESPACE) else {
             return Ok(Self::default());
@@ -433,7 +437,7 @@ impl AgentRuntime for XiaooRuntime {
     ) -> BTreeSet<RuntimeCapability> {
         let mut capabilities = self.capabilities();
         if Settings::read(&context.ext).is_ok_and(|settings| {
-            settings.tools_enabled != Some(false) && settings.allow_interaction == Some(true)
+            !settings.tools_denied() && settings.allow_interaction == Some(true)
         }) {
             capabilities.insert(RuntimeCapability::Interaction);
         }

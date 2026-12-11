@@ -269,10 +269,11 @@ def load_agent_profiles(
         source = resolve_profile_source(mode, name, manifest=manifest)
         prompt = source.read_text(encoding="utf-8") if source.is_file() else ""
         output_mode = config.get("output_mode")
+        policy = config.get("tool_policy", {})
         loaded[name] = AgentProfile(
             name=name,
             prompt=prompt.replace(SANDBOX_REPO, prompt_repo),
-            tools_enabled=config.get("tools_enabled", True) is not False,
+            tools_enabled=not all(policy.get(kind) == "deny" for kind in ("read", "write", "exec")),
             output_mode=output_mode if isinstance(output_mode, str) else None,
             prompt_metadata=config.get("prompt_metadata"),
         )

@@ -1,4 +1,5 @@
 use crate::*;
+use platform_contracts_agent::{ToolEffect, ToolPolicy as CategoryPolicy};
 
 const TOOLS: &[&str] = &[
     "ask_user_question",
@@ -14,12 +15,26 @@ const TOOLS: &[&str] = &[
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ToolPolicy {
+    read: ToolEffect,
+    write: ToolEffect,
+    exec: ToolEffect,
     allow: Option<BTreeSet<String>>,
     deny: Option<BTreeSet<String>>,
 }
 
 impl ToolPolicy {
-    fn validate(&self) -> Result<(), RuntimeError> {
+    pub fn denies_all(&self) -> bool {
+        [self.read, self.write, self.exec] == [ToolEffect::Deny; 3]
+    }
+
+    pub(super) fn validate_categories(&self) -> Result<(), RuntimeError> {
+        if !self.denies_all() && [self.read, self.write, self.exec] != [ToolEffect::Allow; 3] {
+            return Err(unsupported("categorized_tool_policy").into());
+        }
+        Ok(())
+    }
+
+    fn validate_names(&self) -> Result<(), RuntimeError> {
         if self
             .allow
             .iter()
@@ -58,7 +73,7 @@ impl Role {
     pub fn resolve(settings: &Settings, coding: bool) -> Result<Self, RuntimeError> {
         let policy = settings.tool_policy.as_ref();
         if let Some(policy) = policy {
-            policy.validate()?;
+            policy.validate_names()?;
         }
         if settings.max_turns == Some(0)
             || settings
@@ -71,7 +86,9 @@ impl Role {
         Ok(Self {
             system_prompt: settings.system_prompt.clone(),
             max_turns: settings.max_turns,
-            tools: policy.map(|policy| policy.select(&Self::builtins(coding))),
+            tools: policy
+                .filter(|policy| policy.allow.is_some() || policy.deny.is_some())
+                .map(|policy| policy.select(&Self::builtins(coding))),
         })
     }
 
@@ -87,7 +104,7 @@ impl Role {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct MessagePolicy {
-    tools_enabled: Option<bool>,
+    tool_policy: CategoryPolicy,
 }
 
 pub(crate) fn turn_tools_off(ext: &RuntimeExtensions) -> Result<bool, RuntimeError> {
@@ -96,7 +113,10 @@ pub(crate) fn turn_tools_off(ext: &RuntimeExtensions) -> Result<bool, RuntimeErr
     };
     let options: MessagePolicy = serde_json::from_value(value.clone())
         .map_err(|_| invalid("invalid ext.xiaoo message policy"))?;
-    Ok(options.tools_enabled == Some(false))
+    if ![CategoryPolicy::default(), CategoryPolicy::DENY_ALL].contains(&options.tool_policy) {
+        return Err(unsupported("categorized_tool_policy").into());
+    }
+    Ok(options.tool_policy == CategoryPolicy::DENY_ALL)
 }
 
 pub(crate) fn launch_config(

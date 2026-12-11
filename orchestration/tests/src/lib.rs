@@ -168,6 +168,7 @@ pub async fn agent_turn(f: &Fixture<'_>) {
             branch_id: branch.clone(),
             input: f.turn_input.clone(),
             profile: None,
+            tool_policy: None,
         })
         .await
         .unwrap();
