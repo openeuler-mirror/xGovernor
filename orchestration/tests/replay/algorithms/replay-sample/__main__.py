@@ -48,8 +48,12 @@ def run_case(case):
         notify("plugin.completed", result={"summary": "No candidate", "stop_reason": case})
         return
 
-    branch = request("host.fork", parent_state_id=run["root_state_id"],
-                     idempotency_key="solution-fork", offline=True)["branch_id"]
+    fork_params = {"parent_state_id": run["root_state_id"], "idempotency_key": "solution-fork"}
+    if case == "normal":
+        error = call_host("host.fork", **fork_params, offline=False)["error"]
+        assert error["code"] == -32602
+        assert "Unsupported host.fork parameters (offline)" in error["message"]
+    branch = request("host.fork", **fork_params)["branch_id"]
     if case == "cancelled":
         notify("plugin.progress", summary="Waiting for cancellation")
         cancellation = receive()

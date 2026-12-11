@@ -12,11 +12,8 @@ spelling. Algorithm-specific configuration belongs in
 The backend's `execution::ForkRequest.network_policy` is a required
 `NetworkPolicy` with no default. Run management loads the effective policy from
 the persisted run record (resolved task default or user override).
-`rpc::HostForkParams` alone retains the legacy `offline` boolean.
-`into_backend_request(&recorded_config)` clamps it to the run policy: an offline
-run stays offline when the algorithm sends false or omits the field. An online
-run may request an offline branch. Run management must authorize the run ID and
-load its record before mapping; algorithm-supplied configuration is not trusted.
+Algorithm plugins cannot pass `offline` to `host.fork`. Run management
+authorizes the run ID and applies the persisted policy to every branch.
 Host-initiated branches, including scoring and official evaluation, use
 `RunConfig::fork_request` with that same recorded configuration, regardless of
 whether conversation history is inherited. There is no evaluation exception.

@@ -1432,7 +1432,18 @@ impl<'a> Worker<'a> {
         }
         let result = match method {
             "host.fork" => {
-                let params: HostForkParams = serde_json::from_value(params.clone())?;
+                let params: HostForkParams =
+                    serde_json::from_value(params.clone()).map_err(|error| {
+                        let diagnostic = error.to_string();
+                        let field = diagnostic
+                            .strip_prefix("unknown field `")
+                            .or_else(|| diagnostic.strip_prefix("missing field `"))
+                            .and_then(|tail| tail.split_once('`'))
+                            .map(|(name, _)| name)
+                            .filter(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+                            .unwrap_or("params");
+                        format!("Unsupported host.fork parameters ({field}); use a matching algorithm plugin or its original release.")
+                    })?;
                 let request = self
                     .ledger(move |manager, _| manager.fork_request(params))
                     .await?;

@@ -30,9 +30,6 @@ fn wire_fork() -> serde_json::Value {
 fn backend_fork_requires_recorded_network_policy() {
     let mut params = wire_fork();
     params["inherit_history"] = json!(true);
-    // The backend cannot accidentally accept the permissive legacy wire input.
-    assert!(serde_json::from_value::<ForkRequest>(params.clone()).is_err());
-    params["offline"] = json!(false);
     assert!(serde_json::from_value::<ForkRequest>(params).is_err());
 
     let wire: HostForkParams = serde_json::from_value(wire_fork()).unwrap();
@@ -48,39 +45,30 @@ fn backend_fork_requires_recorded_network_policy() {
 }
 
 #[test]
-fn algorithm_offline_flag_can_only_tighten_recorded_policy() {
+fn algorithm_forks_inherit_policy_with_or_without_history() {
     let config = recorded_config(NetworkPolicy::Offline);
     let mut params = wire_fork();
-    for offline in [None, Some(false)] {
-        if let Some(value) = offline {
-            params["offline"] = json!(value);
-        }
+    for inherit_history in [true, false] {
+        params["inherit_history"] = json!(inherit_history);
         let call: HostCall =
             serde_json::from_value(json!({"method": "host.fork", "params": params})).unwrap();
         let HostCall::Fork(wire) = call else {
             panic!("expected fork mapping");
         };
-        assert_eq!(
-            wire.into_backend_request(&config).network_policy,
-            NetworkPolicy::Offline
-        );
+        let request = wire.into_backend_request(&config);
+        assert_eq!(request.network_policy, NetworkPolicy::Offline);
+        assert_eq!(request.inherit_history, inherit_history);
     }
-    params["offline"] = json!(true);
-    let wire: HostForkParams = serde_json::from_value(params).unwrap();
-    assert_eq!(
-        wire.into_backend_request(&recorded_config(NetworkPolicy::AllowInternet))
-            .network_policy,
-        NetworkPolicy::Offline
-    );
 }
 
 #[test]
 fn evaluation_forks_use_recorded_policy_without_history_exception() {
     let wire: HostForkParams = serde_json::from_value(wire_fork()).unwrap();
     let config = recorded_config(NetworkPolicy::Offline);
+    let context = wire.into_backend_request(&config).context;
     // Scoring starts an empty conversation; official evaluation may inherit it.
-    let score = config.fork_request(wire.context.clone(), "candidate".into(), false);
-    let official = config.fork_request(wire.context, "selected".into(), true);
+    let score = config.fork_request(context.clone(), "candidate".into(), false);
+    let official = config.fork_request(context, "selected".into(), true);
     assert_eq!(score.network_policy, NetworkPolicy::Offline);
     assert_eq!(official.network_policy, NetworkPolicy::Offline);
 }

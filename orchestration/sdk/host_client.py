@@ -51,13 +51,12 @@ class RpcHostCapabilities:
 
     def fork(
         self, parent_state_id: str, *, timeout_ms: int | None, idempotency_key: str,
-        offline: bool = False, inherit_history: bool = True,
+        inherit_history: bool = True,
     ) -> dict[str, Any]:
         params = {
             "timeout_ms": timeout_ms,
             "parent_state_id": parent_state_id,
             "idempotency_key": idempotency_key,
-            "offline": offline,
         }
         if not inherit_history:
             params["inherit_history"] = False

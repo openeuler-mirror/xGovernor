@@ -1184,7 +1184,7 @@ impl RunManager {
     /// algorithm-supplied configuration. The owning worker performs the actual
     /// dispatch, including its resource ownership and capability checks.
     pub fn fork_request(&self, params: HostForkParams) -> Result<ForkRequest> {
-        let id = params.context.call.run_id.clone();
+        let id = params.run_id.clone();
         self.update(&id, |_, record| {
             require_owner(record)?;
             if record.summary.status != RunStatus::Running {
