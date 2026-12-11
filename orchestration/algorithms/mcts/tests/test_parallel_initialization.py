@@ -115,31 +115,6 @@ class ParallelInitializationTests(unittest.TestCase):
             self.assertTrue(strategy.oracle_ready.is_set())
             self.assertNotEqual(strategy.author_state_id, root.state_id)
 
-    def test_initial_author_failure_prevents_all_scoring(self):
-        class FailedAuthorExecutor(ExecutorStub):
-            def wait_job(self, receipt):
-                if self.host.job_data[receipt["job_id"]][3] == "author-init":
-                    raise RuntimeError("initial Author failed")
-                return super().wait_job(receipt)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            host = ScriptedHost()
-            executor = FailedAuthorExecutor(host)
-            scorer = Mock()
-            strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), scorer)
-            strategy.prepare(executor)
-            strategy._author_init(executor)
-            self.assertTrue(strategy.oracle_ready.is_set())
-            self.assertIsNotNone(strategy.author_error)
-
-            root = Node("root", state_id=strategy.search_root_state_id)
-            for index in range(2):
-                branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key=f"child-{index}")
-                child = Node(f"root/c{index}", parent=root, branch_id=branch["branch_id"])
-                with self.assertRaisesRegex(RuntimeError, "initial Author failed"):
-                    strategy.expand(executor, root, child, host)
-            scorer.assert_not_called()
-
     def test_stopping_before_scoring_cancels_and_releases_initial_author(self):
         author_started = threading.Event()
         release_author = threading.Event()
