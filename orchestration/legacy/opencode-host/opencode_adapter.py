@@ -1159,10 +1159,9 @@ class OpenCodeAdapter:
         idempotency_key: str,
         plugin_id: str | None = None,
         run_id: str | None = None,
-        offline: bool = False,
         inherit_history: bool = True,
     ) -> dict[str, Any]:
-        del timeout_ms, plugin_id, offline
+        del timeout_ms, plugin_id
 
         def produce() -> dict[str, Any]:
             private = self._require_private()

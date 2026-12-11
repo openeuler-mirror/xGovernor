@@ -104,7 +104,7 @@ class ParallelInitializationTests(unittest.TestCase):
             )
             self.assertEqual(sibling_fork["parent_state_id"], first.solver_input.state_id)
             self.assertNotEqual(sibling_fork["parent_state_id"], root.state_id)
-            self.assertFalse(sibling_fork["offline"])
+            self.assertNotIn("offline", sibling_fork)
             self.assertEqual(solver_inputs, [(task.init_solver(), "solver-init")] * 2)
             self.assertEqual([first.oracle_version, sibling.oracle_version], [0, 0])
 

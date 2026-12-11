@@ -46,8 +46,8 @@ class ScriptedHost(FakeHostCapabilities):
         self.job_data = {}
         self.snapshots = {}
 
-    def fork(self, parent_state_id, *, timeout_ms, idempotency_key, offline=False):
-        result = super().fork(parent_state_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key, offline=offline)
+    def fork(self, parent_state_id, *, timeout_ms, idempotency_key):
+        result = super().fork(parent_state_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key)
         self.files.update({(result["branch_id"], path): data for (branch, path), data in list(self.files.items()) if branch == self.states[parent_state_id]})
         return result
 

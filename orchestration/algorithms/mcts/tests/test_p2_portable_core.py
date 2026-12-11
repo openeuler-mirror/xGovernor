@@ -85,7 +85,7 @@ class P2PortableCoreTests(unittest.TestCase):
 class _TimingHostCapabilities:
     granted = set()
 
-    def fork(self, parent_state_id, *, timeout_ms, idempotency_key, offline=False):
+    def fork(self, parent_state_id, *, timeout_ms, idempotency_key):
         return {"branch_id": f"branch-{idempotency_key}"}
 
     def snapshot(self, branch_id, *, timeout_ms, idempotency_key):

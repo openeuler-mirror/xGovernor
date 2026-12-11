@@ -157,14 +157,16 @@ impl From<CancelJobResponse> for WireCancelJobResponse {
     }
 }
 
-/// Legacy algorithm wire input only. Never pass this boolean to a backend.
+/// Algorithm wire input. Network policy comes from the persisted run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostForkParams {
-    #[serde(flatten)]
-    pub context: MutationContext,
+    pub plugin_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    pub idempotency_key: String,
     pub parent_state_id: String,
-    #[serde(default)]
-    pub offline: bool,
     #[serde(default = "inherit_history_default")]
     pub inherit_history: bool,
 }
@@ -174,15 +176,17 @@ fn inherit_history_default() -> bool {
 }
 
 impl HostForkParams {
-    /// The caller loads the run record identified by context.call.run_id after
-    /// authorization. Algorithm input can tighten, never relax, that policy.
+    /// The caller authorizes the run and loads its recorded policy.
     pub fn into_backend_request(self, recorded_config: &RunConfig) -> ForkRequest {
-        let mut request =
-            recorded_config.fork_request(self.context, self.parent_state_id, self.inherit_history);
-        if self.offline {
-            request.network_policy = NetworkPolicy::Offline;
-        }
-        request
+        let context = MutationContext {
+            call: CallContext {
+                plugin_id: self.plugin_id,
+                run_id: self.run_id,
+                timeout_ms: self.timeout_ms,
+            },
+            idempotency_key: self.idempotency_key,
+        };
+        recorded_config.fork_request(context, self.parent_state_id, self.inherit_history)
     }
 }
 

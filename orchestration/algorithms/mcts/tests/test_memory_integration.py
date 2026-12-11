@@ -13,7 +13,7 @@ class FakeHost:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
 
-    def fork(self, parent_state_id, *, timeout_ms, idempotency_key, offline=False):
+    def fork(self, parent_state_id, *, timeout_ms, idempotency_key):
         self.calls.append(("fork", {"parent": parent_state_id, "key": idempotency_key}))
         return {"branch_id": "branch-1"}
 

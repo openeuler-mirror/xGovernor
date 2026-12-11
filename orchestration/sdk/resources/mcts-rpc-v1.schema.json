@@ -853,11 +853,6 @@
         "idempotency_key": {
           "$ref": "#/$defs/nonEmptyString"
         },
-        "offline": {
-          "description": "Rebuild the forked sandbox without internet access when true; defaults to online.",
-          "type": "boolean",
-          "default": false
-        },
         "inherit_history": {
           "description": "Copy the parent agent conversation when true. Supported by the OpenCode host.",
           "type": "boolean",
