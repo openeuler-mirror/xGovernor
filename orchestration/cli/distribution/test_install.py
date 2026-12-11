@@ -142,25 +142,33 @@ esac
             self.assertNotIn("\x1b", failed.stdout + failed.stderr)
             old_commit, new_commit = "a" * 40, "b" * 40
             for commit in (old_commit, new_commit):
-                (bundle / install.DISTRIBUTION).write_text(
-                    json.dumps(
-                        {
-                            "name": "xg-go",
-                            "version": "0.1.0",
-                            "commit": commit,
-                            "platform": sys.platform,
-                            "machine": os.uname().machine,
-                            "python": list(sys.version_info[:2]),
-                            "files": install.inventory(bundle),
-                        }
-                    )
-                )
-                with tarfile.open(archive, "w:gz") as package:
-                    package.add(bundle, arcname=bundle.name)
-                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-                archive.with_suffix(".gz.sha256").write_text(
-                    f"{digest}  {archive.name}\n"
-                )
+                distribution = {
+                    "name": "xg-go",
+                    "version": "0.1.0",
+                    "commit": commit,
+                    "platform": sys.platform,
+                    "machine": os.uname().machine,
+                    "python": list(sys.version_info[:2]),
+                    "files": install.inventory(bundle),
+                }
+
+                def write_archive(info):
+                    (bundle / install.DISTRIBUTION).write_text(json.dumps(info))
+                    with tarfile.open(archive, "w:gz") as package:
+                        package.add(bundle, arcname=bundle.name)
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n")
+
+                if commit == old_commit:
+                    write_archive({key: value for key, value in distribution.items() if key != "platform"})
+                    for entry in (command, [sys.executable, str(bundle / "install.py")]):
+                        with self.subTest(entry=entry[0]):
+                            rejected = subprocess.run(entry, env=env, capture_output=True, text=True)
+                            self.assertNotEqual(rejected.returncode, 0)
+                            self.assertIn("Unsupported release manifest (platform)", rejected.stderr)
+                            self.assertFalse(config.exists())
+
+                write_archive(distribution)
                 if commit == old_commit:
                     result = subprocess.run(
                         command, check=True, env=env, capture_output=True, text=True
@@ -592,6 +600,25 @@ esac
             self.assertTrue(all(len(key) == 32 for key in keys))
             self.assertNotEqual(*keys)
 
+
+    def test_xg_go_requires_integration_files_in_deployment_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            manifest = prefix / install.DEPLOYMENT
+            deployment = {
+                "name": "xg-go",
+                "owner_uid": os.geteuid(),
+                "paths": {"prefix": str(prefix)},
+                "files": [],
+                "created_dirs": [],
+            }
+            manifest.write_text(json.dumps(deployment))
+            with self.assertRaisesRegex(ValueError, r"Unsupported deployment manifest \(integration_files\)"):
+                install.read_deployment(prefix)
+
+            deployment["integration_files"] = {}
+            manifest.write_text(json.dumps(deployment))
+            self.assertEqual(install.read_deployment(prefix), deployment)
 
     def test_replay_checks_write_and_remove_states_before_mutating(self):
         with tempfile.TemporaryDirectory() as temp:

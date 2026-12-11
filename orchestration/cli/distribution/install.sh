@@ -303,7 +303,9 @@ with tarfile.open(root / filename, "r:gz") as archive:
             member.mode &= 0o755
         archive.extractall(root, members=members)
 info = json.loads((root / name / "distribution.json").read_bytes())
-if (info["name"], info["version"], info["machine"], info.get("platform", "linux")) != (name, version, arch, platform):
+if "platform" not in info:
+    sys.exit("Unsupported release manifest (platform); use a bundle from the current release.")
+if (info["name"], info["version"], info["machine"], info["platform"]) != (name, version, arch, platform):
     sys.exit("Archive identity does not match the release")
 PY
 }
