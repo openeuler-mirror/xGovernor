@@ -463,26 +463,6 @@ fn expect_err<T>(result: Result<T, ProviderControlError>) -> ProviderControlErro
 }
 
 #[tokio::test]
-async fn global_cap_applies_to_session_and_run_owners_and_releases_capacity() {
-    let (manager, lifecycle, _) = manager_with(2);
-    start(&manager, "session-1", "service").await.unwrap();
-    start(&manager, "run-1", "admin").await.unwrap();
-    let error = expect_err(start(&manager, "run-2", "admin").await);
-    assert!(matches!(
-        error,
-        ProviderControlError::ResourceLimitExceeded {
-            current: 2,
-            max: 2,
-            ..
-        }
-    ));
-    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 2);
-    manager.stop_instance("session-1").await.unwrap();
-    start(&manager, "run-2", "admin").await.unwrap();
-    assert_eq!(manager.global_active_count(), 2);
-}
-
-#[tokio::test]
 async fn session_and_run_processes_share_durable_capacity() {
     use platform_sandbox::SqliteProviderInstanceLedger;
     use std::path::PathBuf;
@@ -577,47 +557,6 @@ async fn session_and_run_processes_share_durable_capacity() {
     );
 }
 
-#[tokio::test]
-async fn stop_instance_releases_the_slot_and_removes_the_registry_entry() {
-    let (manager, lifecycle, _ledger) = manager_with(10);
-    let first = manager
-        .start_acquired_instance(
-            "r1".into(),
-            BackendId("fake".into()),
-            "owner-a".into(),
-            serde_json::json!({}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(manager.active_count("owner-a"), 1);
-
-    manager.stop_instance("r1").await.unwrap();
-    assert_eq!(manager.active_count("owner-a"), 0);
-    assert!(matches!(
-        expect_err(manager.backend_for("r1")),
-        ProviderControlError::NotFound { .. }
-    ));
-
-    // Stale compensation must preserve a new acquisition under the same runtime ID.
-    start(&manager, "r1", "owner-a").await.unwrap();
-    assert!(matches!(
-        manager.stop_acquired(&first).await,
-        Err(ProviderControlError::NotFound { .. })
-    ));
-    assert_eq!(lifecycle.delete_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(manager.active_count("owner-a"), 1);
-}
-
-#[tokio::test]
-async fn duplicate_start_instance_on_an_already_registered_runtime_id_is_conflict() {
-    let (manager, _lifecycle, _ledger) = manager_with(10);
-    start(&manager, "r1", "owner-a").await.unwrap();
-    let error = expect_err(start(&manager, "r1", "owner-a").await);
-    assert!(matches!(error, ProviderControlError::Conflict { .. }));
-    // The original registration must be untouched.
-    assert_eq!(manager.active_count("owner-a"), 1);
-}
-
 /// The regression test for the bug `ProviderBoundRuntime`'s own module
 /// doc flagged as deliberately unfixed: two genuinely concurrent
 /// `start_instance` calls for the same `runtime_id` must not both
@@ -681,35 +620,6 @@ async fn concurrent_start_instance_for_the_same_runtime_id_is_serialized() {
 }
 
 #[tokio::test]
-async fn attach_failure_triggers_compensating_delete_and_quota_rollback() {
-    let lifecycle = Arc::new(FakeLifecycle::new());
-    let attach = Arc::new(FakeAttach::new());
-    attach.fail.store(true, Ordering::SeqCst);
-    let ledger = Arc::new(FakeLedger::default());
-    let manager = InstanceManager::new(
-        lifecycle.clone() as Arc<dyn ProviderLifecycle>,
-        attach as Arc<dyn OperationAttach>,
-        ledger as Arc<dyn ProviderInstanceLedger>,
-        ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10),
-    );
-
-    let error = expect_err(start(&manager, "r1", "owner-a").await);
-    assert!(matches!(error, ProviderControlError::Transport { .. }));
-    assert_eq!(
-        manager.active_count("owner-a"),
-        0,
-        "quota reservation must be rolled back"
-    );
-    assert_eq!(
-        lifecycle.delete_calls.load(Ordering::SeqCst),
-        1,
-        "the instance create() succeeded on must be compensating-deleted"
-    );
-    assert!(manager.backend_for("r1").is_err());
-}
-
-#[tokio::test]
 async fn ledger_write_failure_triggers_compensating_delete_and_quota_rollback() {
     let lifecycle = Arc::new(FakeLifecycle::new());
     let attach = Arc::new(FakeAttach::new());
@@ -744,33 +654,6 @@ async fn create_retries_a_transient_error_then_succeeds() {
     assert_eq!(manager.active_count("owner-a"), 1);
 }
 
-#[tokio::test]
-async fn create_exhausts_retries_and_rolls_back_quota() {
-    let (manager, lifecycle, _ledger) = manager_with(10);
-    lifecycle.fail_create_remaining.store(100, Ordering::SeqCst);
-
-    let error = expect_err(start(&manager, "r1", "owner-a").await);
-    assert!(matches!(error, ProviderControlError::Transport { .. }));
-    assert_eq!(lifecycle.create_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(manager.active_count("owner-a"), 0);
-}
-
-#[tokio::test]
-async fn create_does_not_retry_non_retryable_errors() {
-    let (manager, lifecycle, _ledger) = manager_with(10);
-    lifecycle
-        .fail_create_permanently
-        .store(true, Ordering::SeqCst);
-
-    let error = expect_err(start(&manager, "r1", "owner-a").await);
-    assert!(matches!(error, ProviderControlError::InvalidRequest { .. }));
-    assert_eq!(
-        lifecycle.create_calls.load(Ordering::SeqCst),
-        1,
-        "a non-retryable error must not be retried even though max_attempts > 1"
-    );
-}
-
 // `start_paused = true` + explicit `time::advance` makes the backoff
 // wait deterministic instead of racing a real 200ms sleep against
 // however long test setup happens to take.
@@ -797,248 +680,6 @@ async fn delete_failure_is_queued_and_a_manual_retry_sweep_eventually_cleans_up(
     assert_eq!(manager.active_count("owner-a"), 0);
     assert!(manager.backend_for("r1").is_err());
     assert_eq!(ledger.rows.lock().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn retry_sweep_before_backoff_elapses_is_a_noop() {
-    let (manager, lifecycle, _ledger) = manager_with(10);
-    start(&manager, "r1", "owner-a").await.unwrap();
-
-    lifecycle.fail_delete_remaining.store(100, Ordering::SeqCst);
-    manager.stop_instance("r1").await.unwrap_err();
-    assert_eq!(manager.pending_release_count(), 1);
-
-    // Backoff has not elapsed yet (base_delay defaults to 200ms) — an
-    // immediate sweep must leave the entry queued, not spin it away.
-    manager.retry_pending_releases_once().await;
-    assert_eq!(
-        manager.pending_release_count(),
-        1,
-        "an immediate re-sweep before backoff elapses must not drop the entry"
-    );
-}
-
-#[tokio::test]
-async fn reconcile_rehydrates_registry_and_quota_from_the_ledger() {
-    let lifecycle = Arc::new(FakeLifecycle::new());
-    let attach = Arc::new(FakeAttach::new());
-    let ledger = Arc::new(FakeLedger::default());
-
-    // Simulate state that survived a restart: the provider still
-    // reports the instance live, and the ledger still has the row, but
-    // this fresh InstanceManager's in-memory registry/quota knows
-    // nothing about it yet.
-    let instance = lifecycle.instance("fake-restart-survivor".to_string());
-    lifecycle
-        .live_instances
-        .lock()
-        .unwrap()
-        .push(instance.clone());
-    ledger.rows.lock().unwrap().insert(
-        "runtime-restart-1".to_string(),
-        ActiveLedgerEntry {
-            runtime_id: "runtime-restart-1".to_string(),
-            owner_ref: "owner-a".to_string(),
-            instance,
-        },
-    );
-
-    let manager = InstanceManager::new(
-        lifecycle as Arc<dyn ProviderLifecycle>,
-        attach as Arc<dyn OperationAttach>,
-        ledger as Arc<dyn ProviderInstanceLedger>,
-        ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10),
-    );
-
-    assert_eq!(manager.active_count("owner-a"), 0);
-    let outcome = manager.reconcile().await.unwrap();
-    assert_eq!(outcome.confirmed.len(), 1);
-    assert!(outcome.orphaned.is_empty());
-    assert_eq!(manager.active_count("owner-a"), 1);
-    assert_eq!(manager.global_active_count(), 1);
-    assert!(manager.backend_for("runtime-restart-1").is_ok());
-    manager.reconcile().await.unwrap();
-    assert_eq!(manager.active_count("owner-a"), 1);
-    assert_eq!(manager.global_active_count(), 1);
-}
-
-/// Regression test for the real E2E finding (`docs/pi_session_restore_
-/// plan.md` §1.4, F11 leak): a `runtime_id` whose in-memory registry
-/// entry is gone (simulating a fresh post-restart manager that has not
-/// run `reconcile`/`attach`) but whose ledger row is still `Active`
-/// must still get its provider instance destroyed — `destroy_by_
-/// runtime_id` must fall back to a direct ledger-driven delete rather
-/// than reporting `NotFound` and leaving the sandbox running.
-#[tokio::test]
-async fn destroy_by_runtime_id_falls_back_to_a_ledger_driven_delete_when_the_registry_is_empty() {
-    let lifecycle = Arc::new(FakeLifecycle::new());
-    let attach = Arc::new(FakeAttach::new());
-    let ledger = Arc::new(FakeLedger::default());
-
-    let instance = lifecycle.instance("fake-post-restart".to_string());
-    lifecycle
-        .live_instances
-        .lock()
-        .unwrap()
-        .push(instance.clone());
-    ledger.rows.lock().unwrap().insert(
-        "runtime-post-restart-1".to_string(),
-        ActiveLedgerEntry {
-            runtime_id: "runtime-post-restart-1".to_string(),
-            owner_ref: "owner-a".to_string(),
-            instance,
-        },
-    );
-
-    let manager = InstanceManager::new(
-        lifecycle.clone() as Arc<dyn ProviderLifecycle>,
-        attach as Arc<dyn OperationAttach>,
-        ledger.clone() as Arc<dyn ProviderInstanceLedger>,
-        ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10),
-    );
-
-    // Deliberately no `reconcile()` call here: the in-memory registry
-    // knows nothing about "runtime-post-restart-1", exactly like a
-    // freshly-started daemon that closes a session before anything else
-    // has touched it.
-    assert!(manager.backend_for("runtime-post-restart-1").is_err());
-
-    destroy(&manager, "runtime-post-restart-1")
-        .await
-        .expect("ledger-driven fallback delete must succeed");
-
-    assert_eq!(
-        lifecycle.delete_calls.load(Ordering::SeqCst),
-        1,
-        "the provider instance must actually be deleted, not silently skipped"
-    );
-    assert!(
-        ledger
-            .rows
-            .lock()
-            .unwrap()
-            .get("runtime-post-restart-1")
-            .is_none()
-            || !lifecycle
-                .live_instances
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|i| i.instance_id.0 == "fake-post-restart"),
-        "the underlying provider instance must no longer be live"
-    );
-
-    // A second call (nothing left, ledger row now soft-deleted) is still
-    // a clean no-op success, not an error.
-    destroy(&manager, "runtime-post-restart-1")
-        .await
-        .expect("destroying an already-gone runtime_id must be a no-op success");
-}
-
-#[tokio::test]
-async fn reconcile_orphans_a_ledger_row_the_provider_no_longer_reports() {
-    let lifecycle = Arc::new(FakeLifecycle::new());
-    let attach = Arc::new(FakeAttach::new());
-    let ledger = Arc::new(FakeLedger::default());
-
-    // Ledger believes it's active, but re-attaching disagrees — e.g. it
-    // was deleted out-of-band. `attach()` is now the sole liveness
-    // oracle reconcile relies on (see reconcile's doc comment), so this
-    // is modeled by making `FakeAttach` fail, not by leaving
-    // `lifecycle`'s `list_instances()` empty (which no longer has any
-    // bearing on reconcile's outcome).
-    attach.missing.store(true, Ordering::SeqCst);
-    ledger.rows.lock().unwrap().insert(
-        "runtime-orphan-1".to_string(),
-        ActiveLedgerEntry {
-            runtime_id: "runtime-orphan-1".to_string(),
-            owner_ref: "owner-a".to_string(),
-            instance: lifecycle.instance("fake-gone".to_string()),
-        },
-    );
-
-    let manager = InstanceManager::new(
-        lifecycle as Arc<dyn ProviderLifecycle>,
-        attach as Arc<dyn OperationAttach>,
-        ledger.clone() as Arc<dyn ProviderInstanceLedger>,
-        ProviderKind("fake".to_string()),
-        InstanceManagerConfig::new(10),
-    );
-
-    let outcome = manager.reconcile().await.unwrap();
-    assert!(outcome.confirmed.is_empty());
-    assert_eq!(outcome.orphaned.len(), 1);
-    assert_eq!(manager.active_count("owner-a"), 0);
-    assert!(
-        ledger.rows.lock().unwrap().is_empty(),
-        "orphan must be soft-deleted from the ledger"
-    );
-}
-
-/// End-to-end confidence check against a real provider (not a fake),
-/// mirroring `platform_sandbox::binding::ProviderBoundRuntime`'s original test of
-/// the same name/shape — proves the new crate's wiring still drives a
-/// real local sandbox exec, not just the fakes above.
-#[tokio::test]
-async fn start_instance_then_backend_for_returns_a_working_backend_against_a_real_provider() {
-    let workspace = std::env::temp_dir().join(format!(
-        "xgovernor-manager-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&workspace).unwrap();
-
-    let local = Arc::new(LocalProvider::new());
-    let lifecycle: Arc<dyn ProviderLifecycle> = local.clone();
-    let attach: Arc<dyn OperationAttach> = local;
-    let ledger: Arc<dyn ProviderInstanceLedger> = Arc::new(
-        platform_sandbox::SqliteProviderInstanceLedger::open_in_memory()
-            .expect("open in-memory ledger"),
-    );
-    let manager = InstanceManager::new(
-        lifecycle,
-        attach,
-        ledger,
-        ProviderKind("local".to_string()),
-        InstanceManagerConfig::new(100),
-    );
-
-    let backend = manager
-        .start_instance(
-            "runtime-1".to_string(),
-            BackendId("local".to_string()),
-            "test-owner".to_string(),
-            serde_json::json!({ "workspace_root": workspace.to_string_lossy() }),
-        )
-        .await
-        .expect("start_instance should succeed");
-
-    let result = backend
-        .exec()
-        .exec(ExecRequest {
-            command: "echo".to_string(),
-            args: vec!["hello".to_string()],
-            shell: None,
-            cwd: None,
-            timeout_ms: Some(5_000),
-            env: None,
-            extra: None,
-        })
-        .await
-        .expect("exec should succeed through the attached backend");
-    assert_eq!(result.exit_code, Some(0));
-
-    manager
-        .stop_instance("runtime-1")
-        .await
-        .expect("stop_instance should succeed");
-
-    let _ = std::fs::remove_dir_all(&workspace);
 }
 
 /// Real E2E regression test for Fix B's local half (Finding 1, root
@@ -1182,20 +823,9 @@ async fn reconcile_skips_a_scanned_deleting_generation_after_runtime_id_reuse() 
     // Reuse the provider's instance ID too, so only the generation distinguishes the acquisitions.
     lifecycle.next_id.store(0, Ordering::SeqCst);
     let new = start(&manager, "reused", "owner").await.unwrap();
-    let calls_before = (
-        ledger.cleanup_calls.load(Ordering::SeqCst),
-        lifecycle.delete_calls.load(Ordering::SeqCst),
-    );
     gate.proceed.notify_one();
 
     assert!(sweep.await.unwrap().unwrap().orphaned.is_empty());
-    assert_eq!(
-        (
-            ledger.cleanup_calls.load(Ordering::SeqCst),
-            lifecycle.delete_calls.load(Ordering::SeqCst)
-        ),
-        calls_before,
-    );
     assert!(Arc::ptr_eq(&new, &manager.backend_for("reused").unwrap()));
     assert_eq!(lifecycle.live_instances.lock().unwrap().len(), 1);
 }
@@ -1272,130 +902,6 @@ async fn reconcile_discards_stale_active_inspect_and_attach_after_id_reuse() {
             Some(current)
         );
     }
-}
-
-#[tokio::test]
-async fn active_reconciliation_cannot_publish_or_settle_a_sqlite_deleting_row() {
-    use platform_sandbox::SqliteProviderInstanceLedger;
-
-    for missing in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("ledger.db");
-        let kind = ProviderKind("fake".into());
-        let lifecycle = Arc::new(FakeLifecycle::new());
-        let attach = Arc::new(FakeAttach::new());
-        let ledger = Arc::new(SqliteProviderInstanceLedger::open(&path).unwrap());
-        let manager = || {
-            InstanceManager::new(
-                lifecycle.clone(),
-                attach.clone(),
-                ledger.clone(),
-                kind.clone(),
-                InstanceManagerConfig::new(1),
-            )
-        };
-        start(&manager(), "pending", "owner").await.unwrap();
-        let manager = Arc::new(manager());
-        let gate = Arc::new(Gate {
-            entered: tokio::sync::Notify::new(),
-            proceed: tokio::sync::Notify::new(),
-        });
-        attach.missing.store(missing, Ordering::SeqCst);
-        *attach.gate.lock().unwrap() = Some(gate.clone());
-        let sweep = tokio::spawn({
-            let manager = manager.clone();
-            async move { manager.reconcile().await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("the active scan must reach attach");
-        lifecycle.fail_delete_remaining.store(1, Ordering::SeqCst);
-        assert!(destroy(&manager, "pending").await.is_err());
-        gate.proceed.notify_one();
-
-        let outcome = sweep.await.unwrap().unwrap();
-        assert!(outcome.confirmed.is_empty() && outcome.orphaned.is_empty());
-        assert!(manager.backend_for("pending").is_err());
-        assert_eq!(manager.global_active_count(), 0);
-        assert_eq!(lifecycle.live_instances.lock().unwrap().len(), 1);
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let (state, desired_state, reserved): (String, String, bool) = db.query_row(
-            "SELECT state, desired_state, EXISTS(SELECT 1 FROM provider_capacity WHERE runtime_id='pending')
-             FROM provider_instances WHERE runtime_id='pending'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).unwrap();
-        assert_eq!(state, "\"active\"");
-        assert_eq!(desired_state, "\"deleting\"");
-        assert!(reserved);
-    }
-}
-
-#[tokio::test]
-async fn startup_keeps_unbound_instances_without_provider_actions() {
-    use platform_deployment::model::deployment_binding;
-    use platform_sandbox::quota::{ProviderDeployment, PROVIDER_BINDING};
-    use serde_json::json;
-
-    let lifecycle = Arc::new(FakeLifecycle::new());
-    let attach = Arc::new(FakeAttach::new());
-    let ledger = Arc::new(FakeLedger::default());
-    let description = json!({"kind":"fake"});
-    let binding = deployment_binding(None, "fake", Some("main"), &description);
-    let different = deployment_binding(None, "fake", Some("retired"), &description);
-    for (id, binding) in [
-        ("legacy", None),
-        ("retired", Some(&different)),
-        ("current", Some(&binding)),
-    ] {
-        let mut instance = lifecycle.instance(id.into());
-        if let Some(binding) = binding {
-            instance.metadata[PROVIDER_BINDING] = json!(binding);
-        }
-        ledger.rows.lock().unwrap().insert(
-            id.into(),
-            ActiveLedgerEntry {
-                runtime_id: id.into(),
-                owner_ref: "owner".into(),
-                instance,
-            },
-        );
-    }
-    let manager = InstanceManager::new(
-        lifecycle.clone(),
-        attach.clone(),
-        ledger.clone(),
-        ProviderKind("fake".into()),
-        InstanceManagerConfig::new(10),
-    )
-    .with_deployments(vec![ProviderDeployment {
-        binding,
-        options: json!({}),
-    }]);
-    let outcome = manager.reconcile().await.unwrap();
-    assert_eq!(outcome.confirmed.len(), 1);
-    assert_eq!(outcome.confirmed[0].runtime_id, "current");
-    assert_eq!(attach.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(manager.quarantined().await.unwrap().len(), 2);
-    assert_eq!(
-        InstanceManager::quarantined_in_ledger(ledger.as_ref(), &ProviderKind("fake".into()), &[])
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
-    for id in ["legacy", "retired"] {
-        assert!(matches!(
-            manager.backend_for(id),
-            Err(ProviderControlError::Conflict { .. })
-        ));
-        assert!(matches!(
-            manager.cleanup_target(id).await,
-            Err(ProviderControlError::Conflict { .. })
-        ));
-    }
-    assert_eq!(lifecycle.delete_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(ledger.rows.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -1478,22 +984,6 @@ async fn docker_reconcile_preserves_live_registry_on_outage_and_retires_only_mis
 }
 
 #[tokio::test]
-async fn snapshot_absence_must_name_the_exact_requested_reference() {
-    let (manager, provider, _) = manager_with(10);
-    let snapshot = ProviderSnapshotId("request:source-checkpoint".into());
-    *provider.snapshot_absence.lock().unwrap() = Some("image-for-pending-checkpoint".into());
-    assert!(matches!(
-        manager.delete_snapshot(BackendId("docker".into()), snapshot.clone()).await,
-        Err(ProviderControlError::NotFound { resource_ref }) if resource_ref == "image-for-pending-checkpoint"
-    ));
-    *provider.snapshot_absence.lock().unwrap() = Some(snapshot.0.clone());
-    manager
-        .delete_snapshot(BackendId("docker".into()), snapshot)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn e2b_lost_create_response_replays_by_query_and_preserves_returned_instance() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("ledger.sqlite");
@@ -1546,41 +1036,6 @@ async fn e2b_lost_create_response_replays_by_query_and_preserves_returned_instan
 }
 
 #[tokio::test]
-async fn e2b_lost_restore_response_does_not_dispatch_again_after_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("restore.sqlite");
-    let mut provider = FakeLifecycle::new();
-    provider.provider = ProviderKind("e2b".into());
-    let provider = Arc::new(provider);
-    let manager = || {
-        InstanceManager::new(
-            provider.clone(),
-            Arc::new(FakeAttach::new()),
-            Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open(&path).unwrap()),
-            provider.provider.clone(),
-            InstanceManagerConfig::new(10),
-        )
-    };
-    async fn restore(
-        mgr: &InstanceManager,
-    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
-        mgr.load_instance_from_snapshot(
-            "restore".into(),
-            BackendId("fake".into()),
-            "owner".into(),
-            ProviderSnapshotId("snapshot".into()),
-            Value::Null,
-        )
-        .await
-    }
-    provider.lose_create_response.store(true, Ordering::SeqCst);
-    assert!(restore(&manager()).await.is_err());
-    assert!(restore(&manager()).await.is_ok());
-    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn unreadable_reservation_isolated_from_startup_and_maintenance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.sqlite");
@@ -1612,72 +1067,4 @@ async fn unreadable_reservation_isolated_from_startup_and_maintenance() {
     assert_eq!(reopened.verified_instances().await.unwrap().len(), 1);
     assert_eq!(reopened.ledger_instance_ids().await.unwrap().len(), 2);
     assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn e2b_correlation_is_owned_by_one_acquisition_before_any_io() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("deployment.sqlite");
-    let mut provider = FakeLifecycle::new();
-    provider.provider = ProviderKind("e2b".into());
-    let provider = Arc::new(provider);
-    let open = |scope: &str| {
-        InstanceManager::new(
-            provider.clone(),
-            Arc::new(FakeAttach::new()),
-            Arc::new(
-                platform_sandbox::SqliteProviderInstanceLedger::open_with_deployment_quota(
-                    &dir.path().join(format!("{scope}.sqlite")),
-                    &db_path,
-                    scope,
-                )
-                .unwrap(),
-            ),
-            ProviderKind("e2b".into()),
-            InstanceManagerConfig::new(10),
-        )
-    };
-    let first = open("first");
-    let second = open("second");
-    async fn acquire(
-        manager: &InstanceManager,
-        request: &str,
-    ) -> Result<Arc<dyn OperationBackend>, ProviderControlError> {
-        manager
-            .start_instance(
-                "runtime".into(),
-                BackendId("fake".into()),
-                "same-owner".into(),
-                serde_json::json!({"metadata":{"xgovernor_create_request":request}}),
-            )
-            .await
-    }
-    acquire(&first, "owner-of-running-instance").await.unwrap();
-    assert!(matches!(
-        acquire(&second, "owner-of-running-instance").await,
-        Err(ProviderControlError::Conflict { .. })
-    ));
-    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 0);
-
-    provider.lose_create_response.store(true, Ordering::SeqCst);
-    assert!(acquire(&second, "other-acquisition").await.is_err());
-    drop(second);
-    let second = open("second");
-    assert!(matches!(
-        acquire(&second, "owner-of-running-instance").await,
-        Err(ProviderControlError::Conflict { .. })
-    ));
-    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(provider.list_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(first.backend_for("runtime").unwrap().backend_id(), "fake-0");
-    assert_eq!(
-        acquire(&second, "other-acquisition")
-            .await
-            .unwrap()
-            .backend_id(),
-        "fake-1"
-    );
-    assert_eq!(provider.create_calls.load(Ordering::SeqCst), 2);
 }

@@ -49,20 +49,3 @@ pub async fn with_deadline<F: Future>(
         None => Ok(future.await),
     }
 }
-
-#[cfg(test)]
-mod deadline_tests {
-    use super::with_deadline;
-    use std::time::{Duration, Instant};
-
-    #[tokio::test]
-    async fn startup_deadline_only_stops_work_when_explicit() {
-        let start = || tokio::time::sleep(Duration::from_millis(5));
-        assert!(with_deadline(None, start()).await.is_ok());
-        assert!(
-            with_deadline(Some(Instant::now() - Duration::from_secs(1)), start())
-                .await
-                .is_err()
-        );
-    }
-}

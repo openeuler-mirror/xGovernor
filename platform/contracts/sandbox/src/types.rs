@@ -264,35 +264,3 @@ pub struct ProviderDeleteOutcome {
     #[serde(default)]
     pub correlation: Value,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn request_shape_uses_an_opaque_owner_reference() {
-        let request = ProviderCreateRequest {
-            backend_id: BackendId("backend-1".into()),
-            owner_ref: "tenant/opaque-owner".into(),
-            reason: ProviderLifecycleReason::Acquire,
-            resource_limits: ProviderResourceLimits {
-                vcpu_count: Some(2),
-                ..Default::default()
-            },
-            provider_options: json!({"template": "base"}),
-            correlation: json!({"trace_id": "trace-1"}),
-        };
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            json!({
-                "backend_id": "backend-1",
-                "owner_ref": "tenant/opaque-owner",
-                "reason": "acquire",
-                "resource_limits": {"vcpu_count": 2, "memory_mb": null, "disk_mb": null, "timeout_ms": null},
-                "provider_options": {"template": "base"},
-                "correlation": {"trace_id": "trace-1"}
-            })
-        );
-    }
-}

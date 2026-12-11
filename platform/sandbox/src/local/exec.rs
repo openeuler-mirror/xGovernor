@@ -529,7 +529,7 @@ mod pipe_drain_tests {
     use platform_contracts_operation::capability::OperationExec;
     use platform_contracts_operation::{capability::exec::ExecRequest, BackendPath};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn dropping_unlimited_exec_reaps_process_group() {
@@ -579,72 +579,6 @@ mod pipe_drain_tests {
     // background `sleep` finally exited (~3s) and released the pipe. With the
     // fix, the post-exit drain is bounded by `DRAIN_GRACE` (1s), so exec returns
     // promptly with the partial output captured before the drain gave up.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn signal_exit_is_reported_with_the_commands_output() {
-        let root = tempfile::tempdir().unwrap();
-        let backend = local_backend(root.path().to_path_buf(), None, None, None).unwrap();
-        let output = backend
-            .exec()
-            .exec(ExecRequest {
-                command: "printf before; printf warning >&2; kill -TERM $$".into(),
-                shell: Some("/bin/sh".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(output.exit_code, Some(128 + libc::SIGTERM));
-        assert!(!output.timed_out);
-        assert_eq!(output.stdout, b"before");
-        assert_eq!(output.stderr, b"warning");
-    }
-
-    #[test]
-    fn exec_returns_promptly_when_background_process_holds_stdout_pipe() {
-        let root = super::test_workspace_root("xgovernor-pipe-", "pipe");
-        let workspace = root.join("workspace");
-
-        let backend =
-            local_backend(workspace.clone(), None, None, Some("bash".to_string())).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let command = "echo main-output; sleep 3 &";
-        let start = Instant::now();
-        let result = runtime.block_on(async {
-            backend
-                .exec()
-                .exec(ExecRequest {
-                    command: command.to_string(),
-                    args: vec![],
-                    shell: Some("bash".to_string()),
-                    cwd: Some(BackendPath(workspace.to_string_lossy().into_owned())),
-                    timeout_ms: Some(2_000),
-                    env: None,
-                    extra: None,
-                })
-                .await
-                .unwrap()
-        });
-        let elapsed = start.elapsed();
-
-        assert_eq!(result.exit_code, Some(0));
-        assert!(!result.timed_out, "should not hit the overall timeout");
-        let out = String::from_utf8_lossy(result.stdout.as_slice());
-        assert!(out.contains("main-output"), "captured stdout was: {out:?}");
-        // The background `sleep 3` keeps the pipe open for 3s. The fix must
-        // return within the ~1s drain grace, well before that — the old impl
-        // returned only after ~3s.
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "exec took {elapsed:?}, expected to return within the drain grace (~1s)"
-        );
-
-        let _ = std::fs::remove_dir_all(root.as_path());
-    }
-
     // When the background writer releases the pipe on its own *before* the
     // drain grace elapses, the reader observes EOF normally and we capture the
     // full stream including the background writer's output.

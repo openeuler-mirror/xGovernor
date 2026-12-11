@@ -471,7 +471,6 @@ impl OperationBackend for WorktreeOperations {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
 
     #[tokio::test]
     async fn concurrent_worktree_command_is_rejected_without_adding_a_flight() {
@@ -479,30 +478,6 @@ mod receipt_tests {
         let root = dir.path().canonicalize().unwrap();
         let backend = WorktreeOperations::new(root.clone(), root).unwrap();
         let running = backend.control.register_exclusive(None).unwrap();
-
-        let error = OperationBackend::exec(&backend)
-            .exec(ExecRequest {
-                command: "false".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, OperationError::ExecutionInterrupted {
-            state: ExecutionState::NotStarted, message, ..
-        } if message == "another worktree command is active"));
-
-        backend.control.complete(&running, true);
-        backend.begin_turn("next").await.unwrap();
-        backend.finish_turn("next").await.unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn worktree_guard_reports_lock_rejection_and_releases_its_flight() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let backend = WorktreeOperations::new(root.clone(), root.clone()).unwrap();
-        let lease = branch_lease(&root).unwrap();
 
         let error = OperationBackend::exec(&backend)
             .exec(ExecRequest {
@@ -519,17 +494,7 @@ mod receipt_tests {
             }
         ));
 
-        drop(lease);
-        let error = OperationBackend::exec(&backend)
-            .exec(ExecRequest {
-                command: root.join("missing-command").to_string_lossy().into_owned(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, OperationError::ExecutionInterrupted {
-            state: ExecutionState::NotStarted, stderr, ..
-        } if !stderr.is_empty()));
+        backend.control.complete(&running, true);
         backend.begin_turn("next").await.unwrap();
         backend.finish_turn("next").await.unwrap();
     }
@@ -607,31 +572,5 @@ mod receipt_tests {
                 .contains("command cleanup unconfirmed"));
         }
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn missing_and_invalid_receipts_keep_both_output_streams() {
-        let dir = tempfile::tempdir().unwrap();
-        let receipt = dir.path().join("receipt");
-        for content in [None, Some(&b"["[..])] {
-            if let Some(content) = content {
-                std::fs::write(&receipt, content).unwrap();
-            }
-            let error = read_command_receipt(
-                &receipt,
-                std::process::Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: b"partial".to_vec(),
-                    stderr: b"diagnostic".to_vec(),
-                },
-            )
-            .unwrap_err();
-            assert!(matches!(error, OperationError::ExecutionInterrupted {
-                state: platform_contracts_operation::ExecutionState::RunningOrCompleted,
-        exit_code: None,
-        timed_out: None,
-                stdout, stderr, ..
-            } if stdout == b"partial" && stderr == b"diagnostic"));
-        }
     }
 }

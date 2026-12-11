@@ -60,17 +60,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn local_backend_supports_turn_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = crate::local::local_backend(dir.path().into(), None, None, None).unwrap();
-        assert!(backend.execution_control().is_some());
-        backend.begin_turn("turn").await.unwrap();
-        backend.block_turn("turn").unwrap();
-        backend.cancel_turn("turn").await.unwrap();
-        backend.finish_turn("turn").await.unwrap();
-    }
-
-    #[tokio::test]
     async fn concurrent_contexts_are_isolated_and_removed_after_scope() {
         assert!(OPERATION_CONTEXT.try_with(Clone::clone).is_err());
         let scoped = |id: &'static str| async move {

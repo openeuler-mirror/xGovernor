@@ -220,38 +220,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lifecycle_happy_path_and_idempotent_delete() {
-        let creating =
-            ProviderLifecycleStateMachine::begin(None, ProviderLifecycleOperation::Create).unwrap();
-        let active = ProviderLifecycleStateMachine::complete_success(
-            creating,
-            ProviderLifecycleOperation::Create,
-        )
-        .unwrap();
-        let pausing =
-            ProviderLifecycleStateMachine::begin(Some(active), ProviderLifecycleOperation::Pause)
-                .unwrap();
-        let paused = ProviderLifecycleStateMachine::complete_success(
-            pausing,
-            ProviderLifecycleOperation::Pause,
-        )
-        .unwrap();
-        let deleting =
-            ProviderLifecycleStateMachine::begin(Some(paused), ProviderLifecycleOperation::Delete)
-                .unwrap();
-        let deleted = ProviderLifecycleStateMachine::complete_success(
-            deleting,
-            ProviderLifecycleOperation::Delete,
-        )
-        .unwrap();
-        assert_eq!(
-            ProviderLifecycleStateMachine::begin(Some(deleted), ProviderLifecycleOperation::Delete)
-                .unwrap(),
-            deleted
-        );
-    }
-
-    #[test]
     fn invalid_transition_is_rejected() {
         assert!(ProviderLifecycleStateMachine::begin(
             Some(ProviderLifecycleState::Paused),

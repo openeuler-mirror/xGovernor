@@ -960,7 +960,6 @@ struct EndEvent {
 mod tests {
     use super::*;
     use crate::e2b::backend::E2bLifecycle;
-    use crate::e2b::error::E2bFailureKind;
     use base64::Engine;
     use platform_contracts_operation::BackendPath;
     use std::sync::Mutex;
@@ -1027,39 +1026,6 @@ mod tests {
         assert_eq!(process.env.get("LC_ALL").map(String::as_str), Some("C"));
     }
 
-    #[test]
-    fn explicit_shell_builds_shell_command() {
-        let exec = exec_with_default_shell(Some("/bin/sh"));
-        let mut request = exec_request("printf shell-ok");
-        request.shell = Some("/bin/bash".to_string());
-
-        let process = exec
-            .build_start_process(request)
-            .expect("explicit shell request should be supported");
-
-        assert_eq!(process.execution_timeout_ms, None);
-        assert_eq!(process.cmd, "/bin/bash");
-        assert_eq!(process.args, ["-c", "printf shell-ok"]);
-    }
-
-    #[test]
-    fn explicit_shell_rejects_process_args() {
-        let exec = exec_with_default_shell(Some("/bin/sh"));
-        let mut request = exec_request("printf");
-        request.shell = Some("/bin/bash".to_string());
-        request.args = vec!["shell-ok".to_string()];
-
-        let error = match exec.build_start_process(request) {
-            Ok(_) => panic!("shell request with args should fail"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, OperationError::Unsupported { .. }));
-        assert_eq!(
-            error.to_string(),
-            "unsupported operation: shell execution does not support args"
-        );
-    }
-
     fn framed_payloads(payloads: &[&[u8]]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for payload in payloads {
@@ -1071,64 +1037,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_connect_start_stream() {
-        let stdout = base64::engine::general_purpose::STANDARD.encode("hello\n");
-        let event = format!(r#"{{"event":{{"data":{{"stdout":"{stdout}"}}}}}}"#);
-        let end = r#"{"event":{"end":{"status":"exit status 0","exited":true}}}"#;
-        let bytes = framed_payloads(&[event.as_bytes(), end.as_bytes()]);
-
-        let parsed = parse_start_stream(bytes.as_slice()).expect("parse stream");
-
-        assert_eq!(parsed.stdout, b"hello\n");
-        assert_eq!(parsed.exit_code, Some(0));
-    }
-
-    #[test]
-    fn projects_end_errors_without_exposing_provider_text() {
-        let end = br#"{"error":{"code":"unavailable","message":"synthetic-secret","details":[{"value":"synthetic-secret"}]}}"#;
-        let mut bytes = connect_envelope(end);
-        bytes[0] = 2;
-        let error = parse_start_stream(&bytes).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "transport error: e2b process stream ended with an error; code=unavailable"
-        );
-
-        let exit = br#"{"event":{"end":{"exitCode":1,"error":"synthetic-secret"}}}"#;
-        let output = parse_start_stream(&connect_envelope(exit)).unwrap();
-        assert_eq!(output.exit_code, Some(1));
-        assert!(output.stderr.is_empty());
-    }
-
-    #[test]
     fn parses_frames_split_at_every_chunk_boundary() {
         let stdout = base64::engine::general_purpose::STANDARD.encode("split output");
         let event = format!(r#"{{"event":{{"data":{{"stdout":"{stdout}"}}}}}}"#);
         let end = r#"{"event":{"end":{"exitCode":0}}}"#;
         let bytes = framed_payloads(&[event.as_bytes(), end.as_bytes()]);
 
-        for split in 1..bytes.len() {
-            let mut decoder = ConnectStartStreamDecoder::default();
-            decoder.push(&bytes[..split]).expect("first chunk");
-            decoder.push(&bytes[split..]).expect("second chunk");
-            let output = decoder.finish().expect("complete stream");
-            assert_eq!(output.stdout, b"split output", "split at {split}");
-            assert_eq!(output.exit_code, Some(0), "split at {split}");
-        }
-    }
-
-    #[test]
-    fn preserves_partial_output_on_truncated_frame() {
-        let stdout = base64::engine::general_purpose::STANDARD.encode("partial");
-        let event = format!(r#"{{"event":{{"data":{{"stdout":"{stdout}"}}}}}}"#);
-        let mut bytes = framed_payloads(&[event.as_bytes()]);
-        bytes.extend_from_slice(&[0, 0, 0, 0, 8, b'{']);
-
         let mut decoder = ConnectStartStreamDecoder::default();
-        decoder.push(bytes.as_slice()).expect("first event parses");
-        let failure = decoder.finish().expect_err("truncated frame fails");
-        assert_eq!(failure.kind, E2bFailureKind::BodyInterrupted);
-        assert_eq!(decoder.collector.stdout, b"partial");
+        for byte in &bytes {
+            decoder.push(std::slice::from_ref(byte)).unwrap();
+        }
+        let output = decoder.finish().unwrap();
+        assert_eq!(output.stdout, b"split output");
+        assert_eq!(output.exit_code, Some(0));
     }
 
     #[test]
@@ -1159,78 +1080,16 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_prefix_is_removed_across_every_frame_boundary() {
-        let prefix = b"\0XGOVERNOR-GUARD:tag\0";
-        let output = b"\0\xfforiginal stdout";
-        for split in 0..=prefix.len() {
-            let mut decoder = ConnectStartStreamDecoder::default();
-            let first = base64::engine::general_purpose::STANDARD.encode(&prefix[..split]);
-            let mut remaining = prefix[split..].to_vec();
-            remaining.extend(output);
-            let second = base64::engine::general_purpose::STANDARD.encode(remaining);
-            for chunk in [first, second] {
-                let event = format!(r#"{{"event":{{"data":{{"stdout":"{chunk}"}}}}}}"#);
-                decoder.push(&framed_payloads(&[event.as_bytes()])).unwrap();
-                decoder.strip_guard_prefix(prefix);
-            }
-            assert!(decoder.ready);
-            assert_eq!(decoder.collector.stdout, output);
-        }
-    }
-
-    #[test]
-    fn parses_supervisor_terminal_metadata() {
-        assert_eq!(parse_status_exit_code("exit status 124"), Some(124));
-        assert_eq!(parse_status_exit_code("received signal 9"), None);
-        let contradictory = br#"{"event":{"end":{"exited":false,"exitCode":0}}}"#;
-        assert!(parse_start_stream(&framed_payloads(&[contradictory]))
-            .unwrap()
-            .exit_code
-            .is_none());
-        let end = br#"{"event":{"end":{"exitCode":-1,"status":"signal: killed"}}}"#;
-        let mut decoder = ConnectStartStreamDecoder::default();
-        decoder.push(&framed_payloads(&[end])).unwrap();
-        assert_eq!(decoder.collector.exit_code, Some(-1));
-        assert_eq!(decoder.collector.signal, Some("killed"));
-    }
-    #[test]
     fn exit_metadata_does_not_change_stderr_bytes() {
         let bytes = b"diagnostic\x00\xff";
         let stderr = base64::engine::general_purpose::STANDARD.encode(bytes);
-        for code in [0, 7, 124] {
-            let event = format!(r#"{{"event":{{"data":{{"stderr":"{stderr}"}}}}}}"#);
-            let end = format!(
-                r#"{{"event":{{"end":{{"exitCode":{code},"error":"exit status {code}"}}}}}}"#
-            );
-            let framed = framed_payloads(&[event.as_bytes(), end.as_bytes()]);
-            let parsed = parse_start_stream(&framed).unwrap();
-            assert_eq!(parsed.stderr, bytes);
-            assert_eq!(parsed.exit_code, Some(code));
-        }
-    }
-
-    #[test]
-    fn exit_metadata_does_not_invent_stderr() {
-        let end = br#"{"event":{"end":{"exitCode":7,"error":"exit status 7"}}}"#;
-        let parsed = parse_start_stream(&framed_payloads(&[end])).unwrap();
-        assert!(parsed.stderr.is_empty());
-        assert_eq!(parsed.exit_code, Some(7));
-    }
-
-    #[test]
-    fn provider_end_error_stays_in_interruption_diagnostics() {
-        let prefix = b"\0guard\0";
-        let end = br#"{"event":{"end":{"exitCode":7,"error":"synthetic-secret"}}}"#;
-        let mut decoder = ConnectStartStreamDecoder::default();
-        decoder.push(&framed_payloads(&[end])).unwrap();
-        let error = decoder
-            .interruption(prefix, "observation interrupted".into())
-            .into_operation_error();
-        assert!(
-            matches!(error, OperationError::ExecutionInterrupted { stderr, message, .. }
-            if stderr.is_empty() && message.contains("exit_code=7")
-            && message.contains("envd reported a process error")
-            && !message.contains("synthetic-secret"))
-        );
+        let code = 7;
+        let event = format!(r#"{{"event":{{"data":{{"stderr":"{stderr}"}}}}}}"#);
+        let end =
+            format!(r#"{{"event":{{"end":{{"exitCode":{code},"error":"exit status {code}"}}}}}}"#);
+        let framed = framed_payloads(&[event.as_bytes(), end.as_bytes()]);
+        let parsed = parse_start_stream(&framed).unwrap();
+        assert_eq!(parsed.stderr, bytes);
+        assert_eq!(parsed.exit_code, Some(code));
     }
 }

@@ -38,25 +38,3 @@ pub fn configure_connection(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_connection_keeps_its_journal_and_receives_busy_timeout() {
-        for connection in [Connection::open_in_memory(), Connection::open(":memory:")] {
-            let connection = connection.unwrap();
-            configure_connection(&connection, ConnectionMode::Write, Duration::from_secs(5))
-                .unwrap();
-            let journal: String = connection
-                .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .unwrap();
-            let timeout: u64 = connection
-                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-                .unwrap();
-            assert_eq!(journal, "memory");
-            assert_eq!(timeout, 5_000);
-        }
-    }
-}

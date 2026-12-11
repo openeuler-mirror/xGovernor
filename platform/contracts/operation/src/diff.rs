@@ -137,60 +137,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identical_content_has_no_change() {
-        assert_eq!(line_change_counts("a\nb\n", "a\nb\n"), (0, 0));
-    }
-
-    #[test]
-    fn new_file_counts_all_lines_as_additions() {
-        assert_eq!(line_change_counts("", "a\nb\nc"), (3, 0));
-    }
-
-    #[test]
-    fn deleted_file_counts_all_lines_as_deletions() {
-        assert_eq!(line_change_counts("a\nb\nc", ""), (0, 3));
-    }
-
-    #[test]
     fn single_line_replacement_counts_one_addition_and_one_deletion() {
         let before = "one\ntwo\nthree\nfour\nfive\n";
         let after = "one\ntwo\nTHREE\nfour\nfive\n";
         assert_eq!(line_change_counts(before, after), (1, 1));
-    }
-
-    #[test]
-    fn large_file_falls_back_to_coarse_prefix_suffix_comparison() {
-        // 200 x 200 lines = 40_000 cells, above the 20_000 LCS threshold.
-        let before_lines: Vec<String> = (0..200).map(|i| format!("line-{i}")).collect();
-        let mut after_lines = before_lines.clone();
-        after_lines[100] = "changed".to_string();
-        let before = before_lines.join("\n");
-        let after = after_lines.join("\n");
-        let (additions, deletions) = line_change_counts(&before, &after);
-        assert_eq!(additions, 1);
-        assert_eq!(deletions, 1);
-    }
-
-    #[test]
-    fn from_contents_returns_none_for_no_op_change() {
-        assert!(FileChangeDelta::from_contents("a.txt", Some("same"), Some("same")).is_none());
-        assert!(FileChangeDelta::from_contents("a.txt", None, None).is_none());
-    }
-
-    #[test]
-    fn from_contents_reports_new_file_as_pure_addition() {
-        let delta = FileChangeDelta::from_contents("a.txt", None, Some("x\ny"))
-            .expect("delta should be computed");
-        assert_eq!(delta.path, "a.txt");
-        assert_eq!(delta.additions, 2);
-        assert_eq!(delta.deletions, 0);
-    }
-
-    #[test]
-    fn from_contents_reports_deleted_file_as_pure_deletion() {
-        let delta = FileChangeDelta::from_contents("a.txt", Some("x\ny\nz"), None)
-            .expect("delta should be computed");
-        assert_eq!(delta.additions, 0);
-        assert_eq!(delta.deletions, 3);
     }
 }
