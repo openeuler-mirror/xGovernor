@@ -46,7 +46,7 @@ enum Action {
     /// Follow a run in the terminal, or return one snapshot for scripts.
     Status {
         run_id: String,
-        #[arg(long, aliases = ["after", "from"])]
+        #[arg(long, alias = "after")]
         after_sequence: Option<u64>,
         #[arg(long)]
         limit: Option<u32>,

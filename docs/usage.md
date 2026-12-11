@@ -61,7 +61,7 @@ OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xi
 
 ```sh
 xg-go status RUN_ID                  # 从当前状态开始跟随
-xg-go status RUN_ID --from 0          # 从受理开始跟随
+xg-go status RUN_ID --after-sequence 0 # 从受理开始跟随
 xg-go status RUN_ID --json --after-sequence 12  # 读取一页事件
 ```
 

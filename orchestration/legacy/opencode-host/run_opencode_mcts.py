@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from xgovernor_mcts.engine.fork_policy import dynamic_fork_enabled
 from xgovernor_mcts.engine.mcts_protocol import (
     PROTOCOL_VERSION,
     error,
@@ -532,7 +531,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     run_id = args.run_id or f"opencode-mcts-{uuid4().hex[:12]}"
-    dynamic_fork = dynamic_fork_enabled()
+    dynamic_fork = False
     try:
         stream_ok = False
         if dynamic_fork:
