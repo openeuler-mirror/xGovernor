@@ -1,0 +1,365 @@
+use async_trait::async_trait;
+use platform_agent_acp::{schema::*, Client, Limits, Operation, Operations, Permissions};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct Host {
+    reject_write: bool,
+    kinds: Mutex<Vec<ToolKind>>,
+    files: Mutex<Vec<&'static str>>,
+    terminals: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl Permissions for Host {
+    async fn decide(
+        &self,
+        request: RequestPermissionRequest,
+    ) -> Result<RequestPermissionResponse, Error> {
+        let kind = request
+            .tool_call
+            .fields
+            .kind
+            .expect("permission has a kind");
+        self.kinds.lock().unwrap().push(kind);
+        let choice = if self.reject_write && kind == ToolKind::Edit {
+            PermissionOptionKind::RejectOnce
+        } else {
+            PermissionOptionKind::AllowOnce
+        };
+        let option = request
+            .options
+            .into_iter()
+            .find(|option| option.kind == choice)
+            .unwrap();
+        Ok(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option.option_id)),
+        ))
+    }
+}
+
+#[async_trait]
+impl Operations for Host {
+    async fn operate(&self, operation: Operation) -> Result<Value, Error> {
+        Ok(match operation {
+            Operation::ReadFile(r) => {
+                self.files.lock().unwrap().push("read");
+                let text = std::fs::read_to_string(r.path).unwrap();
+                let content = text
+                    .split_inclusive('\n')
+                    .skip(r.line.unwrap_or(1) as usize - 1)
+                    .take(r.limit.map_or(usize::MAX, |limit| limit as usize))
+                    .collect::<String>();
+                json!({"content":content})
+            }
+            Operation::WriteFile(r) => {
+                self.files.lock().unwrap().push("write");
+                std::fs::write(r.path, r.content).unwrap();
+                json!({})
+            }
+            Operation::CreateTerminal(r) => {
+                let out = Command::new(r.command)
+                    .args(r.args)
+                    .current_dir(r.cwd.unwrap())
+                    .output()
+                    .await
+                    .unwrap();
+                let mut terminals = self.terminals.lock().unwrap();
+                let id = terminals.len().to_string();
+                terminals.push(json!({
+                    "exitCode":out.status.code(),
+                    "output":String::from_utf8_lossy(&[out.stdout, out.stderr].concat()),
+                    "truncated":false
+                }));
+                json!({"terminalId":id})
+            }
+            Operation::WaitForExit(r) => {
+                json!({"exitCode": self.terminals.lock().unwrap()[index(&r.terminal_id)]["exitCode"]})
+            }
+            Operation::TerminalOutput(r) => {
+                self.terminals.lock().unwrap()[index(&r.terminal_id)].clone()
+            }
+            Operation::ReleaseTerminal(_) => json!({}),
+            _ => panic!("unexpected terminal operation"),
+        })
+    }
+}
+
+fn index(id: &TerminalId) -> usize {
+    id.0.parse().unwrap()
+}
+
+struct Fixture {
+    root: TempDir,
+    _model: Child,
+    source: PathBuf,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("alpha.txt"), "source marker\n").unwrap();
+        let mut model = Command::new("python3")
+            .args(["-c", include_str!("model.py")])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let port = BufReader::new(model.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let config = json!({
+            "update":"disable", "model":"fixture/fixture-model",
+            "providers": {"fixture":{
+                "name":"Fixture", "package":"aisdk:@ai-sdk/openai-compatible",
+                "settings":{"apiKey":"fixture-key", "baseURL":format!("http://127.0.0.1:{port}/v1")},
+                "models":{"fixture-model":{
+                    "name":"Fixture Model",
+                    "capabilities":{"tools":true, "input":["text"], "output":["text"]},
+                    "cost":{"input":0,"output":0}, "limit":{"context":100000,"output":10000}
+                }}
+            }}
+        });
+        std::fs::write(root.path().join("opencode.json"), config.to_string()).unwrap();
+        Self {
+            root,
+            _model: model,
+            source,
+        }
+    }
+
+    fn command(&self, store: &str, cwd: &Path) -> Command {
+        let root = self.root.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xg-opencode-acp"));
+        command
+            .current_dir(cwd)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join(store))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("OPENCODE_CONFIG", root.join("opencode.json"))
+            .env("OPENCODE_FLAGS", "-all");
+        command
+    }
+
+    async fn client(&self, store: &str, cwd: &Path, host: Arc<Host>) -> Client {
+        let mut client = Client::spawn(
+            &mut self.command(store, cwd),
+            Limits {
+                request_timeout: Some(Duration::from_secs(45)),
+                ..Limits::default()
+            },
+            &["fixture-key"],
+            host.clone(),
+            host,
+        )
+        .unwrap();
+        client
+            .initialize(
+                ClientCapabilities::new()
+                    .fs(FileSystemCapabilities::new()
+                        .read_text_file(true)
+                        .write_text_file(true))
+                    .terminal(true),
+            )
+            .await
+            .unwrap();
+        client
+    }
+}
+
+async fn new_session(client: &mut Client, cwd: &Path) -> SessionId {
+    client
+        .new_session(NewSessionRequest::new(cwd))
+        .await
+        .unwrap()
+        .session_id
+}
+
+async fn prompt(client: &mut Client, session: &SessionId, text: &str) -> (StopReason, String) {
+    let mut output = String::new();
+    let result = client
+        .prompt(
+            PromptRequest::new(session.clone(), vec![text.into()]),
+            &CancellationToken::new(),
+            |notice| {
+                if let SessionUpdate::AgentMessageChunk(chunk) = notice.update {
+                    if let ContentBlock::Text(text) = chunk.content {
+                        output.push_str(&text.text);
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    (result.stop_reason, output)
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn delegates_workspace_tools_after_classified_permissions() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host::default());
+    let mut client = fixture.client("data", &fixture.source, host.clone()).await;
+    let session = new_session(&mut client, &fixture.source).await;
+    let (reason, output) = prompt(&mut client, &session, "bridge").await;
+    assert_eq!(reason, StopReason::EndTurn);
+    assert!(output.contains("fixture-ok"), "{output}");
+    assert_eq!(
+        *host.kinds.lock().unwrap(),
+        [
+            ToolKind::Read,
+            ToolKind::Edit,
+            ToolKind::Edit,
+            ToolKind::Search,
+            ToolKind::Search,
+            ToolKind::Execute,
+        ]
+    );
+    assert_eq!(
+        *host.files.lock().unwrap(),
+        ["read", "write", "read", "write"]
+    );
+    assert!(host
+        .terminals
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t["output"] == "bridge-shell"));
+}
+
+async fn git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn standalone_imports_resume_in_independent_worktrees() {
+    let fixture = Fixture::new().await;
+    git(&fixture.source, &["init", "-q"]).await;
+    git(&fixture.source, &["add", "alpha.txt"]).await;
+    git(
+        &fixture.source,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    )
+    .await;
+    let host = Arc::new(Host {
+        reject_write: true,
+        ..Host::default()
+    });
+    let mut client = fixture
+        .client("source-data", &fixture.source, host.clone())
+        .await;
+    let session = new_session(&mut client, &fixture.source).await;
+    assert_eq!(
+        prompt(&mut client, &session, "reject write").await.0,
+        StopReason::Cancelled
+    );
+    assert_eq!(*host.files.lock().unwrap(), ["read"]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.source.join("alpha.txt")).unwrap(),
+        "source marker\n"
+    );
+    let exported = fixture
+        .command("source-data", &fixture.source)
+        .args(["export", session.0.as_ref()])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let transcript = fixture.root.path().join("session.json");
+    std::fs::write(&transcript, exported.stdout).unwrap();
+    for name in ["A", "B"] {
+        let cwd = fixture.root.path().join(name);
+        git(
+            &fixture.source,
+            &["worktree", "add", "--detach", cwd.to_str().unwrap()],
+        )
+        .await;
+        let imported = fixture
+            .command(name, &cwd)
+            .arg("import")
+            .arg(&transcript)
+            .arg(&cwd)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+        let id = String::from_utf8(imported.stdout).unwrap();
+        let imported_session = SessionId::new(id.trim().to_owned());
+        let mut branch = fixture.client(name, &cwd, Arc::new(Host::default())).await;
+        branch
+            .load_session(
+                LoadSessionRequest::new(imported_session.clone(), &cwd),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let (reason, output) =
+            prompt(&mut branch, &imported_session, &format!("branch {name}")).await;
+        assert_eq!(reason, StopReason::EndTurn);
+        assert!(output.contains("fixture-ok"), "{output}");
+    }
+    for (directory, expected) in [("source", "source marker\n"), ("A", "A"), ("B", "B")] {
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join(directory).join("alpha.txt")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn question_is_hidden_in_unattended_sessions() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture
+        .client("data", &fixture.source, Arc::new(Host::default()))
+        .await;
+    let session = new_session(&mut client, &fixture.source).await;
+    let (_, output) = prompt(&mut client, &session, "list tools").await;
+    assert!(output.contains("fixture-ok"), "{output}");
+}

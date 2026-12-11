@@ -1,0 +1,18 @@
+[package]
+name = "xg-opencode-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "sync"] }
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+platform-agent-acp = { path = "../acp" }
+tokio-util.workspace = true

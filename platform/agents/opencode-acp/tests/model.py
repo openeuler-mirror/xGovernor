@@ -1,0 +1,73 @@
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BRIDGE = [
+    ("read", {"path": "alpha.txt"}, "source marker"),
+    ("write", {"path": "created.txt", "content": "created"}, None),
+    ("edit", {"path": "created.txt", "oldString": "created", "newString": "edited"}, None),
+    ("glob", {"pattern": "*.txt"}, "created.txt"),
+    ("grep", {"pattern": "edited"}, "created.txt"),
+    ("shell", {"command": "printf bridge-shell"}, "bridge-shell"),
+]
+
+
+class Model(BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request["messages"]
+        user = max(i for i, message in enumerate(messages) if message["role"] == "user")
+        prompt = messages[user]["content"]
+        if not isinstance(prompt, str):
+            prompt = " ".join(part.get("text", "") for part in prompt)
+        results = [json.dumps(m["content"]) for m in messages[user:] if m["role"] == "tool"]
+        history = json.dumps(messages[:user])
+        tools = {t["function"]["name"] for t in request.get("tools", [])}
+        steps = []
+        required = True
+        if prompt == "bridge":
+            steps = BRIDGE
+        elif prompt == "reject write":
+            steps = [
+                BRIDGE[0],
+                ("write", {"path": "alpha.txt", "content": "denied"}, None),
+            ]
+            required = len(results) < len(steps)
+        elif prompt.startswith("branch "):
+            name = prompt.split()[-1]
+            sibling = "branch B" if name == "A" else "branch A"
+            required = "source marker" in history and sibling not in history
+            steps = [("write", {"path": "alpha.txt", "content": name}, None)]
+        elif prompt == "list tools":
+            required = "question" not in tools and "read" in tools
+
+        for output, (_, _, marker) in zip(results, steps):
+            required = required and (marker is None or marker in output)
+        attempt = len(results)
+        finish = "stop"
+        if required and attempt < len(steps) and steps[attempt][0] in tools:
+            name, arguments, _ = steps[attempt]
+            delta = {"tool_calls": [{
+                "index": 0, "id": f"call_{user}_{attempt}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }]}
+            finish = "tool_calls"
+        else:
+            delta = {"content": "fixture-ok" if required and attempt == len(steps) else "fixture-failed"}
+        chunk = {
+            "id": "fixture", "object": "chat.completion.chunk", "created": 1,
+            "model": "fixture-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", **delta}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+        }
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+
+    def log_message(self, format, *args):
+        pass
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+    print(server.server_port, flush=True)
+    server.serve_forever()
