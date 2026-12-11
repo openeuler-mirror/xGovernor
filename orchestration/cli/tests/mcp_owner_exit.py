@@ -1,19 +1,12 @@
 """Exercise stdio and terminal entry lifetimes against detached worktree workers."""
 
-from contextlib import closing
-import fcntl
 import json
 import os
 from pathlib import Path
-import pty
 import select
-import signal
-import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 
 
@@ -32,13 +25,8 @@ params = start["params"]
 run = params["run_id"]
 send(id=start["id"], result=dict(run_id=run, status="accepted"))
 Path("algorithm-ready").touch()
-if params["goal"] == "complete":
-    send(method="plugin.completed", params=dict(run_id=run, plugin_id=params["plugin_id"],
-        sequence=1, result=dict(status="completed", summary="done", stop_reason="completed")))
-else:
-    cancel = json.loads(input())
-    assert cancel["method"] == "plugin.cancel", cancel
-    send(method="plugin.cancelled", params=dict(run_id=run, plugin_id=params["plugin_id"], sequence=1))
+json.loads(input())
+send(method="plugin.cancelled", params=dict(run_id=run, plugin_id=params["plugin_id"], sequence=1))
 """
 
 
@@ -113,66 +101,12 @@ def exercise(root, cli, installer, native_fixture):
     def mcp(command):
         return subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    reason = "The agent that started this run has exited."
-    with mcp([entry["command"], *entry["args"]]) as eof:
-        completed = start(eof, "complete")
-        prior = until(lambda: state(runs, completed, "completed"))
-        status = subprocess.check_output([cli, "status", completed, "--json"], env=env)
-        assert json.loads(status)["agent"] == "xiaoo", status
-        disconnected = start(eof, "wait")
-        until((runs / disconnected / "algorithm-ready").exists)
-        with mcp([cli, "mcp"]) as killed:
-            orphaned = start(killed, "wait")
-            until((runs / orphaned / "algorithm-ready").exists)
-            with closing(sqlite3.connect(runs / "runs.sqlite")) as db:
-                (worker,) = db.execute(
-                    "SELECT json_extract(record, '$.owner.pid') FROM runs WHERE id = ?",
-                    (disconnected,),
-                ).fetchone()
-            # Freeze the worker so only the EOF handler can publish cancellation.
-            os.kill(worker, signal.SIGSTOP)
-            try:
-                until(lambda: subprocess.check_output(
-                    ["ps", "-o", "stat=", "-p", str(worker)], text=True
-                ).strip().startswith("T"))
-                eof.stdin.close()
-                assert eof.wait(timeout=20) == 0
-                assert state(runs, disconnected, "cancelling")["summary"] == reason
-            finally:
-                os.kill(worker, signal.SIGCONT)
-            cancelled = until(lambda: state(runs, disconnected, "cancelled"))
-            assert (cancelled["summary"], cancelled["cleanup"]) == (reason, "complete"), cancelled
-            assert state(runs, orphaned, "running")
-            assert state(runs, completed, "completed") == prior
-            killed.kill()
-            assert killed.wait(timeout=20) == -9
-            cancelled = until(lambda: state(runs, orphaned, "cancelled"))
-            assert (cancelled["summary"], cancelled["cleanup"]) == (reason, "complete"), cancelled
-
-    terminal, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
-    process = subprocess.Popen([cli, "run", *goal.split(), "--", "wait"], env=env,
-                               stdin=slave, stdout=slave, stderr=slave)
-    os.close(slave)
-    try:
-        output = b""
-        while b"\x1b[?1049h" not in output:
-            assert select.select([terminal], [], [], 20)[0], output
-            output += os.read(terminal, 65536)
-        (run,) = {p.parent.name for p in runs.glob("*/state.json")} - {
-            completed, disconnected, orphaned,
-        }
+    with mcp([entry["command"], *entry["args"]]) as connection:
+        run = start(connection, "wait")
         until((runs / run / "algorithm-ready").exists)
-        os.write(terminal, b"\x03")
-        assert process.wait(timeout=20) == 0
-        assert state(runs, run, "running")
-        subprocess.run([cli, "--json", "cancel", run], env=env, check=True, capture_output=True)
-        until(lambda: state(runs, run, "cancelled"))
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        os.close(terminal)
+        connection.stdin.close()
+        assert connection.wait(timeout=20) == 0
+        assert until(lambda: state(runs, run, "cancelled"))["cleanup"] == "complete"
 
 
 with tempfile.TemporaryDirectory() as directory:

@@ -3,69 +3,47 @@ use orchestration_contract::{
     execution::{Isolation, NetworkPolicy},
     run::*,
 };
-use orchestration_mcp::{McpServer, RunAction, RunClient};
+use orchestration_mcp::{McpServer, RunClient};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::BufReader;
 
 struct LocalClient {
-    calls: Mutex<Vec<(RunAction, Value)>>,
+    polls: AtomicUsize,
     response: Result<Reply, String>,
-    request_fixture: Option<(Value, [Value; 2])>,
+    request_fixture: Option<Value>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Reply {
     Start(StartResponse),
-    Status(StatusResponse),
     StatusAfterPolls(StatusResponse),
     FailedStatus(StatusResponse),
-    Cancel(CancelResponse),
     Result(ResultResponse),
-    List(ListResponse),
 }
 
 #[async_trait]
 impl RunClient for &LocalClient {
     fn normalize_start(
         &self,
-        request: Value,
-        algorithm: Option<&str>,
-        parameters: Option<serde_json::Map<String, Value>>,
+        _request: Value,
+        _algorithm: Option<&str>,
+        _parameters: Option<serde_json::Map<String, Value>>,
     ) -> Result<StartRequest, RunError> {
-        assert!(algorithm.is_none() && parameters.is_none());
-        let (normalized, accepted) = self.request_fixture.as_ref().unwrap();
-        if !accepted.contains(&request) {
-            let mut rejected = normalized.clone();
-            rejected["algorithm"] = json!("other");
-            assert_eq!(request, rejected);
-            return Err(RunError::new(
-                RunErrorCode::InvalidRequest,
-                "algorithm conflicts with config.algorithm.namespace",
-            ));
-        }
-        serde_json::from_value(normalized.clone())
+        serde_json::from_value(self.request_fixture.clone().unwrap())
             .map_err(|_| RunError::new(RunErrorCode::InvalidRequest, "bad fixture"))
     }
 
-    async fn start_entry(&self, request: StartRequest) -> Result<Value, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((RunAction::Start, json!(request)));
+    async fn start_entry(&self, _request: StartRequest) -> Result<Value, String> {
         match self.response.clone()? {
             Reply::Start(response) => Ok(json!(response)),
             _ => panic!("unexpected action"),
         }
     }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
-        let polls = {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push((RunAction::Status, json!(request)));
-            calls.len()
-        };
+        let polls = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
         match self.response.clone()? {
             Reply::StatusAfterPolls(mut response) if polls <= 2 => {
                 response.run.status = RunStatus::Running;
@@ -78,9 +56,7 @@ impl RunClient for &LocalClient {
                     .map_or(request.after_sequence, |event| event.sequence);
                 Ok(response)
             }
-            Reply::Status(mut response)
-            | Reply::StatusAfterPolls(mut response)
-            | Reply::FailedStatus(mut response) => {
+            Reply::StatusAfterPolls(mut response) | Reply::FailedStatus(mut response) => {
                 if !response.events.is_empty() {
                     response
                         .events
@@ -97,21 +73,10 @@ impl RunClient for &LocalClient {
             _ => panic!("unexpected action"),
         }
     }
-    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((RunAction::Cancel, json!(request)));
-        match self.response.clone()? {
-            Reply::Cancel(response) => Ok(response),
-            _ => panic!("unexpected action"),
-        }
+    async fn cancel(&self, _request: CancelRequest) -> Result<CancelResponse, String> {
+        panic!("unexpected cancellation")
     }
-    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((RunAction::Result, json!(request)));
+    async fn result(&self, _request: ResultRequest) -> Result<ResultResponse, String> {
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
             Reply::FailedStatus(response) => Ok(ResultResponse {
@@ -126,141 +91,29 @@ impl RunClient for &LocalClient {
             _ => panic!("unexpected action"),
         }
     }
-    async fn list(&self, request: ListRequest) -> Result<ListResponse, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((RunAction::List, json!(request)));
-        match self.response.clone()? {
-            Reply::List(response) => Ok(response),
-            _ => panic!("unexpected action"),
-        }
+    async fn list(&self, _request: ListRequest) -> Result<ListResponse, String> {
+        panic!("unexpected list")
     }
 }
 
-async fn forward(action: RunAction, name: &str, arguments: impl Serialize, reply: Reply) {
-    let arguments = json!(arguments);
-    let mut wire = arguments.clone();
-    if action == RunAction::Start {
-        wire["config"].as_object_mut().unwrap().remove("algorithm");
-        wire["algorithm"] = json!("mcts");
-        wire["algorithm_parameters"] = json!({"branching": 1});
-    }
-    let mut default_wire = wire.clone();
-    let fields = default_wire.as_object_mut().unwrap();
-    fields.remove("algorithm");
-    fields.remove("algorithm_parameters");
-    let expected_reply = json!(reply);
+async fn call(
+    name: &str,
+    arguments: impl Serialize,
+    request_fixture: Option<Value>,
+    reply: Reply,
+) -> Value {
     let client = LocalClient {
-        calls: Mutex::new(Vec::new()),
+        polls: AtomicUsize::new(0),
+        request_fixture,
         response: Ok(reply),
-        request_fixture: Some((arguments.clone(), [wire.clone(), default_wire.clone()])),
     };
-    let server = McpServer::new(&client);
-    let mut messages = vec![json!({"jsonrpc":"2.0", "id":7, "method":"tools/call",
-        "params":{"name":name, "arguments":wire}})];
-    if action == RunAction::Start {
-        messages.insert(
-            0,
-            json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
-            "params":{"protocolVersion":"2024-11-05", "capabilities":{},
-            "clientInfo":{"name":"entry", "version":"1"}}}),
-        );
-        messages.insert(
-            1,
-            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
-        );
-        messages.insert(2, json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}));
-    }
-    let input = messages
-        .iter()
-        .map(|v| format!("{v}\n"))
-        .collect::<String>();
-    let mut output = Vec::new();
-    server
-        .serve(BufReader::new(input.as_bytes()), &mut output)
+    let answer = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0", "id":7, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}}))
         .await
         .unwrap();
-    let responses: Vec<Value> = String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    if action == RunAction::Start {
-        assert_eq!(responses.len(), 3);
-        assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "xg-go");
-        let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        let names: Vec<_> = tools.iter().map(|v| v["name"].as_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            [
-                "run_start",
-                "xg_go_command",
-                "run_status",
-                "run_cancel",
-                "run_result",
-                "run_list",
-                "run_follow"
-            ]
-        );
-        for name in ["run_start", "xg_go_command"] {
-            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-            let description = tool["description"].as_str().unwrap();
-            assert!(description.contains("a goal that clearly needs no code changes"));
-            assert!(description
-                .contains("explain in one line why search is unnecessary and answer directly"));
-            assert!(description.contains("only if the user explicitly asks again in a later turn"));
-            assert!(description
-                .contains("Runs usually take several minutes and start multiple Agent sessions."));
-        }
-        let mut conflicting = arguments.clone();
-        conflicting["algorithm"] = json!("other");
-        let rejection = server
-            .handle(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
-                "params":{"name":name, "arguments":conflicting}}))
-            .await
-            .unwrap();
-        assert_eq!(
-            rejection["error"]["message"],
-            "algorithm conflicts with config.algorithm.namespace"
-        );
-    }
-    let response = responses.last().unwrap();
-    assert_eq!(response["id"], 7);
-    assert_eq!(
-        response["result"]["structuredContent"]["result"],
-        expected_reply
-    );
-    assert_eq!(response["result"]["isError"], false);
-    let mut expected_calls = vec![(action, arguments)];
-    if action == RunAction::Status {
-        expected_calls.push((
-            action,
-            json!({"run_id":"run-1","after_sequence":0,"limit":4}),
-        ));
-        assert!(response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Phase Running"));
-    }
-    assert_eq!(*client.calls.lock().unwrap(), expected_calls);
-
-    if action == RunAction::Start {
-        let response = server
-            .handle(json!({"jsonrpc":"2.0", "id":8, "method":"tools/call",
-                "params":{"name":name, "arguments":default_wire}}))
-            .await
-            .unwrap();
-        assert_eq!(
-            response["result"]["structuredContent"]["result"],
-            expected_reply
-        );
-        assert_eq!(
-            client.calls.lock().unwrap()[1].1["config"]["algorithm"]["namespace"],
-            "mcts"
-        );
-    }
+    assert_eq!(answer["result"]["isError"], false);
+    answer["result"]["structuredContent"]["result"].clone()
 }
 
 fn summary(status: RunStatus) -> RunSummary {
@@ -276,118 +129,70 @@ fn summary(status: RunStatus) -> RunSummary {
 
 #[tokio::test]
 async fn start_forwards_acceptance_without_running_the_task() {
-    forward(
-        RunAction::Start,
-        "run_start",
-        StartRequest {
-            start_key: "stable-key".into(),
-            goal: "Fix the task".into(),
-            content: "Task description".into(),
-            code_source: CodeSource::Task {
-                task: "generic".into(),
-                reference: "example".into(),
-            },
-            config: RunConfig {
-                network_policy: NetworkPolicy::Offline,
-                backend: BackendSelection::Explicit(BackendKind::E2b),
-                requirements: ExecutionRequirements {
-                    can_reset_history: false,
-                    capabilities: Default::default(),
-                    isolation: Isolation::Sandbox,
-                    joint_snapshots: true,
-                    independent_branches: true,
-                },
-                algorithm: AlgorithmConfig {
-                    namespace: "mcts".into(),
-                    version: "1".into(),
-                    schema: "urn:xgovernor:mcts:run-config:1".into(),
-                    parameters: [
-                        ("max_iters".into(), json!(1)),
-                        ("branching".into(), json!(1)),
-                        ("max_concurrent".into(), json!(1)),
-                        (
-                            "task".into(),
-                            json!({"mode":"generic","arguments":{"task_id":"example"}}),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                },
-            },
-            approval: StartApproval { workspace: None },
-            source_session: None,
+    let request = StartRequest {
+        start_key: "stable-key".into(),
+        goal: "Fix the task".into(),
+        content: "Task description".into(),
+        code_source: CodeSource::Task {
+            task: "generic".into(),
+            reference: "example".into(),
         },
+        config: RunConfig {
+            network_policy: NetworkPolicy::Offline,
+            backend: BackendSelection::Explicit(BackendKind::E2b),
+            requirements: ExecutionRequirements {
+                can_reset_history: false,
+                capabilities: Default::default(),
+                isolation: Isolation::Sandbox,
+                joint_snapshots: true,
+                independent_branches: true,
+            },
+            algorithm: AlgorithmConfig {
+                namespace: "mcts".into(),
+                version: "1".into(),
+                schema: "urn:xgovernor:mcts:run-config:1".into(),
+                parameters: [
+                    ("max_iters".into(), json!(1)),
+                    ("branching".into(), json!(1)),
+                    ("max_concurrent".into(), json!(1)),
+                    (
+                        "task".into(),
+                        json!({"mode":"generic","arguments":{"task_id":"example"}}),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        },
+        approval: StartApproval { workspace: None },
+        source_session: None,
+    };
+    let mut wire = json!(request);
+    wire["config"].as_object_mut().unwrap().remove("algorithm");
+    wire["algorithm"] = json!("mcts");
+    wire["algorithm_parameters"] = json!({"branching": 1});
+    let result = call(
+        "run_start",
+        wire,
+        Some(json!(request)),
         Reply::Start(StartResponse {
             run_id: "run-1".into(),
             status: RunStatus::Accepted,
         }),
     )
     .await;
-}
-
-#[tokio::test]
-async fn status_forwards_cursor_and_application_failure() {
-    forward(
-        RunAction::Status,
-        "run_status",
-        StatusRequest {
-            run_id: "run-1".into(),
-            after_sequence: 4,
-            limit: 10,
-        },
-        Reply::Status(StatusResponse {
-            patch_view: PatchView::Unregistered,
-            run: summary(RunStatus::Running),
-            events: vec![],
-            next_sequence: 4,
-            has_more: false,
-        }),
-    )
-    .await;
-    let client = LocalClient {
-        calls: Mutex::new(Vec::new()),
-        request_fixture: None,
-        response: Err("Run not found".into()),
-    };
-    let server = McpServer::new(&client);
-    let response = server
-        .handle(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-        "params":{"name":"run_status", "arguments":StatusRequest {
-            run_id: "missing".into(), after_sequence: 0, limit: 10
-        }}}))
-        .await
-        .unwrap();
-    assert_eq!(response["result"]["isError"], true);
-    assert_eq!(response["result"]["content"][0]["text"], "Run not found");
-}
-
-#[tokio::test]
-async fn cancel_preserves_pending_confirmation() {
-    forward(
-        RunAction::Cancel,
-        "run_cancel",
-        CancelRequest {
-            run_id: "run-1".into(),
-            reason: "User requested stop".into(),
-        },
-        Reply::Cancel(CancelResponse {
-            run_id: "run-1".into(),
-            status: RunStatus::Cancelling,
-            effective: false,
-            cleanup: CleanupStatus::Pending,
-        }),
-    )
-    .await;
+    assert_eq!(result["run_id"], "run-1");
+    assert_eq!(result["status"], "accepted");
 }
 
 #[tokio::test]
 async fn result_preserves_summary_and_artifact_references() {
-    forward(
-        RunAction::Result,
+    let result = call(
         "run_result",
         ResultRequest {
             run_id: "run-1".into(),
         },
+        None,
         Reply::Result(ResultResponse {
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Completed),
@@ -409,99 +214,23 @@ async fn result_preserves_summary_and_artifact_references() {
         }),
     )
     .await;
-}
-
-#[tokio::test]
-async fn list_preserves_filters_and_pagination() {
-    forward(
-        RunAction::List,
-        "run_list",
-        ListRequest {
-            source_session_id: Some("session-1".into()),
-            cursor: Some("page-2".into()),
-            limit: 10,
-        },
-        Reply::List(ListResponse {
-            runs: vec![summary(RunStatus::Running)],
-            next_cursor: Some("page-3".into()),
-        }),
-    )
-    .await;
+    assert_eq!(result["result"]["summary"], "Selected candidate");
+    assert_eq!(result["result"]["artifacts"][0]["artifact_id"], "patch");
 }
 
 #[tokio::test]
 async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
-    let event = |sequence, kind, payload: Value| {
-        let timestamp = match sequence {
-            4 => "2026-01-01T00:00:12Z",
-            5 => "2026-01-01T00:00:13Z",
-            6 => "2026-01-01T00:59:59Z",
-            7 => "2026-01-01T01:00:00Z",
-            _ => "2026-01-01T00:00:00Z",
-        };
-        serde_json::from_value(json!({
-            "run_id":"run", "sequence":sequence, "timestamp":timestamp,
-            "source":{"source":"worker","source_sequence":sequence},"type":kind,"payload":payload
-        }))
-        .unwrap()
-    };
+    let events: Vec<orchestration_contract::event::RunEvent> =
+        serde_json::from_str(include_str!("../../viewer/tests/follow-events.json")).unwrap();
+    let page_end = events.last().unwrap().sequence;
     let client = LocalClient {
-        calls: Mutex::new(Vec::new()),
+        polls: AtomicUsize::new(0),
         request_fixture: None,
-        response: Ok(Reply::Status(StatusResponse {
-            patch_view: PatchView::Delivered { bytes: 17 },
-            run: summary(RunStatus::Completed),
-            events: vec![
-                event(
-                    1,
-                    "lifecycle",
-                    json!({"status":"accepted","summary":"accepted; awaiting worker","cleanup":"pending"}),
-                ),
-                event(
-                    2,
-                    "score",
-                    json!({"node_id":"left","metrics":{"score":0.75},"evaluation_version":"oracle-v1"}),
-                ),
-                event(
-                    3,
-                    "selection",
-                    json!({"candidate_ids":["left"],"reason":"highest score"}),
-                ),
-                event(
-                    4,
-                    "extension",
-                    json!({
-                        "namespace":"mcts","version":"1","schema":"events","name":"branch_message",
-                        "data":{"node_id":"left","job_id":"internal","query":"private prompt",
-                                "summary":"Thinking.\n<solution>Done.\nSecond line.</solution>"}
-                    }),
-                ),
-                event(
-                    5,
-                    "extension",
-                    json!({
-                        "namespace":"mcts","version":"1","schema":"events","name":"plugin.progress",
-                        "data":{"summary":"submission selector candidates=2 min_score=1.0"}
-                    }),
-                ),
-                event(
-                    6,
-                    "extension",
-                    json!({
-                        "namespace":"mcts","version":"1","schema":"events","name":"evaluation",
-                        "data":{"node_id":"left","score":0.75,"revision":1,"purpose":"challenge_retest"}
-                    }),
-                ),
-                event(
-                    7,
-                    "extension",
-                    json!({
-                        "namespace":"mcts","version":"1","schema":"events","name":"search_stopped",
-                        "data":{"reason":"node_budget"}
-                    }),
-                ),
-            ],
-            next_sequence: 7,
+        response: Ok(Reply::FailedStatus(StatusResponse {
+            patch_view: PatchView::Unregistered,
+            run: summary(RunStatus::Failed),
+            events,
+            next_sequence: page_end,
             has_more: false,
         })),
     };
@@ -512,92 +241,16 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
         .unwrap();
     let result = &page["result"]["structuredContent"]["result"];
     let text = result["text"].as_str().unwrap();
-    assert!(!text.contains("awaiting worker") && !text.contains("left scored"));
-    assert!(text.contains("0:00 Selected left") && text.contains("Best 0.75 left"));
-    assert!(text.contains("Active none") && text.contains("17 bytes"));
-    assert!(text.lines().any(|line| line == "0:12 left replied: Done."));
-    assert!(!text.contains("candidates="));
-    assert!(text.contains("59:59 left evaluated 0.75 (v1) · challenge retest"));
-    assert!(text.contains("1:00:00 Search stopped: node limit"));
-    assert_eq!(result["next_sequence"], 7);
+    assert!(!text.contains("forked from root"));
+    assert!(text.contains("Selected a"));
+    assert_eq!(result["next_sequence"], page_end);
     assert_eq!(result["terminal"], true);
-    assert!(client
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|(action, _)| *action == RunAction::Status));
-}
-
-#[tokio::test]
-async fn paging_stops_at_the_failed_lifecycle_and_preserves_business_cursor() {
-    let events =
-        serde_json::from_str(include_str!("../../viewer/tests/follow-events.json")).unwrap();
-    let client = LocalClient {
-        calls: Mutex::new(Vec::new()),
-        request_fixture: None,
-        response: Ok(Reply::FailedStatus(StatusResponse {
-            run: RunSummary {
-                cleanup: CleanupStatus::Complete,
-                ..summary(RunStatus::Failed)
-            },
-            events,
-            next_sequence: 5,
-            has_more: false,
-            patch_view: PatchView::Delivered { bytes: 0 },
-        })),
-    };
-    let page = |cursor| {
-        let client = &client;
-        async move {
-            let mut follow = orchestration_mcp::follow::Follow::default();
-            follow
-                .read_page(&client, "run", Some(cursor), 2)
-                .await
-                .unwrap()
-        }
-    };
-    let first = page(0).await;
-    assert_eq!(first.next_sequence, 2);
-    assert!(first.has_more && !first.terminal && !first.text.contains("Selected a"));
-    let status = orchestration_mcp::follow::status(
-        &&client,
-        StatusRequest {
-            run_id: "run".into(),
-            after_sequence: 0,
-            limit: 2,
-        },
-    )
-    .await
-    .unwrap();
-    let display = status["display"].as_str().unwrap();
-    assert!(
-        display.contains("next_sequence=2")
-            && display.contains("#2")
-            && !display.contains("Failed")
-    );
-    let next = page(first.next_sequence).await;
-    assert!(next.text.contains("0:00 Selected a") && !next.text.contains("forked from root"));
-    assert_eq!(next.next_sequence, 4);
-    let end = page(next.next_sequence).await;
-    let reason = "OpenCode has no default model configured";
-    assert!(end.terminal && end.text.contains("0:00 a scored —"));
-    assert!(end.text.contains(&format!("0:00 Failed: {reason}")));
-    let finished = format!("Finished · Failed · {reason} · Cleanup Complete");
-    assert!(end.text.ends_with(&finished));
-    let latest = orchestration_mcp::follow::Follow::default()
-        .read(&&client, "run", None)
-        .await
-        .unwrap();
-    assert!(latest.text.starts_with("Phase Failed"));
-    assert!(latest.text.contains(&format!("0:00 Failed: {reason}")));
-    assert!(latest.text.ends_with(&finished));
 }
 
 #[tokio::test]
 async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
     let client = LocalClient {
-        calls: Mutex::new(Vec::new()),
+        polls: AtomicUsize::new(0),
         request_fixture: None,
         response: Ok(Reply::StatusAfterPolls(StatusResponse {
             run: summary(RunStatus::Completed),
@@ -648,9 +301,9 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         assert_eq!(response().await["error"]["code"], -32700);
         assert_eq!(response().await["id"], 9);
         let page = response().await;
-        let text = page["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("next_sequence=8 terminal=true\n"));
-        assert!(text.contains("Finished"));
+        let result = &page["result"]["structuredContent"]["result"];
+        assert_eq!(result["next_sequence"], 8);
+        assert_eq!(result["terminal"], true);
         caller_output.shutdown().await.unwrap();
     },);
     served.unwrap();

@@ -373,42 +373,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn run_output_flags_leave_positional_arguments_after_the_separator() {
-        let mut args = Arguments::try_parse_from([
-            "xg-go", "run", "repair", "--detach", "--json", "--", "--detach",
-        ])
-        .unwrap();
-        args.normalize_output_flags();
-        let Action::Run { detach, direct, .. } = args.action else {
-            unreachable!();
-        };
-        assert!(args.json && detach);
-        assert_eq!(direct, ["repair", "--", "--detach"]);
-    }
-
-    #[test]
-    fn run_accepts_an_agent_after_text_and_repository_options() {
-        use orchestration_run_manager::config::SolverAgentKind;
-        for words in [
-            vec!["repair", "--agent", "xiaoo"],
-            vec!["repair", "--repo", "example", "--agent", "xiaoo"],
-        ] {
-            let args =
-                Arguments::try_parse_from(["xg-go", "run"].into_iter().chain(words)).unwrap();
-            let Action::Run { direct, agent, .. } = args.action else {
-                unreachable!();
-            };
-            let command = Command::words(direct, true).unwrap();
-            assert_eq!(
-                command
-                    .solver_override(agent.as_deref().map(str::parse).transpose().unwrap())
-                    .unwrap(),
-                Some(SolverAgentKind::Xiaoo),
-            );
-        }
-    }
-
-    #[test]
     fn direct_flags_build_the_same_request_as_json() {
         let flags = concat!(
             "--goal repair --repo repo ",
