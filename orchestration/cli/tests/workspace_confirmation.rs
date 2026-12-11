@@ -2,6 +2,126 @@ use serde_json::{json, Value};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path, process::Command};
 
 #[test]
+fn worktree_submodule_confirmation_binds_the_command_and_records_omissions() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repo = root.join("repo");
+    let module = root.join("module");
+    let git = |repo: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for path in [&repo, &module] {
+        fs::create_dir(path).unwrap();
+        git(path, &["init", "-q"]);
+        fs::write(path.join("file.txt"), "fixture").unwrap();
+        git(path, &["add", "file.txt"]);
+        git(path, &["commit", "-qm", "base"]);
+    }
+    git(
+        &repo,
+        &[
+            "submodule",
+            "add",
+            "-q",
+            module.to_str().unwrap(),
+            "vendor/module",
+        ],
+    );
+    git(&repo, &["commit", "-qm", "register module"]);
+    git(&repo, &["submodule", "deinit", "-f", "--", "vendor/module"]);
+    fs::create_dir_all(root.join("algorithms/mcts")).unwrap();
+    fs::write(root.join("algorithms/mcts/__main__.py"), "").unwrap();
+    fs::write(root.join("opencode"), "#!/bin/sh\necho 'opencode v2.3.0'\n").unwrap();
+    fs::set_permissions(root.join("opencode"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("config.json"),
+        json!({
+            "runs_dir": "runs", "algorithms_dir": "algorithms", "agent": "opencode",
+            "backends": [{"kind": "worktree", "driver": "own"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |goal: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .args([
+                "--config",
+                root.join("config.json").to_str().unwrap(),
+                "--json",
+                "run",
+                "--detach",
+                goal,
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let response = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let preview = response(run("repair", &[]));
+    assert_eq!(preview["status"], "confirmation_required");
+    assert_eq!(
+        preview["uninitialized_submodules"],
+        json!(["vendor/module"])
+    );
+    assert!(preview["submodule_hint"]
+        .as_str()
+        .unwrap()
+        .contains("git submodule update --init"));
+    let token = preview["confirm_token"].as_str().unwrap();
+    assert!(!run("different goal", &["--confirm", token])
+        .status
+        .success());
+    let accepted = response(run("repair", &["--confirm", token]));
+    assert_eq!(accepted["status"], "accepted");
+    let events: String = rusqlite::Connection::open(root.join("runs/runs.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT event FROM events WHERE run_id=?1 ORDER BY sequence LIMIT 1",
+            [accepted["run_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(events.contains("vendor/module"));
+    git(&repo, &["submodule", "update", "--init"]);
+    assert_eq!(response(run("repair", &[]))["status"], "accepted");
+}
+
+#[test]
 fn workspace_confirmation_expires_when_contents_change() {
     check_stale_confirmation(|root, _| {
         std::fs::write(root.join("repo/source.txt"), "changed\n").unwrap();

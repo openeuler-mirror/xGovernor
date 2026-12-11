@@ -54,6 +54,10 @@ impl WorktreeProvider {
         git::source_checkout(path)
     }
 
+    pub fn uninitialized_submodules(path: &Path) -> Result<Vec<String>> {
+        git::uninitialized_submodules(path)
+    }
+
     pub async fn snapshot_checkout(&self, head: String) -> Result<String> {
         self.with_ledger(move |provider, _| {
             let source = &provider.config.source_repository;
@@ -63,7 +67,7 @@ impl WorktreeProvider {
             repository.import(source, &head)?;
             let commit = repository.commit(source, &index, &head, true);
             git::remove_index(&provider.config.state_dir, &id)?;
-            let commit = commit?;
+            let (commit, _) = commit?;
             repository.publish(SOURCE_REF, &commit)?;
             Ok(commit)
         })
@@ -72,7 +76,9 @@ impl WorktreeProvider {
 
     pub fn open(mut config: WorktreeConfig) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(unsupported("host process supervision requires Linux or macOS"));
+            return Err(unsupported(
+                "host process supervision requires Linux or macOS",
+            ));
         }
         if !config.state_dir.is_absolute() || !config.source_repository.is_absolute() {
             return Err(invalid("state and source paths must be absolute"));
@@ -365,7 +371,7 @@ impl WorktreeProvider {
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
-            let commit =
+            let (commit, _) =
                 self.repository()
                     .commit(&self.workspace(branch.id), &index, parent, false)?;
             git::remove_index(&scratch, &record.id)?;

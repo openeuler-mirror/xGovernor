@@ -46,7 +46,7 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 
-本机 Git 仓库默认由 worktree 直接受理并返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。
+本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，worktree 的改动应用到其工作区且不提交，未初始化时会列出路径供确认。
 
 需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。上传本机仓库时仍需确认上传文件。
 
@@ -78,7 +78,7 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 
 ## 平台插件与 Skill
 
-插件安装见[安装指南](install.md#安装平台插件)。插件为 Agent 注册 xg-go 的 MCP 工具、`/xg-go` 和 `/<算法名>` 命令，以及 xg-go Skill（其中说明了哪些任务适合用 xg-go）。本机 worktree 直接受理。需要上传时，Agent 展示确认信息并等待用户同意。更新算法后重装插件，可刷新命令和 Skill 中的算法列表。
+插件安装见[安装指南](install.md#安装平台插件)。插件为 Agent 注册 xg-go 的 MCP 工具、`/xg-go` 和 `/<算法名>` 命令，以及 xg-go Skill（其中说明了哪些任务适合用 xg-go）。需要确认时，Agent 展示确认信息并等待用户同意。更新算法后重装插件，可刷新命令和 Skill 中的算法列表。
 
 | Agent | 写入位置 | 工具名示例 |
 | --- | --- | --- |

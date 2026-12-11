@@ -77,7 +77,7 @@ fn packages_sha256_git_indexes_and_linked_worktrees() -> Result<()> {
     ] {
         use std::os::unix::fs::PermissionsExt;
         let root = Root::open(allowed.path(), repo, None)?;
-        let mirror = crate::git_index::snapshot(&root, WorkspaceLimits::default())?;
+        let (mirror, _) = crate::git_index::snapshot(&root, WorkspaceLimits::default())?;
         assert_eq!(
             mirror.path().metadata()?.permissions().mode() & 0o777,
             0o700
@@ -184,7 +184,7 @@ fn working_tree_policy_and_confirmation() -> Result<()> {
     for path in ["external", "absolute", "cycle"] {
         assert_eq!(exclusions[path], &Reason::SymlinkOrUnsafeAncestor);
     }
-    assert_eq!(exclusions["vendor/module"], &Reason::Submodule);
+    assert_eq!(pack.manifest().uninitialized_submodules, ["vendor/module"]);
     assert_eq!(exclusions["asset"], &Reason::LfsPointer);
     assert_eq!(exclusions["oversize"], &Reason::FileTooLarge);
     assert_eq!(exclusions["deleted"], &Reason::Deleted);
@@ -331,5 +331,78 @@ print('five dangerous input categories rejected; atomic publication and cleanup 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn packages_checked_out_submodules_under_the_same_path_rules() -> Result<()> {
+    let repo = fixture();
+    let module = fixture();
+    let leaf = fixture();
+    fs::write(leaf.path().join("file.txt"), "nested source")?;
+    git(leaf.path(), &["add", "."])?;
+    git(leaf.path(), &["commit", "-qm", "leaf"])?;
+    git(
+        module.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            leaf.path().to_str().unwrap(),
+            "leaf",
+        ],
+    )?;
+    fs::write(module.path().join("file.txt"), "committed")?;
+    git(module.path(), &["add", "."])?;
+    git(module.path(), &["commit", "-qm", "module"])?;
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            module.path().to_str().unwrap(),
+            "vendor",
+        ],
+    )?;
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    )?;
+    fs::write(repo.path().join("vendor/file.txt"), "uncommitted")?;
+    fs::write(repo.path().join("vendor/.env"), "fixture secret")?;
+    fs::write(repo.path().join("vendor/.gitignore"), "ignored.txt\n")?;
+    fs::write(repo.path().join("vendor/ignored.txt"), "ignored")?;
+    let pack = prepare(repo.path(), target())?;
+    let manifest = pack.manifest();
+    assert_eq!(
+        manifest.excluded,
+        [Notice {
+            path: "vendor/.env".into(),
+            reason: Reason::SensitivePath
+        }]
+    );
+    let files: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.clone()))
+        .collect();
+    assert_eq!(files["vendor/file.txt"], digest(b"uncommitted"));
+    assert_eq!(files["vendor/leaf/file.txt"], digest(b"nested source"));
+    assert!(!files
+        .keys()
+        .any(|path| path.ends_with("/.git") || path.ends_with("/ignored.txt")));
+    assert!(manifest.uninitialized_submodules.is_empty());
     Ok(())
 }

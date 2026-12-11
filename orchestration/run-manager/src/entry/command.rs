@@ -324,6 +324,14 @@ pub struct Confirmation<'a> {
 
 impl<'a> Confirmation<'a> {
     pub fn bind(self, request: &mut StartRequest) -> Result<Option<&'a str>> {
+        self.bind_for(request, false)
+    }
+
+    pub(super) fn bind_for(
+        self,
+        request: &mut StartRequest,
+        worktree: bool,
+    ) -> Result<Option<&'a str>> {
         let Some(token) = self.token else {
             request.start_key = self
                 .start_key
@@ -345,7 +353,7 @@ impl<'a> Confirmation<'a> {
         };
         let (identity, digest_value) = token.rsplit_once('.').ok_or_else(mismatch)?;
         let (encoded, manifest) = identity.split_once('.').ok_or_else(mismatch)?;
-        if encoded.len() > 344 || local == manifest.is_empty() {
+        if encoded.len() > 344 || (local && !worktree) == manifest.is_empty() {
             return Err(mismatch().into());
         }
         let key = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).map_err(|_| mismatch())?)
@@ -360,7 +368,7 @@ impl<'a> Confirmation<'a> {
         if digest_value != digest(request, manifest) {
             return Err(mismatch().into());
         }
-        Ok(local.then_some(manifest))
+        Ok((local && !worktree).then_some(manifest))
     }
 }
 
@@ -392,6 +400,10 @@ pub async fn start_command(
     mut request: StartRequest,
     token: Option<&str>,
 ) -> Result<Value> {
+    let worktree = super::select_local_worktree(service, config, &request);
+    if let (true, Some(token)) = (worktree, token) {
+        return start(service, config, request, WorkspaceConsent::Binding(token)).await;
+    }
     let manifest = Confirmation {
         token,
         start_key: None,
@@ -404,7 +416,7 @@ pub async fn start_command(
             "start a generic task with --repo instead of --task generic",
         ));
     }
-    if token.is_some() || super::select_local_worktree(service, config, &request) {
+    if token.is_some() || worktree {
         let consent = manifest.map_or(WorkspaceConsent::Preview, WorkspaceConsent::Binding);
         return start(service, config, request, consent).await;
     }

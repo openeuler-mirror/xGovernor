@@ -23,6 +23,8 @@ def manifest(maximum):
     for parent, dirs, files, directory in os.fwalk(".", onerror=scan_error):
         dirs[:] = [name for name in dirs if name != ".git"]
         for name in files:
+            if name == ".git":
+                continue
             if maximum is not None and len(result) >= maximum:
                 sys.exit(42)
             path = os.path.relpath(os.path.join(parent, name))

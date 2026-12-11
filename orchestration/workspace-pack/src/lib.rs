@@ -43,7 +43,6 @@ pub enum Reason {
     Deleted,
     SymlinkOrUnsafeAncestor,
     NonRegular,
-    Submodule,
     LfsPointer,
     FileTooLarge,
     Binary,
@@ -67,6 +66,8 @@ pub struct Manifest {
     pub files: Vec<FileRecord>,
     pub excluded: Vec<Notice>,
     pub warnings: Vec<Notice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uninitialized_submodules: Vec<String>,
 }
 
 /// Persist this only after displaying the complete manifest and obtaining consent.
@@ -214,6 +215,7 @@ fn pack(
     let mut files = Vec::new();
     let mut excluded = Vec::new();
     let mut warnings = Vec::new();
+    let mut uninitialized_submodules = Vec::new();
     let mut content_bytes = 0;
     let mut builder = tar::Builder::new(BoundedArchive(Vec::new(), limits.archive_max_bytes));
     root.recheck()?;
@@ -246,6 +248,7 @@ fn pack(
                     });
                 }
             }
+            Entry::UninitializedSubmodule => uninitialized_submodules.push(path.clone()),
             Entry::Excluded(reason) => excluded.push(Notice {
                 path: path.clone(),
                 reason: reason.clone(),
@@ -268,6 +271,7 @@ fn pack(
         files,
         excluded,
         warnings,
+        uninitialized_submodules,
     };
     Ok(PreparedPack {
         root,
@@ -305,6 +309,7 @@ impl From<Metadata> for Stamp {
 enum Entry {
     File { record: FileRecord, stamp: Stamp },
     Excluded(Reason),
+    UninitializedSubmodule,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -326,40 +331,18 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<BTreeMap<String, Entry>> {
     root.recheck()?;
-    let index = git_index::snapshot(root, limits)?;
-    let staged = git(index.path(), &["ls-files", "--stage", "-z"])?;
-    let modules: BTreeSet<&str> = staged
-        .split(|b| *b == 0)
-        .filter(|s| s.starts_with(b"160000 "))
-        .map(|s| -> Result<&str> {
-            Ok(std::str::from_utf8(
-                s.splitn(2, |b| *b == b'\t')
-                    .nth(1)
-                    .context("invalid index entry")?,
-            )?)
-        })
-        .collect::<Result<_>>()?;
-    let listed = git(
-        index.path(),
-        &["ls-files", "-c", "-o", "--exclude-standard", "-z"],
-    )?;
-    let names = listed
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| std::str::from_utf8(s).context("non-UTF-8 workspace path is unsupported"))
-        .collect::<Result<BTreeSet<_>>>()?;
-    let mut result = BTreeMap::new();
+    let (_, names) = git_index::snapshot(root, limits)?;
+    let mut result: BTreeMap<_, _> = names
+        .uninitialized
+        .into_iter()
+        .map(|path| (path, Entry::UninitializedSubmodule))
+        .collect();
     let (mut count, mut total) = (0, 0);
     root.recheck()?;
-    for name in names {
-        ensure!(safe_path(name), "unsafe workspace path: {name}");
+    for name in names.files {
+        let name = name.as_str();
         let entry = if sensitive(name) {
             Entry::Excluded(Reason::SensitivePath)
-        } else if modules
-            .iter()
-            .any(|m| name == *m || name.starts_with(&format!("{m}/")))
-        {
-            Entry::Excluded(Reason::Submodule)
         } else {
             match read_file(&root.directory, name, limits.file_max_bytes) {
                 Ok(Some((bytes, stamp))) => classify(name, &bytes, stamp),

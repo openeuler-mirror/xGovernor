@@ -15,6 +15,7 @@ For local stdio add `--repo` with the absolute workspace path before any `--` un
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the workspace.
 Show the confirmation details. Append `--confirm TOKEN` after user approval. Retry while `preparing`.
+If confirmation lists uninitialized submodules, tell the user they can initialize them first or confirm to continue.
 Query with `status [RUN_ID] [--after N] [--limit N]`, `result [RUN_ID]`,
 `cancel [RUN_ID] [--reason TEXT]`, or `list [--limit N] [--cursor C]`. Only bound sessions can omit the run ID.
 

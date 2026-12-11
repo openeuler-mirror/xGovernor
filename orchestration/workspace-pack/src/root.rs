@@ -97,6 +97,10 @@ impl Root {
         &self.repository
     }
 
+    pub(crate) fn checkout_directory(&self, relative: &Path) -> Result<File> {
+        descend(self.directory.try_clone()?, relative.components())
+    }
+
     pub(crate) fn with_git_roots(mut self, roots: &[PathBuf]) -> Self {
         self.git_roots = roots.to_vec();
         self

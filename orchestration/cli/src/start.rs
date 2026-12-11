@@ -109,7 +109,10 @@ pub async fn run(
     {
         let mut preview =
             start(service, config, request.clone(), WorkspaceConsent::Preview).await?;
-        if let Some(binding) = preview["workspace_approval"]["manifest_ref"].as_str() {
+        if let Some(binding) = preview["confirm_token"]
+            .as_str()
+            .or_else(|| preview["workspace_approval"]["manifest_ref"].as_str())
+        {
             let binding = binding.to_owned();
             preview["goal"] = request.goal.clone().into();
             preview["algorithm"] = request.config.algorithm.namespace.clone().into();

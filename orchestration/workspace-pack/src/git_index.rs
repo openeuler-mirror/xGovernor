@@ -4,31 +4,122 @@ use super::{root::entries, *};
 use std::{fs, io, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
-pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<TempDir> {
-    let local = directory(&root.directory, OsStr::new(".git"))?;
-    let (git, common) = match local {
-        Some(git) => (git.try_clone()?, git),
-        None => worktree_metadata(root)?,
-    };
+pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<(TempDir, Inventory)> {
     let view = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let metadata = view.path().join(".git");
+    let mut budget = limits.git_metadata_max_bytes;
+    mirror(&root.directory, view.path(), 0, &mut 0, &mut budget, limits)?;
+    let mut inventory = Inventory::default();
+    collect(
+        root,
+        Path::new(""),
+        view.path(),
+        &mut budget,
+        limits,
+        &mut inventory,
+    )?;
+    Ok((view, inventory))
+}
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub(super) files: BTreeSet<String>,
+    pub(super) uninitialized: BTreeSet<String>,
+}
+
+fn collect(
+    root: &Root,
+    prefix: &Path,
+    view: &Path,
+    budget: &mut Option<u64>,
+    limits: WorkspaceLimits,
+    inventory: &mut Inventory,
+) -> Result<()> {
+    let checkout = root.repository().join(prefix);
+    let directory = root.checkout_directory(prefix)?;
+    let local_view = view.join(prefix);
+    copy_repository(root, &checkout, &directory, &local_view, budget, limits)?;
+    let staged = git(&local_view, &["ls-files", "--stage", "-z"])?;
+    let links = staged
+        .split(|b| *b == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .map(|entry| {
+            let path = entry
+                .splitn(2, |b| *b == b'\t')
+                .nth(1)
+                .context("invalid index entry")?;
+            Ok(std::str::from_utf8(path)?)
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let listed = git(
+        &local_view,
+        &["ls-files", "-c", "-o", "--exclude-standard", "-z"],
+    )?;
+    let names = listed.split(|b| *b == 0).filter(|name| !name.is_empty());
+    let mut children = BTreeSet::new();
+    for name in names {
+        let name = std::str::from_utf8(name).context("non-UTF-8 workspace path is unsupported")?;
+        let name = name.strip_suffix('/').unwrap_or(name);
+        ensure!(safe_path(name), "unsafe workspace path: {name}");
+        let path = prefix.join(name);
+        let display = path
+            .to_str()
+            .context("non-UTF-8 workspace path is unsupported")?;
+        if sensitive(display) {
+            inventory.files.insert(display.to_owned());
+        } else if let Some(child) = Path::new(name)
+            .ancestors()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .filter(|parent| local_view.join(parent).join(".git").is_dir())
+            .last()
+        {
+            children.insert(prefix.join(child));
+        } else if links.contains(name) {
+            inventory.uninitialized.insert(display.to_owned());
+        } else {
+            inventory.files.insert(display.to_owned());
+        }
+    }
+    for child in children {
+        collect(root, &child, view, budget, limits, inventory)?;
+    }
+    Ok(())
+}
+
+fn create_metadata(view: &Path) -> Result<PathBuf> {
+    let metadata = view.join(".git");
     fs::create_dir_all(metadata.join("objects"))?;
     fs::create_dir_all(metadata.join("refs"))?;
-    fs::create_dir(metadata.join("info"))?;
+    fs::create_dir_all(metadata.join("info"))?;
+    fs::write(metadata.join("HEAD"), b"ref: refs/heads/workspace\n")?;
+    Ok(metadata)
+}
+
+fn copy_repository(
+    root: &Root,
+    checkout: &Path,
+    directory_fd: &File,
+    view: &Path,
+    budget: &mut Option<u64>,
+    limits: WorkspaceLimits,
+) -> Result<()> {
+    let local = directory(directory_fd, OsStr::new(".git"))?;
+    let (git, common) = match local {
+        Some(git) => (git.try_clone()?, git),
+        None => worktree_metadata(root, checkout, directory_fd)?,
+    };
+    let metadata = create_metadata(view)?;
     let head =
         read(&git, OsStr::new("HEAD"), Some(4096))?.context("Git repository HEAD is missing")?;
     fs::write(metadata.join("HEAD"), head)?;
-    let hash_len =
-        configure_index_format(&common, view.path(), limits.git_auxiliary_file_max_bytes)?;
-    let mut budget = limits.git_metadata_max_bytes;
+    let hash_len = configure_index_format(&common, view, limits.git_auxiliary_file_max_bytes)?;
     copy(
         &git,
         &metadata,
         OsStr::new("index"),
         limits.git_index_max_bytes,
-        &mut budget,
+        budget,
     )?;
     for entry in entries(&git)? {
         let name = entry?;
@@ -37,13 +128,7 @@ pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<TempDir> 
                 sha.len() == hash_len && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
         }) {
-            copy(
-                &git,
-                &metadata,
-                &name,
-                limits.git_index_max_bytes,
-                &mut budget,
-            )?;
+            copy(&git, &metadata, &name, limits.git_index_max_bytes, budget)?;
         }
     }
     if let Some(info) = directory(&common, OsStr::new("info"))? {
@@ -52,22 +137,21 @@ pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<TempDir> 
             &metadata.join("info"),
             OsStr::new("exclude"),
             limits.git_auxiliary_file_max_bytes,
-            &mut budget,
+            budget,
         )?;
     }
-    mirror(&root.directory, view.path(), 0, &mut 0, &mut budget, limits)?;
-    Ok(view)
+    Ok(())
 }
 
-fn worktree_metadata(root: &Root) -> Result<(File, File)> {
-    let pointer = read(&root.directory, OsStr::new(".git"), Some(4096))?
+fn worktree_metadata(root: &Root, checkout: &Path, directory: &File) -> Result<(File, File)> {
+    let pointer = read(directory, OsStr::new(".git"), Some(4096))?
         .context("expected a Git repository root")?;
     let pointer = std::str::from_utf8(&pointer)?
         .trim_end_matches(['\n', '\r'])
         .strip_prefix("gitdir: ")
         .filter(|path| !path.is_empty())
         .context("invalid Git worktree metadata reference")?;
-    let (git_path, git) = root.git_directory(root.repository(), Path::new(pointer))?;
+    let (git_path, git) = root.git_directory(checkout, Path::new(pointer))?;
     let common = read(&git, OsStr::new("commondir"), Some(4096))?;
     if let Some(common) = common {
         let backlink = read(&git, OsStr::new("gitdir"), Some(4096))?
@@ -75,7 +159,7 @@ fn worktree_metadata(root: &Root) -> Result<(File, File)> {
         let backlink = Path::new(std::str::from_utf8(&backlink)?.trim_end_matches(['\n', '\r']));
         let backlink = root.scoped_path(&git_path, backlink)?;
         ensure!(
-            backlink == root.repository().join(".git"),
+            backlink == checkout.join(".git"),
             "Git worktree metadata belongs to a different checkout"
         );
         let common = std::str::from_utf8(&common)?.trim_end_matches(['\n', '\r']);
@@ -141,6 +225,12 @@ fn mirror(
             fs::create_dir(&path)?;
             // Sensitive subtrees are not read. The index still reports any tracked paths.
             if !sensitive(name.to_str().unwrap_or_default()) {
+                if directory(&child, OsStr::new(".git"))?.is_some()
+                    || read(&child, OsStr::new(".git"), Some(4096))?
+                        .is_some_and(|pointer| pointer.starts_with(b"gitdir: "))
+                {
+                    create_metadata(&path)?;
+                }
                 mirror(&child, &path, depth + 1, count, budget, limits)?;
             }
         } else if name == ".gitignore" {
