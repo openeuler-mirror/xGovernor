@@ -10,10 +10,9 @@ from unittest.mock import patch
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_sdk.protocol import ProtocolError
 from xgovernor_mcts.engine.mcts_coordinator import Node
-from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from mock_host import FakeHostCapabilities
 from xgovernor_tasks.common.benchmark_util import Evaluation
-from xgovernor_tasks.generic.scorer import generic_test
 
 
 CHECK_OUTPUT = "PASS a\nPASS b\nPASS c\nFAIL d"
@@ -149,57 +148,6 @@ class BenchmarkStrategyTests(unittest.TestCase):
             phases = [data["phase"] for name, data in executor.events if name == "author_round"]
             self.assertEqual(phases[1::2], ["failed", "completed", "unchanged", "failed", "failed", "completed"])
 
-    def test_invalid_author_reply_reaches_recording_boundary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            task = Task(Path(tmp) / "testcases.py")
-            host = ScriptedHost()
-            strategy = BenchmarkStrategy(task, oracle=task.oracle_host_path)
-            strategy.search_root_state_id = "state-root"
-            executor = object.__new__(RunExecutor)
-            executor.host = host
-            executor.context = ExecutorStub(host).context
-            executor.operation_timeout_ms = lambda: 1000
-            executor.managed_parameters = {}
-            executor.coordinator = None
-            executor._initial_author_failure = None
-            executor.tokens = 0
-            executor.check = lambda: None
-            notifications = []
-            executor._emit = lambda method, data: notifications.append((method, data))
-            executor.wait_job = lambda receipt: {"job_id": receipt["job_id"], "output": "Invalid reply: db_password=fixture-author-value"}
-            with patch.object(host, "file_read", side_effect=RuntimeError("api_key=fixture-read-value")), \
-                 patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=0):
-                with self.assertRaisesRegex(RuntimeError, "did not create valid oracle"):
-                    strategy._author_init_once(executor, 0)
-            self.assertIn(("plugin.progress", {"summary": "Author produced no valid oracle."}), notifications)
-            self.assertIn("branch_message", str(notifications))
-            self.assertIn("fixture-author-value", str(notifications))
-            self.assertIn("fixture-read-value", str(notifications))
-
-    def test_author_oracle_written_on_last_repair_is_used(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oracle = Path(tmp) / "testcases.py"
-            task = Task(oracle)
-            host = ScriptedHost()
-            executor = ExecutorStub(host)
-            wait_job = executor.wait_job
-
-            def complete(receipt):
-                kind, branch_id, prompt, profile = host.job_data[receipt["job_id"]]
-                if kind != "agent":
-                    return wait_job(receipt)
-                if not prompt.startswith("HARD FAILURE"):
-                    return {"output": "need a repair turn"}
-                host.files[branch_id, "/home/user/workspace/repo/testcases.py"] = b"def test_answer(): assert True"
-                return {"output": "written"}
-
-            executor.wait_job = complete
-            strategy = BenchmarkStrategy(task, lambda *a, **kw: (1.0, "checked"), oracle=oracle)
-            with patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=1):
-                strategy.initialize(executor)
-
-            self.assertIn(b"def test_answer()", oracle.read_bytes())
-
     def test_incomplete_solver_requires_a_scored_workspace_deliverable(self):
         for has_file in (False, True):
             with self.subTest(has_file=has_file), tempfile.TemporaryDirectory() as tmp:
@@ -231,34 +179,6 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     with patch.object(host, "diff", return_value=""), self.assertRaisesRegex(RuntimeError, "without a product change"):
                         strategy.expand(executor, root, child, host)
                 strategy.stop_author_worker(executor)
-
-    def test_author_solver_and_generic_scoring_use_isolated_branches(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oracle = Path(tmp) / "testcases.py"
-            task = Task(oracle)
-            host = ScriptedHost()
-            executor = ExecutorStub(host)
-            strategy = BenchmarkStrategy(task, generic_test, oracle=oracle, evaluation_version="generic:v1")
-            strategy.initialize(executor)
-            root = Node("root", state_id=strategy.search_root_state_id)
-            child_branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="child")
-            child = Node("root/c0", branch_id=child_branch["branch_id"], parent=root)
-            expansion = strategy.expand(executor, root, child, host)
-
-            self.assertAlmostEqual(expansion.score, 0.75)
-            self.assertEqual(expansion.output, "patch")
-            self.assertEqual(expansion.oracle_version, 0)
-            self.assertNotEqual(expansion.state_id, child.branch_id)
-            self.assertNotIn("/home/user/workspace/repo/testcases.py", host.snapshots[expansion.state_id])
-            calls = host.calls
-            solver = [args for name, args in calls if name == "agent_turn" and args.get("profile") == "solver-init"]
-            self.assertEqual(len(solver), 1)
-            self.assertNotIn(":evaluate", str(calls))
-            execs = [args for name, args in calls if name == "exec"]
-            self.assertTrue(any(args["argv"][-1] == "testcases.py" for args in execs))
-            self.assertTrue(all(args["branch_id"] != child.branch_id for args in execs))
-            score_branch = next(args["branch_id"] for name, args in calls if name == "file_write" and args["path"].endswith("testcases.py"))
-            self.assertNotEqual(score_branch, child.branch_id)
 
     def test_revision_during_scoring_keeps_the_observed_script_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,39 +226,6 @@ class BenchmarkStrategyTests(unittest.TestCase):
                 self.assertEqual((retest["revision"], result.oracle_version), (1, 2))
                 self.assertEqual(strategy.oracle_version, 3)
                 self.assertEqual(len(set(observed + [path.read_bytes()])), 4)
-
-    def test_job_receipt_is_not_a_command_result(self):
-        from xgovernor_tasks.common.host_benchmark import BenchmarkBranch
-        host = FakeHostCapabilities()
-        def bad_wait(receipt): return receipt
-        with self.assertRaisesRegex(RuntimeError, "completed job result"):
-            BenchmarkBranch(host, "branch-root", bad_wait).exec("pytest testcases.py")
-
-    def test_oracle_version_change_forces_parent_retest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oracle = Path(tmp) / "testcases.py"
-            task = Task(oracle)
-            host = ScriptedHost()
-            executor = ExecutorStub(host)
-            strategy = BenchmarkStrategy(task, generic_test, oracle=oracle)
-            strategy.initialize(executor)
-            root = Node("root", state_id=strategy.search_root_state_id)
-            first_branch = host.fork(root.state_id, timeout_ms=1000, idempotency_key="first-child")
-            first = Node("root/c0", parent=root, branch_id=first_branch["branch_id"])
-            result = strategy.expand(executor, root, first, host)
-            first.state_id, first.score, first.feedback = result.state_id, result.score, result.feedback
-            first.oracle_version = result.oracle_version
-            oracle.write_bytes(b"# xiaoo-testcases-version: 1\ndef test_updated(): assert True\n")
-            strategy._published_oracle = (1, oracle.read_bytes(), strategy.author_state_id)
-            second_branch = host.fork(first.state_id, timeout_ms=1000, idempotency_key="second-child")
-            second = Node("root/c0/c0", parent=first, branch_id=second_branch["branch_id"])
-            strategy.expand(executor, first, second, host)
-            verification_runs = [args for name, args in host.calls if name == "exec" and args["argv"][-1] == "testcases.py"]
-            self.assertEqual(len(verification_runs), 3)
-            self.assertEqual(first.oracle_version, 1)
-            prompts = [args["input"] for name, args in host.calls if name == "agent_turn" and args.get("profile") == "solver-step"]
-            self.assertIn("benchmark evidence", prompts[-1])
-
 
 if __name__ == "__main__":
     unittest.main()

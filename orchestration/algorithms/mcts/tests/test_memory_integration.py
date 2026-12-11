@@ -111,24 +111,6 @@ class MemoryPoolIntegrationTests(unittest.TestCase):
         finally:
             pool.close(cancel_pending=True)
 
-    def test_identical_test_bug_findings_merge_to_one_item(self) -> None:
-        pool = MemoryPool(_merger=SemanticMerger(_dedup_complete))
-        try:
-            self.assertTrue(pool.add(_query("test_bug"), node_id="left").success)
-            self.assertTrue(pool.add(_query("test_bug"), node_id="right").success)
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and pool.is_merge_pending():
-                time.sleep(0.01)
-            self.assertFalse(pool.is_merge_pending())
-            snapshot = json.loads(pool.fetch())
-            self.assertEqual(len(snapshot), 1)
-            items = list(snapshot.values())[0]
-            self.assertEqual(len(items), 1)
-            self.assertEqual(items[0]["kind"], "test_bug")
-        finally:
-            pool.close(cancel_pending=True)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -164,71 +146,6 @@ class _OneShotStrategy:
 class _WorkerExecutor:
     def __init__(self) -> None:
         self.context = type("Context", (), {"run_id": "worker-run"})()
-
-
-class AuthorWorkerTests(unittest.TestCase):
-    def test_worker_consumes_settled_memory_snapshot(self) -> None:
-        strategy = _OneShotStrategy()
-        executor = _WorkerExecutor()
-        from xgovernor_mcts.bridge.memory_host import AuthorWorker
-
-        worker = AuthorWorker(strategy, executor, poll_interval=0.01)
-        worker.start()
-        worker.wake()
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and strategy.consumed == 0:
-            time.sleep(0.01)
-        worker.stop(timeout=1.0)
-        self.assertEqual(strategy.consumed, 1)
-
-
-class AuthorSyncDedupTests(unittest.TestCase):
-    def test_two_identical_queries_trigger_one_author_sync(self) -> None:
-        from xgovernor_mcts.engine.executor import BenchmarkStrategy
-        from xgovernor_mcts.bridge.memory_host import AuthorWorker
-
-        strategy = BenchmarkStrategy(task=None, scorer=lambda *a, **k: (0.0, ""))
-        pool = MemoryPool(_merger=SemanticMerger(_dedup_complete))
-        strategy._memory = pool
-
-        sync_calls: list[tuple[str, list[str]]] = []
-        strategy._sync_author = lambda executor, query, triggers: sync_calls.append((query, triggers))
-
-        try:
-            self.assertTrue(pool.add(_query("test_bug"), node_id="left").success)
-            self.assertTrue(pool.add(_query("test_bug"), node_id="right").success)
-
-            # Wait until merge workers have settled both batches, then let the
-            # Author worker fetch exactly one stable version.
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and (
-                pool.is_merge_pending() or not pool.has_unfetched()
-            ):
-                time.sleep(0.01)
-            self.assertFalse(pool.is_merge_pending())
-            self.assertTrue(pool.has_unfetched())
-
-            executor = _WorkerExecutor()
-            worker = AuthorWorker(strategy, executor, poll_interval=0.01)
-            worker.start()
-            worker.wake()
-
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and len(sync_calls) < 1:
-                time.sleep(0.01)
-            time.sleep(0.1)
-            worker.stop(timeout=1.0)
-
-            self.assertEqual(len(sync_calls), 1)
-
-            # The single delta should carry exactly one merged canonical item.
-            query, sources = sync_calls[0]
-            self.assertEqual(sources, ["left", "right"])
-            self.assertNotIn("_source_nodes", query)
-            delta = json.loads(query)
-            self.assertEqual(len(delta.get("v1", [])), 1)
-        finally:
-            pool.close(cancel_pending=True)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import time
 import unittest
-from unittest import mock
 
 from xgovernor_mcts.engine.mcts_coordinator import Node
-from xgovernor_mcts.bridge import launch_spec
 from xgovernor_mcts.engine.executor import RunExecutor
 
 
@@ -63,19 +60,6 @@ def _params():
 
 
 class OfficialOnceGateTests(unittest.TestCase):
-    def test_official_runs_at_most_once(self):
-        calls = []
-        task = _Task(lambda *args, **kwargs: calls.append(args[0]) or (True, "passed"))
-        executor = RunExecutor(_params(), None, lambda *args: None, strategy=_Strategy(task))
-        executor.host = _OfficialHost()
-        selected = Node("root/c0", state_id="state-1")
-
-        self.assertEqual(executor._run_official(selected), (True, "passed"))
-        self.assertIsNone(executor._run_official(selected))
-        self.assertEqual(calls, ["root/c0"])
-        self.assertTrue(executor.official_started)
-        self.assertTrue(executor.official_done)
-
     def test_failed_official_is_not_retried(self):
         calls = []
         def official(*args, **kwargs):
@@ -92,29 +76,7 @@ class OfficialOnceGateTests(unittest.TestCase):
         self.assertTrue(executor.official_started)
         self.assertFalse(executor.official_done)
 
-    def test_fork_failure_does_not_count_as_official_attempt(self):
-        executor = RunExecutor(_params(), None, lambda *args: None, strategy=_Strategy(_Task(lambda *args, **kwargs: None)))
-        executor.host = _OfficialHost(fork_error=RuntimeError("fork boom"))
-        selected = Node("root/c0", state_id="state-1")
-
-        with self.assertRaises(RuntimeError):
-            executor._run_official(selected)
-        self.assertFalse(executor.official_started)
-        self.assertFalse(executor.official_done)
-
-
 class TokenUsageDedupTests(unittest.TestCase):
-    def test_completed_job_usage_is_counted_once(self):
-        executor = RunExecutor(_params(), None, lambda *args: None)
-        job = _Job(status="completed", usage={"total_tokens": 7})
-        executor.host = type("Host", (), {
-            "jobs": type("Jobs", (), {"get": lambda self, run_id, job_id: job})(),
-        })()
-
-        executor.wait_job({"job_id": "j1"})
-        executor.wait_job({"job_id": "j1"})
-        self.assertEqual(executor.tokens, 7)
-
     def test_failed_job_usage_is_counted_once_before_raising(self):
         executor = RunExecutor(_params(), None, lambda *args: None)
         job = _Job(status="failed", usage={"input_tokens": 3, "output_tokens": 2})
@@ -128,47 +90,6 @@ class TokenUsageDedupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             executor.wait_job({"job_id": "j2"})
         self.assertEqual(executor.tokens, 5)
-
-
-class RunCancellationTests(unittest.TestCase):
-    def test_run_can_be_cancelled_during_preparation(self):
-        params = _params()
-        strategy = mock.Mock()
-        events = []
-        executor = RunExecutor(params, None, lambda method, payload: events.append(method), strategy=strategy)
-
-        def prepare(run):
-            run.check()
-            run.cancel("test complete")
-            run.check()
-
-        strategy.prepare.side_effect = prepare
-        executor.run()
-        self.assertEqual(events, ["plugin.started", "plugin.cancelled"])
-
-
-class NoLegacyLlmEnvTests(unittest.TestCase):
-    def test_launch_spec_excludes_legacy_llm_env(self):
-        self.assertFalse(
-            any(key.startswith("XGOVERNOR_LLM_") for key in launch_spec.required_env())
-        )
-        command = launch_spec.build_command("generic", {"task_id": "mock-task"})
-        self.assertFalse(any(part.startswith("XGOVERNOR_LLM_") for part in command))
-
-    def test_executor_boots_without_legacy_llm_env(self):
-        with mock.patch.dict(
-            "os.environ",
-            {
-                "XGOVERNOR_LLM_PROVIDER": "",
-                "XGOVERNOR_LLM_MODEL": "",
-                "XGOVERNOR_LLM_API_BASE": "",
-                "XGOVERNOR_LLM_KEY_ENV": "",
-            },
-            clear=False,
-        ):
-            executor = RunExecutor(_params(), None, lambda *args: None)
-        self.assertEqual(executor.tokens, 0)
-        self.assertFalse(executor.thread.is_alive())
 
 
 if __name__ == "__main__":

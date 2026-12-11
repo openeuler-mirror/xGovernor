@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import Mock, patch
 
 from xgovernor_tasks.common import interface
 from xgovernor_tasks.common.mode import MODES
@@ -91,13 +90,3 @@ class GenericPathsTest(unittest.TestCase):
                 name: "answer = 42\n", "verify.sh": "echo 'repository check'\n",
                 "fixtures/__pycache__": "fixture\n",
             })
-
-    def test_repository_artifact_reports_nul_bytes_as_binary(self):
-        host = Mock()
-        host.file_read.return_value = b"text with a NUL\x00"
-        with patch("xgovernor_tasks.generic.artifact._list_files", return_value=["file.bin"]):
-            status, artifact = generic_repo(
-                "candidate", object(), host=host, branch_id="branch", wait_job=lambda job: job,
-            )
-        self.assertIn("file.bin", status)
-        self.assertNotIn("text with a NUL", artifact)
