@@ -42,7 +42,7 @@ test("polling updates only the current run option in place", async () => {
       { ...run, task: "MCTS", updated_at: start },
       { run_id: "other", task: "Other", status: "completed", updated_at: start },
     ] }],
-    ["api/runs/current?patch=0", { run, events: [event(1, start)] }],
+    ["api/runs/current?patch=0", { format: Replay.FORMAT, run, events: [event(1, start)] }],
     ["api/runs/current?after=1&offset=0&patch=0", { run, events: [event(2, next)] }],
     ["api/runs/current?after=2&offset=0&patch=0", {
       run: { ...run, status: "failed" },

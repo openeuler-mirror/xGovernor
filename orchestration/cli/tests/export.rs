@@ -5,7 +5,7 @@ use std::{
 };
 
 use orchestration_contract::run::{
-    BackendKind, CleanupStatus, PatchView, ResultRequest, RunStatus, StatusRequest,
+    BackendKind, CleanupStatus, PatchView, ResultRequest, ResultResponse, RunStatus, StatusRequest,
 };
 use orchestration_run_manager::{config::BackendRegistration, RunManager, Usage};
 use serde_json::{json, Value};
@@ -141,16 +141,18 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
         .args(["result", &run_id])
         .output()?;
     assert!(result.status.success());
-    let result: Value = serde_json::from_slice(&result.stdout)?;
+    let mut result: Value = serde_json::from_slice(&result.stdout)?;
     let failure = projection("failure.json")?;
     assert!(failure.is_object());
     assert_eq!(failure, result["failure"]);
     assert_eq!(result["patch_view"], patch_view);
+    result.as_object_mut().unwrap().remove("patch_view");
+    assert!(serde_json::from_value::<ResultResponse>(result).is_err());
     let events: Vec<Value> = fs::read_to_string(directory.join("events.jsonl"))?
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?;
-    fs::write(directory.join("state.json"), b"stale")?;
+    fs::remove_file(directory.join("state.json"))?;
     fs::remove_file(directory.join("events.jsonl"))?;
 
     let mut exported = read_export("export.json")?;
@@ -167,7 +169,7 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
         |row| row.get(0),
     )?;
     assert_eq!(timestamp, parsed);
-    assert_eq!(fs::read(directory.join("state.json"))?, b"stale");
+    assert!(!directory.join("state.json").exists());
     assert!(!directory.join("events.jsonl").exists());
     assert_eq!(
         exported,
@@ -222,5 +224,10 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
         linked["omitted"],
         json!([{"artifact_id":"selected.patch","bytes":0,"reason":"damaged"}])
     );
+    fs::write(directory.join("config.json"), b"{broken")?;
+    let refused = export("invalid.json")?;
+    assert!(!refused.status.success());
+    let unsupported = format!("Unsupported run record ({run_id})");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(&unsupported));
     Ok(())
 }

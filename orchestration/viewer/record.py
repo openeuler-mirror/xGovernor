@@ -16,6 +16,10 @@ class NotFound(Exception):
     pass
 
 
+class UnsupportedRecord(ValueError):
+    pass
+
+
 def _read(path, limit=-1):
     """Bytes of a regular file inside the run directory; symlinks count as missing."""
     try:
@@ -36,13 +40,15 @@ def _size(path):
     return status.st_size if stat.S_ISREG(status.st_mode) else None
 
 
-def _json(path):
+def _json(path, *, strict=False):
     raw = _read(path)
     if raw is None:
         return None
     try:
         return json.loads(raw)
     except ValueError:
+        if strict:
+            raise UnsupportedRecord(path.parent.name) from None
         return None
 
 
@@ -118,10 +124,9 @@ def list_runs(runs_dir):
         if not _RUN_ID.match(entry.name) or not entry.is_dir(follow_symlinks=False):
             continue
         state = _json(Path(entry.path) / "state.json")
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or "patch_view" not in state:
             continue
-        record = state.get("record") or {}
-        request = _json(Path(entry.path) / "config.json") or record.get("request")
+        request = _json(Path(entry.path) / "config.json")
         modified = max(
             os.lstat(Path(entry.path) / name).st_mtime
             for name in ("state.json", "events.jsonl")
@@ -149,7 +154,7 @@ def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
     projection = (state.pop("record", None) or {}) if isinstance(state, dict) else {}
     patch_view = state.pop("patch_view", None) if isinstance(state, dict) else None
     if not isinstance(patch_view, dict):
-        patch_view = {"status": "unregistered"}
+        raise UnsupportedRecord(run_id)
     status, size = patch_view.get("status"), patch_view.get("bytes")
     if status == "delivered" and include_patch:
         try:
@@ -177,7 +182,7 @@ def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
         "format": FORMAT,
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "run": state,
-        "request": _json(directory / "config.json"),
+        "request": _json(directory / "config.json", strict=True),
         "usage": projected("usage", "usage.json"),
         "result": projected("result", "result.json"),
         "failure": projected("failure", "failure.json"),

@@ -193,6 +193,9 @@ class Handler(BaseHTTPRequestHandler):
             except record.NotFound:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "run not found"})
                 return
+            except record.UnsupportedRecord as error:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": f"Unsupported run record ({error})"})
+                return
             self._json(HTTPStatus.OK, value)
             return
         self._send(HTTPStatus.NOT_FOUND, b"", "text/plain")

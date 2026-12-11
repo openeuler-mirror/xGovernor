@@ -34,7 +34,7 @@ class ServerTest(unittest.TestCase):
         self.runs = self.directory / "runs"
         directory = self.runs / RUN
         directory.mkdir(parents=True)
-        (directory / "state.json").write_text(json.dumps({"run_id": RUN, "status": "running", "summary": "", "backend": "e2b", "cleanup": "pending", "source_session": None}))
+        (directory / "state.json").write_text(json.dumps({"run_id": RUN, "status": "running", "summary": "", "backend": "e2b", "cleanup": "pending", "source_session": None, "patch_view": {"status": "unregistered"}}))
         (directory / "config.json").write_text(json.dumps({"goal": "g", "code_source": {"kind": "task", "task": "swe_bench", "reference": "r"}}))
         (directory / "events.jsonl").write_text("".join(json.dumps(event(n)) + "\n" for n in (1, 2, 3)))
         (directory / "workspace.tar").write_bytes(b"x" * 10)
@@ -221,6 +221,13 @@ class ServerTest(unittest.TestCase):
         runs = json.loads(body)["runs"]
         self.assertEqual([run["run_id"] for run in runs], [RUN])
         self.assertEqual(runs[0]["task"], "swe_bench: r")
+
+    def test_rejects_a_directory_without_patch_metadata(self):
+        (self.runs / RUN / "state.json").write_text(json.dumps({"run_id": RUN}))
+        self.start_server()
+        status, body = self.get(f"/api/runs/{RUN}")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["error"], f"Unsupported run record ({RUN})")
 
     def test_record_follows_a_cursor(self):
         self.start_server()

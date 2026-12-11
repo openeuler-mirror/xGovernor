@@ -189,7 +189,6 @@ pub struct RunSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub run: RunSummary,
-    #[serde(default)]
     pub patch_view: PatchView,
     pub events: Vec<crate::event::RunEvent>,
     /// Last sequence returned, or the requested cursor if no events were returned.
@@ -264,7 +263,6 @@ pub enum PatchView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
     pub run: RunSummary,
-    #[serde(default)]
     pub patch_view: PatchView,
     pub result: Option<RunResult>,
     pub failure: Option<Failure>,

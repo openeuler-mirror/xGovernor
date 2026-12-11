@@ -35,10 +35,7 @@ test("joins steps to their bound node and round in native step order", () => {
   }]);
 });
 
-test("handles old records and a bound turn with no collected trace", () => {
-  assert.deepEqual(readTurnTraces(record(
-    ["mcts", "branch_message", { node_id: "author", summary: "Old record" }],
-  ), { node_id: "author" }), []);
+test("handles a bound turn with no collected trace", () => {
   const input = record(
     ["mcts", "turn_binding", { job_id: "a", node_id: "author", attempt: 0 }],
     ["agent", "turn_trace", { job_id: "a", availability: "unavailable" }],

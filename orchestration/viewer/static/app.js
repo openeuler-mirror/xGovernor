@@ -117,10 +117,9 @@
     render();
   }
 
-  function loadText(text, name) {
-    if (/\.jsonl$/i.test(name)) return R.fromFiles({ "events.jsonl": text });
+  function loadText(text) {
     let data;
-    try { data = JSON.parse(text); } catch (_) { throw new Error("文件不是 JSON：" + name); }
+    try { data = JSON.parse(text); } catch (_) { data = null; }
     return R.normalize(data);
   }
 
@@ -129,7 +128,7 @@
     stopPolling();
     ui.serverRun = null;
     try {
-      setRecord(loadText(await file.text(), file.name));
+      setRecord(loadText(await file.text()));
     } catch (error) {
       showError(error.message || String(error));
     }
@@ -177,6 +176,7 @@
 
   async function fetchJson(url) {
     const response = await fetch(url, { cache: "no-store" });
+    if (response.status === 400) throw new Error("不支持的运行记录：请用原版本打开，或打开 xg-go export 导出的记录");
     if (!response.ok) throw new Error(`请求失败（${response.status}）`);
     return response.json();
   }

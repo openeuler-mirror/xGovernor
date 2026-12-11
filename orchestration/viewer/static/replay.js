@@ -4,6 +4,7 @@
   "use strict";
 
   const FORMAT = "urn:xgovernor:run-record:1";
+  const UNSUPPORTED_RECORD = "不支持的运行记录：请用原版本打开，或打开 xg-go export 导出的记录";
   const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch"];
   const TERMINAL = new Set(["completed", "cancelled", "failed", "interrupted"]);
   const STATUS_TEXT = {
@@ -39,7 +40,8 @@
   function fromFiles(files) {
     const run = parseJson(files["state.json"]);
     const projection = run?.record || {};
-    let patchView = run?.patch_view || { status: "unregistered" };
+    let patchView = run?.patch_view;
+    if (!patchView) throw new Error(UNSUPPORTED_RECORD);
     let patch = null;
     if (patchView.status === "delivered") {
       const bytes = files["selected.patch"];
@@ -70,7 +72,7 @@
       format: FORMAT,
       exported_at: null,
       run,
-      request: parseJson(files["config.json"]) || projected("request", "config.json"),
+      request: parseJson(files["config.json"]),
       usage: projected("usage", "usage.json"),
       result: projected("result", "result.json"),
       failure: projected("failure", "failure.json"),
@@ -87,19 +89,10 @@
 
   // Accept an exported record; unknown top-level fields are kept untouched.
   function normalize(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("不是运行记录");
-    if (input.format !== undefined && input.format !== FORMAT) throw new Error("不支持的记录格式：" + String(input.format));
+    if (input?.format !== FORMAT) throw new Error(UNSUPPORTED_RECORD);
     const record = Object.assign({}, input);
-    record.format = FORMAT;
     record.events = Array.isArray(input.events) ? input.events.filter((e) => e && typeof e === "object") : [];
     record.events.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
-    // A saved `xg-go result` response wraps the run result; unwrap it.
-    const wrapped = record.result;
-    if (wrapped && typeof wrapped === "object" && "run" in wrapped && "result" in wrapped && !("summary" in wrapped)) {
-      record.result = wrapped.result;
-      if (!record.failure && wrapped.failure) record.failure = wrapped.failure;
-      if (!record.run && wrapped.run) record.run = wrapped.run;
-    }
     if (record.result && record.selection) {
       record.result = Object.assign({}, record.result, {
         answer: record.result.answer || record.selection.answer,
@@ -550,7 +543,7 @@
     let best = null;
     for (const id of state.order) {
       const score = nodeScore(state.nodes.get(id));
-      if (score && (state.revision == null || [String(state.revision), `oracle-v${state.revision}`].includes(String(score.version).split(":").pop())) && (!best || score.value > best.value || (score.value === best.value && id < best.node))) best = Object.assign({ node: id }, score);
+      if (score && (state.revision == null || String(score.version).split(":").pop() === `oracle-v${state.revision}`) && (!best || score.value > best.value || (score.value === best.value && id < best.node))) best = Object.assign({ node: id }, score);
     }
     const scored = state.order.filter((id) => state.nodes.get(id).scores.length).length;
     const result = atEnd ? record.result : null;
