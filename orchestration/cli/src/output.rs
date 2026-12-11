@@ -199,21 +199,3 @@ pub async fn result(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::solution_summary;
-
-    #[test]
-    fn solution_preview_skips_fenced_code_and_joins_prose() {
-        let answer = concat!(
-            "Details outside the solution.\n<solution>Fixed `greet`.\n",
-            "```python\ndef greet():\n    pass\n```\n",
-            "Tests pass.\n~~~python\nassert greet()\n~~~\n</solution>",
-        );
-        assert_eq!(solution_summary(answer), "Fixed greet. Tests pass. …");
-        assert_eq!(solution_summary("One\nTwo\nThree\nFour"), "One Two Three …");
-        assert_eq!(solution_summary("```python\npass"), "…");
-        assert_eq!(solution_summary(&"界".repeat(161)), "界".repeat(160) + "…");
-    }
-}

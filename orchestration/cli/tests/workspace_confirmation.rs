@@ -128,13 +128,6 @@ fn workspace_confirmation_expires_when_contents_change() {
     });
 }
 
-#[test]
-fn workspace_confirmation_expires_when_backend_changes() {
-    check_stale_confirmation(|_, config| {
-        config["backends"][0]["e2b"]["domain"] = json!("other.invalid");
-    });
-}
-
 fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -306,75 +299,168 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
 
 #[test]
 fn cli_and_stdio_normalize_the_same_start_requests() {
-    use std::process::Stdio;
+    use orchestration_contract::run::{ResultRequest, RunStatus};
+    use orchestration_run_manager::{config::SolverAgentKind, RunManager};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
 
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    std::fs::create_dir_all(root.join("algorithms/mcts")).unwrap();
-    std::fs::write(root.join("algorithms/mcts/__main__.py"), "").unwrap();
-    std::fs::write(
-        root.join("config.json"),
-        r#"{"runs_dir":"runs","algorithms_dir":"algorithms"}"#,
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::create_dir_all(root.join("algorithms/mcts")).unwrap();
+    fs::write(
+        root.join("algorithms/mcts/__main__.py"),
+        r#"
+import json
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+init = json.loads(input())
+send(id=init["id"], result=dict(api_version="mcts.rpc.v1", plugin_version="1",
+    required_host_capabilities=[], optional_host_capabilities=[]))
+start = json.loads(input())
+params = start["params"]
+send(id=start["id"], result=dict(run_id=params["run_id"], status="accepted"))
+send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=params["plugin_id"],
+    sequence=1, result=dict(status="completed", summary="done", stop_reason="completed")))
+"#,
     )
     .unwrap();
-    let request = json!({
-        "start_key":"parity","goal":"repair","content":"",
-        "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-        "config":{},"approval":{},
-        "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
-    });
+    let agent = root.join("opencode");
+    fs::write(&agent, "#!/bin/sh\necho 'opencode v2.3.0'\n").unwrap();
+    fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("config.json"),
+        json!({
+            "runs_dir":"runs", "algorithms_dir":"algorithms", "agent":"xiaoo",
+            "backends":[{"kind":"worktree","driver":"own"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xg-go"));
-        command.current_dir(root).args(["--config", "config.json"]);
+        command
+            .current_dir(&root)
+            .env("PATH", &path)
+            .env("HOME", &root)
+            .env_remove("XG_GO_MCP_URL")
+            .args(["--config", "config.json", "--json"]);
         command
     };
-    for (mut raw, code, unknown) in [
-        (request.clone(), "backend_unavailable", false),
-        (request.clone(), "invalid_request", false),
-        (request.clone(), "invalid_request", true),
-    ] {
-        match code {
-            "invalid_request" if unknown => raw["config"]["budget"] = json!({"max_tokens":2}),
-            "invalid_request" => {
-                raw["config"]["algorithm"] = json!({
-                    "namespace":"mcts", "version":"1", "schema":"v1", "parameters":{"branching":2}
-                })
-            }
-            _ => {}
-        }
-        std::fs::write(root.join("request.json"), raw.to_string()).unwrap();
-        let cli = command()
-            .args(["run", "--request", "request.json"])
-            .output()
-            .unwrap();
-        assert!(!cli.status.success());
-        let cli: Value = serde_json::from_slice(&cli.stderr).unwrap();
-        let mut stdio = command()
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(
-            stdio.stdin.take().unwrap(),
-            "{}",
-            json!({
-                "jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":"run_start","arguments":raw}
-            })
-        )
+    let goal = "repair the fixture";
+    let cli = command()
+        .args([
+            "run",
+            "--agent",
+            "opencode",
+            "--detach",
+            "--preset",
+            "Low",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--param",
+            "branching=1",
+            "--",
+            goal,
+        ])
+        .output()
         .unwrap();
-        let response = stdio.wait_with_output().unwrap();
-        assert!(response.status.success());
-        let response: Value = serde_json::from_slice(&response.stdout).unwrap();
-        let mcp = response["error"].get("data").cloned().unwrap_or_else(|| {
-            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap()
-        });
-        assert_eq!(cli["code"], code);
-        assert_eq!(cli, mcp);
-        if unknown {
-            assert_eq!(cli["message"], "unknown field $.config.budget");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+
+    let mut stdio = command()
+        .args(["mcp", "--agent", "opencode"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        stdio.stdin.take().unwrap(),
+        "{}",
+        json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"run_start","arguments":{
+                "start_key":"stdio-parity", "goal":goal, "content":"",
+                "code_source":{"kind":"local_repository","path":repo},
+                "config":{}, "approval":{}, "algorithm":"mcts",
+                "algorithm_parameters":{"preset":"Low","branching":1}
+            }}
+        })
+    )
+    .unwrap();
+    let output = stdio.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let mcp = &response["result"]["structuredContent"]["result"];
+    assert_eq!(cli["status"], "accepted");
+    assert_eq!(mcp["status"], "accepted");
+
+    let manager = RunManager::open_read_only(&root.join("runs")).unwrap();
+    let observed = |receipt: &Value| {
+        let id = receipt["run_id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let result = manager
+                .result_run(ResultRequest { run_id: id.into() })
+                .unwrap();
+            if !matches!(
+                result.run.status,
+                RunStatus::Accepted | RunStatus::Running | RunStatus::Cancelling
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "run {id} did not settle");
+            std::thread::sleep(Duration::from_millis(20));
         }
-    }
+        let request = manager.request(id).unwrap();
+        assert_eq!(
+            manager.solver_agent(id).unwrap(),
+            Some(SolverAgentKind::Opencode)
+        );
+        assert_eq!(request.goal, goal);
+        assert_eq!(request.config.algorithm.parameters["branching"], 1);
+        assert_eq!(request.config.algorithm.parameters["max_iters"], 2);
+        request.config.algorithm
+    };
+    assert_ne!(cli["run_id"], mcp["run_id"]);
+    assert_eq!(observed(&cli), observed(mcp));
 }

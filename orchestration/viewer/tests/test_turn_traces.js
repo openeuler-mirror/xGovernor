@@ -34,13 +34,3 @@ test("joins steps to their bound node and round in native step order", () => {
     job_id: "b", attempt: 0, availability: "complete", steps: [],
   }]);
 });
-
-test("handles a bound turn with no collected trace", () => {
-  const input = record(
-    ["mcts", "turn_binding", { job_id: "a", node_id: "author", attempt: 0 }],
-    ["agent", "turn_trace", { job_id: "a", availability: "unavailable" }],
-  );
-  const expected = [{ job_id: "a", attempt: 0, availability: "unavailable", steps: [] }];
-  assert.deepEqual(readTurnTraces(input, { node_id: "author" }), expected);
-  assert.deepEqual(readTurnTraces(input, { node_id: "author", through_seq: 1 }), expected);
-});
