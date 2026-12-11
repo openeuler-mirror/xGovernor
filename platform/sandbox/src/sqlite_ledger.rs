@@ -40,19 +40,17 @@ pub struct RunCapacityReservation {
 }
 
 impl SqliteProviderInstanceLedger {
-    /// Opens (creating if absent, including parent directories) the SQLite
-    /// file at `path`, creates the `provider_instances` table if it doesn't
-    /// exist yet, and enables WAL mode.
+    /// Open a current provider ledger or initialize it in a new or shared SQLite file.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
-        configure_connection(
-            &conn,
-            ConnectionMode::Write,
-            std::time::Duration::from_secs(5),
-        )?;
+        let timeout = std::time::Duration::from_secs(5);
+        conn.busy_timeout(timeout)?;
+        // WAL mode can change the file, so check existing reservations first.
+        Self::validate_capacity_schema(&conn)?;
+        configure_connection(&conn, ConnectionMode::Write, timeout)?;
         Self::init(&conn)?;
         Ok(Self::with_connection(conn))
     }
@@ -170,8 +168,41 @@ impl SqliteProviderInstanceLedger {
         }).await.map_err(|e| transport_error(e.to_string()))?
     }
 
+    fn validate_capacity_schema(conn: &Connection) -> rusqlite::Result<()> {
+        let (instances, capacity, has_generation): (bool, bool, bool) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_instances'),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_capacity'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('provider_capacity') WHERE name='generation')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if !instances && !capacity {
+            // The session repository can already exist before its first provider ledger.
+            return Ok(());
+        }
+        let unsupported = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some("Unsupported provider ledger (provider_capacity.generation); use the original release or start with a new state directory.".into()),
+            )
+        };
+        if !has_generation {
+            return Err(unsupported());
+        }
+        let missing: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_capacity WHERE generation IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if missing {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
     fn init(conn: &Connection) -> rusqlite::Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        Self::validate_capacity_schema(&tx)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS provider_instances (
                 runtime_id TEXT PRIMARY KEY,
@@ -199,7 +230,7 @@ impl SqliteProviderInstanceLedger {
                 runtime_id TEXT NOT NULL,
                 owner_ref TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
-                generation TEXT,
+                generation TEXT NOT NULL,
                 PRIMARY KEY (scope, runtime_id)
             );
             CREATE INDEX IF NOT EXISTS idx_provider_capacity_kind ON provider_capacity(provider);
@@ -220,17 +251,6 @@ impl SqliteProviderInstanceLedger {
                 instance TEXT NOT NULL, PRIMARY KEY(scope,provider,request)
             );",
         )?;
-        let generation_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('provider_capacity') WHERE name='generation')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !generation_exists {
-            tx.execute(
-                "ALTER TABLE provider_capacity ADD COLUMN generation TEXT",
-                [],
-            )?;
-        }
         tx.commit()
     }
 }
@@ -240,15 +260,10 @@ fn validate_capacity(
     provider: &str,
     owner: &str,
     created: i64,
-    generation: Option<&str>,
+    generation: &str,
 ) -> rusqlite::Result<()> {
     use crate::valid_resource_identifier as valid;
-    if !valid(id)
-        || !valid(provider)
-        || !valid(owner)
-        || created < 0
-        || generation.is_some_and(|value| !valid(value))
-    {
+    if !valid(id) || !valid(provider) || !valid(owner) || created < 0 || !valid(generation) {
         return Err(rusqlite::Error::InvalidParameterName(
             "invalid provider capacity reservation".into(),
         ));
@@ -263,20 +278,20 @@ fn read_capacity(row: &Row<'_>) -> rusqlite::Result<(RunCapacityReservation, Cap
         created_at_ms: row.get(2)?,
     };
     let provider: String = row.get(3)?;
-    let generation: Option<String> = row.get(4)?;
+    let generation: String = row.get(4)?;
     validate_capacity(
         &record.runtime_id,
         &provider,
         &record.owner_ref,
         record.created_at_ms,
-        generation.as_deref(),
+        &generation,
     )?;
     Ok((
         record,
         CapacityReservation {
             provider: ProviderKind(provider),
             owner_ref: row.get(1)?,
-            generation,
+            generation: Some(generation),
         },
     ))
 }
@@ -617,7 +632,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
             &provider.0,
             &owner_ref,
             created_at_ms,
-            Some(&generation),
+            &generation,
         )
         .map_err(|error| ProviderControlError::InvalidRequest {
             message: error.to_string(),
@@ -643,8 +658,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
                 });
             }
             let deleted = state_to_column(ProviderLifecycleState::Deleted);
-            // Existing deployments can have active rows created before durable
-            // reservations were enabled. Count those rows once during rollout.
+            // An active instance occupies capacity even when its reservation is absent.
             let current: usize = tx.query_row(
                 "SELECT (SELECT count(*) FROM provider_capacity WHERE provider = ?1) +
                     (SELECT count(*) FROM provider_instances AS i
@@ -710,7 +724,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
             capacity_at(&tx, &scope, &runtime_id).map_err(failed)?;
             tx.execute(
                 "DELETE FROM provider_capacity WHERE scope=?1 AND runtime_id=?2
-                   AND provider=?3 AND generation IS ?4",
+                   AND provider=?3 AND generation = ?4",
                 params![scope, runtime_id, provider, generation],
             )
             .map_err(failed)?;
@@ -761,7 +775,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
             let removed = tx
                 .execute(
                     "DELETE FROM provider_capacity WHERE scope=?1 AND runtime_id=?2
-                   AND provider=?3 AND generation IS ?4",
+                   AND provider=?3 AND generation = ?4",
                     params![scope, runtime_id, provider, generation],
                 )
                 .map_err(failed)?;
@@ -982,7 +996,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
             if shared_connection {
                 tx.execute(
                     "DELETE FROM provider_capacity WHERE scope=?1 AND runtime_id=?2
-                       AND provider=?3 AND generation IS ?4",
+                       AND provider=?3 AND generation = ?4",
                     params![scope, key, provider_column, generation],
                 )
                 .map_err(failed)?;
@@ -1435,6 +1449,33 @@ mod tests {
             .expect("list_active must succeed");
         assert_eq!(e2b_active.len(), 1);
         assert_eq!(e2b_active[0].runtime_id, "runtime-e2b-1");
+    }
+
+    #[test]
+    fn rejects_capacity_without_recorded_generations_without_rewriting_the_ledger() {
+        for generation_column in ["", ", generation TEXT"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.sqlite");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE provider_capacity (
+                    provider TEXT NOT NULL, scope TEXT NOT NULL, runtime_id TEXT NOT NULL,
+                    owner_ref TEXT NOT NULL, created_at_ms INTEGER NOT NULL {generation_column},
+                    PRIMARY KEY (scope, runtime_id)
+                );
+                INSERT INTO provider_capacity (provider, scope, runtime_id, owner_ref, created_at_ms)
+                    VALUES ('e2b', '', 'instance', 'owner', 1);",
+            ))
+            .unwrap();
+            drop(conn);
+
+            let before = std::fs::read(&path).unwrap();
+            let error = SqliteProviderInstanceLedger::open(&path).err().unwrap();
+            assert!(error
+                .to_string()
+                .contains("Unsupported provider ledger (provider_capacity.generation)"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[tokio::test]

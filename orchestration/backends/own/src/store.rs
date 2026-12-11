@@ -83,8 +83,13 @@ impl Store {
     }
 
     pub fn get<T: DeserializeOwned>(&self, kind: &str, id: &str) -> BackendResult<Option<T>> {
-        let value: Option<String> = self
-            .0
+        self.read_object(kind, id)?
+            .map(|body| decode_object(kind, id, &body))
+            .transpose()
+    }
+
+    pub(super) fn read_object(&self, kind: &str, id: &str) -> BackendResult<Option<String>> {
+        self.0
             .lock()
             .unwrap()
             .query_row(
@@ -93,8 +98,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(internal)?;
-        value.map(|v| decode_object(kind, id, &v)).transpose()
+            .map_err(internal)
     }
     pub fn put<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> BackendResult<()> {
         self.0.lock().unwrap().execute("INSERT INTO own_objects VALUES (?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",

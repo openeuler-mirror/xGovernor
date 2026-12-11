@@ -14,7 +14,7 @@ pub struct ActiveLedgerEntry {
     pub instance: ProviderInstance,
 }
 
-/// A present reservation also carries the generation of pre-migration rows.
+/// Capacity claimed for a provider instance acquisition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapacityReservation {
     pub provider: ProviderKind,
