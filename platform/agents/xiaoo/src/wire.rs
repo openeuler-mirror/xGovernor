@@ -1,20 +1,13 @@
 use crate::{unavailable, ExecutableIdentity, RuntimeError, XiaooRuntime};
-use platform_agent_support::process::{ControlledChild, ProcessGroup};
+use platform_agent_acp::{Error, Wire as Transport};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
-    time::timeout,
-};
-
 const BUILD: &str = "org.openeuler.xiaoo/build";
 pub const PROFILE: &str = "org.openeuler.xiaoo/acp";
 pub const USAGE: &str = "org.openeuler.xiaoo/usage";
@@ -25,21 +18,13 @@ pub(super) const INCOMPATIBLE: &str = "The installed xiaoO version is not suppor
 const RPC_DEADLINE: Duration = Duration::from_secs(15);
 
 pub struct Wire {
-    child: ControlledChild,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    partial: Vec<u8>,
-    incoming: VecDeque<Value>,
-    next_id: u64,
+    pub(super) transport: Transport,
     pub(super) turn_tool_policy: bool,
     pub(super) close_session: bool,
 }
 
 impl Wire {
-    pub(super) async fn spawn(
-        runtime: &XiaooRuntime,
-        root: &Path,
-    ) -> Result<Self, RuntimeError> {
+    pub(super) async fn spawn(runtime: &XiaooRuntime, root: &Path) -> Result<Self, RuntimeError> {
         let configured = &runtime.executable;
         let executable = if configured.components().count() == 1 && !configured.is_absolute() {
             platform_agent_support::process::launcher_executable(configured.as_os_str())
@@ -60,28 +45,12 @@ impl Wire {
             .arg("acp")
             .arg("--config")
             .arg(root.join("acp.toml"))
-            .current_dir(root)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = ControlledChild::spawn(&mut command, ProcessGroup::Own)
+            .current_dir(root);
+        let mut transport = Transport::spawn(&mut command, None)
             .map_err(|_| unavailable("could not start xiaoo acp"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| unavailable("missing ACP stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| unavailable("missing ACP stdout"))?;
+        transport.request_timeout = Some(RPC_DEADLINE);
         Ok(Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            partial: Vec::new(),
-            incoming: VecDeque::new(),
-            next_id: 0,
+            transport,
             turn_tool_policy: false,
             close_session: false,
         })
@@ -105,6 +74,7 @@ impl Wire {
                 json!({
                     "protocolVersion":1, "clientCapabilities": capabilities,
                 }),
+                None,
             )
             .await?;
         check_initialize(&init, coding)?;
@@ -118,81 +88,15 @@ impl Wire {
     }
 
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.transport.alive()
     }
 
     pub(super) async fn finish_probe(&mut self, deadline: Instant) -> Result<(), RuntimeError> {
-        self.child.reap_probe(deadline).await
+        self.transport.process().reap_probe(deadline).await
     }
 
     pub async fn terminate(&mut self) {
-        self.child.terminate().await;
-    }
-
-    pub async fn write(&mut self, message: &Value) -> Result<(), RuntimeError> {
-        let mut line =
-            serde_json::to_vec(message).map_err(|_| unavailable("could not encode ACP message"))?;
-        line.push(b'\n');
-        let write = self.stdin.write_all(&line);
-        tokio::pin!(write);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut write => return result.map_err(|_| unavailable("ACP write failed")),
-                // A large callback can fill stdin while xiaoO is still writing
-                // notifications. Advance both halves of the pipe.
-                message = Self::read_message(&mut self.stdout, &mut self.partial) => {
-                    self.incoming.push_back(message?);
-                }
-            }
-        }
-    }
-
-    pub async fn read(&mut self) -> Result<Value, RuntimeError> {
-        match self.incoming.pop_front() {
-            Some(message) => Ok(message),
-            None => Self::read_message(&mut self.stdout, &mut self.partial).await,
-        }
-    }
-
-    async fn read_message(
-        stdout: &mut BufReader<ChildStdout>,
-        partial: &mut Vec<u8>,
-    ) -> Result<Value, RuntimeError> {
-        loop {
-            let available = stdout
-                .fill_buf()
-                .await
-                .map_err(|_| unavailable("ACP read failed"))?;
-            if available.is_empty() {
-                return Err(unavailable("ACP process closed stdout"));
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let length = newline.map_or(available.len(), |index| index + 1);
-            partial.extend_from_slice(&available[..length]);
-            stdout.consume(length);
-            if newline.is_some() {
-                let parsed: Value = serde_json::from_slice(partial)
-                    .map_err(|_| unavailable("invalid ACP JSON-RPC frame"))?;
-                partial.clear();
-                if parsed["jsonrpc"] != "2.0" {
-                    return Err(unavailable("unsupported ACP JSON-RPC envelope"));
-                }
-                return Ok(parsed);
-            }
-        }
-    }
-
-    pub async fn request(&mut self, method: &str, params: Value) -> Result<u64, RuntimeError> {
-        self.next_id += 1;
-        self.write(&json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params}))
-            .await?;
-        Ok(self.next_id)
-    }
-
-    pub async fn notify(&mut self, method: &str, params: Value) -> Result<(), RuntimeError> {
-        self.write(&json!({"jsonrpc":"2.0","method":method,"params":params}))
-            .await
+        self.transport.terminate().await;
     }
 
     pub async fn select(
@@ -207,6 +111,7 @@ impl Wire {
                 json!({
                     "sessionId":session, "configId":id, "value":value,
                 }),
+                None,
             )
             .await?;
         if !result["configOptions"].as_array().is_some_and(|options| {
@@ -219,50 +124,63 @@ impl Wire {
         Ok(())
     }
 
-    pub async fn exchange(&mut self, method: &str, params: Value) -> Result<Value, RuntimeError> {
-        timeout(RPC_DEADLINE, async {
-            let id = self.request(method, params).await?;
-            let response = self.read().await?;
-            if response.get("method").is_some() || response["id"] != id {
-                return Err(unavailable("unexpected ACP response"));
+    pub async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        poisoned: Option<&AtomicBool>,
+    ) -> Result<Value, RuntimeError> {
+        let error = match self.transport.exchange(method, params).await {
+            Ok(result) => return Ok(result),
+            Err(Error::Rpc { error, .. }) => error,
+            Err(error) => {
+                if matches!(error, Error::Connection { .. } | Error::Timeout { .. }) {
+                    if let Some(poisoned) = poisoned {
+                        poisoned.store(true, Ordering::Release);
+                    }
+                }
+                return Err(transport_error(error));
             }
-            if let Some(result) = response.get("result") {
-                return Ok(result.clone());
-            }
-            let error = &response["error"];
-            if matches!(method, "session/new" | IMPORT)
-                && error["code"] == -32000
-                && matches!(
-                    error["message"].as_str(),
-                    Some(
-                        "user model config not found"
-                            | "cannot load user model config"
-                            | "user model is not configured"
-                            | "cannot load user model credentials"
-                            | "invalid user model config"
-                            | "model API credential unavailable"
-                    )
-                )
-            {
-                return Err(unavailable(
-                    "xiaoO has no usable model. Configure it in xiaoO.",
-                ));
-            }
-            if method == IMPORT && error["message"] == "unknown saved model profile" {
-                return Err(crate::state_error("unknown saved model profile"));
-            }
-            if error["code"] == -32601
-                && matches!(
-                    method,
-                    "initialize" | "session/new" | "session/set_config_option" | IMPORT | EXPORT
-                )
-            {
-                return Err(unsupported_installation(method));
-            }
-            Err(unavailable("ACP request failed"))
-        })
-        .await
-        .map_err(|_| unavailable("ACP request timed out"))?
+        };
+        if matches!(method, "session/new" | IMPORT)
+            && i32::from(error.code) == -32000
+            && matches!(
+                error.message.as_str(),
+                "user model config not found"
+                    | "cannot load user model config"
+                    | "user model is not configured"
+                    | "cannot load user model credentials"
+                    | "invalid user model config"
+                    | "model API credential unavailable"
+            )
+        {
+            return Err(unavailable(
+                "xiaoO has no usable model. Configure it in xiaoO.",
+            ));
+        }
+        if method == IMPORT && error.message == "unknown saved model profile" {
+            return Err(crate::state_error("unknown saved model profile"));
+        }
+        if i32::from(error.code) == -32601
+            && matches!(
+                method,
+                "initialize" | "session/new" | "session/set_config_option" | IMPORT | EXPORT
+            )
+        {
+            return Err(unsupported_installation(method));
+        }
+        Err(unavailable("ACP request failed"))
+    }
+}
+
+pub(super) fn transport_error(error: Error) -> RuntimeError {
+    match error {
+        Error::Protocol(message)
+        | Error::Connection {
+            reason: message, ..
+        } => unavailable(message),
+        Error::Timeout { .. } => unavailable("ACP request timed out"),
+        _ => unavailable("ACP request failed"),
     }
 }
 

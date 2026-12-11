@@ -1,8 +1,9 @@
 use crate::{
     operations::{CallbackError, Callbacks, TurnOperations},
-    wire::{Wire, USAGE},
+    wire::{transport_error, Wire, USAGE},
     *,
 };
+use platform_agent_acp::{schema, Message};
 use platform_agent_support::trace::TurnTraceCapture;
 use std::collections::HashMap;
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
@@ -94,14 +95,14 @@ pub(crate) async fn run(
         };
         return (failed(code, usage), true);
     };
-    if let Some(error) = response.get("error") {
-        if error["code"] == -32601 {
+    if let Err(error) = &response {
+        if i32::from(error.code) == -32601 {
             wire::unsupported_installation("session/prompt");
             return (failed("unsupported_xiaoo_installation", usage), false);
         }
-        let code = match error["message"].as_str() {
-            Some("operation_result_unknown") => "operation_result_unknown",
-            Some("interaction_required") => "interaction_required",
+        let code = match error.message.as_str() {
+            "operation_result_unknown" => "operation_result_unknown",
+            "interaction_required" => "interaction_required",
             _ => "acp_prompt_failed",
         };
         return (failed(code, usage), code == "operation_result_unknown");
@@ -114,7 +115,7 @@ pub(crate) async fn run(
         return (failed("terminal_interrupted", usage), false);
     }
     let Some(outcome) = prompt_outcome(&response) else {
-        if response["result"]["stopReason"] == "refusal" {
+        if stop_reason(&response) == Some(schema::StopReason::Refusal) {
             return (failed("model_refusal", usage), false);
         }
         return (failed("unexpected_acp_stop_reason", usage), true);
@@ -139,19 +140,25 @@ pub(crate) async fn run(
 }
 
 async fn finish_cancelled_prompt(
-    prompt: impl std::future::Future<Output = Result<Value, RuntimeError>>,
-) -> Result<Value, RuntimeError> {
+    prompt: impl std::future::Future<Output = Result<PromptReply, RuntimeError>>,
+) -> Result<PromptReply, RuntimeError> {
     timeout(CLEANUP_TIMEOUT, prompt)
         .await
         .map_err(|_| unavailable("ACP cancellation timed out"))?
 }
 
-fn prompt_outcome(response: &Value) -> Option<RuntimeTurnOutcome> {
-    Some(match response["result"]["stopReason"].as_str()? {
-        "end_turn" => RuntimeTurnOutcome::Complete,
-        "max_turn_requests" => RuntimeTurnOutcome::MaxTurns,
-        "max_tokens" => RuntimeTurnOutcome::ModelOutputLimit,
-        "cancelled" => RuntimeTurnOutcome::Cancelled,
+type PromptReply = Result<Value, schema::Error>;
+
+fn stop_reason(response: &PromptReply) -> Option<schema::StopReason> {
+    serde_json::from_value(response.as_ref().ok()?["stopReason"].clone()).ok()
+}
+
+fn prompt_outcome(response: &PromptReply) -> Option<RuntimeTurnOutcome> {
+    Some(match stop_reason(response)? {
+        schema::StopReason::EndTurn => RuntimeTurnOutcome::Complete,
+        schema::StopReason::MaxTurnRequests => RuntimeTurnOutcome::MaxTurns,
+        schema::StopReason::MaxTokens => RuntimeTurnOutcome::ModelOutputLimit,
+        schema::StopReason::Cancelled => RuntimeTurnOutcome::Cancelled,
         _ => return None,
     })
 }
@@ -168,14 +175,18 @@ async fn drive(
     form: &Form,
     tools_off: bool,
     trace: &mut TurnTraceCapture,
-) -> Result<Value, RuntimeError> {
+) -> Result<PromptReply, RuntimeError> {
     let mut prompt = json!({
         "sessionId": session, "prompt": [{"type":"text","text":request.text}],
     });
     if tools_off {
         prompt["_meta"][PROFILE]["allowedTools"] = json!([]);
     }
-    let id = wire.request("session/prompt", prompt).await?;
+    let id = wire
+        .transport
+        .request("session/prompt", prompt)
+        .await
+        .map_err(transport_error)?;
     let mut sequence = 0;
     let mut tools = HashMap::new();
     let mut cancel_deadline = None;
@@ -194,8 +205,9 @@ async fn drive(
                     .map_err(|_| unavailable("could not block branch operations"))?;
                 let deadline = Instant::now() + CLEANUP_TIMEOUT;
                 cancel_deadline = Some(deadline);
-                timeout_at(deadline, wire.notify("session/cancel", json!({"sessionId": session})))
-                    .await.map_err(|_| unavailable("ACP cancellation write timed out"))??;
+                timeout_at(deadline, wire.transport.cancel(session))
+                    .await.map_err(|_| unavailable("ACP cancellation write timed out"))?
+                    .map_err(transport_error)?;
                 timeout_at(deadline, operations.cancel())
                     .await.map_err(|_| unavailable("branch operation cancellation timed out"))?
                     .map_err(|_| unavailable("could not cancel branch operations"))?;
@@ -215,32 +227,25 @@ async fn drive(
                     respond(wire, id, Ok(reply)).await?;
                 }
             }
-            incoming = wire.read() => {
-                let incoming = incoming?;
-                let Some(method) = incoming["method"].as_str() else {
-                    if incoming["id"] != id
-                        || incoming.get("result").is_some() == incoming.get("error").is_some()
-                    {
-                        return Err(unavailable("unexpected ACP prompt response"));
-                    }
+            incoming = wire.transport.next(id) => match incoming.map_err(transport_error)? {
+                Message::Result(result) => {
                     // A completed turn must include all preceding callback responses.
                     if !callbacks.replies.is_empty() {
                         return Err(unavailable("ACP prompt completed with pending callbacks"));
                     }
-                    return Ok(incoming);
-                };
-                let params = &incoming["params"];
-                if method == "$/cancel_request" && incoming.get("id").is_none() {
+                    return Ok(result);
+                }
+                Message::Notification { method, params } if method == "$/cancel_request" => {
                     if pending_form.as_ref().is_some_and(|(id, _)| params["requestId"] == *id) {
                         form.clear();
                         pending_form = None;
                     }
-                    continue;
                 }
-                if params["sessionId"] != session {
-                    return Err(unavailable("ACP message belongs to another session"));
-                }
-                if method == "session/update" && incoming.get("id").is_none() {
+                Message::Notification { .. } => return Err(unavailable("ACP callback omitted its ID")),
+                Message::Update(params) => {
+                    if params["sessionId"] != session {
+                        continue;
+                    }
                     let value = &params["update"];
                     let event = match value["sessionUpdate"].as_str() {
                         Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
@@ -274,23 +279,24 @@ async fn drive(
                     if let Some(event) = event {
                         publish(events, cancel, event).await;
                     }
-                    continue;
                 }
-                let callback_id = incoming.get("id")
-                    .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
-                    .cloned().ok_or_else(|| unavailable("ACP callback omitted its ID"))?;
-                if method == "elicitation/create" {
-                    form_sequence += 1;
-                    if cancel_deadline.is_none() && pending_form.is_none() {
-                        if let Some((event, receiver)) = form.issue(form_sequence, request, params) {
-                            pending_form = Some((callback_id, receiver));
-                            publish(events, cancel, event).await;
-                            continue;
-                        }
+                Message::Request { id: callback_id, method, params } => {
+                    if params["sessionId"] != session {
+                        return Err(unavailable("ACP message belongs to another session"));
                     }
-                    respond(wire, callback_id, Ok(json!({"action":"decline"}))).await?;
-                } else if let Some(reply) = callbacks.dispatch(callback_id.clone(), method, params.clone()).await {
-                    respond(wire, callback_id, reply).await?;
+                    if method == "elicitation/create" {
+                        form_sequence += 1;
+                        if cancel_deadline.is_none() && pending_form.is_none() {
+                            if let Some((event, receiver)) = form.issue(form_sequence, request, &params) {
+                                pending_form = Some((callback_id, receiver));
+                                publish(events, cancel, event).await;
+                                continue;
+                            }
+                        }
+                        respond(wire, callback_id, Ok(json!({"action":"decline"}))).await?;
+                    } else if let Some(reply) = callbacks.dispatch(callback_id.clone(), &method, params).await {
+                        respond(wire, callback_id, reply).await?;
+                    }
                 }
             }
         }
@@ -302,11 +308,10 @@ async fn respond(
     id: Value,
     reply: Result<Value, CallbackError>,
 ) -> Result<(), RuntimeError> {
-    let response = match reply {
-        Ok(result) => json!({"result":result,"id":id,"jsonrpc":"2.0"}),
-        Err(error) => json!({"error":error.response(),"id":id,"jsonrpc":"2.0"}),
-    };
-    wire.write(&response).await
+    wire.transport
+        .respond(id, reply.map_err(CallbackError::response))
+        .await
+        .map_err(transport_error)
 }
 
 async fn publish(
@@ -406,13 +411,11 @@ struct Usage {
 }
 
 impl Usage {
-    fn from_response(value: Option<&Value>) -> Self {
+    fn from_response(value: Option<&PromptReply>) -> Self {
         let report = value
-            .map(|value| {
-                value
-                    .get("result")
-                    .map(|result| &result["_meta"][USAGE])
-                    .unwrap_or(&value["error"]["data"]["usage"])
+            .and_then(|response| match response {
+                Ok(result) => Some(&result["_meta"][USAGE]),
+                Err(error) => error.data.as_ref().map(|data| &data["usage"]),
             })
             .filter(|report| report["version"] == 1);
         let input = report.and_then(|report| report["inputTokens"].as_u64());

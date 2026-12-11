@@ -107,6 +107,8 @@ pub struct ControlledChild {
     pgid: i32,
 }
 
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl ControlledChild {
     pub fn spawn(command: &mut Command, group: ProcessGroup) -> io::Result<Self> {
         #[cfg(unix)]
@@ -159,13 +161,17 @@ impl ControlledChild {
         Ok(())
     }
 
+    pub async fn reap_group(&mut self) -> bool {
+        self.reap_probe(Instant::now() + REAP_TIMEOUT).await.is_ok()
+    }
+
     pub async fn terminate(&mut self) {
         if self.pgid > 0 {
             process_group::send_sigterm_to_group(self.pgid);
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         self.start_terminate();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        let _ = tokio::time::timeout(REAP_TIMEOUT, self.child.wait()).await;
     }
 }
 
