@@ -1405,11 +1405,14 @@ dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
  "platform-agent-support",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1510,6 +1513,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "platform-agent-acp",
  "platform-agent-opencode",
  "platform-agent-pi",
  "platform-agent-xiaoo",
