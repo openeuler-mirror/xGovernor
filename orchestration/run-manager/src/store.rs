@@ -154,37 +154,6 @@ impl Record {
             crate::redaction::result_fields(result, secrets);
         }
     }
-
-    fn observer_event(&self, raw: &str, secrets: &[String]) -> Result<RunEvent> {
-        let mut event = crate::redaction::stored_event(raw, secrets)?;
-        // Historical ZSoft runs still require restricted observer views.
-        let summary_only = self
-            .request
-            .config
-            .algorithm
-            .parameters
-            .get("task")
-            .is_some_and(|task| task["mode"] == "zsoft");
-        if summary_only {
-            if let EventPayload::Extension { data, .. } = &mut event.event {
-                if let Some(fields) = data.as_object_mut() {
-                    fields.retain(|name, _| {
-                        matches!(
-                            name.as_str(),
-                            "node_id"
-                                | "role"
-                                | "status"
-                                | "phase"
-                                | "revision"
-                                | "score"
-                                | "round"
-                        )
-                    });
-                }
-            }
-        }
-        Ok(event)
-    }
 }
 
 fn run_not_found() -> RunError {
@@ -602,7 +571,7 @@ impl RunManager {
                     "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence",
                 )?;
                 for row in forward.query_map(params![run, offset, head], |row| row.get::<_, String>(0))? {
-                    state.consume(record.observer_event(&row?, &self.secrets)?);
+                    state.consume(crate::redaction::stored_event(&row?, &self.secrets)?);
                 }
             }
             let mut query = tx.prepare(
@@ -610,7 +579,7 @@ impl RunManager {
             )?;
             for row in query.query_map(params![run, head], |row| row.get::<_, String>(0))? {
                 if state.prepend_history(
-                    record.observer_event(&row?, &self.secrets)?,
+                    crate::redaction::stored_event(&row?, &self.secrets)?,
                     layout,
                 ) {
                     break;
@@ -637,7 +606,7 @@ impl RunManager {
             let events = query.query_map(
                 params![request.run_id, request.after_sequence, u64::from(request.limit) + 1],
                 |row| row.get::<_, String>(0),
-            )?.map(|r| record.observer_event(&r?, &self.secrets)).collect::<Result<Vec<_>>>()?;
+            )?.map(|r| crate::redaction::stored_event(&r?, &self.secrets)).collect::<Result<Vec<_>>>()?;
             let has_more = events.len() > request.limit as usize;
             let events: Vec<_> = events.into_iter().take(request.limit as usize).collect();
             let next_sequence = events.last().map_or(request.after_sequence, |event| event.sequence);
@@ -895,17 +864,11 @@ impl RunManager {
 
     fn public_request(&self, record: &Record) -> Result<serde_json::Value> {
         let directory = self.root.join(&record.summary.run_id);
-        let mut request = export::read_optional_json(&directory.join("config.json"))?
-            .ok_or("run request projection unavailable")?;
-        // The optional state file only identifies legacy projections. Export
-        // still works with a missing or damaged state file.
-        let current = export::read_optional_json(&directory.join("state.json"))
-            .ok()
-            .flatten()
-            .is_some_and(|state| state["record"].get("request").is_none());
-        if !current {
-            crate::redaction::value(&mut request, &self.secrets);
-        }
+        let unsupported = || format!("Unsupported run record ({})", record.summary.run_id);
+        let mut request = export::read_optional_json(&directory.join("config.json"))
+            .map_err(|_| unsupported())?
+            .ok_or_else(unsupported)?;
+        crate::redaction::value(&mut request, &self.secrets);
         Ok(request)
     }
 
@@ -1323,10 +1286,6 @@ impl RunManager {
             let mut request = serde_json::to_value(&record.request)?;
             crate::redaction::value(&mut request, &self.secrets);
             atomic_json(&config_path, &request)?;
-        } else if projection.get("request").is_some() && !self.secrets.is_empty() {
-            // Older state files carried a second copy of the request.
-            let request = self.public_request(&record)?;
-            atomic_json(&config_path, &request)?;
         }
         let usage = serde_json::to_value(&record.usage)?;
         let result = serde_json::to_value(&record.result)?;
@@ -1361,7 +1320,7 @@ impl RunManager {
                 for row in recent
                     .query_map(params![id, offset, boundary], |row| row.get::<_, String>(0))?
                 {
-                    let event = record.observer_event(&row?, &self.secrets)?;
+                    let event = crate::redaction::stored_event(&row?, &self.secrets)?;
                     let sequence = event.sequence;
                     state.consume(event);
                     if sequence % interval == 0 {
@@ -1378,12 +1337,6 @@ impl RunManager {
             "failure": record.failure,
             "last_sequence": last_sequence,
         });
-        if let Some(legacy) = projection
-            .get("request")
-            .filter(|_| self.secrets.is_empty())
-        {
-            state["record"]["request"] = legacy.clone();
-        }
         if state != previous {
             atomic_json(&state_path, &state)?;
         }

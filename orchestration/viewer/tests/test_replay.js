@@ -65,18 +65,20 @@ test("missing fields stay missing rather than inferred", () => {
   assert.equal(summary.official, null);
   assert.equal(summary.usage, null);
   assert.deepEqual(summary.selected, ["m"]);
-  assert.throws(() => R.normalize({ format: "urn:other:1", events: [] }), /不支持/);
+  assert.throws(() => R.normalize({ events: [] }), /不支持的运行记录/);
 });
 
 test("merges followed events without duplicates", () => {
-  const first = R.normalize({ events: events.slice(0, 3) });
+  const first = R.normalize({ format: R.FORMAT, events: events.slice(0, 3) });
   const merged = R.merge(first, { run: { run_id: "r", status: "running" }, events: events.slice(2, 5) });
   assert.deepEqual(merged.events.map((e) => e.sequence), [1, 2, 3, 4, 5]);
   assert.equal(R.lastSequence(merged), 5);
 });
 
+const stateFile = (patch_view = { status: "unregistered" }) => JSON.stringify({ run_id: "r", status: "completed", patch_view });
+
 test("reads run-directory files", () => {
-  const rec = R.fromFiles({ "events.jsonl": events.map((e) => JSON.stringify(e)).join("\n") + "\n{broken", "state.json": "{\"run_id\":\"r\",\"status\":\"completed\"}" });
+  const rec = R.fromFiles({ "events.jsonl": events.map((e) => JSON.stringify(e)).join("\n") + "\n{broken", "state.json": stateFile() });
   assert.equal(rec.events.length, events.length);
   assert.equal(rec.request, null);
   assert.equal(rec.run.status, "completed");
@@ -102,7 +104,7 @@ test("checks projected patch byte length and UTF-8 before delivery", () => {
 });
 
 test("places nodes caught in a parent cycle and replays by sequence, not position", () => {
-  const cyc = R.normalize({ events: [
+  const cyc = R.normalize({ format: R.FORMAT, events: [
     { sequence: 10, type: "node", payload: { node_id: "x", parents: ["y"], role: "r", status: "s" } },
     { sequence: 20, type: "node", payload: { node_id: "y", parents: ["x"], role: "r", status: "s" } },
     { sequence: 40, type: "node", payload: { node_id: "z", parents: [], role: "r", status: "s" } },
@@ -113,11 +115,9 @@ test("places nodes caught in a parent cycle and replays by sequence, not positio
   assert.deepEqual(R.selectedPath({ nodes: R.project(cyc).nodes, selection: { candidates: ["x"] } }), new Set(["x", "y"]));
 });
 
-test("unwraps a saved result response", () => {
-  const rec = R.fromFiles({ "result.json": JSON.stringify({ run: { run_id: "r", status: "failed" }, result: { summary: "s", answer: "a", stop_reason: "x" }, failure: { code: "c", message: "m" } }) });
+test("reads the standalone result from a run directory", () => {
+  const rec = R.fromFiles({ "state.json": stateFile(), "result.json": '{"answer":"a"}' });
   assert.equal(rec.result.answer, "a");
-  assert.equal(rec.failure.code, "c");
-  assert.equal(rec.run.status, "failed");
 });
 
 test("collects MCTS author rounds and keeps the author out of the search tree", () => {
@@ -147,7 +147,7 @@ test("collects MCTS author rounds and keeps the author out of the search tree", 
 
 test("details follow the replay cursor through a triggered revision and official grading", () => {
   sequence = 0;
-  const run = R.normalize({ events: [
+  const run = R.normalize({ format: R.FORMAT, events: [
     mcts("author_round", { node_id: "author", round: 1, phase: "started", base_revision: 0, trigger_nodes: ["c0"] }),
     mcts("retry", { node_id: "c0", attempt: 1, reason: "missing file" }),
     ev("execution", { method: "snapshot" }),
@@ -166,11 +166,11 @@ test("details follow the replay cursor through a triggered revision and official
   assert.deepEqual(end.official.tests.FAIL_TO_PASS.failure, ["test_answer"]);
 });
 
-test("failed fork retains its parent and historical numeric score version", () => {
+test("failed fork retains its parent and current oracle score", () => {
   sequence = 0;
-  const run = R.normalize({ events: [
+  const run = R.normalize({ format: R.FORMAT, events: [
     mcts("author_round", {node_id:"author", round:0, phase:"completed", revision:1}),
-    ev("score", {node_id:"root", metrics:{score:0.5}, evaluation_version:"1"}),
+    ev("score", {node_id:"root", metrics:{score:0.5}, evaluation_version:"generic:oracle-v1"}),
     mcts("node_stage", {node_id:"child", parent_id:"root", stage:"fork_failed", error_class:"TimeoutError"}),
     mcts("expansion", {node_id:"other", parent_id:"root"}),
     ev("execution", {method:"release"}),
@@ -183,7 +183,7 @@ test("failed fork retains its parent and historical numeric score version", () =
 });
 
 test("business event advances through scoring, selection and termination", () => {
-  const run = R.normalize({events: require("./follow-events.json")});
+  const run = R.normalize({ format: R.FORMAT, events: require("./follow-events.json")});
   assert.equal(R.summarize(run, R.project(run, 5), false).best, null);
   assert.match(R.describe(R.project(run, 5).currentEvent).text, /—/);
   assert.deepEqual([1,2,3,4,5,6].map(seq => R.project(run, seq).currentEvent.sequence), [1,2,3,3,5,6]);
@@ -191,7 +191,7 @@ test("business event advances through scoring, selection and termination", () =>
 
 test("retests, challenges and epochs drive the current-revision best score and narration", () => {
   sequence = 0;
-  const run = R.normalize({ events: [
+  const run = R.normalize({ format: R.FORMAT, events: [
     mcts("author_round", { node_id: "author", round: 0, phase: "completed", revision: 0 }),
     mcts("node_stage", { node_id: "c0", parent_id: "root", round: 1, stage: "forking" }),
     mcts("node_stage", { node_id: "c1", parent_id: "root", round: 1, stage: "forking", fork_source: "c0" }),
@@ -220,7 +220,7 @@ test("retests, challenges and epochs drive the current-revision best score and n
 
 test("a failed revision retains the published oracle and closes its challenge", () => {
   sequence = 0;
-  const run = R.normalize({ events: [
+  const run = R.normalize({ format: R.FORMAT, events: [
     mcts("author_round", { node_id: "author", round: 0, phase: "completed", revision: 0 }),
     mcts("challenge_started", { parent_id: "root", revision: 0 }),
     mcts("author_round", { node_id: "author", round: 1, phase: "started", base_revision: 0, reason: "Full-score challenge" }),
@@ -240,5 +240,5 @@ test("a failed revision retains the published oracle and closes its challenge", 
 test("narration shows the solution conclusion of a visible reply", () => {
   sequence = 0;
   const event = mcts("branch_message", { node_id: "c0", attempt: 0, summary: "Looking first.<solution>\nFixed greet.\nMore.</solution>" });
-  assert.equal(R.narrate(event, R.project(R.normalize({ events: [event] }))), "c0 回复：Fixed greet.");
+  assert.equal(R.narrate(event, R.project(R.normalize({ format: R.FORMAT, events: [event] }))), "c0 回复：Fixed greet.");
 });

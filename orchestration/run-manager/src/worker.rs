@@ -2673,7 +2673,8 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             .with_secrets(vec!["Use".into()])
             .export_run(&run_id, &output, None)?;
         let exported: Value = serde_json::from_slice(&std::fs::read(output)?)?;
-        assert_eq!(exported["request"], projected);
+        let goal = "[REDACTED] [REDACTED] in the fixture";
+        assert_eq!(exported["request"]["goal"], goal);
         assert_eq!(projected["goal"], "Use [REDACTED] in the fixture");
         assert_eq!(projected["content"], projected["goal"]);
         Ok(())

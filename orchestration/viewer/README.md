@@ -52,19 +52,6 @@ Missing fields read “无数据” and unknown scores “—”; nothing is inf
 Agent text. The result panel lists per-test harness outcomes when recorded. Older runs
 retain the overall verdict from `official_report` evidence in `selection`.
 
-## Import archived supervisor progress
-
-Convert a version-1 supervisor progress log with Python's standard library,
-then open the generated JSON as an exported record.
-
-```sh
-python3 orchestration/viewer/tools/convert_progress.py progress.jsonl --output replay.json
-```
-
-The new record includes the input SHA-256 and counts of discarded
-infrastructure events under `conversion`. Logs missing a terminal event show
-the last observed status. The input is read-only, and the output path must be new.
-
 ## Tests
 
 ```sh
