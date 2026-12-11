@@ -908,7 +908,7 @@ async fn diff_reuses_the_baseline_manifest_and_transfers_only_changes() {
 }
 
 #[tokio::test]
-async fn diff_rescans_a_cached_manifest_without_executable_modes() {
+async fn diff_rejects_a_cached_manifest_without_executable_modes() {
     use sha2::{Digest, Sha256};
 
     let root = TestDirectory::new();
@@ -928,7 +928,10 @@ async fn diff_rescans_a_cached_manifest_without_executable_modes() {
     )
     .unwrap();
 
-    assert!(backend.diff(request).await.unwrap().content.is_empty());
+    let error = backend.diff(request).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&format!("Unsupported diff cache ({state})")));
     let body: String = db
         .query_row(
             "SELECT body FROM own_objects WHERE kind='diff_manifest' AND id=?1",
@@ -936,8 +939,10 @@ async fn diff_rescans_a_cached_manifest_without_executable_modes() {
             |row| row.get(0),
         )
         .unwrap();
-    let refreshed: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(refreshed["baseline.sh"]["executable"], false);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        legacy
+    );
     backend.cleanup().await.unwrap();
 }
 

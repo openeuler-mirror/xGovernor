@@ -11,9 +11,7 @@ const MAX_BATCH_PATH_BYTES: usize = 32 * 1024;
 struct FileDigest {
     sha256: String,
     size: u64,
-    // A previous cached manifest has no mode evidence and must be rescanned.
-    #[serde(default)]
-    executable: Option<bool>,
+    executable: bool,
 }
 
 impl FileDigest {
@@ -22,7 +20,7 @@ impl FileDigest {
     }
 
     fn mode(&self) -> &'static str {
-        if self.executable == Some(true) {
+        if self.executable {
             "100755"
         } else {
             "100644"
@@ -65,13 +63,16 @@ impl OwnBackend {
 
         let mut restored = None;
         let base_manifest = async {
-            if let Some(saved) = self
-                .0
-                .store
-                .get::<Manifest>(MANIFEST, &request.base_state_id)?
-                .filter(|saved| saved.values().all(|file| file.executable.is_some()))
-            {
-                return Ok(saved);
+            if let Some(saved) = self.0.store.read_object(MANIFEST, &request.base_state_id)? {
+                return serde_json::from_str(&saved).map_err(|_| {
+                    error(
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "Unsupported diff cache ({}); use the original release or start a new run.",
+                            request.base_state_id
+                        ),
+                    )
+                });
             }
             let backend = self
                 .restore_diff_baseline(&baseline, &state.manifest, &mut guards)
@@ -414,7 +415,7 @@ pub(super) fn workspace_diff(
                     FileDigest {
                         size: bytes.len() as u64,
                         sha256: format!("{:x}", Sha256::digest(bytes)),
-                        executable: Some(false),
+                        executable: false,
                     },
                 )
             })
