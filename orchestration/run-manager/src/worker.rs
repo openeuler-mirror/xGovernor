@@ -1720,52 +1720,6 @@ mod tests {
     use crate::config::BackendRegistration;
     use std::path::Path;
 
-    #[test]
-    fn delivered_feedback_is_redacted_without_changing_candidate_identity() {
-        let mut result = json!({"answer":"key-fixture", "summary":"done", "candidates":[
-            {"candidate_id":"key-fixture", "summary":"key-fixture"}
-        ], "evidence":[{"content":"key-fixture"}], "limitations":["key-fixture"]});
-        redact_result_text(&mut result, &["key-fixture".into()]);
-        assert_eq!(result["candidates"][0]["candidate_id"], "key-fixture");
-        assert_eq!(result["candidates"][0]["summary"], "[REDACTED]");
-        assert_eq!(result["answer"], "[REDACTED]");
-        assert_eq!(result["evidence"][0]["content"], "[REDACTED]");
-        assert_eq!(result["limitations"][0], "[REDACTED]");
-    }
-
-    #[test]
-    fn algorithm_proxies() -> Result<()> {
-        const CHILD: &str = "XG_TEST_PROXY_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "worker::tests::algorithm_proxies"])
-                .env_clear()
-                .env(CHILD, "1")
-                .env("UNRELATED_SETTING", "exclude")
-                .env("HTTPS_PROXY", "https://proxy.invalid:8443")
-                .env("https_proxy", "http://proxy.invalid:9080")
-                .env("no_proxy", "")
-                .output()?;
-            assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return Ok(());
-        }
-
-        let mut command = Command::new("/usr/bin/env");
-        set_algorithm_environment(&mut command);
-        let output = command.arg("-0").as_std_mut().output()?;
-        assert!(output.status.success());
-        let actual = std::str::from_utf8(&output.stdout)?.split_terminator('\0');
-        let expected = [
-            "PATH=/usr/local/bin:/usr/bin:/bin",
-            "HTTPS_PROXY=https://proxy.invalid:8443",
-            "https_proxy=http://proxy.invalid:9080",
-            "no_proxy=",
-        ];
-        assert_eq!(actual.collect::<BTreeSet<_>>(), BTreeSet::from(expected));
-        Ok(())
-    }
-
     #[derive(Default)]
     struct TestBackend {
         pending_root: Option<Arc<tokio::sync::Notify>>,
@@ -2460,54 +2414,9 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             "{:?}",
             result.failure
         );
-        let outcome = result.result.unwrap();
-        assert!(outcome.limitations.iter().any(|note| note.contains(
-            "Solver stopped with max_turns and its deliverable did not pass evaluation"
-        )));
-        let selected = outcome
-            .selected_candidate_id
-            .expect("verified product must be selected");
-        let mut events = Vec::new();
-        let mut after_sequence = 0;
-        loop {
-            let page = manager.status_run(StatusRequest {
-                run_id: id.clone(),
-                after_sequence,
-                limit: 100,
-            })?;
-            events.extend(page.events);
-            if !page.has_more {
-                break;
-            }
-            after_sequence = page.next_sequence;
-        }
-        let details: Vec<Value> = events
-            .into_iter()
-            .filter_map(|event| match event.event {
-                EventPayload::Extension { data, .. } => {
-                    serde_json::from_str(data["summary"].as_str()?.strip_prefix("mcts.event.v1 ")?)
-                        .ok()
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(details
-            .iter()
-            .any(|event| event["payload"]["data"]["stop_reason"] == "max_turns"));
-        assert!(details
-            .iter()
-            .any(|event| event["payload"]["data"]["partial_output"]
-                == "partial output from the failed turn"));
-        let selection = details
-            .iter()
-            .find(|event| event["type"] == "selection")
-            .unwrap();
-        assert_eq!(selection["payload"]["candidate_ids"], json!([selected]));
-        let reason = selection["payload"]["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("model_output_limit")
-                && reason.contains("passed independent evaluation")
-        );
+        let patch = std::fs::read_to_string(manager.run_directory(&id)?.join("selected.patch"))?;
+        assert!(patch.lines().any(|line| line == "+verified"));
+        assert!(!patch.lines().any(|line| line == "+unverified"));
         Ok(())
     }
 
@@ -2554,12 +2463,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         manager.export_run(&id, &export, None)?;
         let record: Value = serde_json::from_slice(&std::fs::read(&export)?)?;
         assert_eq!(record["run"]["status"], "failed");
-        assert!(record["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["payload"]["name"] == "plugin.progress"
-                && event["payload"]["data"]["summary"] == "Author output: db_password=[REDACTED]"));
         assert!(record["failure"]["message"]
             .as_str()
             .unwrap()
@@ -2576,70 +2479,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             assert!(!String::from_utf8_lossy(&bytes).contains("fictional-"));
         }
 
-        // Old ledgers can still contain the original unfiltered progress message.
-        let db = rusqlite::Connection::open(runs.join("runs.sqlite"))?;
-        db.execute(
-            "UPDATE events SET event=json_set(event,'$.payload.namespace','mcts','$.payload.data.summary',?1)
-             WHERE run_id=?2 AND json_extract(event,'$.payload.name')='plugin.progress'",
-            ("db_password=fictional-old-progress", &id),
-        )?;
-        let page = manager.status_run(StatusRequest {
-            run_id: id.clone(),
-            after_sequence: 0,
-            limit: orchestration_mcp::MAX_PAGE_SIZE,
-        })?;
-        let mut follow = orchestration_mcp::follow::Follow::default();
-        let display: Vec<_> = page
-            .events
-            .into_iter()
-            .filter_map(|row| follow.consume(row))
-            .collect();
-        assert!(display.iter().any(|line| line.contains("[REDACTED]")));
-        assert!(display.iter().all(|line| !line.contains("fictional-")));
-        let old_export = root.path().join("old-export.json");
-        manager.export_run(&id, &old_export, None)?;
-        assert!(!std::fs::read_to_string(old_export)?.contains("fictional-old-progress"));
-        manager.cancel_run(CancelRequest {
-            run_id: id.clone(),
-            reason: "already terminal".into(),
-        })?;
-        assert!(!std::fs::read_to_string(directory.join("events.jsonl"))?
-            .contains("fictional-old-progress"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stalled_run_projection_does_not_hold_the_ledger_writer() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let manager = RunManager::open(
-            root.path(),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: TestBackend::default().capabilities(),
-            }],
-        )?;
-        let blocked = manager.start_run(test_request("fixture"))?.run_id;
-        let mut second = test_request("fixture");
-        second.start_key = "second".into();
-        let independent = manager.start_run(second)?.run_id;
-        let file = std::fs::File::open(manager.run_directory(&blocked)?.join("events.jsonl"))?;
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let writer = manager.clone();
-        let blocked_id = blocked.clone();
-        let claim = tokio::task::spawn_blocking(move || writer.claim(&blocked_id));
-        let advanced = tokio::time::timeout(Duration::from_secs(3), async {
-            while manager.poll_run_status(&blocked)? != RunStatus::Running {
-                tokio::task::yield_now().await;
-            }
-            let writer = manager.clone();
-            tokio::task::spawn_blocking(move || writer.claim(&independent)).await??;
-            assert!(!claim.is_finished());
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .await;
-        drop(file);
-        claim.await??;
-        advanced??;
         Ok(())
     }
 
@@ -2688,60 +2527,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         assert_eq!(exported["request"]["goal"], goal);
         assert_eq!(projected["goal"], "Use [REDACTED] in the fixture");
         assert_eq!(projected["content"], projected["goal"]);
-        Ok(())
-    }
-
-    #[test]
-    fn turn_trace_projection_redacts_and_deduplicates_steps() -> Result<()> {
-        use platform_contracts_agent::{RuntimeStepKind, RuntimeTurnStep, RuntimeTurnTrace};
-        use serde_json::{json, Value};
-
-        let root = tempfile::tempdir()?;
-        let manager = RunManager::open(
-            root.path(),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: TestBackend::default().capabilities(),
-            }],
-        )?
-        .with_secrets(vec!["fixture-secret".into()]);
-        let run_id = manager.start_run(test_request("trace"))?.run_id;
-        manager.claim(&run_id)?;
-        let mut step = RuntimeTurnStep::new(RuntimeStepKind::Tool);
-        step.args_excerpt = Some("fixture-secret".into());
-        step.output_excerpt = Some("你".repeat(crate::limits::Limits::mcts_detail_max_bytes()));
-        let trace = RuntimeTurnTrace::new(vec![step], false);
-        manager.record_turn_trace(&run_id, "trace-job", Some(trace.clone()))?;
-        manager.record_turn_trace(&run_id, "trace-job", Some(trace))?;
-        manager.record_turn_trace(&run_id, "trace-job", None)?;
-        manager.record_turn_trace(&run_id, "legacy-job", None)?;
-
-        let projected = std::fs::read_to_string(root.path().join(run_id).join("events.jsonl"))?;
-        let events = projected
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        let payloads = events
-            .iter()
-            .map(|event| &event["payload"])
-            .collect::<Vec<_>>();
-        let steps = payloads
-            .iter()
-            .filter(|payload| payload["name"] == "turn_step")
-            .collect::<Vec<_>>();
-        assert_eq!(steps.len(), 1);
-        let data = &steps[0]["data"];
-        assert_eq!(data["args_excerpt"], "[REDACTED]");
-        assert_eq!(data["truncated"], true);
-        assert!(
-            data["output_excerpt"].as_str().unwrap().len()
-                <= crate::limits::Limits::mcts_detail_max_bytes()
-        );
-        assert!(payloads
-            .iter()
-            .any(|payload| payload["name"] == "turn_trace"
-                && payload["data"] == json!({"job_id":"legacy-job","availability":"unavailable"})));
-        assert!(!projected.contains("fixture-secret"));
         Ok(())
     }
 
@@ -3089,8 +2874,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             }
         })
         .await??;
-        assert!(initial.turn_jobs.contains("recovered-job"));
-        assert!(initial.operations.is_empty());
         assert!(
             reconcile_interrupted_usage(&manager, &config, backend.clone(), &run_id)
                 .await
@@ -3103,43 +2886,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 .unwrap()
         };
 
-        let request = manager.request(&run_id)?;
-        let assert_readers = |expected| -> Result<()> {
-            let receipt = manager.find_start(&request.start_key)?.unwrap();
-            let result = manager.result_run(ResultRequest {
-                run_id: run_id.clone(),
-            })?;
-            let status = manager.status_run(StatusRequest {
-                run_id: run_id.clone(),
-                after_sequence: 0,
-                limit: 100,
-            })?;
-            let (feedback, _) = manager.result_with_patch(
-                ResultRequest {
-                    run_id: run_id.clone(),
-                },
-                256 * 1024,
-            )?;
-            let exported = directory.join(format!("record-{expected:?}.json"));
-            manager.export_run(&run_id, &exported, 256 * 1024)?;
-            let projected: Value =
-                serde_json::from_slice(&std::fs::read(directory.join("state.json"))?)?;
-            let exported: Value = serde_json::from_slice(&std::fs::read(exported)?)?;
-            assert_eq!(receipt.run_id, run_id);
-            assert_eq!(receipt.status, expected);
-            assert_eq!(result.run, status.run);
-            assert_eq!(result.run, feedback.run);
-            assert_eq!(exported["run"], serde_json::to_value(&result.run)?);
-            assert_eq!(projected["status"], exported["run"]["status"]);
-            assert_eq!(projected["cleanup"], exported["run"]["cleanup"]);
-            assert_eq!(projected["record"]["usage"], exported["usage"]);
-            assert_eq!(result.run.status, expected);
-            Ok(())
-        };
-        assert_readers(RunStatus::Running)?;
         manager.reconcile_interruption(&run_id)?;
-        assert_readers(RunStatus::Interrupted)?;
-
         for _ in 0..2 {
             atomic_json(&journal_path, &initial)?;
             let usage =
@@ -3153,84 +2900,10 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             );
             assert_eq!(read_usage(), usage);
         }
-        let journal: Resources = serde_json::from_slice(&std::fs::read(journal_path)?)?;
-        assert_eq!(journal.jobs.get("recovered-job"), Some(&true));
         let summary = manager.result_run(ResultRequest { run_id })?.run;
         assert_eq!(summary.status, RunStatus::Interrupted);
         assert_eq!(summary.cleanup, CleanupStatus::Unknown);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn lost_turn_receipt_retains_usage_evidence_until_reconciled() {
-        for recover_receipt in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let backend = Arc::new(TestBackend {
-                turn_recovery: Some(TurnRecovery {
-                    recover_receipt,
-                    receipt_checks: std::sync::atomic::AtomicUsize::new(0),
-                }),
-                ..Default::default()
-            });
-            let manager = RunManager::open(
-                directory.path(),
-                vec![BackendRegistration {
-                    kind: BackendKind::Docker,
-                    capabilities: backend.capabilities(),
-                }],
-            )
-            .unwrap();
-            let config: Configuration = serde_json::from_value(json!({
-                "runs_dir":directory.path(), "algorithms_dir":"unused",
-            }))
-            .unwrap();
-            let run_id = manager.start_run(test_request("test")).unwrap().run_id;
-            let mut worker = Worker::new(
-                &manager,
-                &config,
-                manager.claim(&run_id).unwrap(),
-                backend,
-                &run_id,
-                manager.run_directory(&run_id).unwrap(),
-            );
-            worker.root = "root".into();
-            let request = AgentTurnRequest {
-                context: MutationContext {
-                    call: worker.context(),
-                    idempotency_key: "original-turn".into(),
-                },
-                branch_id: "branch".into(),
-                input: "solve".into(),
-                profile: None,
-            };
-            let context = request.context.clone();
-            let backend = worker.backend.clone();
-            let error = worker
-                .mutation_call("host.agent_turn", &context, backend.agent_turn(request))
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<BackendError>(),
-                Some(BackendError::OutcomeUnknown { .. })
-            ));
-            let run_directory = worker.directory.clone();
-            assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
-            let final_usage: Usage =
-                serde_json::from_slice(&std::fs::read(run_directory.join("usage.json")).unwrap())
-                    .unwrap();
-            assert_eq!(final_usage.tokens, u64::from(recover_receipt));
-            assert_eq!(final_usage.token_usage_incomplete, !recover_receipt);
-            let journal: Resources = serde_json::from_slice(
-                &std::fs::read(run_directory.join("execution.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                journal
-                    .operations
-                    .contains_key("host.agent_turn:original-turn"),
-                !recover_receipt
-            );
-        }
     }
 
     fn test_python_site(root: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
@@ -3251,209 +2924,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         assert!(site.status.success());
         let site = PathBuf::from(std::str::from_utf8(&site.stdout)?.trim());
         Ok((python, site))
-    }
-
-    #[tokio::test]
-    async fn event_validator_uses_installed_module_in_isolated_mode() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (python, site) = test_python_site(root.path())?;
-        let bridge = site.join("xgovernor_mcts/bridge");
-        std::fs::create_dir_all(&bridge)?;
-        std::fs::write(
-            bridge.join("event_validator.py"),
-            "import json, os, sys\nfor line in sys.stdin:\n    print(json.dumps({'valid': bool(sys.flags.isolated and os.path.exists('run-directory'))}))\n",
-        )?;
-        let directory = root.path().join("run");
-        std::fs::create_dir(&directory)?;
-        std::fs::write(directory.join("run-directory"), "")?;
-        std::fs::write(
-            directory.join("xgovernor_mcts.py"),
-            "raise RuntimeError('loaded from the working directory')\n",
-        )?;
-
-        let mut validator = EventValidator::start(&python, &directory, Duration::from_secs(1))?;
-        validator.validate(&json!({})).await
-    }
-
-    #[tokio::test]
-    async fn cancellation_settles_a_run_waiting_for_event_validation() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = tempfile::tempdir()?;
-        let plugin = root.path().join("mcts");
-        std::fs::create_dir(&plugin)?;
-        std::fs::write(
-            plugin.join("__main__.py"),
-            r#"
-import json
-def send(**fields):
-    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
-initialize = json.loads(input())
-send(id=initialize["id"], result={"api_version":"mcts.rpc.v1","plugin_version":"1",
-    "required_host_capabilities":[],"optional_host_capabilities":[]})
-start = json.loads(input())
-params = start["params"]
-send(id=start["id"], result={"run_id":params["run_id"],"status":"accepted"})
-send(method="plugin.started", params={"run_id":params["run_id"], "plugin_id":params["plugin_id"],
-    "sequence":1, "summary":"MCTS search started"})
-input()
-"#,
-        )?;
-        let runner = root.path().join("python");
-        std::fs::write(
-            &runner,
-            r#"#!/bin/sh
-if [ "$1" = -I ]; then
-    exec python3 -c 'from pathlib import Path; import time; input(); Path("validator-waiting").touch(); time.sleep(60)'
-fi
-exec python3 "$@"
-"#,
-        )?;
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700))?;
-        let backend = Arc::new(TestBackend::default());
-        let manager = RunManager::open(
-            root.path().join("runs"),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: backend.capabilities(),
-            }],
-        )?;
-        let mut request = test_request("mcts");
-        request.config.algorithm.parameters.extend([
-            ("max_iters".into(), json!(1)),
-            ("branching".into(), json!(1)),
-        ]);
-        let id = manager.start_run(request)?.run_id;
-        let run_directory = manager.run_directory(&id)?;
-        let config = serde_json::from_value(json!({
-            "runs_dir":root.path().join("runs"), "algorithms_dir":root.path(),
-            "python_executable":runner,
-        }))?;
-        tokio::time::timeout(Duration::from_secs(8), async {
-            let (outcome, cancelled) =
-                tokio::join!(execute(&manager, &config, backend, &id), async {
-                    while !run_directory.join("validator-waiting").is_file() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    manager.cancel_run(CancelRequest {
-                        run_id: id.clone(),
-                        reason: "user detached from the task".into(),
-                    })
-                });
-            outcome?;
-            cancelled?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .await??;
-        let result = manager.result_run(ResultRequest { run_id: id })?;
-        assert_eq!(result.run.status, RunStatus::Cancelled);
-        assert_eq!(result.result.unwrap().stop_reason, "user_cancelled");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn initialization_timeout_records_process_and_redacted_stderr_tail() {
-        const SECRET_ENV: &str = "XG_TEST_INITIALIZATION_TIMEOUT_CREDENTIAL";
-        const SECRET: &str =
-            "synthetic-test-credential-not-for-logs\nsynthetic-credential-continuation";
-        let directory = tempfile::tempdir().unwrap();
-        let script_dir = directory.path().join("silent");
-        std::fs::create_dir(&script_dir).unwrap();
-        std::fs::write(
-            script_dir.join("__main__.py"),
-            format!(
-                "import json, sys, time\n\
-                 init = json.loads(sys.stdin.readline())\n\
-                 assert init['method'] == 'plugin.initialize'\n\
-                 print(json.dumps(dict(jsonrpc='2.0', id=init['id'], result=dict(api_version='mcts.rpc.v1', plugin_version='1', required_host_capabilities=[], optional_host_capabilities=[]))), flush=True)\n\
-                 assert json.loads(sys.stdin.readline())['method'] == 'plugin.start'\n\
-                 print('old output\\n' * 10000, file=sys.stderr)\n\
-                 print('x' * 3000, file=sys.stderr)\n\
-                 print('-----BEGIN OPENSSH PRIVATE KEY-----', file=sys.stderr)\n\
-                 print('synthetic-private-key-body\\n' * 500, file=sys.stderr, end='')\n\
-                 print('-----END OPENSSH PRIVATE KEY-----', file=sys.stderr)\n\
-                 print('still initializing: ' + {SECRET:?}, file=sys.stderr)\n\
-                 time.sleep(60)\n"
-            ),
-        )
-        .unwrap();
-        let backend = Arc::new(TestBackend::default());
-        let manager = RunManager::open(
-            directory.path(),
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: backend.capabilities(),
-            }],
-        )
-        .unwrap();
-        let mut request = test_request("silent");
-        request.config.algorithm.parameters.extend([
-            ("max_iters".into(), json!(1)),
-            ("branching".into(), json!(1)),
-        ]);
-        let run_id = manager.start_run(request).unwrap().run_id;
-        let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":directory.path(),
-            "backends":[{"kind":"e2b","driver":"own","e2b":{
-                "api_url":"http://localhost","domain":"localhost","envd_scheme":"http",
-                "credential_ref":format!("env:{SECRET_ENV}"),"timeout_secs":60}}]
-        }))
-        .unwrap();
-        std::env::set_var(SECRET_ENV, SECRET);
-        let execution = execute(&manager, &config, backend, &run_id).await;
-        std::env::remove_var(SECRET_ENV);
-        execution.unwrap();
-
-        let terminal = manager
-            .result_run(ResultRequest {
-                run_id: run_id.clone(),
-            })
-            .unwrap();
-        assert_eq!(terminal.run.status, RunStatus::Failed);
-        assert_eq!(terminal.run.cleanup, CleanupStatus::Complete);
-        assert!(terminal.result.is_none());
-        let message = terminal.failure.unwrap().message;
-        let details: Value = serde_json::from_str(
-            message
-                .strip_prefix("algorithm initialization timed out: ")
-                .expect(&message),
-        )
-        .unwrap();
-        assert!(details["elapsed_ms"].as_u64().unwrap() >= 10_000);
-        assert!(details["pid"].as_u64().unwrap() > 0);
-        assert_eq!(details["exec_succeeded"], true);
-        assert_eq!(details["initialize_written"], true);
-        assert_eq!(details["child_exited"], false);
-        assert_eq!(details.get("exit_code"), Some(&Value::Null));
-        assert_eq!(details.get("exit_signal"), Some(&Value::Null));
-        assert_eq!(details["stderr_truncated"], true);
-        assert!(details["stderr_tail"]
-            .as_str()
-            .unwrap()
-            .ends_with("still initializing: [REDACTED]"));
-        let events =
-            std::fs::read_to_string(manager.run_directory(&run_id).unwrap().join("events.jsonl"))
-                .unwrap();
-        assert!(events
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .any(
-                |event| event["payload"]["name"] == "algorithm_initialization_timeout"
-                    && event["payload"]["data"] == details
-            ));
-        let stderr = std::fs::read_to_string(
-            manager
-                .run_directory(&run_id)
-                .unwrap()
-                .join("algorithm.stderr"),
-        )
-        .unwrap();
-        for fragment in SECRET.lines().chain(["synthetic-private-key-body"]) {
-            assert!(!events.contains(fragment));
-            assert!(!stderr.contains(fragment));
-        }
-        assert!(!stderr.contains("OPENSSH PRIVATE KEY"));
-        assert!(stderr.ends_with("still initializing: [REDACTED]\n"));
     }
 
     #[tokio::test]

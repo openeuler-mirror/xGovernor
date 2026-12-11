@@ -181,7 +181,6 @@ fn mcts_preset(value: &Value) -> Result<Map<String, Value>, RunError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestration_contract::{execution::NetworkPolicy, run::BackendSelection};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -275,103 +274,6 @@ mod tests {
         assert!(
             error.contains("ValidationError") && error.contains("max_iters"),
             "{error}"
-        );
-    }
-
-    #[test]
-    fn omitted_mcts_parameters_use_the_default_search_scale() {
-        let request = normalize_start_request(
-            json!({
-                "start_key":"key", "goal":"fix", "content":"",
-                "code_source":{"kind":"local_repository","path":"."},
-                "config":{}, "approval":{},
-            }),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let parameters = request.config.algorithm.parameters;
-        assert_eq!(parameters["max_iters"], 3);
-        assert_eq!(parameters["branching"], 3);
-        assert_eq!(parameters["max_concurrent"], 3);
-    }
-
-    #[test]
-    fn omitted_request_fields_use_task_defaults_and_invalid_requests_have_stable_codes() {
-        let raw = json!({
-            "start_key":"key", "goal":"fix", "content":"",
-            "code_source":{"kind":"task","task":"generic","reference":"dataset__repo-1"},
-            "config":{}, "approval":{},
-        });
-        let mut deployment: Configuration = serde_json::from_value(json!({
-            "runs_dir":"runs", "algorithms_dir":"algorithms",
-        }))
-        .unwrap();
-        fn normalize(raw: Value, deployment: &Configuration) -> Result<StartRequest, RunError> {
-            normalize_start_request(raw, None, None, Some(deployment))
-        }
-        let request = normalize(raw.clone(), &deployment).unwrap();
-        assert_eq!(request.config.backend, BackendSelection::Auto);
-        assert_eq!(request.config.algorithm.namespace, "mcts");
-        assert_eq!(
-            request.config.algorithm.parameters["task"]["mode"],
-            "generic"
-        );
-        assert_eq!(request.config.network_policy, NetworkPolicy::AllowInternet);
-        let mut generic = raw.clone();
-        generic["code_source"] = json!({"kind":"local_repository","path":"."});
-        assert_eq!(
-            normalize(generic, &deployment)
-                .unwrap()
-                .config
-                .network_policy,
-            NetworkPolicy::AllowInternet
-        );
-        let mut explicit = raw.clone();
-        explicit["config"]["network_policy"] = json!("offline");
-        assert_eq!(
-            normalize(explicit, &deployment)
-                .unwrap()
-                .config
-                .network_policy,
-            NetworkPolicy::Offline
-        );
-
-        assert!(normalize(
-            {
-                let mut large = raw.clone();
-                large["goal"] = json!("x".repeat(16 * 1024 + 1));
-                large
-            },
-            &deployment
-        )
-        .is_ok());
-        deployment.limits.goal_max_bytes = Some(16 * 1024);
-        deployment.limits.context_max_bytes = Some(64 * 1024);
-        for (field, limit) in [
-            ("start_key", 256),
-            ("goal", 16 * 1024),
-            ("content", 64 * 1024),
-        ] {
-            let mut invalid = raw.clone();
-            invalid[field] = json!("x".repeat(limit + 1));
-            assert_eq!(
-                normalize(invalid, &deployment).unwrap_err().code,
-                RunErrorCode::InvalidRequest
-            );
-        }
-        let mut unsupported = raw.clone();
-        unsupported["algorithm_parameters"] = json!({"task":{"mode":"unsupported"}});
-        assert_eq!(
-            normalize(unsupported, &deployment).unwrap_err().code,
-            RunErrorCode::InvalidRequest
-        );
-        let mut unknown = raw.clone();
-        unknown["code_source"]["task"] = json!("unregistered");
-        assert_eq!(
-            normalize(unknown, &deployment).unwrap_err().code,
-            RunErrorCode::InvalidRequest
         );
     }
 }

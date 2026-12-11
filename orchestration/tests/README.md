@@ -20,6 +20,4 @@ allows writing `test_path`. This suite checks interface behavior; provider
 network enforcement, process-tree stopping and joint snapshot guarantees also
 need the platform's real environment/Agent integration evidence.
 
-`cargo test -p orchestration-compat` runs the cases on a test-only in-memory
-backend. It executes no commands and invokes no Agent, and is only a smoke test
-of the reusable assertions, not proof of any production backend capability.
+The worktree, E2B and Docker integration tests call these shared cases.

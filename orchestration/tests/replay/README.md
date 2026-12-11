@@ -47,21 +47,5 @@ archive only for the cases that export one.
 
 | Scenario | Recording input |
 | --- | --- |
-| `turn_failure` | Refuse the Agent's model request at the local provider boundary. The run must receive a failed job. |
 | `no_candidate` | Allow the algorithm to complete without choosing a branch. |
 | `cancelled` | Cancel the running request after the algorithm reports `Waiting for cancellation`. |
-
-## Historical selection baseline
-
-With the SDK, tasks and MCTS packages from this checkout importable, run:
-
-```bash
-python3 orchestration/tests/replay/selection_baseline.py
-```
-
-Use `--from-progress` with read-only archived progress JSONL files to convert
-a single-patch selection or a recorded selector failure with a confirmed
-fallback. The baseline uses the archived shortlist, scores and artifact
-equality, with local aliases for candidates and artifacts. Replay runs the
-current selector over those candidates and reproduces the archived failure
-at the selector boundary for the fallback case.

@@ -1156,14 +1156,8 @@ dependencies = [
 name = "orchestration-compat"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "base64",
- "orchestration-compat",
  "orchestration-contract",
- "serde",
  "serde_json",
- "sha2",
- "tar",
  "tempfile",
  "tokio",
 ]

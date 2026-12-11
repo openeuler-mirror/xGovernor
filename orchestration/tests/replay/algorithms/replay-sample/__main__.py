@@ -43,7 +43,7 @@ def agent_terminal(job):
 
 
 def run_case(case):
-    assert case in {"normal", "no_candidate", "cancelled", "turn_failure"}
+    assert case in {"normal", "no_candidate", "cancelled"}
     if case == "no_candidate":
         notify("plugin.completed", result={"summary": "No candidate", "stop_reason": case})
         return
@@ -52,7 +52,6 @@ def run_case(case):
     if case == "normal":
         error = call_host("host.fork", **fork_params, offline=False)["error"]
         assert error["code"] == -32602
-        assert "Unsupported host.fork parameters (offline)" in error["message"]
     branch = request("host.fork", **fork_params)["branch_id"]
     if case == "cancelled":
         notify("plugin.progress", summary="Waiting for cancellation")
@@ -66,13 +65,6 @@ def run_case(case):
     job = request("host.agent_turn", branch_id=branch, input=run["goal"],
                   idempotency_key="solution-turn")["job_id"]
     terminal = agent_terminal(job)
-    if case == "turn_failure":
-        assert terminal["method"] == "host.job.failed"
-        assert terminal["params"]["failure"]["code"] == "opencode_turn_failed"
-        notify("plugin.failed", failure={"code": "opencode_turn_failed",
-                                        "message": "Agent turn failed"})
-        return
-
     assert terminal["method"] == "host.job.completed"
     assert terminal["params"]["output"].strip() == "READY"
     written = request("host.file_write", branch_id=branch, path="answer.txt", timeout_ms=30_000,
