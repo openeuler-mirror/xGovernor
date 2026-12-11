@@ -51,18 +51,9 @@ class SchemaConfigTests(unittest.TestCase):
 
 
 class ResolveForkPolicyTests(unittest.TestCase):
-    def test_managed_field_wins_over_env(self):
-        with patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "1"}, clear=False):
-            self.assertEqual(resolve_fork_policy({"fork_policy": "fixed"}), "fixed")
-
-    def test_legacy_env_dynamic(self):
-        with patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "1"}, clear=False):
-            self.assertEqual(resolve_fork_policy(None), "dynamic")
-
     def test_default_fixed(self):
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(resolve_fork_policy(None), "fixed")
-            self.assertEqual(resolve_fork_policy({}), "fixed")
+        self.assertEqual(resolve_fork_policy(None), "fixed")
+        self.assertEqual(resolve_fork_policy({}), "fixed")
 
     def test_managed_pre_write(self):
         self.assertEqual(resolve_fork_policy({"fork_policy": "pre_write"}), "pre_write")
@@ -110,13 +101,13 @@ class RunExecutorConfigTests(unittest.TestCase):
         self.assertIsNone(ex.should_fork)
         self.assertTrue(ex._fork_disabled_reason)
 
-    def test_legacy_env_dynamic(self):
+    def test_retired_fork_environment_does_not_select_dynamic(self):
         caps = ["snapshot", "fork", "agent_turn", "exec", "file_read", "file_write",
                 "release", "job_progress"]
-        with patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "1"}, clear=False):
-            ex = self._executor(managed=None, capabilities=caps)
-        self.assertEqual(ex.fork_policy, "dynamic")
-        self.assertIsNotNone(ex.should_fork)
+        with patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "1"}):
+            ex = self._executor(capabilities=caps)
+        self.assertEqual(ex.fork_policy, "fixed")
+        self.assertIsNone(ex.should_fork)
 
 
 class CoordinatorConfigTests(unittest.TestCase):

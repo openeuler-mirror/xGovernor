@@ -127,8 +127,7 @@ class ManagedSearchTests(unittest.TestCase):
         validator = event_validator.load_validator()
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
              patch.object(managed, "StdioTransport", return_value=transport), \
-             patch.dict(os.environ, {"XIAOO_MCTS_FORK_AFTER_TOOLS": "0", "TMPDIR": directory,
-                                     "XGOVERNOR_TASK_RUNTIME": "runtime.json"}):
+             patch.dict(os.environ, {"TMPDIR": directory, "XGOVERNOR_TASK_RUNTIME": "runtime.json"}):
             Path("config.json").write_text('{"goal":"[REDACTED]"}')
             Path("runtime.json").write_text(json.dumps({"request": {"config": {"algorithm": {
                 "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:run-config:1",

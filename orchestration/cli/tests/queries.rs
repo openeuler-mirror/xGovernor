@@ -2,6 +2,16 @@ use serde_json::{json, Value};
 use std::process::Command;
 
 #[test]
+fn status_rejects_the_removed_from_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .args(["status", "run", "--from", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--from'"));
+}
+
+#[test]
 fn queries_read_committed_records_during_worker_write_without_backend_assembly() {
     let root = tempfile::tempdir().unwrap();
     let runs = root.path().join("runs");
