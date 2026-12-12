@@ -472,17 +472,14 @@ print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
 assert not sys.stdin.readline()
 "#;
 
-    #[tokio::test]
-    async fn admission_records_the_solver_used_after_configuration_changes() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path();
+    fn e2b_fixture(path: &Path, mode: &str) -> Result<(Service, Configuration, StartRequest)> {
         let executable = path.join("xiaoo");
-        fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
+        fs::write(&executable, ACP_PROBE.replace("MODE", mode))?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         fs::create_dir_all(path.join("algorithms/mcts"))?;
         fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
         let runs = path.join("runs");
-        let mut config: Configuration = serde_json::from_value(json!({
+        let config: Configuration = serde_json::from_value(json!({
             "runs_dir": runs, "algorithms_dir": path.join("algorithms"), "agent":"xiaoo",
             "backends": [{"kind":"e2b","driver":"own","e2b":{
                 "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
@@ -503,6 +500,67 @@ assert not sys.stdin.readline()
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
             "approval":{}
         }))?;
+        Ok((service, config, request))
+    }
+
+    #[tokio::test]
+    async fn reap_updates_cleanup_without_repeating_the_failed_terminal() -> Result<()> {
+        use orchestration_contract::execution::{MutationContext, ReclaimRunRequest};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let (service, config, request) = e2b_fixture(path, "controlled-coding")?;
+        let manager = admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+            .await?
+            .manager;
+        let id = manager.start_run(request.clone())?.run_id;
+        manager.claim(&id)?;
+        let kind = Some(BackendKind::E2b);
+        let backend = open_run_backend(&manager, &config, &id, kind, &request, false, None).await?;
+        backend
+            .reclaim_run(ReclaimRunRequest {
+                context: MutationContext {
+                    call: CallContext {
+                        run_id: id.clone(),
+                        plugin_id: request.config.algorithm.namespace,
+                        timeout_ms: None,
+                    },
+                    idempotency_key: "cleanup".into(),
+                },
+            })
+            .await?;
+        drop(backend);
+        manager.finish(&id, RunStatus::Failed, CleanupStatus::Unknown, None)?;
+        let query = ResultRequest { run_id: id.clone() };
+        let mut expected = manager.result_run(query.clone())?;
+        expected.run.cleanup = CleanupStatus::Complete;
+        let directory = manager.run_directory(&id)?;
+        for _ in 0..2 {
+            let report = reap(&config).await?;
+            let reader = RunManager::open_read_only(&config.runs_dir)?;
+            assert_eq!(reader.result_run(query.clone())?, expected);
+            let page = reader.status_run(StatusRequest {
+                run_id: id.clone(),
+                after_sequence: expected.next_sequence,
+                limit: 1,
+            })?;
+            assert_eq!(page.run, expected.run);
+            let state = crate::export::read_optional_json(&directory.join("state.json"))?.unwrap();
+            let receipt =
+                crate::export::read_optional_json(&directory.join("cleanup.json"))?.unwrap();
+            assert_eq!(state["cleanup"], json!(expected.run.cleanup));
+            assert_eq!(receipt["status"], state["cleanup"]);
+            assert_eq!(receipt, report["runs"][0]["cleanup"]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_records_the_solver_used_after_configuration_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let executable = path.join("xiaoo");
+        let (service, mut config, request) = e2b_fixture(path, "controlled-text")?;
         let rejected =
             admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
                 .await

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
-use orchestration_contract::execution::{Capability, ForkRequest};
+use orchestration_contract::execution::{Capability, ForkRequest, ReclaimStatus, RunReclaimed};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::{display::Settings, follow::Follow};
@@ -877,6 +877,22 @@ impl RunManager {
         Ok(())
     }
 
+    pub(crate) fn record_reap(
+        &self,
+        id: &str,
+        backend: BackendKind,
+        receipt: &RunReclaimed,
+    ) -> Result<()> {
+        self.update(id, |_, record| {
+            if record.summary.backend == Some(backend) && terminal(record.summary.status) {
+                let path = self.root.join(id).join("cleanup.json");
+                redacted_json(&path, receipt, &self.secrets)?;
+                record.summary.cleanup = cleanup_status(receipt);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn worker_exited(&self, run_id: &str) -> Result<()> {
         self.update(run_id, |tx, record| {
             // A redundant worker can exit while the claimant is still alive.
@@ -1446,6 +1462,14 @@ fn require_accountant(record: &Record) -> Result<()> {
     }
 }
 
+pub(crate) fn cleanup_status(receipt: &RunReclaimed) -> CleanupStatus {
+    match receipt.status {
+        ReclaimStatus::Complete if receipt.remaining.is_empty() => CleanupStatus::Complete,
+        ReclaimStatus::Failed => CleanupStatus::Failed,
+        _ => CleanupStatus::Unknown,
+    }
+}
+
 fn terminal(status: RunStatus) -> bool {
     matches!(
         status,
@@ -1620,6 +1644,12 @@ fn preceding_newline(file: &mut File, mut end: u64, block: &mut [u8]) -> std::io
         end = start;
     }
     Ok(0)
+}
+
+pub(crate) fn redacted_json(path: &Path, value: impl Serialize, secrets: &[String]) -> Result<()> {
+    let mut value = serde_json::to_value(value)?;
+    crate::redaction::value(&mut value, secrets);
+    atomic_json(path, &value)
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
