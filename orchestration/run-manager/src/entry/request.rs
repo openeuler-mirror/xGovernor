@@ -2,6 +2,8 @@ use orchestration_contract::execution::{Isolation, NetworkPolicy};
 use orchestration_contract::run::{RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use crate::config::{task_requirements, Configuration};
 
@@ -43,16 +45,6 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
         if task != "generic")
     {
         return Err(invalid_start("unknown task name"));
-    }
-    if request.config.algorithm.namespace == "mcts"
-        && request
-            .config
-            .algorithm
-            .parameters
-            .get("task")
-            .is_some_and(|task| task["mode"] != "generic")
-    {
-        return Err(invalid_start("MCTS task mode must be generic"));
     }
     Ok(())
 }
@@ -148,23 +140,16 @@ pub fn normalize_start_request(
     let algorithm = &mut request.config.algorithm;
     let configured =
         deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace));
-    let mut effective = BTreeMap::new();
+    let mut parameters = configured.cloned().unwrap_or_default();
     if algorithm.namespace == "mcts" {
-        effective.extend(mcts_parameters());
+        let python = deployment
+            .map(|config| config.python_executable.as_path())
+            .unwrap_or_else(|| Path::new("python3"));
+        algorithm.parameters = mcts_parameters(python, &parameters, &algorithm.parameters)?;
+    } else {
+        parameters.append(&mut algorithm.parameters);
+        algorithm.parameters = parameters;
     }
-    for mut layer in configured
-        .cloned()
-        .into_iter()
-        .chain([std::mem::take(&mut algorithm.parameters)])
-    {
-        if algorithm.namespace == "mcts" {
-            if let Some(preset) = layer.remove("preset") {
-                effective.extend(mcts_preset(&preset)?);
-            }
-        }
-        effective.append(&mut layer);
-    }
-    algorithm.parameters = effective;
 
     validate_start_request(&request)?;
     if let Some(deployment) = deployment {
@@ -173,46 +158,57 @@ pub fn normalize_start_request(
     Ok(request)
 }
 
-fn mcts_parameters() -> Map<String, Value> {
-    Map::from_iter([
-        ("max_iters".into(), json!(3)),
-        ("branching".into(), json!(3)),
-        ("max_concurrent".into(), json!(3)),
-        ("task".into(), json!({"mode": "generic"})),
-    ])
-}
+/// Use the installed algorithm's schema and validator before admission.
+fn mcts_parameters(
+    python: &Path,
+    configured: &BTreeMap<String, Value>,
+    overrides: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, RunError> {
+    // Only caller-supplied values need the installed validator. The built-in
+    // defaults come directly from the schema shipped with this binary.
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../algorithms/mcts/resources/run-config-v1.schema.json"
+    ))
+    .expect("bundled MCTS schema");
+    let defaults: BTreeMap<_, _> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter_map(|(key, spec)| Some((key.clone(), spec.get("default")?.clone())))
+        .collect();
+    if configured.is_empty() && overrides.is_empty() {
+        return Ok(defaults);
+    }
 
-/// Expand the entry-point shorthand before persisting or validating the engine parameters.
-fn mcts_preset(value: &Value) -> Result<Map<String, Value>, RunError> {
-    let name = value.as_str().unwrap_or_default();
-    let (branching, max_iters, max_concurrent, fork_policy, search_policy) =
-        match name.to_ascii_lowercase().as_str() {
-            "low" => (2, 2, 3, "fixed", "default"),
-            "medium" => (3, 3, 4, "fixed", "default"),
-            "high" => (3, 5, 4, "fixed", "versioned"),
-            "custom" => return Ok(Map::new()),
-            _ => {
-                return Err(invalid_start(
-                    "MCTS preset must be Low, Medium, High, or Custom",
-                ))
-            }
-        };
-    Ok(Map::from_iter([
-        ("branching".into(), json!(branching)),
-        ("max_iters".into(), json!(max_iters)),
-        ("max_concurrent".into(), json!(max_concurrent)),
-        ("fork_policy".into(), json!(fork_policy)),
-        ("search_policy".into(), json!(search_policy)),
-        ("challenge".into(), json!(false)),
-        ("challenge_mode".into(), json!("any_pass")),
-    ]))
+    let unavailable = || invalid_start("could not run the MCTS parameter validator");
+    let mut child = Command::new(python)
+        .args(["-I", "-B", "-m", "xgovernor_mcts.bridge.managed"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    let sent = serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &[&defaults, configured, overrides],
+    );
+    let output = child.wait_with_output().map_err(|_| unavailable())?;
+    if sent.is_err() || !output.status.success() {
+        return Err(unavailable());
+    }
+    let result: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+    if let Value::String(message) = result {
+        return Err(invalid_start(&message));
+    }
+    serde_json::from_value(result).map_err(|_| unavailable())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::path::PathBuf;
 
     fn write_algorithm_parameter_config(root: &Path, parameters: Value) -> PathBuf {
         let path = root.join("config.json");
@@ -255,6 +251,19 @@ mod tests {
         let params = start(json!({"preset":"High", "early_stop":false, "early_stop_patience":2}));
         assert_eq!(params["early_stop"], false);
         assert_eq!(params["early_stop_patience"], 2);
+    }
+
+    #[test]
+    fn invalid_parameters_reject_start() {
+        let request = json!({
+            "start_key":"key", "goal":"fix", "content":"",
+            "code_source":{"kind":"local_repository","path":"."},
+            "config":{}, "approval":{},
+            "algorithm_parameters":{"branching":0}
+        });
+        let error = normalize_start_request(request, None, None, None).unwrap_err();
+        assert_eq!(error.code, RunErrorCode::InvalidRequest);
+        assert!(error.message.contains("branching"), "{error}");
     }
 
     #[test]
@@ -303,10 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn invalid_configured_algorithm_defaults_are_rejected_at_algorithm_start() {
+    fn admission_and_managed_execution_use_the_same_defaults() {
         let root = tempfile::tempdir().unwrap();
-        let path = write_algorithm_parameter_config(root.path(), json!({"mcts":{"max_iters":0}}));
-        let config = Configuration::load(&path).unwrap();
+        let config =
+            Configuration::load(&write_algorithm_parameter_config(root.path(), json!({}))).unwrap();
         let request = normalize_start_request(
             json!({
                 "start_key":"key", "goal":"fix", "content":"",
@@ -318,23 +327,22 @@ mod tests {
             Some(&config),
         )
         .unwrap();
-        let runtime = root.path().join("runtime.json");
-        std::fs::write(&runtime, json!({"request":request}).to_string()).unwrap();
+        let check = concat!(
+            "import json\n",
+            "from xgovernor_mcts.bridge.managed import DEFAULTS, SCHEMA, validate_parameters\n",
+            "required = {k: DEFAULTS[k] for k in SCHEMA['required']}\n",
+            "print(json.dumps(validate_parameters(required)))",
+        );
         let output = Command::new(&config.python_executable)
-            .args([
-                "-B",
-                "-c",
-                "from xgovernor_mcts.bridge.managed import main; main()",
-            ])
-            .current_dir(root.path())
-            .env("XGOVERNOR_TASK_RUNTIME", runtime)
+            .args(["-I", "-B", "-c", check])
             .output()
             .unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "MCTS accepted max_iters=0");
         assert!(
-            error.contains("ValidationError") && error.contains("max_iters"),
-            "{error}"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        let runtime: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json!(request.config.algorithm.parameters), runtime);
     }
 }

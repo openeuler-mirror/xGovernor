@@ -3,9 +3,15 @@
   "$id": "urn:xgovernor:mcts:run-config:1",
   "type": "object",
   "required": ["max_iters", "branching", "task"],
+  "x-presets": {
+    "low": {"branching": 2, "max_iters": 2, "max_concurrent": 3},
+    "medium": {"branching": 3, "max_iters": 3, "max_concurrent": 4},
+    "high": {"branching": 3, "max_iters": 5, "max_concurrent": 4, "search_policy": "versioned"},
+    "custom": {}
+  },
   "properties": {
-    "max_iters": {"type": "integer", "minimum": 1},
-    "branching": {"type": "integer", "minimum": 1},
+    "max_iters": {"type": "integer", "minimum": 1, "default": 3},
+    "branching": {"type": "integer", "minimum": 1, "default": 3},
     "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},
     "search_policy": {"type": "string", "enum": ["default", "versioned"], "default": "default"},
     "fork_policy": {"type": "string", "enum": ["fixed", "dynamic", "pre_write"], "default": "fixed"},
@@ -15,6 +21,7 @@
     "early_stop_patience": {"type": "integer", "minimum": 1, "default": 3},
     "task": {
       "type": "object",
+      "default": {"mode": "generic"},
       "required": ["mode"],
       "properties": {
         "mode": {"enum": ["generic"]},
