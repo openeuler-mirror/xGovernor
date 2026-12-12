@@ -493,15 +493,27 @@ def recover(journal, retired):
     return True
 
 
-def install(source, prefix, config, distribution, upgrade, journal, retired, lock):
+def check_configuration(source, prefix, config):
+    result = subprocess.run(
+        [source / "bin/xg-go", "--config", config, "algorithms"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or f"Could not check xg-go configuration: {config}"
+        if detail.startswith(f"{config} is not valid for this version: "):
+            uninstall = shlex.join(["python3", str(prefix / "uninstall.py"), "--uninstall"])
+            detail += (
+                "\nRemove the field, or reinstall to reset the configuration:"
+                f"\n  {uninstall}\n  then run the install command again"
+                "\nReinstalling resets saved settings and credentials. Run xg-go setup afterwards."
+            )
+        raise ValueError(detail)
+
+
+def install(source, prefix, config, distribution, deployment, journal, retired, lock):
     name = distribution["name"]
+    upgrade = deployment is not None
     if upgrade:
-        deployment = read_deployment(prefix)
-        if deployment["name"] != name:
-            raise ValueError(f"Expected a {name} installation")
-        if config is not None and str(config) != deployment["paths"]["config"]:
-            raise ValueError("Use the existing configuration path for upgrades")
-        external_files(deployment)
         old_dirs = deployment_dirs(prefix, deployment)
         old_files = set(deployment["files"])
     else:
@@ -655,26 +667,32 @@ def main(*, upgrade_existing=False):
             upgrade = args.upgrade
             deployment = (
                 read_deployment(prefix)
-                if not upgrade and (prefix / DEPLOYMENT).is_file()
+                if upgrade or (prefix / DEPLOYMENT).is_file()
                 else None
             )
             if deployment is not None:
                 if deployment["name"] != name:
                     raise ValueError(f"Expected a {name} installation")
+                if upgrade or upgrade_existing:
+                    if config is not None and str(config) != deployment["paths"]["config"]:
+                        raise ValueError("Use the existing configuration path for upgrades")
+                    external_files(deployment)
+                    config = deployment["paths"].get("config")
+                    if name == "xg-go":
+                        check_configuration(source, prefix, config)
                 different_commit = deployment["commit"] != distribution["commit"]
                 missing_files = any(
                     not os.path.lexists(payload_path(prefix, path))
                     for path in deployment["files"]
                 )
                 if upgrade_existing:
-                    config = deployment["paths"].get("config")
                     upgrade = different_commit or missing_files
                     if name == "xg-go":
                         old, new = deployment["version"], distribution["version"]
                         if old == new:
                             old = f"{old} ({str(deployment['commit'])[:7]})"
                             new = f"{new} ({str(distribution['commit'])[:7]})"
-                        print(f"xg-go upgrade versions: {old} -> {new}")
+                        print(f"xg-go upgrade versions: {old} -> {new}", flush=True)
             if name == "xg-go" and config is None and not upgrade:
                 config = configuration_path(
                     Path.home() / DEFAULT_CONFIG, prefix
@@ -706,7 +724,7 @@ def main(*, upgrade_existing=False):
                         prefix,
                         config,
                         distribution,
-                        upgrade,
+                        deployment,
                         journal,
                         retired,
                         descriptor,
@@ -716,6 +734,8 @@ def main(*, upgrade_existing=False):
                         retire(journal, retired)
                     raise
             if name == "xg-go":
+                if upgrade_existing and deployment is None:
+                    check_configuration(source, prefix, config)
                 viewer = viewer_service(prefix, config, remove=args.no_viewer)
         finally:
             os.close(descriptor)
