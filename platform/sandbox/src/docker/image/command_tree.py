@@ -30,9 +30,9 @@ def _reap_available(child):
         try:
             pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return True
         if not pid:
-            return
+            return False
         if pid == child.pid:
             child.returncode = os.waitstatus_to_exitcode(status)
 
@@ -61,7 +61,8 @@ def _stop(child, grace_ms, pump):
             pump(POLL_INTERVAL)
 
 
-def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_fd=None):
+def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_fd=None,
+                *, stop_on_exit=False):
     if cancelled():
         return None, False
 
@@ -104,7 +105,13 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
             # using it to signal the command's process group.
             exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             if exited is not None:
-                _reap_available(child)
+                if stop_on_exit:
+                    _stop(child, grace_ms, pump)
+                    # Confirm with waitpid even if procfs listed no children.
+                    if not _reap_available(child):
+                        raise ChildProcessError("command tree cleanup unconfirmed")
+                else:
+                    _reap_available(child)
                 break
             timed_out = deadline is not None and time.monotonic() >= deadline
             if timed_out or disconnected or cancelled():

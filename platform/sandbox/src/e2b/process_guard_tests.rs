@@ -93,3 +93,27 @@ async fn cancellation_reaps_child_and_detached_grandchild_without_touching_sibli
     assert!(sibling.try_wait().unwrap().is_none());
     stop(&mut sibling, &mut sibling_output).await;
 }
+
+#[tokio::test]
+async fn foreground_exit_reaps_detached_writer_and_preserves_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pid");
+    let script = r#"
+setsid sh -c 'echo $$ > "$1"; sleep 8; echo late >> "$1"' sh "$1" &
+while [ ! -s "$1" ]; do sleep 0.01; done
+printf x
+exit 17
+"#;
+    let (mut sibling, mut sibling_output) = start(&["sleep", "8"]).await;
+    let (mut child, mut output) =
+        start(&["/bin/sh", "-c", script, "sh", path.to_str().unwrap()]).await;
+    let writer = pid(&path).await;
+    let mut stdout = Vec::new();
+    output.read_to_end(&mut stdout).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(take_receipt(&mut stdout), (Some(17), false, 1, 0, false));
+    assert_eq!(stdout.len(), 1);
+    assert!(!std::path::Path::new(&format!("/proc/{writer}")).exists());
+    assert!(sibling.try_wait().unwrap().is_none());
+    stop(&mut sibling, &mut sibling_output).await;
+}
