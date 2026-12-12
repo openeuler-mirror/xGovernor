@@ -11,7 +11,45 @@ use platform_contracts_operation::{
 use serde_json::json;
 use tokio::{sync::watch, task::JoinHandle};
 
+#[derive(Clone, Copy, Default)]
+pub struct TerminalLimits {
+    pub timeout_ms: Option<u64>,
+    pub output: (&'static str, Option<usize>),
+}
+
+impl TerminalLimits {
+    pub async fn execute(
+        self,
+        backend: &dyn OperationBackend,
+        mut request: ExecRequest,
+        requested_bytes: Option<u64>,
+    ) -> Result<Value, platform_contracts_operation::OperationError> {
+        request.timeout_ms = self.timeout_ms;
+        let result = backend.exec().exec(request).await?;
+        let mut bytes = result.stdout;
+        bytes.extend(result.stderr);
+        let (mut output, mut truncated) = platform_agent_support::tool_output::bytes(
+            String::from_utf8_lossy(&bytes).into_owned(),
+            self.output.1,
+            self.output.0,
+            true,
+        );
+        // The ACP byte budget also covers the deployment's truncation marker.
+        if let Some(limit) = requested_bytes.and_then(|n| usize::try_from(n).ok()) {
+            let mut start = output.len().saturating_sub(limit);
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            output.drain(..start);
+            truncated |= start != 0;
+        }
+        Ok(json!({"output":output,"truncated":truncated,
+            "exitStatus":{"exitCode":result.exit_code,"timedOut":result.timed_out}}))
+    }
+}
+
 pub(super) struct AcpOperations {
+    pub limits: TerminalLimits,
     pub backend: Arc<dyn OperationBackend>,
     pub permissions: Arc<AcpPermissions>,
     pub terminals: Mutex<HashMap<TerminalId, Terminal>>,
@@ -94,20 +132,21 @@ impl Operations for AcpOperations {
                 let id = TerminalId::new(context.operation_id.clone());
                 let backend = self.backend.clone();
                 let (sender, result) = watch::channel(None);
+                let limits = self.limits;
+                let exec = ExecRequest {
+                    command: request.command,
+                    args: request.args,
+                    cwd: request
+                        .cwd
+                        .map(|path| BackendPath(path.to_string_lossy().into_owned())),
+                    env: Some(request.env.into_iter().map(|v| (v.name, v.value)).collect()),
+                    ..Default::default()
+                };
                 let task = tokio::spawn(with_operation_context(context, async move {
-                    let result = backend.exec().exec(ExecRequest {
-                        command: request.command, args: request.args,
-                        cwd: request.cwd.map(|path| BackendPath(path.to_string_lossy().into_owned())),
-                        env: Some(request.env.into_iter().map(|variable| (variable.name, variable.value)).collect()),
-                        ..Default::default()
-                    }).await.map(|output| {
-                        let mut bytes = output.stdout;
-                        bytes.extend(output.stderr);
-                        let overflow = request.output_byte_limit.map_or(0, |limit|
-                            bytes.len().saturating_sub(usize::try_from(limit).unwrap_or(usize::MAX)));
-                        json!({"output":String::from_utf8_lossy(&bytes[overflow..]),"truncated":overflow != 0,
-                               "exitStatus":{"exitCode":output.exit_code}})
-                    }).map_err(|_| Error::internal_error());
+                    let result = limits
+                        .execute(backend.as_ref(), exec, request.output_byte_limit)
+                        .await
+                        .map_err(|_| Error::internal_error());
                     sender.send_replace(Some(result));
                 }));
                 self.terminals

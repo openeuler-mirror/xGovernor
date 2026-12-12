@@ -1,3 +1,4 @@
+use platform_agent_acp::TerminalLimits;
 use platform_agent_support::tool_output;
 use platform_agent_support::{with_operation_context, OperationExecutionExt};
 use platform_contracts_operation::{
@@ -58,15 +59,7 @@ impl CallbackError {
 
 type Callback = Result<Value, CallbackError>;
 
-#[derive(Clone)]
-struct TerminalOutput {
-    output: String,
-    truncated: bool,
-    exit_code: Option<i32>,
-    timed_out: bool,
-}
-
-type Terminal = watch::Receiver<Option<Result<TerminalOutput, CallbackError>>>;
+type Terminal = watch::Receiver<Option<Callback>>;
 
 pub struct TurnOperations {
     pub backend: Arc<dyn OperationBackend>,
@@ -157,11 +150,6 @@ impl TurnOperations {
         .collect();
         Ok(ExecRequest {
             command: "python3".into(),
-            timeout_ms: if action == "exec" {
-                self.limits.command_timeout_ms(None)
-            } else {
-                None
-            },
             args,
             cwd: Some(self.backend.paths().workspace_root().clone()),
             ..Default::default()
@@ -388,7 +376,7 @@ impl Callbacks {
         // Execute those operations against the same descriptor-scoped paths.
         let root_cwd =
             params["cwd"].as_str().map(Path::new) == Some(Path::new(&self.operations.logical_root));
-        let mut output_limit = ("terminal_output_bytes", None);
+        let mut limits = TerminalLimits::default();
         let request = match (command, args.as_slice()) {
             ("bash", [flag, _, kind, path]) if flag == "-c" && kind == "stat" => {
                 if !root_cwd {
@@ -405,7 +393,10 @@ impl Callbacks {
                     .workspace_request("mkdir", &json!(path), [])?
             }
             _ => {
-                output_limit = self.operations.limits.terminal_output_limit();
+                limits = TerminalLimits {
+                    timeout_ms: self.operations.limits.command_timeout_ms(None),
+                    output: self.operations.limits.terminal_output_limit(),
+                };
                 self.operations.workspace_request(
                     "exec",
                     &params["cwd"],
@@ -422,27 +413,14 @@ impl Callbacks {
                 self.operations.uncertain.store(true, Ordering::Release);
             }
         }
+        let requested = params["outputByteLimit"].as_u64();
         self.commands.spawn(async move {
-            let result =
-                with_operation_context(backend.context(), backend.backend.exec().exec(request))
-                    .await
-                    .map(|result| {
-                        let mut output = result.stdout;
-                        output.extend(result.stderr);
-                        let (output, truncated) = tool_output::bytes(
-                            String::from_utf8_lossy(&output).into_owned(),
-                            output_limit.1,
-                            output_limit.0,
-                            true,
-                        );
-                        TerminalOutput {
-                            output,
-                            truncated,
-                            exit_code: result.exit_code,
-                            timed_out: result.timed_out,
-                        }
-                    })
-                    .map_err(|error| backend.operation_error(error, true, true));
+            let result = with_operation_context(
+                backend.context(),
+                limits.execute(backend.backend.as_ref(), request, requested),
+            )
+            .await
+            .map_err(|error| backend.operation_error(error, true, true));
             sender.send_replace(Some(result));
         });
         Ok(json!({"terminalId":terminal_id}))
@@ -494,12 +472,9 @@ async fn terminal_reply(
         .ok_or(CallbackError::Unknown)?
         .as_ref()
         .map_err(Clone::clone)?;
-    let exit = json!({"exitCode": result.exit_code, "timedOut": result.timed_out});
     match method {
-        "terminal/wait_for_exit" => Ok(exit),
-        "terminal/output" => {
-            Ok(json!({"output":result.output,"truncated":result.truncated,"exitStatus":exit}))
-        }
+        "terminal/wait_for_exit" => Ok(result["exitStatus"].clone()),
+        "terminal/output" => Ok(result.clone()),
         _ => Err(CallbackError::Denied),
     }
 }
@@ -591,6 +566,7 @@ mod tests {
         for limits in [
             AgentLimits::default(),
             AgentLimits {
+                command_timeout_s: Some(1),
                 terminal_output_bytes: Some(128),
                 read_lines: Some(1),
                 ..Default::default()
@@ -625,9 +601,10 @@ mod tests {
                 );
             }
             let mut callbacks = Callbacks::new(operations);
+            let sleep = limits.command_timeout_s.map_or(0, |s| s + 2);
             let terminal = callbacks
                 .create(&json!({
-                    "command":"cat", "args":["long.txt"], "cwd":root, "outputByteLimit":65536,
+                    "command":"sh", "args":["-c",format!("cat long.txt; sleep {sleep}")], "cwd":root,
                 }))
                 .await
                 .unwrap();
@@ -639,11 +616,28 @@ mod tests {
                 assert_eq!(output["output"], text);
                 assert_eq!(output["truncated"], false);
             } else {
+                assert_eq!(output["exitStatus"]["timedOut"], true);
+                assert_ne!(output["exitStatus"]["exitCode"], 124);
                 assert!(output["output"]
                     .as_str()
                     .unwrap()
                     .contains("terminal_output_bytes=128; actual=1100011"));
                 assert_eq!(output["truncated"], true);
+            }
+            let terminal = callbacks
+                .create(&json!({
+                    "command":"cat", "args":["long.txt"], "cwd":root, "outputByteLimit":8,
+                }))
+                .await
+                .unwrap();
+            let receiver = callbacks.terminals[terminal["terminalId"].as_str().unwrap()].clone();
+            let output = terminal_reply(callbacks.operations.clone(), receiver, "terminal/output")
+                .await
+                .unwrap();
+            assert_eq!(output["truncated"], true);
+            assert_eq!(output["output"].as_str().unwrap().len(), 8);
+            if limits.terminal_output_bytes.is_none() {
+                assert!(text.ends_with(output["output"].as_str().unwrap()));
             }
             callbacks.settle(false).await.unwrap();
             backend.finish_turn("turn").await.unwrap();
@@ -668,27 +662,10 @@ mod tests {
             "scope".into(),
             true,
             Some("/branch".into()),
-            AgentLimits {
-                command_timeout_s: Some(1),
-                ..Default::default()
-            },
+            AgentLimits::default(),
             tokio_util::sync::CancellationToken::new(),
         ));
         operations.backend.begin_turn("scope").await.unwrap();
-        assert_eq!(
-            operations
-                .workspace_request("exec", &json!("/branch"), ["true".into()])
-                .unwrap()
-                .timeout_ms,
-            Some(1000)
-        );
-        assert_eq!(
-            operations
-                .workspace_request("stat", &json!("/branch"), [])
-                .unwrap()
-                .timeout_ms,
-            None
-        );
         let read = |name: &str| json!({"path":Path::new("/branch").join(name)});
         assert!(
             matches!(operations.file("fs/read_text_file", &read("visible")).await,
@@ -716,22 +693,6 @@ mod tests {
             .is_ok());
         assert_eq!(fs::read_to_string(root.join("visible")).unwrap(), "updated");
         let mut callbacks = Callbacks::new(operations);
-        let slow = callbacks
-            .create(&json!({
-                "command":"sleep", "args":["30"], "cwd":"/branch"
-            }))
-            .await
-            .unwrap();
-        let terminal = callbacks.terminals[slow["terminalId"].as_str().unwrap()].clone();
-        let exit = terminal_reply(
-            callbacks.operations.clone(),
-            terminal,
-            "terminal/wait_for_exit",
-        )
-        .await
-        .unwrap();
-        assert_eq!(exit["timedOut"], true);
-        assert_ne!(exit["exitCode"], 124);
         let natural = callbacks
             .create(&json!({
                 "command": "sh", "args": ["-c", "exit 124"], "cwd": "/branch",
@@ -759,7 +720,7 @@ mod tests {
             .unwrap();
         let mut receiver = callbacks.terminals[stat["terminalId"].as_str().unwrap()].clone();
         let ready = receiver.wait_for(Option::is_some).await.unwrap();
-        assert!(matches!(&*ready, Some(Ok(output)) if output.exit_code == Some(0)));
+        assert!(matches!(&*ready, Some(Ok(output)) if output["exitStatus"]["exitCode"] == 0));
         let terminal = callbacks
             .create(&json!({
                 "command":"/bin/true", "args":[], "cwd":"/branch/alias"
@@ -770,7 +731,7 @@ mod tests {
         let id = terminal["terminalId"].as_str().unwrap();
         let mut receiver = callbacks.terminals[id].clone();
         let ready = receiver.wait_for(Option::is_some).await.unwrap();
-        assert!(matches!(&*ready, Some(Ok(output)) if output.exit_code == Some(125)));
+        assert!(matches!(&*ready, Some(Ok(output)) if output["exitStatus"]["exitCode"] == 125));
         assert_eq!(
             fs::read_to_string(neighbor.join("marker")).unwrap(),
             "unchanged"

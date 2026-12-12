@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 use wire::with_timeout;
 
 mod runtime;
-pub use runtime::{AcpAgent, AcpCommand, AcpRuntime, AcpStateTransfer};
+pub use runtime::{AcpAgent, AcpCommand, AcpRuntime, AcpStateTransfer, TerminalLimits};
+mod receipt;
 mod wire;
+pub use receipt::{decode_prompt, prompt_outcome, TurnUsage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -208,7 +210,7 @@ impl Client {
         mut update: impl FnMut(SessionNotification),
     ) -> Result<PromptResponse, Error> {
         let session = request.session_id.clone();
-        let mut value = self
+        let value = self
             .call(
                 AGENT_METHOD_NAMES.session_prompt,
                 request,
@@ -221,12 +223,7 @@ impl Client {
                 },
             )
             .await?;
-        let usage = value
-            .as_object_mut()
-            .and_then(|value| value.remove("usage"));
-        let mut response: PromptResponse = self.parse_response(value).await?;
-        response.usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-        Ok(response)
+        self.wire.finish(decode_prompt(value)).await
     }
 
     async fn call(
