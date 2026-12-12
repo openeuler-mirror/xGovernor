@@ -115,6 +115,13 @@ class LifecycleServer:
             if message is None:
                 print("mcts plugin: stdin closed before plugin.shutdown", file=sys.stderr)
                 break
+            if message.get("method") == "plugin.permission" and "id" in message:
+                executor = self.executors.get(message["params"]["run_id"])
+                if executor is None:
+                    self._reply(message["id"], "plugin.permission", {"decision": "reject"})
+                else:
+                    executor.host.peer.dispatch(message)
+                continue
             if 'method' in message and 'id' not in message:
                 self._dispatch_notification(message)
                 continue

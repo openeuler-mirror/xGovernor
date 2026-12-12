@@ -170,6 +170,10 @@ const JOB_POLL_INTERVAL: Duration = Duration::from_millis(20);
 type BranchLock = AsyncMutex<Option<(String, PendingSettlement)>>;
 type BranchGuard = OwnedMutexGuard<Option<(String, PendingSettlement)>>;
 
+tokio::task_local! {
+    pub static ROLE_OPTIONS: Option<Value>;
+}
+
 struct Inner {
     runtime: Arc<dyn AgentRuntime>,
     manager: Arc<InstanceManager>,
@@ -1468,12 +1472,6 @@ impl ExecutionBackend for OwnBackend {
     }
     async fn agent_turn(&self, r: AgentTurnRequest) -> BackendResult<JobReceipt> {
         self.check(&r.context.call, Some(Capability::AgentTurn))?;
-        if r.profile.is_some() {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "runtime profiles are not configured",
-            ));
-        }
         if r.tool_policy
             .is_some_and(|policy| policy != Default::default())
             && !self.0.runtime.supports_tool_policy()
@@ -1484,6 +1482,7 @@ impl ExecutionBackend for OwnBackend {
             ));
         }
         let b = self.clone();
+        let role_options = ROLE_OPTIONS.try_with(Clone::clone).ok().flatten();
         let broker = execution::PERMISSION_BROKER
             .try_with(Clone::clone)
             .ok()
@@ -1503,6 +1502,9 @@ impl ExecutionBackend for OwnBackend {
             };
             b.0.store.put("job", &job, &record)?;
             let mut ext = RuntimeExtensions::new();
+            if let Some(options) = role_options {
+                ext.insert("role_options".into(), options);
+            }
             if let Some(policy) = request.tool_policy {
                 ext.insert("tool_policy".into(), serde_json::json!({"policy":policy,"run_id":request.context.call.run_id}));
             }
@@ -1564,7 +1566,7 @@ impl ExecutionBackend for OwnBackend {
                             }
 
                             Some(RuntimeEvent::Extension { namespace, payload })
-                                if namespace == "opencode" && payload["kind"] == "usage_observation"
+                                if matches!(namespace.as_str(), "opencode" | "acp") && payload["kind"] == "usage_observation"
                                     && payload["status"] == "incomplete" =>
                             {
                                 usage_incomplete = true;

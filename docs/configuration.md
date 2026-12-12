@@ -40,6 +40,16 @@ MCTS 当前只接受 `generic` 任务模式。
 
 新安装的 xg-go 会写入 `early_stop: true` 和 `early_stop_patience: 3`。阈值 3 表示一个 Solver 父节点和它的至少两个直接子节点在最新 Oracle 下都得 1.0，具体条件见[使用说明](usage.md)。本机 Agent 和 CLI 使用同一份配置，四个档次都继承这两个参数。升级保留原配置，旧配置缺少 `early_stop` 时仍关闭早停。要开启，请将上例中这两个字段合并到 `algorithm_parameters.mcts`，再重启常驻 MCP 和入口 Agent。
 
+要给某个角色指定模型，在 `algorithm_parameters.mcts.roles` 下填写角色名。例如，以下配置只指定求解者第一轮使用的模型。把示例值换成 Agent 提供的选项。无需指定推理档时，删掉 `reasoning`。
+
+```json
+{
+  "solver-init": { "model": "model-id", "reasoning": "high" }
+}
+```
+
+可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
+
 MCTS 的 `preset` 接受 Low、Medium、High 和 Custom，忽略大小写。每层先展开档次，再应用该层的单项参数。本次请求选择的档次优先于部署配置；运行记录保存展开后的参数。命令行使用 `--preset Custom` 时沿用当前配置文件的 `algorithm_parameters.mcts`（上例为 Medium，并发为 2）。配置文件默认在 `~/.config/xg-go/config.json`，也可以用 `xg-go --config <路径> run --preset Custom "<目标>"` 指定。未配置的参数沿用默认值。
 
 `workspace_approval_key_ref` 引用本机代码上传的批准密钥，由安装器生成，无需修改；缺失时无法批准上传。更换该密钥或上传目标的凭据后，需重新确认上传。

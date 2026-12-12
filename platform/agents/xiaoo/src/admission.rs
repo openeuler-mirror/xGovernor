@@ -44,8 +44,13 @@ impl XiaooStart {
             Some(saved) => saved.options.clone(),
             None => SessionOptions::new(&settings, coding)?,
         };
-        let config =
-            policy::launch_config(options.role.as_ref(), coding, options.interactive, limits)?;
+        let config = policy::launch_config(
+            options.role.as_ref(),
+            coding,
+            options.interactive,
+            limits,
+            "preauthorized",
+        )?;
         if snapshot.is_none() && request.workspace.metadata.get("url").is_some() && !coding {
             return Err(unsupported("xiaoo_git_workspace"));
         }

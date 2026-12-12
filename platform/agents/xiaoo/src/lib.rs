@@ -388,6 +388,67 @@ async fn private_acp_config(config: &str) -> Result<tempfile::TempDir, RuntimeEr
 }
 
 #[async_trait]
+impl platform_agent_acp::AcpAgent for XiaooRuntime {
+    fn kind(&self) -> &str {
+        "xiaoo"
+    }
+
+    fn probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        Ok(self)
+    }
+
+    fn state_transfer(&self) -> Option<platform_agent_acp::AcpStateTransfer> {
+        Some(platform_agent_acp::AcpStateTransfer::Extension {
+            export: EXPORT,
+            import: IMPORT,
+        })
+    }
+
+    async fn prepare(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+    ) -> Result<platform_agent_acp::AcpCommand, RuntimeError> {
+        let executable = self.executable.clone();
+        let config = policy::launch_config(None, true, false, self.limits, "ask")?;
+        let root = private_acp_config(&config).await?;
+        let path = std::env::var_os("XIAOO_CONFIG")
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|_| unavailable("cannot resolve XIAOO_CONFIG"))?;
+        Ok(Box::new(move || {
+            let mut command = tokio::process::Command::new(&executable);
+            if let Some(path) = &path {
+                command.env("XIAOO_CONFIG", path);
+            }
+            command
+                .current_dir(root.path())
+                .arg("acp")
+                .arg("--config")
+                .arg(root.path().join("acp.toml"));
+            command
+        }))
+    }
+
+    fn reported_usage(
+        reply: &platform_agent_acp::schema::PromptResponse,
+    ) -> Option<(RuntimeUsage, bool)> {
+        let report = reply.meta.as_ref()?.get(wire::USAGE)?;
+        let input_tokens = report["inputTokens"].as_u64()?;
+        let output_tokens = report["outputTokens"].as_u64()?;
+        (report["version"] == 1).then_some((
+            RuntimeUsage {
+                input_tokens,
+                output_tokens,
+                total_tokens: input_tokens.saturating_add(output_tokens),
+            },
+            report["status"] == "complete",
+        ))
+    }
+}
+
+#[async_trait]
 impl ExecutableProbe for XiaooRuntime {
     fn executable_path(&self) -> &Path {
         &self.executable
@@ -397,7 +458,7 @@ impl ExecutableProbe for XiaooRuntime {
         &self,
         deadline: Instant,
     ) -> Result<ExecutableIdentity, RuntimeError> {
-        let config = policy::launch_config(None, true, false, AgentLimits::default())?;
+        let config = policy::launch_config(None, true, false, AgentLimits::default(), "ask")?;
         let root = private_acp_config(&config).await?;
         let mut wire = Wire::spawn(self, root.path()).await?;
         platform_agent_support::process::run_probe(

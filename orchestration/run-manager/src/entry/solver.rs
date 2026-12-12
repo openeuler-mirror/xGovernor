@@ -7,6 +7,7 @@ use std::{
 };
 
 use orchestration_contract::run::{RunError, RunErrorCode};
+use platform_agent_acp::AcpRuntime;
 use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeExtensions};
@@ -155,22 +156,32 @@ pub(super) fn runtime(
     identity: &SolverIdentity,
     run_directory: Option<&Path>,
     limits: &crate::limits::Limits,
-    model: Option<&orchestration_contract::run::OpenCodeModel>,
+    run: Option<&orchestration_contract::run::RunConfig>,
 ) -> Arc<dyn AgentRuntime> {
     match identity.kind {
         SolverAgentKind::Opencode => {
-            let mut agent = OpenCodeRuntime::new(&identity.executable).with_limits(limits.agent());
-            if let Some(model) = model {
+            let models = run
+                .map(|run| &run.algorithm)
+                .filter(|algorithm| algorithm.namespace == "mcts")
+                .and_then(|algorithm| algorithm.parameters.get("roles"))
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flat_map(|r| r.values())
+                .filter_map(|role| role["model"].as_str());
+            let mut agent = OpenCodeRuntime::new(&identity.executable)
+                .with_limits(limits.agent())
+                .with_role_models(models);
+            if let Some(model) = run.and_then(|run| run.opencode_model.as_ref()) {
                 agent = agent.with_model(&model.provider_id, &model.id, model.variant.as_deref());
             }
-            Arc::new(match run_directory {
+            Arc::new(AcpRuntime::new(match run_directory {
                 Some(directory) => agent.with_run_directory(directory),
                 None => agent,
-            })
+            }))
         }
-        SolverAgentKind::Xiaoo => Arc::new(
+        SolverAgentKind::Xiaoo => Arc::new(AcpRuntime::new(
             XiaooRuntime::with_caller_deadline(&identity.executable).with_limits(limits.agent()),
-        ),
+        )),
     }
 }
 

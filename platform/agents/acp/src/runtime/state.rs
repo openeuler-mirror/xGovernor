@@ -1,6 +1,6 @@
-use super::{unavailable, AcpAgent};
+use super::{unavailable, AcpCommand};
 use crate::{
-    schema::{LoadSessionRequest, SessionId},
+    schema::{LoadSessionRequest, NewSessionResponse, SessionConfigOption, SessionId},
     Client,
 };
 use platform_contracts_agent::RuntimeError;
@@ -24,9 +24,8 @@ pub(super) enum Restore {
 impl Restore {
     pub async fn prepare(
         transfer: AcpStateTransfer,
-        agent: &impl AcpAgent,
+        launch: &AcpCommand,
         cwd: &Path,
-        instance: &str,
         state: &Value,
     ) -> Result<Self, RuntimeError> {
         match transfer {
@@ -38,7 +37,7 @@ impl Restore {
                 let mut file = tempfile::NamedTempFile::new().map_err(unavailable)?;
                 file.write_all(state.as_str().ok_or_else(invalid_state)?.as_bytes())
                     .map_err(unavailable)?;
-                let mut command = agent.command(cwd, instance)?;
+                let mut command = launch();
                 let text = standalone(command.arg("import").arg(file.path()).arg(cwd)).await?;
                 let id = text.trim();
                 if id.is_empty() {
@@ -49,21 +48,30 @@ impl Restore {
         }
     }
 
-    pub async fn load(self, client: &mut Client, cwd: &Path) -> Result<SessionId, RuntimeError> {
+    pub async fn load(
+        self,
+        client: &mut Client,
+        cwd: &Path,
+    ) -> Result<(SessionId, Vec<SessionConfigOption>), RuntimeError> {
         match self {
             Self::Extension { method, state } => {
                 let result = client
                     .extension(method, json!({"cwd":cwd,"state":state,"mcpServers":[]}))
                     .await
                     .map_err(unavailable)?;
-                serde_json::from_value(result["sessionId"].clone()).map_err(unavailable)
+                let response: NewSessionResponse =
+                    serde_json::from_value(result).map_err(unavailable)?;
+                Ok((
+                    response.session_id,
+                    response.config_options.unwrap_or_default(),
+                ))
             }
             Self::Standalone(id) => {
-                client
+                let response = client
                     .load_session(LoadSessionRequest::new(id.clone(), cwd), |_| {})
                     .await
                     .map_err(unavailable)?;
-                Ok(id)
+                Ok((id, response.config_options.unwrap_or_default()))
             }
         }
     }
@@ -72,10 +80,8 @@ impl Restore {
 impl AcpStateTransfer {
     pub(super) async fn export(
         self,
-        agent: &impl AcpAgent,
+        launch: &AcpCommand,
         client: &mut Client,
-        cwd: &Path,
-        instance: &str,
         id: &SessionId,
     ) -> Result<Value, RuntimeError> {
         match self {
@@ -90,7 +96,7 @@ impl AcpStateTransfer {
                     .ok_or_else(invalid_state)
             }
             Self::Standalone => {
-                let mut command = agent.command(cwd, instance)?;
+                let mut command = launch();
                 standalone(command.args(["export", id.0.as_ref()]))
                     .await
                     .map(Value::String)

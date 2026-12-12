@@ -318,6 +318,7 @@ struct Resources {
 }
 
 struct Worker<'a> {
+    message_selection: Option<Value>,
     manager: &'a RunManager,
     config: &'a Configuration,
     request: StartRequest,
@@ -511,6 +512,7 @@ impl<'a> Worker<'a> {
         directory: PathBuf,
     ) -> Self {
         Self {
+            message_selection: None,
             manager,
             config,
             request,
@@ -828,6 +830,19 @@ impl<'a> Worker<'a> {
     }
 
     async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
+        if let Some(model) = &self.request.config.opencode_model {
+            // The fresh session already selects this model, but ACP may report
+            // the default thought level even for an explicit variant.
+            if model.variant.is_some()
+                && self.manager.solver_agent(&self.run_id)?
+                    == Some(crate::config::SolverAgentKind::Opencode)
+            {
+                self.message_selection = Some(json!({
+                    "model": format!("{}/{}", model.provider_id, model.id),
+                    "reasoning": model.variant,
+                }));
+            }
+        }
         let heartbeat = Heartbeat::start(
             self.backend.clone(),
             self.context(),
@@ -1506,7 +1521,16 @@ impl<'a> Worker<'a> {
                 }) {
                     return Err(format!("unknown field `{field}`").into());
                 }
-                mutation!(AgentTurnRequest, agent_turn)
+                let algorithm = &self.request.config.algorithm;
+                let options = params["profile"].as_str().and_then(|profile| {
+                    let roles = algorithm.parameters.get("roles")?;
+                    let selection = roles.get(profile).or(self.message_selection.as_ref());
+                    (algorithm.namespace == "mcts")
+                        .then(|| json!({"profile":profile,"selection":selection}))
+                });
+                orchestration_backend_own::ROLE_OPTIONS
+                    .scope(options, async { mutation!(AgentTurnRequest, agent_turn) })
+                    .await
             }
             "host.cancel_job" => {
                 let value = mutation!(CancelJobRequest, cancel_job)?;

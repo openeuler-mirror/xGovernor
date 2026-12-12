@@ -1,66 +1,42 @@
-"""P4 pre-write first-layer fork tests."""
-from __future__ import annotations
-
 import unittest
-from collections import deque
+from pathlib import Path
 
-from xgovernor_mcts.engine.mcts_coordinator import (
-    Coordinator, Node, SolverInput, _Job,
-)
-
-
-class StubContext:
-    cancelled = False
+from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node
 
 
-class StubFuture:
-    def __init__(self, done=False):
-        self._done = done
+class PreWriteTests(unittest.TestCase):
+    def test_rejected_write_resumes_two_branches_from_idle_snapshot(self):
+        class Host(ScriptedHost):
+            def agent_turn(self, branch_id, text, *, tool_policy=None, **kwargs):
+                receipt = super().agent_turn(branch_id, text, **kwargs)
+                job_id = receipt["job_id"]
+                if tool_policy and tool_policy["write"] == "ask":
+                    decision = RunExecutor._permission(executor, {"category": "write", "job_id": job_id})
+                    if decision == "reject":
+                        self.jobs[job_id]["outcome"] = "policy_rejected"
+                else:
+                    self.files[branch_id, "answer"] = branch_id.encode()
+                return receipt
 
-    def done(self):
-        return self._done
-
-
-def make_coord(**overrides):
-    root = Node("root", state_id="s")
-    kwargs = dict(
-        host=object(),
-        run_context=StubContext(),
-        step=lambda *a: None,
-        max_expansions=2,
-        branching=3,
-        max_concurrent=1,
-    )
-    kwargs.update(overrides)
-    return Coordinator(root, **kwargs), root
-
-
-class AppendRequestedSiblingTests(unittest.TestCase):
-    def _setup(self):
-        coordinator, root = make_coord(fork_policy="pre_write", branching=3)
-        source = Node("root/c0", parent=root, depth=1)
-        source.solver_input = SolverInput("head-state", "prompt", "solver-step", 0)
-        source.solver_running = True
-        return coordinator, root, source
-
-    def test_root_write_completes_batch(self):
-        coordinator, root, source = self._setup()
-        source.batch_id = 7
-        source.search_round = 1
-        root.pending_children = 1
-        future = StubFuture()
-        job = _Job(root, source)
-        queue = deque()
-        coordinator._progress.put((source, {
-            "sequence": 1, "tools": [{"name": "edit"}], "new_text": "x"}))
-        coordinator._append_requested_sibling(queue, {future: job})
-        self.assertIn("root", coordinator._pre_write_done)
-        self.assertEqual(len(queue), 2)
-        self.assertEqual(root.pending_children, 3)
-        for entry in queue:
-            self.assertIs(entry.child.solver_input, source.solver_input)
-            self.assertEqual(entry.child.batch_id, 7)
-            self.assertEqual((entry.child.search_round, entry.child.fork_source), (1, source.node_id))
-
-if __name__ == "__main__":
-    unittest.main()
+        host = Host()
+        executor = ExecutorStub(host)
+        executor.event = executor.extension
+        executor.rejected_writes = set()
+        strategy = BenchmarkStrategy(Task(Path("oracle")))
+        strategy.oracle_ready.set()
+        strategy._score_candidate = lambda *args, solver=None: (1, "")
+        root = Node("root")
+        executor.coordinator = Coordinator(root, host=host, run=executor.context,
+            step=lambda *args: strategy.expand(executor, *args), max_expansions=1,
+            branching=2, fork_policy="pre_write")
+        executor.coordinator.run()
+        forks = [args["parent_state_id"] for method, args in host.calls if method == "fork"]
+        prefix = root.children[0].fork_source
+        self.assertIn(("node_stage", {"node_id": prefix, "stage": "stopped",
+                                      "reason": "policy_rejected", "state_ref": forks[1]}), executor.events)
+        self.assertTrue(any(name == "node" and e["node_id"] == prefix and e["status"] == "stopped"
+                            for name, e in executor.events))
+        self.assertEqual(forks[1:], [next(iter(host.snapshots))] * 2)
+        self.assertEqual(len({host.snapshots[c.state_id]["answer"] for c in root.children}), 2)

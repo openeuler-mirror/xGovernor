@@ -143,6 +143,16 @@ def build_command(
     return command
 
 
+def configure_profiles(host, mode, roles=()):
+    manifest = load_manifest()
+    profiles = manifest_mode(manifest, mode)["profiles"]
+    for role in roles:
+        if role not in profiles:
+            raise LaunchSpecError(f"Unknown MCTS role {role!r} for mode {mode!r}")
+    host.profile_prompt = lambda name: resolve_profile_source(mode, name, manifest=manifest).read_text()
+    host.profile_policies = {name: spec["tool_policy"] for name, spec in profiles.items() if "tool_policy" in spec}
+
+
 def resolve_profile_source(
     mode: str,
     profile: str,

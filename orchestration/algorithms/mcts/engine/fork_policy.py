@@ -10,7 +10,6 @@ from typing import Callable
 PARAMS = json.loads(Path(__file__).with_name('fork_policy_params.json').read_text())
 DEFAULT_FORK_THRESHOLD = PARAMS['threshold']
 HESITATION = re.compile(r'\b(?:'+'|'.join(re.escape(w) for w in PARAMS['words'])+r')\b', re.I)
-WRITE_TOOL_PREFIXES = ("edit", "write", "apply_patch", "multi_replace", "notebook_edit")
 
 
 @dataclass(frozen=True)
@@ -25,15 +24,6 @@ class ForkContext:
 
 
 ForkDecision = Callable[[ForkContext, int | None], bool]
-
-
-def is_write_event(event: dict) -> bool:
-    tools = event.get("tools") or []
-    return any(
-        str(tool.get("name", "")).startswith(prefix)
-        for tool in tools
-        for prefix in WRITE_TOOL_PREFIXES
-    )
 
 
 def resolve_fork_policy(managed_parameters=None) -> str:

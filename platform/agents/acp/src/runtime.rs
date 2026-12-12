@@ -1,6 +1,6 @@
 use crate::{schema::*, Client, Limits, Permissions};
 use async_trait::async_trait;
-use platform_agent_support::OperationExecutionExt;
+use platform_agent_support::{trace::TurnTraceCapture, OperationExecutionExt};
 use platform_contracts_agent::*;
 use platform_execution::ToolPolicyContext;
 use serde_json::Value;
@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
     },
 };
 use tokio::{
@@ -23,10 +23,27 @@ mod state;
 use operations::AcpOperations;
 pub use state::AcpStateTransfer;
 
+pub type AcpCommand = Box<dyn Fn() -> Command + Send + Sync>;
+
 /// Configures the Agent process launched for each execution instance.
+#[async_trait]
 pub trait AcpAgent: Send + Sync {
     fn kind(&self) -> &str;
-    fn command(&self, cwd: &Path, instance: &str) -> Result<Command, RuntimeError>;
+    async fn prepare(
+        &self,
+        cwd: &Path,
+        instance: &str,
+        backend: &str,
+    ) -> Result<AcpCommand, RuntimeError>;
+    /// Returns the observed counts and whether they cover the entire turn.
+    fn reported_usage(_reply: &PromptResponse) -> Option<(RuntimeUsage, bool)> {
+        None
+    }
+    fn probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability {
+            capability: "probe_executable".into(),
+        })
+    }
     fn state_transfer(&self) -> Option<AcpStateTransfer> {
         None
     }
@@ -112,12 +129,16 @@ impl Permissions for AcpPermissions {
 }
 
 pub struct AcpRuntime<A> {
+    defaults: OnceLock<Value>,
     agent: A,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
 struct Session {
     id: SessionId,
+    launch: AcpCommand,
+    options: Mutex<Vec<SessionConfigOption>>,
+    reported_usage: fn(&PromptResponse) -> Option<(RuntimeUsage, bool)>,
     client: Arc<Mutex<Client>>,
     operations: Arc<AcpOperations>,
 }
@@ -126,6 +147,7 @@ impl<A> AcpRuntime<A> {
     pub fn new(agent: A) -> Self {
         Self {
             agent,
+            defaults: OnceLock::new(),
             sessions: Mutex::default(),
         }
     }
@@ -143,6 +165,50 @@ impl<A> AcpRuntime<A> {
 }
 
 impl Session {
+    async fn configure(&self, client: &mut Client, role: &Value) -> Result<(), RuntimeFailure> {
+        use SessionConfigOptionCategory::{Model, ThoughtLevel};
+        let mut options = self.options.lock().await;
+        for (key, category) in [("model", Model), ("reasoning", ThoughtLevel)] {
+            let Some(value) = role["selection"][key].as_str() else {
+                continue;
+            };
+            let invalid = || RuntimeFailure {
+                retryable: false,
+                details: Value::Null,
+                code: "invalid_role_model".into(),
+                message: format!("Unsupported {key} for role {}", role["profile"]),
+            };
+            let option = options
+                .iter()
+                .find(|o| o.category.as_ref() == Some(&category))
+                .or_else(|| options.iter().find(|o| o.id.to_string() == key))
+                .ok_or_else(invalid)?;
+            let id = option.id.clone();
+            let selected = |options: &[SessionConfigOption]| {
+                options.iter().any(|o| {
+                    o.id == id
+                        && matches!(&o.kind, SessionConfigKind::Select(s)
+                        if s.current_value.to_string() == value)
+                })
+            };
+            if !selected(&options) {
+                *options = client
+                    .set_config_option(SetSessionConfigOptionRequest::new(
+                        self.id.clone(),
+                        id.clone(),
+                        value,
+                    ))
+                    .await
+                    .map_err(|_| invalid())?
+                    .config_options;
+                if !selected(&options) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn idle(&self) -> Result<OwnedMutexGuard<Client>, RuntimeError> {
         self.client
             .clone()
@@ -163,6 +229,10 @@ fn unavailable(error: impl std::fmt::Display) -> RuntimeError {
 
 #[async_trait]
 impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
+    fn executable_probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        self.agent.probe()
+    }
+
     fn runtime_kind(&self) -> &str {
         self.agent.kind()
     }
@@ -201,16 +271,18 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             terminals: Mutex::default(),
         });
         let cwd = operations.cwd();
-        let mut command = self.agent.command(cwd, &request.runtime_id)?;
+        let launch = self
+            .agent
+            .prepare(cwd, &request.runtime_id, operations.backend.backend_id())
+            .await?;
         let restore = match state {
-            Some((transfer, state)) => Some(
-                state::Restore::prepare(transfer, &self.agent, cwd, &request.runtime_id, state)
-                    .await?,
-            ),
+            Some((transfer, state)) => {
+                Some(state::Restore::prepare(transfer, &launch, cwd, state).await?)
+            }
             None => None,
         };
         let mut client = Client::spawn(
-            &mut command,
+            &mut launch(),
             Limits::default(),
             &[],
             operations.clone(),
@@ -227,20 +299,40 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             )
             .await
             .map_err(unavailable)?;
-        let id = match restore {
+        let (id, options) = match restore {
             Some(restore) => restore.load(&mut client, cwd).await?,
             None => {
-                client
+                let response = client
                     .new_session(NewSessionRequest::new(cwd))
                     .await
-                    .map_err(unavailable)?
-                    .session_id
+                    .map_err(unavailable)?;
+                let options = response.config_options.unwrap_or_default();
+                // A restored branch may already carry a previous role's override.
+                self.defaults.get_or_init(|| {
+                    use SessionConfigOptionCategory::{Model, ThoughtLevel};
+                    let current = |category| {
+                        options.iter().find_map(|option| {
+                            let SessionConfigKind::Select(select) = &option.kind else {
+                                return None;
+                            };
+                            (option.category.as_ref() == Some(&category))
+                                .then(|| select.current_value.to_string())
+                        })
+                    };
+                    serde_json::json!({"profile":"default","selection":{
+                        "model":current(Model), "reasoning":current(ThoughtLevel)
+                    }})
+                });
+                (response.session_id, options)
             }
         };
         self.sessions.lock().await.insert(
             request.runtime_id,
             Arc::new(Session {
                 id,
+                launch,
+                options: Mutex::new(options),
+                reported_usage: A::reported_usage,
                 client: Arc::new(Mutex::new(client)),
                 operations,
             }),
@@ -283,7 +375,25 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
         let session = self.session(&request.runtime_id).await?;
-        let client = session.idle()?;
+        let mut client = session.idle()?;
+        if let Some(role) = request.ext.get("role_options") {
+            let role = if role["selection"].is_null() {
+                self.defaults.get().unwrap_or(role)
+            } else {
+                role
+            };
+            if let Err(error) = session.configure(&mut client, role).await {
+                let (events, receiver) = mpsc::channel(1);
+                let _ = events
+                    .send(RuntimeEvent::Failed {
+                        error,
+                        usage: RuntimeUsage::default(),
+                        trace: None,
+                    })
+                    .await;
+                return Ok(receiver);
+            }
+        }
         let policy = ToolPolicyContext::from_turn(&request)?;
         let turn = ActiveTurn {
             policy,
@@ -336,13 +446,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             .ok_or_else(|| unsupported_state("state_export"))?;
         let mut client = session.idle()?;
         let state = transfer
-            .export(
-                &self.agent,
-                &mut client,
-                session.operations.cwd(),
-                id,
-                &session.id,
-            )
+            .export(&session.launch, &mut client, &session.id)
             .await?;
         RuntimeStateSnapshot::try_new(self.runtime_kind(), 1, &state)
     }
@@ -354,6 +458,73 @@ fn unsupported_state(capability: &str) -> RuntimeError {
     }
 }
 
+#[derive(Default)]
+struct TurnUpdates {
+    trace: TurnTraceCapture,
+    tools: HashMap<String, String>,
+    text: String,
+}
+
+impl TurnUpdates {
+    fn record(&mut self, update: SessionUpdate, events: &mpsc::Sender<RuntimeEvent>) {
+        use RuntimeToolActivityPhase::{Begin, End};
+        use RuntimeToolActivityStatus::{Failed, Running, Succeeded};
+        let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
+        let call: ToolCallUpdate = match update {
+            SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let ContentBlock::Text(content) = chunk.content {
+                    if thought {
+                        self.trace.text(RuntimeStepKind::Thought, &content.text);
+                    } else {
+                        self.text.push_str(&content.text);
+                        self.trace.text(RuntimeStepKind::Reply, &content.text);
+                    }
+                }
+                return;
+            }
+            SessionUpdate::ToolCall(call) => call.into(),
+            SessionUpdate::ToolCallUpdate(call) => call,
+            _ => return,
+        };
+        let id = call.tool_call_id.to_string();
+        let fields = call.fields;
+        let publish = |phase, status, name| {
+            let _ = events.try_send(RuntimeEvent::ToolActivity {
+                activity_id: id.clone(),
+                phase,
+                name,
+                status,
+                summary: None,
+                ext: Default::default(),
+            });
+        };
+        let mut args = fields.raw_input.map(|v| v.to_string());
+        if !self.tools.contains_key(&id) {
+            let Some(name) = fields.name.or(fields.title) else {
+                return;
+            };
+            self.trace.start_tool(&id, Some(&name), args.take());
+            self.tools.insert(id.clone(), name.clone());
+            publish(Begin, Running, name);
+        }
+        let status = match fields.status {
+            Some(ToolCallStatus::Completed) => Succeeded,
+            Some(ToolCallStatus::Failed) => Failed,
+            _ => return,
+        };
+        let name = self.tools.remove(&id).unwrap();
+        let output = fields.raw_output.map(|v| v.to_string()).or_else(|| {
+            fields
+                .content
+                .filter(|v| !v.is_empty())
+                .and_then(|v| serde_json::to_string(&v).ok())
+        });
+        self.trace
+            .finish_tool(&id, Some(&name), Some(status), args, output);
+        publish(End, status, name);
+    }
+}
+
 async fn run_turn(
     session: Arc<Session>,
     mut client: OwnedMutexGuard<Client>,
@@ -361,18 +532,12 @@ async fn run_turn(
     input: String,
     events: mpsc::Sender<RuntimeEvent>,
 ) {
-    let mut text = String::new();
+    let mut updates = TurnUpdates::default();
     let reply = client
         .prompt(
             PromptRequest::new(session.id.clone(), vec![input.into()]),
             &turn.cancel,
-            |notice| {
-                if let SessionUpdate::AgentMessageChunk(chunk) = notice.update {
-                    if let ContentBlock::Text(content) = chunk.content {
-                        text.push_str(&content.text);
-                    }
-                }
-            },
+            |notice| updates.record(notice.update, &events),
         )
         .await;
     let backend = &session.operations.backend;
@@ -386,6 +551,7 @@ async fn run_turn(
     if !settled {
         client.terminate().await;
     }
+    let text = updates.text;
     if !text.is_empty() {
         let _ = events
             .send(RuntimeEvent::OutputDelta {
@@ -403,9 +569,14 @@ async fn run_turn(
             .rejected
             .load(Ordering::Acquire);
     drop(client);
-    let mut usage = RuntimeUsage::default();
+    let (mut usage, mut complete) = reply
+        .as_ref()
+        .ok()
+        .and_then(session.reported_usage)
+        .unwrap_or_default();
     let outcome = reply.ok().and_then(|reply| {
         if let Some(report) = reply.usage {
+            complete = true;
             usage = RuntimeUsage {
                 input_tokens: report.input_tokens,
                 output_tokens: report.output_tokens,
@@ -424,26 +595,35 @@ async fn run_turn(
             _ => return None,
         })
     });
+    if !complete {
+        let _ = events
+            .send(RuntimeEvent::Extension {
+                namespace: "acp".into(),
+                payload: serde_json::json!({"kind":"usage_observation","status":"incomplete"}),
+            })
+            .await;
+    }
     let failure_code = if settled {
         "acp_prompt_failed"
     } else {
         "operation_result_unknown"
     };
+    let trace = Some(updates.trace.finish(settled && outcome.is_some()));
     let event = match outcome.filter(|_| settled) {
         Some(outcome) => RuntimeEvent::Completed {
             outcome,
             usage,
-            trace: None,
+            trace,
         },
         None => RuntimeEvent::Failed {
             error: RuntimeFailure {
                 code: failure_code.into(),
                 message: "ACP turn did not complete".into(),
                 retryable: false,
-                details: Value::Null,
+                details: serde_json::json!({"usage_complete":complete}),
             },
             usage,
-            trace: None,
+            trace,
         },
     };
     let _ = events.send(event).await;

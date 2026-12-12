@@ -28,6 +28,7 @@ struct NativeAgent<'a> {
     xiaoo: bool,
 }
 
+#[async_trait::async_trait]
 impl AcpAgent for NativeAgent<'_> {
     fn kind(&self) -> &str {
         if self.xiaoo {
@@ -48,7 +49,12 @@ impl AcpAgent for NativeAgent<'_> {
         })
     }
 
-    fn command(&self, cwd: &Path, instance: &str) -> Result<Command, RuntimeError> {
+    async fn prepare(
+        &self,
+        cwd: &Path,
+        instance: &str,
+        _: &str,
+    ) -> Result<platform_agent_acp::AcpCommand, RuntimeError> {
         let mut command = Command::new(self.executable);
         command.current_dir(cwd).env("HOME", self.home);
         if self.xiaoo {
@@ -60,7 +66,7 @@ impl AcpAgent for NativeAgent<'_> {
 [models.fixture]
 provider = "openai"
 model = "fixture-model"
-api_base = "{}/chat/completions"
+api_base = "{0}/chat/completions"
 api_key_env = "FIXTURE_KEY"
 [delegation]
 permission = "ask"
@@ -88,7 +94,19 @@ exclusive_writer = true
                 .env("OPENCODE_FLAGS", "-all")
                 .env("XDG_DATA_HOME", self.home.join(instance));
         }
-        Ok(command)
+        let template = command.into_std();
+        Ok(Box::new(move || {
+            let mut command = Command::new(template.get_program());
+            command
+                .current_dir(template.get_current_dir().unwrap())
+                .args(template.get_args());
+            command.envs(
+                template
+                    .get_envs()
+                    .map(|(key, value)| (key, value.unwrap())),
+            );
+            command
+        }))
     }
 }
 
@@ -228,6 +246,43 @@ async fn with_source(
     }
 }
 
+#[test]
+#[ignore = "requires xg-go, both agents and the installed MCTS Python environment"]
+fn role_model_is_selected_before_prompt() {
+    let test = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/role_model.py");
+    let status = std::process::Command::new("python3")
+        .arg(test)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode ACP shell, xiaoO and Python 3"]
+async fn tool_activity_is_recorded_in_the_turn_trace() {
+    with_source(async |runtime, manager, acquired, _, _| {
+        let (active, trace) = policy_turn(
+            runtime,
+            &TurnGate::default(),
+            "source",
+            "read",
+            json!({"read":"allow"}),
+            RuntimeTurnOutcome::Complete,
+        )
+        .await;
+        assert!(trace
+            .expect("completed tool turn should include a trace")
+            .steps
+            .iter()
+            .any(|step| step.kind == RuntimeStepKind::Tool
+                && step.tool.as_ref().is_some_and(|tool| active.contains(tool))
+                && step.status == Some(RuntimeToolActivityStatus::Succeeded)));
+        runtime.stop("source").await.unwrap();
+        manager.stop_acquired(acquired).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "requires OpenCode ACP shell, xiaoO and Python 3"]
 async fn native_agents_deny_workspace_tools_by_category() {
@@ -359,22 +414,29 @@ async fn policy_turn(
     text: &str,
     policy: serde_json::Value,
     expected: RuntimeTurnOutcome,
-) {
+) -> (Vec<String>, Option<RuntimeTurnTrace>) {
     let task = serde_json::from_value(json!({
         "runtime_id":branch, "turn_id":text, "text":text,
         "ext":{"tool_policy":{"run_id":"fixture","policy":policy}}
     }))
     .unwrap();
     let mut events = submit_turn(gate, runtime, task).await.ok().unwrap();
-    let outcome = loop {
+    let mut active = Vec::new();
+    let (outcome, trace) = loop {
         match events.recv().await.unwrap() {
-            RuntimeEvent::Completed { outcome, .. } => break outcome,
+            RuntimeEvent::ToolActivity {
+                phase: RuntimeToolActivityPhase::Begin,
+                name,
+                ..
+            } => active.push(name),
+            RuntimeEvent::Completed { outcome, trace, .. } => break (outcome, trace),
             terminal if terminal.is_terminal() => panic!("{branch} {text}: {terminal:?}"),
             _ => {}
         }
     };
     gate.release(branch, text);
     assert_eq!(outcome, expected, "{branch} {text}");
+    (active, trace)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {

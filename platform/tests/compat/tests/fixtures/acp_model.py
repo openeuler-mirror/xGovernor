@@ -20,6 +20,10 @@ class Model(BaseHTTPRequestHandler):
             ("bash" if "bash" in tools else "shell", {"command": "cat alpha.txt > shell.txt"}, None),
         ]
         valid = True
+        if hasattr(self.server, "models"):
+            self.server.models.append((prompt, request["model"]))
+            command = "mkdir -p .xgovernor && echo 'echo PASS' > .xgovernor/verify.sh && echo changed > alpha.txt"
+            steps = [(steps[-1][0], {"command": command}, None)]
         if prompt in {"read", "write", "exec"}:
             steps = [steps[{"read": 0, "write": 1, "exec": 2}[prompt]]]
         elif prompt == "probe":
@@ -57,6 +61,7 @@ class Model(BaseHTTPRequestHandler):
         pass
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
-    print(server.server_port, flush=True)
-    server.serve_forever()
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        print(server.server_port, flush=True)
+        server.serve_forever()

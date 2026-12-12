@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
 from .branch_release import RecoveredBranchBusy, release_branch
-from .fork_policy import ForkContext, ForkDecision, is_write_event
+from .fork_policy import ForkContext, ForkDecision
 from .mcts_protocol import host_rpc_rejected
 from .submission_selector import candidate_eligible
 
@@ -177,7 +177,7 @@ class _Job:
 
 class Coordinator:
     def __init__(self, root: Node, *, host: HostCapabilities, run_context: RunContext | None = None,
-                 step: Callable[[Node, Node, HostCapabilities], Expansion], max_expansions: int,
+                 step: Callable[[Node, Node, HostCapabilities], Expansion | SolverInput], max_expansions: int,
                  branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
                  max_concurrent: int = 1, run: RunContext | None = None,
                  should_fork: ForkDecision | None = None, search_policy: str = "default",
@@ -249,7 +249,7 @@ class Coordinator:
 
     @property
     def _event_driven(self) -> bool:
-        return self.should_fork is not None or self.fork_policy == "pre_write"
+        return self.should_fork is not None
 
     def run(self) -> Node:
         self.root.state_id = self.root.state_id or self.run_context.root_state_id
@@ -494,7 +494,9 @@ class Coordinator:
                         continue
                     if self.first_error is not None:
                         continue
-                    self._attach_completed(job, result)
+                    continuation = result if isinstance(result, SolverInput) else None
+                    if continuation is None:
+                        self._attach_completed(job, result)
                     if (not self._stop_requested() and self.fork_policy == "pre_write"
                             and job.parent.parent is None
                             and job.parent.node_id not in self._pre_write_done):
@@ -503,6 +505,7 @@ class Coordinator:
                         for _ in range(to_add):
                             sibling = self._new_child(job.parent)
                             sibling.fork_source = job.child.node_id
+                            sibling.solver_input = continuation
                             sibling.search_round = job.child.search_round
                             sibling.batch_id = job.child.batch_id
                             queue.append(_Job(job.parent, sibling))
@@ -650,28 +653,6 @@ class Coordinator:
             parent = source.parent
             if parent is None:
                 continue
-            if self.fork_policy == "pre_write":
-                if parent.parent is not None:
-                    continue
-                if parent.node_id in self._pre_write_done:
-                    continue
-                if not is_write_event(event):
-                    continue
-                if not source.solver_running or source.solver_input is None:
-                    continue
-                if not any(job.child is source and not future.done() for future, job in futures.items()):
-                    continue
-                to_add = self.branching - (len(parent.children) + parent.pending_children)
-                self._pre_write_done.add(parent.node_id)
-                for _ in range(max(0, to_add)):
-                    child = self._new_child(parent)
-                    child.fork_source = source.node_id
-                    child.search_round = source.search_round
-                    child.solver_input = source.solver_input
-                    child.batch_id = source.batch_id
-                    parent.pending_children += 1
-                    queue.append(_Job(parent, child))
-                continue
             limit = 4 if source.turn_id == 1 else 2
             if (self.should_fork is None or self._path_counts.get(parent.node_id, 0) >= limit
                     or self._stop_requested()):
@@ -724,6 +705,8 @@ class Coordinator:
                     exp = self.step(parent, child, self.host)
                     if self.solver_stop.is_set():
                         return job, exp, None
+                    if isinstance(exp, SolverInput):
+                        return exp
                     snap = {'state_id': exp.state_id} if exp.state_id else self._snapshot_child(child)
                 except (ExpansionFailed, ExpansionStopped):
                     raise

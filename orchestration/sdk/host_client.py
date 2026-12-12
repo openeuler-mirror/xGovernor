@@ -22,6 +22,7 @@ class RpcHostCapabilities:
         self.jobs.register_run(self.run_id)
         self.peer = RpcPeer(transport, external_dispatch=external_dispatch, on_notification=self._on_notification)
         self.default_timeout_ms = default_timeout_ms
+        self.profile_policies: dict[str, dict[str, str]] = {}
 
     def _on_notification(self, message: dict[str, Any]) -> None:
         if message["method"].startswith("host.job."):
@@ -65,7 +66,8 @@ class RpcHostCapabilities:
     def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int | None, idempotency_key: str, profile: str | None = None, tool_policy: dict[str, str] | None = None) -> dict[str, Any]:
         if profile is not None and getattr(self, "profile_prompt", None) is not None:
             text = self.profile_prompt(profile) + "\n\n" + text
-            profile = None
+        if profile in self.profile_policies:
+            tool_policy = {**(tool_policy or {}), **self.profile_policies[profile]}
         params: dict[str, Any] = {"timeout_ms": timeout_ms, "branch_id": branch_id, "input": text, "idempotency_key": idempotency_key}
         if profile is not None: params["profile"] = profile
         if tool_policy is not None:
