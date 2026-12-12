@@ -25,7 +25,7 @@ For a newly accepted run start at `after_sequence: 0`; omit the cursor for a cur
 In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
 It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
 On other hosts, use the live follow tool if available. For hosts with only MCP tools, call `run_follow` with
-`{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show its text now, and repeat with the returned
+`{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show progress on nonterminal pages and repeat with the returned
 `next_sequence` as `after_sequence` until terminal. The first text line reports `next_sequence` and `terminal`. If it
 is the only line, continue from that sequence without showing the user an empty update.
 Stopping follow only detaches observation. Stop the tool or stop requesting updates.
@@ -61,9 +61,11 @@ Use these arguments for the first queries and for cancellation.
 - `run_cancel` with `{"run_id":"RUN_ID","reason":"user requested cancellation"}`.
   Report whether it took effect and check status until terminal when needed.
 
-Page lengths are 1–1000. Use `run_result` with `{"run_id":"RUN_ID"}` for the
-summary, selected candidate and artifact references. Score and selection
-details are in the events or CLI export. For cumulative usage, use the
-exported record or local run viewer. Report cleanup status, unresolved
-failures and patch or workspace locations. Show `patch_message` from the result.
-Never reapply an applied patch. Ask before applying a patch manually.
+Page lengths are 1–1000. The final follow page and `run_result` return the same report.
+Start with a brief summary of what changed, why, and whether the patch was applied.
+A local worktree run can apply changes without committing. Check the reported outcome
+before making further edits. Never reapply an applied patch. If manual application
+is needed, give the saved patch location and ask for permission first.
+Report any failure or pending cleanup. If you need the full answer after the host
+shortens it, use the retrieval command in the report. For cumulative usage, use
+the exported record or local run viewer.

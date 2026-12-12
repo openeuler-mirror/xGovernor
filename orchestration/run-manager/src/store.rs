@@ -725,18 +725,13 @@ impl RunManager {
             } else {
                 status
             };
-            let result = if status == RunStatus::Cancelled {
-                result.map(|mut value| {
-                    value.stop_reason = "user_cancelled".into();
-                    if stdio_exit {
-                        value.summary = STDIO_OWNER_EXIT_REASON.into();
-                    }
-                    value
-                })
-            } else {
-                result
-            };
+            let cancelled =
+                status == RunStatus::Cancelled && record.summary.status == RunStatus::Cancelling;
             let result = result.map(|mut result| {
+                if cancelled {
+                    result.stop_reason = "user_cancelled".into();
+                    result.summary.clone_from(&record.summary.summary);
+                }
                 if result
                     .artifacts
                     .iter()
@@ -771,13 +766,13 @@ impl RunManager {
                 }
                 result
             });
-            record.summary.status = status;
             record.summary.cleanup = cleanup;
-            if !stdio_exit {
+            if !cancelled && !stdio_exit {
                 record.summary.summary = result
                     .as_ref()
                     .map_or_else(|| format!("{status:?}"), |r| r.summary.clone());
             }
+            record.summary.status = status;
             record.result = result;
             append_lifecycle(tx, record)
         })
@@ -799,11 +794,11 @@ impl RunManager {
         )
     }
 
-    fn result_payload(&self, record: &Record) -> Result<Option<RunResult>> {
-        let result = record.result.clone();
-        let Some(mut result) = result else {
-            return Ok(None);
+    fn result_payload(&self, record: &Record) -> Result<(Option<RunResult>, Option<Verification>)> {
+        let Some(mut result) = record.result.clone() else {
+            return Ok((None, None));
         };
+        let mut verification = None;
         if result
             .artifacts
             .iter()
@@ -814,6 +809,9 @@ impl RunManager {
                 .join(&record.summary.run_id)
                 .join("selection.json");
             if let Some(selection) = export::read_optional_json(&path)? {
+                if let Some(id) = &result.selected_candidate_id {
+                    verification = selected_verification(&selection, id, &self.secrets);
+                }
                 if result.answer.is_empty() {
                     result.answer = selection["answer"].as_str().unwrap_or_default().into();
                 }
@@ -824,17 +822,34 @@ impl RunManager {
                 crate::redaction::result_fields(&mut result, &self.secrets);
             }
         }
-        Ok(Some(result))
+        Ok((Some(result), verification))
+    }
+
+    fn response(
+        &self,
+        tx: &Transaction<'_>,
+        record: &Record,
+        patch_view: PatchView,
+    ) -> Result<ResultResponse> {
+        let (result, verification) = self.result_payload(record)?;
+        Ok(ResultResponse {
+            goal: crate::redaction::text(record.request.goal.clone(), &self.secrets),
+            next_sequence: tx.query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
+                [&record.summary.run_id],
+                |row| row.get(0),
+            )?,
+            run: record.summary.clone(),
+            patch_view,
+            result,
+            verification,
+            failure: record.failure.clone(),
+        })
     }
 
     pub fn result_run(&self, request: ResultRequest) -> Result<ResultResponse> {
-        self.read(&request.run_id, |_, record| {
-            Ok(ResultResponse {
-                run: record.summary.clone(),
-                patch_view: self.patch_metadata(record, None),
-                result: self.result_payload(record)?,
-                failure: record.failure.clone(),
-            })
+        self.read(&request.run_id, |tx, record| {
+            self.response(tx, record, self.patch_metadata(record, None))
         })
     }
 
@@ -843,17 +858,9 @@ impl RunManager {
         request: ResultRequest,
         limit: impl Into<Option<u64>>,
     ) -> Result<(ResultResponse, Option<String>)> {
-        self.read(&request.run_id, |_, record| {
+        self.read(&request.run_id, |tx, record| {
             let (patch_view, patch) = self.patch(record, limit.into());
-            Ok((
-                ResultResponse {
-                    run: record.summary.clone(),
-                    patch_view,
-                    result: self.result_payload(record)?,
-                    failure: record.failure.clone(),
-                },
-                patch,
-            ))
+            Ok((self.response(tx, record, patch_view)?, patch))
         })
     }
 
@@ -916,7 +923,7 @@ impl RunManager {
                 "run": record.summary,
                 "request": self.public_request(record)?,
                 "usage": record.usage.clone(),
-                "result": self.result_payload(record)?,
+                "result": self.result_payload(record)?.0,
                 "failure": record.failure,
                 "events": events,
                 "selection": export::read_optional_json(&directory.join("selection.json"))?,
@@ -1394,6 +1401,28 @@ fn observe_interruption(record: &mut Record) -> bool {
     } else {
         false
     }
+}
+
+fn selected_verification(
+    selection: &serde_json::Value,
+    id: &str,
+    secrets: &[String],
+) -> Option<Verification> {
+    let candidate = selection["candidates"]
+        .as_array()?
+        .iter()
+        .find(|c| c["candidate_id"] == id)?;
+    let refs = candidate["evidence_refs"].as_array()?;
+    let report = selection["evidence"]
+        .as_array()?
+        .iter()
+        .find(|e| e["kind"] == "test_report" && refs.contains(&e["evidence_id"]));
+    let redact = |s: &str| crate::redaction::text(s.into(), secrets);
+    Some(Verification {
+        score: candidate["score"].as_number()?.clone(),
+        evaluation_version: redact(candidate["evaluation_version"].as_str()?),
+        test_report: report.and_then(|e| e["content"].as_str()).map(redact),
+    })
 }
 
 fn mark_interrupted(record: &mut Record) {

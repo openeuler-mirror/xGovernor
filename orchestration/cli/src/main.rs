@@ -303,11 +303,12 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 }
                 return Ok(());
             }
-            let value = command.query(&client, None).await?;
+            let mut value = command.query(&client, None).await?;
+            if !human && query_verb == "result" {
+                value.as_object_mut().unwrap().remove("display");
+            }
             match (human, query_verb) {
-                (true, "result") => {
-                    return output::result(&client, serde_json::from_value(value)?, None).await
-                }
+                (true, "result") => return output::result(&client, value).await,
                 (true, "list") => return output::list(&client, value).await,
                 _ => value,
             }

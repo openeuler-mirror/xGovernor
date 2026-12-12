@@ -341,6 +341,9 @@ pub(crate) fn stored_event(raw: &str, secrets: &[String]) -> crate::Result<RunEv
 }
 
 pub(crate) fn result_fields(result: &mut RunResult, secrets: &[String]) {
+    for file in result.changed_files.iter_mut().flatten() {
+        file.path = text(std::mem::take(&mut file.path), secrets);
+    }
     for field in [
         &mut result.summary,
         &mut result.answer,

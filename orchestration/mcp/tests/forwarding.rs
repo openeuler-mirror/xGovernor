@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use orchestration_contract::execution::Failure;
 use orchestration_contract::run::*;
 use orchestration_mcp::{McpServer, RunClient};
 use serde::Serialize;
@@ -27,6 +28,10 @@ impl RunClient for &LocalClient {
         fields: serde_json::Map<String, Value>,
     ) -> Result<Value, String> {
         Ok(Value::Object(fields))
+    }
+
+    fn local_runs_dir(&self) -> Option<&std::path::Path> {
+        Some(std::path::Path::new("runs"))
     }
 
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
@@ -66,16 +71,27 @@ impl RunClient for &LocalClient {
     async fn result(&self, _request: ResultRequest) -> Result<ResultResponse, String> {
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
-            Reply::FailedStatus(response) => Ok(ResultResponse {
-                run: response.run,
-                patch_view: response.patch_view,
-                result: None,
-                failure: Some(orchestration_contract::execution::Failure {
+            Reply::StatusAfterPolls(r) | Reply::FailedStatus(r) => Ok(ResultResponse {
+                goal: "fix greeting".into(),
+                next_sequence: r.next_sequence,
+                verification: None,
+                patch_view: r.patch_view,
+                result: Some(RunResult {
+                    answer: long_answer(),
+                    summary: "done".into(),
+                    stop_reason: "completed".into(),
+                    selected_candidate_id: Some("node".into()),
+                    artifacts: vec![],
+                    changed_files: None,
+                    continuation: None,
+                    limitations: vec![],
+                }),
+                failure: (r.run.status == RunStatus::Failed).then(|| Failure {
                     code: "execution_failed".into(),
                     message: "OpenCode has no default model configured".into(),
                 }),
+                run: r.run,
             }),
-            _ => panic!("unexpected action"),
         }
     }
     async fn list(&self, _request: ListRequest) -> Result<ListResponse, String> {
@@ -94,7 +110,7 @@ async fn call(name: &str, arguments: impl Serialize, reply: Reply) -> Value {
         .await
         .unwrap();
     assert_eq!(answer["result"]["isError"], false);
-    answer["result"]["structuredContent"]["result"].clone()
+    answer["result"].clone()
 }
 
 #[tokio::test]
@@ -137,12 +153,16 @@ async fn result_preserves_summary_and_artifact_references() {
             run_id: "run-1".into(),
         },
         Reply::Result(ResultResponse {
+            goal: "test".into(),
+            next_sequence: 1,
+            verification: None,
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Completed),
             failure: None,
             result: Some(RunResult {
                 summary: "Selected candidate".into(),
                 answer: "Patch ready".into(),
+                changed_files: None,
                 stop_reason: "completed".into(),
                 selected_candidate_id: Some("candidate-1".into()),
                 artifacts: vec![ArtifactRef {
@@ -157,8 +177,34 @@ async fn result_preserves_summary_and_artifact_references() {
         }),
     )
     .await;
+    let result = &result["structuredContent"]["result"];
     assert_eq!(result["result"]["summary"], "Selected candidate");
     assert_eq!(result["result"]["artifacts"][0]["artifact_id"], "patch");
+}
+
+#[tokio::test]
+async fn failed_run_reports_the_reason_and_preserves_the_saved_patch_location() {
+    let mut run = summary(RunStatus::Failed);
+    run.patch_application = Some(PatchApplication::NotAttempted);
+    let reply = Reply::FailedStatus(StatusResponse {
+        run,
+        patch_view: PatchView::Delivered { bytes: 42 },
+        events: vec![],
+        next_sequence: 0,
+        has_more: false,
+    });
+    for args in [
+        json!({"run_id":"run-1"}),
+        json!({"run_id":"run-1","after_sequence":0}),
+    ] {
+        let page = call("run_status", args, reply.clone()).await;
+        let text = page["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("OpenCode has no default model configured"));
+    }
+    let result = call("run_result", json!({"run_id":"run-1"}), reply).await;
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("runs/run-1/selected.patch"));
+    assert!(!text.contains("applied to"));
 }
 
 #[tokio::test]
@@ -185,8 +231,20 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     let text = result["text"].as_str().unwrap();
     assert!(!text.contains("forked from root"));
     assert!(text.contains("Selected a"));
+    let body = page["result"]["content"][0]["text"].as_str().unwrap();
+    let finished = result["finished"].as_str().unwrap();
+    assert!(body.contains("Selected a"));
+    assert!(!text.contains(finished));
+    assert_eq!(body.matches(finished).count(), 1);
+    assert!(finished.ends_with(&long_answer()));
+    assert!(body.contains("OpenCode has no default model configured"));
+    assert!(body.ends_with(finished));
     assert_eq!(result["next_sequence"], page_end);
     assert_eq!(result["terminal"], true);
+}
+
+fn long_answer() -> String {
+    format!("{}\n\n```\n    sample\n```\n\tTAIL", "答".repeat(400_000))
 }
 
 #[tokio::test]
@@ -245,6 +303,10 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         let result = &page["result"]["structuredContent"]["result"];
         assert_eq!(result["next_sequence"], 8);
         assert_eq!(result["terminal"], true);
+        assert!(page["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(&long_answer()));
         caller_output.shutdown().await.unwrap();
     },);
     served.unwrap();

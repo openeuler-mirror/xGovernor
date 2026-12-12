@@ -138,6 +138,9 @@ pub struct McpEntry {
 
 #[async_trait]
 impl RunClient for McpEntry {
+    fn local_runs_dir(&self) -> Option<&std::path::Path> {
+        Some(&self.config.runs_dir)
+    }
     async fn command(
         &self,
         text: &str,

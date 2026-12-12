@@ -24,4 +24,7 @@ In OpenCode, call `xg_go_live_follow` once. If exposed through `execute`, await
 `tools.xg_go_live_follow({ run_id, after_sequence })` there. The call displays progress until
 the run ends or the user detaches. If the tool is unavailable or fails, report the error with the run ID.
 On other hosts, follow the progress instructions in the xg-go Skill.
-Present the terminal summary, including the patch location and application outcome from xg-go. Ask before applying a delivered patch manually.
+
+When the run ends, use the final report to briefly explain what changed, why, and whether the patch was applied.
+Report any failure and the saved patch location. Ask before applying a patch manually. Never reapply an applied patch.
+If you need the full answer, use the retrieval command in the report.
