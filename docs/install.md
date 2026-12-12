@@ -1,207 +1,225 @@
 # 安装 xGovernor
 
-本文介绍如何安装 xg-go，并在命令行或 OpenCode 或 xiaoO 中使用。部署会话服务 xg-server 见[部署与运维](deploy.md)，自己构建安装包见[从源码构建](build.md)。
+在本机的 Git 仓库里，用 `xg-go` 让编程助手（Agent）给问候语补上一个感叹号。
 
 ## 准备
 
-- Linux 或 macOS 主机（x86_64 或 ARM64），Python 3.11–3.14。
-- 使用前准备 OpenCode 或 xiaoO，见[准备入口 Agent](#准备入口-agent)。也可以先安装 xg-go，再运行 `xg-go setup`。
+- Linux（x86_64 或 ARM64），已安装 Git 和 `curl`。
+- Python 3.11–3.14（含 `venv`）。
+- 准备好 OpenCode 或 xiaoO，见[准备入口 Agent](#准备入口-agent)。
 
 ## 安装
 
-Linux v0.1.0 安装包在[发布页](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)提供，可在线或离线安装。安装脚本会先校验安装包的 SHA-256，再进行安装。
+1. 用 Bash 下载并安装 `xg-go` [v0.1.0](https://atomgit.com/hypothesiser/xg-release/releases/v0.1.0)。
 
-macOS 可按[从源码构建](build.md)生成本机安装包，然后使用下方离线安装命令。Apple Silicon 对应 `darwin-arm64`，Intel Mac 对应 `darwin-x86_64`。请使用同一批构建输出中的 `install.sh`、归档和校验文件。macOS 与 Linux 上的本机 Git 仓库默认使用 worktree。升级会保留旧配置，如果之前只配置了 E2B，可按[后端配置](configuration.md#后端)加入 worktree。
+   ```bash
+   (
+     set -o pipefail
+     base=https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0
+     curl -fsSL --proto '=https' --proto-redir '=https' "$base/install.sh" |
+       sh -s -- --base-url "$base"
+   )
+   ```
 
-### 在线安装
+2. 从提示列出的 Agent 中选一个已配好模型的。下面的例子中，输入 `opencode` 后按回车。
 
-主机可以访问发布页时，执行以下命令下载并安装：
+   ```text
+   Which agent should xg-go use by default? [opencode, Enter to skip]
+   ```
 
-```bash
-(set -o pipefail; curl -fsSL --proto '=https' --proto-redir '=https' https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0/install.sh | sh -s -- --base-url https://atomgit.com/hypothesiser/xg-release/releases/download/v0.1.0)
-```
+   如果模型检查失败，先按[配置](#配置)中的说明处理。
 
-### 离线安装
+3. 检查安装。如果安装器提示要把某个目录加入 `PATH`，先按提示设置。
 
-1. 将下载或构建得到的以下文件放在同一目录下，例如 `~/xg-release`：
-   - `install.sh`
-   - 对应架构的 `xg-go-<版本>-<平台>-<架构>.tar.gz` 及其 `.sha256` 文件
-   - 如需同时安装 xg-server，还需 `xg-server-<版本>-<平台>-<架构>.tar.gz` 及其 `.sha256` 文件
-2. 在该主机上执行：
+   ```bash
+   xg-go algorithms
+   ```
 
-```sh
-sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release"
-```
+   首次安装后应看到以下输出。
 
-### 安装选项
-
-安装器和 `xg-go setup` 都会注册 OpenCode 与 xiaoO 插件。首次交互安装或运行 `xg-go setup` 时，可从 PATH 上可用的 Agent 中选择默认解题 Agent。按 Enter 跳过，保留已有默认值。
-
-- `--agent opencode` 或 `--agent xiaoo`：指定已安装的 Agent 为默认解题 Agent，适用于非交互安装。
-- `--no-plugin`：跳过本次插件注册和默认 Agent 设置。
-- `--with-server`：同时安装 xg-server。
-- `--no-viewer`：关闭回放查看器用户服务。
-
-有 systemd 用户实例时，安装器注册并启动 `xg-go-viewer.service`，安装结束时打印实际访问地址。没有用户实例时，安装器给出手动启动提示。访问方式见[回放查看器](viewer.md)。
-
-例如，非交互安装并选择 OpenCode：
-
-```sh
-sh "$HOME/xg-release/install.sh" --from "$HOME/xg-release" --agent opencode
-```
-
-安装中断后，重新执行同一条命令可继续完成安装。
-
-### 设置 PATH
-
-以 root 安装，或 PATH 已包含 `~/.local/bin`、`~/bin` 中任一目录时，安装后可直接运行 `xg-go`。其他情况下，按安装器最后一行提示将链接所在目录加入 PATH。
-
-如果同时安装了 xg-server，其命令位于 `~/.local/share/xg-server/bin`。
-
-新开 Bash 终端后可用 Tab 补全命令和运行 ID（需已启用 bash-completion）。
-
-## 配置
-
-本机运行使用安装器生成的 worktree 配置。模型在 Agent 中设置。设置默认 Agent 时，安装器只检查所选 Agent 的模型。模型检查失败时，安装仍会完成。修正 Agent 的模型设置后，可运行 `xg-go setup` 重新检查。E2B 等后端的设置见[配置参考](configuration.md#后端)。
-
-检查安装：
-
-```sh
-xg-go --help
-xg-go algorithms
-```
-
-第二条命令应列出 `mcts`。更多配置项（改用 xiaoO 解题、Docker 后端等）见[配置参考](configuration.md)。
+   ```text
+   ["mcts"]
+   ```
 
 ## 第一次运行
 
-使用随安装包提供的问候示例验证安装与配置。示例中的 `greet` 函数缺少结尾的感叹号，由 xg-go 调度 Agent 修复，约需 5 到 10 分钟。
+`xg-go` 默认在本机另建一个临时工作目录（worktree）。Agent 仍能以你的权限运行命令和访问网络。请只用你信任的代码。
 
-1. 新建示例目录，并复制示例文件：
+1. 把示例复制到新目录。目录已存在时，换个新名字。
 
-   ```sh
-   mkdir ~/xg-go-greeting && cd ~/xg-go-greeting
-   cp ~/.local/share/xg-go/examples/generic/*.py .
+   ```bash
+   mkdir ~/xg-go-greeting && cd ~/xg-go-greeting &&
+     cp ~/.local/share/xg-go/examples/generic/*.py .
    ```
 
-2. 初始化 Git 仓库，并提交示例文件：
+2. 把两个文件提交到新的 Git 仓库，方便稍后查看改动。
 
-   ```sh
+   ```bash
    git init
    git add greeting.py check_greeting.py
-   git -c user.name=Example -c user.email=example@example.invalid commit -m "Add greeting example"
+   git -c user.name=Example -c user.email=example@example.invalid commit -m 'Add greeting example'
    ```
 
-3. 发起运行。`--param` 将示例限定为一轮搜索、一个分支，以缩短时间、减少用量：
+3. 让 Agent 修改 `greeting.py`。最后一行参数用来减少示例的模型用量。
 
-   ```sh
-   xg-go run 'Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. In the verification script, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure.' \
-       --param max_iters=1 --param branching=1 --param max_concurrent=1
+   ```bash
+   xg-go run '只改 greeting.py，让 greet(name) 在问候语末尾加一个感叹号，例如 "Hello, Ada!"。
+   在验证脚本里运行 python3 -B check_greeting.py。成功输出 PASS，失败输出 FAIL 并以状态码 1 退出。' \
+     --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
-   运行直接受理，回执包含 `run_id`。
+   目标里的第二句话告诉 `xg-go` 怎么判断问候语有没有改对。
 
-4. 查询状态，直到输出中 `run.status` 为 `completed`：
+   终端先显示运行编号，接着显示进度。记下编号，等命令结束。
 
-   ```sh
-   xg-go status RUN_ID    # 将 RUN_ID 替换为第 3 步返回的 run_id
+   ```text
+   Run <ID> accepted
    ```
 
-5. xg-go 自动应用选中的补丁。查看 `xg-go result RUN_ID` 中的应用结果，再运行验证：
+4. 在示例目录里检查问候语。任务完成后，`xg-go` 会尝试把改动写回这里，不会自动提交。
 
-   ```sh
+   ```bash
    python3 -B check_greeting.py && echo ok
    ```
 
-   输出 `ok`，即表示运行成功。
+   两条问候语都正确时，会看到这一行。
 
-运行过程和补丁也可以通过 `xg-go view` 在浏览器中查看；xg-go 运行在服务器上时，见[从另一台机器查看回放](viewer.md#在自己电脑上查看远程服务器的运行)。命令的完整用法见[使用指南](usage.md)。
+   ```text
+   ok
+   ```
 
-## 在 Agent 中使用
+### 检查没通过怎么办？
 
-### 准备入口 Agent
+把 `RUN_ID` 换成第 3 步的编号，查看结果。
 
-通过 npm 安装 OpenCode 需要 Node.js 22.19 或更高，可从 [nodejs.org](https://nodejs.org/) 下载。
+```bash
+xg-go result RUN_ID
+```
 
-| Agent | 安装 | 说明 |
-| --- | --- | --- |
-| OpenCode | `npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0` | 求解器支持 2.2.6 及以上，已有兼容版本可直接使用。按[配置](#配置)登录服务商并设置默认模型 |
-| dsh | `npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1` | 运行 `dsh web --host 127.0.0.1 --no-open`，在打开的本机页面中设置模型。执行 shell 工具需要 Bubblewrap（`bwrap`）或 Landlock |
-| xiaoO | 在 xiaoO 源码目录执行 `cargo install --path apps/endside`（需要 Rust），详见 xiaoO 项目说明 | 需为 v0.2.0 或更高版本。在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中配置模型，密钥通过 `api_key_env` 指定的环境变量传入。用 xiaoO 解题或托管 xiaoO 会话时，需使用 [支持 ACP 的 xiaoO](build.md#准备-xiaoo-acp) |
+最后一行说明补丁有没有写回。下面是写回成功和失败时的样子。
 
-`npm --prefix "$HOME/.local"` 把程序装到 `~/.local/bin`，请确认它在 PATH 中。
+```text
+Patch: applied to /home/you/xg-go-greeting (uncommitted)
+Patch not applied: <原因>. Apply <补丁文件> manually.
+```
 
-### 安装平台插件
+如果任务失败，结果里会显示原因。也可以[回放运行](viewer.md)，查看 Agent 做了什么。
 
-```sh
+## 配置
+
+在 Agent 里设置模型。安装时选定默认 Agent 后，安装器只检查它的模型。
+
+即使模型检查失败，安装也会完成。先核对服务地址、模型名和密钥。改好后运行下面的命令，重新选择这个 Agent 就能再检查一次。
+
+```bash
 xg-go setup
 ```
 
-已经设置过的 Agent 会作为默认值，按 Enter 保留。完成设置后重启 Agent，再输入 `/xg-go <目标>` 或 `/mcts <目标>`。本机 worktree 直接受理，受理后会在当前对话中跟随进度。E2B 上传会先展示待上传的文件并请求确认。中断跟随可随时脱离，之后可凭运行 ID 重新跟随或查询结果。
+### 准备入口 Agent
 
-**示例：在 OpenCode 中运行问候示例**
+下面的 npm 命令把程序装到 `~/.local/bin`。请确认这个目录在 `PATH` 中。
 
-1. 将示例仓库恢复到初始状态（第一次运行时已应用过补丁），并在该目录启动 OpenCode：
+#### OpenCode
 
-   ```sh
-   cd ~/xg-go-greeting
-   git checkout -- greeting.py
-   opencode
+已有 OpenCode 2.2.6 或更高版本就能直接用。通过 npm 安装需要 [Node.js 22.19 或更高版本](https://nodejs.org/)。
+
+```bash
+npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0
+```
+
+在 OpenCode 里登录模型服务商，选好默认模型。
+
+#### dsh
+
+1. 安装 dsh。要执行 shell 命令，还需要 Bubblewrap（`bwrap`）或 Landlock。
+
+   ```bash
+   npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1
    ```
 
-2. 在 OpenCode 底部的输入框中粘贴以下命令，按回车发送：
+2. 启动 dsh 的网页服务。
 
-   ```text
-   /xg-go Fix greeting.py so greet(name) returns "Hello, NAME!" with one final exclamation mark. Change only greeting.py; check_greeting.py defines the expected behavior. In the verification script, run python3 -B check_greeting.py and print PASS on success or FAIL and exit 1 on failure. --param max_iters=1 --param branching=1 --param max_concurrent=1
+   ```bash
+   dsh web --host 127.0.0.1 --no-open
    ```
 
-3. OpenCode 发起本机运行并显示 `run_id`。
+3. 在浏览器里打开本机的 dsh 页面，设置模型。
 
-4. 输入 `/xg-go status RUN_ID`（将 RUN_ID 替换为上一步返回的 run_id）查询进度，直到运行状态为 `completed`。
+#### xiaoO
 
-5. 按 Ctrl+C 退出 OpenCode，按[第一次运行](#第一次运行)第 5 步查看应用结果并验证，输出 `ok` 即表示运行成功。
+请用 xiaoO v0.2.0 或更高版本。装好 Rust 后，在 xiaoO 源码目录中运行下面的命令，详情见 xiaoO 项目说明。
 
-卸载插件：`xg-go install --target <名称> --uninstall`。各插件写入的文件见[平台插件与 Skill](usage.md#平台插件与-skill)。
+```bash
+cargo install --path apps/endside
+```
+
+在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中设置模型。把密钥放在 `api_key_env` 指定的环境变量里。
+
+用 xiaoO 解题或托管 xiaoO 会话时，需使用 [支持 ACP 的 xiaoO](build.md#准备-xiaoo-acp)。
+
+### 安装平台插件
+
+安装器默认会注册 OpenCode 和 xiaoO 插件。要重新注册插件或选择默认 Agent，请运行下面的命令。
+
+```bash
+xg-go setup
+```
+
+如果已选过默认 Agent，按回车就能保留。
+
+设置完成后重启 Agent。在对话里输入以下任一条命令，把 `<目标>` 换成你想做的事。
+
+```text
+/xg-go <目标>
+/mcts <目标>
+```
+
+- 本机任务通常会直接开始，进度显示在当前对话里。
+- 如果中途停止查看，把运行编号发给 Agent，让它继续显示进度或查询结果。
+
+dsh 插件需要单独安装。
+
+```bash
+xg-go install --target dsh
+```
 
 ## 升级与卸载
 
+1. 查看正在运行的任务。等它们结束，或[取消任务](usage.md#取消与清理)。
+
+   ```bash
+   xg-go list
+   ```
+
+2. 回收已结束任务的资源。
+
+   ```bash
+   xg-go reap
+   ```
+
+3. 退出 Agent。
+
 ### 升级或重装
 
-升级前，用原版本结束或取消正在进行的运行，再执行一次 `xg-go reap`。如果新版本提示旧状态不受支持，请换用新的状态目录重新开始。
-
-停止入口 Agent 和 xg-server。使用新版本的发布地址或离线目录重新运行[安装命令](#安装)即可升级，配置、密钥和运行记录都会保留。升级时沿用默认解题 Agent，安装器不再询问。需要同时升级 xg-server 时，加上 `--with-server`。
-
-一键升级会先用新版 xg-go 检查现有配置。若报未知字段，请按[配置参考](configuration.md#xg-go-配置)删除该字段后重试，也可以执行报错中给出的卸载命令，重新安装以生成默认配置。卸载会清除已保存的 xg-go 设置和凭据，重装后请运行 `xg-go setup`。
-
-也可以将新版本的安装包下载到 `~/xg-release`，解包后手动升级：
-
-```sh
-mkdir ~/xg-upgrade && cd ~/xg-upgrade
-tar -xzf ~/xg-release/xg-go-<版本>-<平台>-<架构>.tar.gz
-python3 xg-go/install.py --upgrade
-```
-
-已安装 xg-server 时，再解包 `xg-server-<版本>-linux-<架构>.tar.gz` 并执行 `python3 xg-server/install.py --upgrade`。升级完成后可删除 `~/xg-upgrade`。不要对同一位置同时运行两次安装或升级。部署了 xg-server 时，升级前还要清查会话，见[部署与运维](deploy.md#清查旧会话和-checkpoint)。
+换用新版本的发布地址或安装包，重新执行[安装命令](#安装)。升级会保留配置、凭据和运行记录。
 
 ### 卸载
 
-```sh
-xg-go reap                                  # 回收已结束运行的沙箱
-xg-go list                                  # 确认没有进行中的运行
-xg-go install --target opencode --uninstall # 卸载插件；如果选择了 xiaoO，将 opencode 换成 xiaoo
-python3 ~/.local/share/xg-go/uninstall.py --uninstall
-```
+1. 逐个卸载已注册的插件。默认安装的两个插件都要卸载。
 
-运行记录保留在 `~/.local/share/xg-go/runs`，不需要时可手动删除。最后从启动文件的 PATH 中删去 xg-go 的目录。部署了 xg-server 或需要逐项核对后端资源时，见[部署与运维](deploy.md#卸载)。
+   ```bash
+   xg-go install --target opencode --uninstall
+   xg-go install --target xiaoo --uninstall
+   ```
 
-## 常见问题
+   如果还装了 dsh 插件，也要卸载它。
 
-- **安装时提示无法创建 Python 虚拟环境**：安装系统的 venv 软件包，例如 Debian 和 Ubuntu 的 `python3-venv`，然后重新运行安装命令。
-- **读取凭据失败**：检查密钥文件有内容、权限为 `0600`、属于当前用户。
-- **E2B 额度不足**：用 `xg-go list` 查看是否有未结束的运行，运行 `xg-go reap` 回收后再试。
-- **模型服务连不上或返回 429**：用 `xg-go result RUN_ID` 查看失败原因，核对端点、模型名和密钥；遇到限流时降低并发后重试。主机需要代理时，在启动 xg-go 的环境中设置 `HTTPS_PROXY` 等变量。
-- **结果为 `no_candidates`**：本次没有可交付的补丁。查看 `result.limitations` 中的原因，或在 `xg-go view` 中查看失败的节点。
-- **先装了 xg-go、后装 Agent**：将 Agent 加入 PATH。需要设置默认值或检查模型时，运行 `xg-go setup`。
-- **端口被占用**：查看器省略 `--port` 时从 38765 起寻找空闲端口，也可用 `xg-go view --port N` 指定空闲端口。OpenCode 提示服务端口被占用时，用 `opencode service set port N` 换一个空闲端口。
+   ```bash
+   xg-go install --target dsh --uninstall
+   ```
 
-已知限制见[使用指南](usage.md#已知限制)。
+2. 卸载 `xg-go`。这会删除配置和安装器创建的凭据，运行记录保留在 `~/.local/share/xg-go/runs`。
+
+   ```bash
+   python3 ~/.local/share/xg-go/uninstall.py --uninstall
+   ```

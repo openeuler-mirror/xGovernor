@@ -2,48 +2,35 @@
 
 [简体中文](README.zh-CN.md)
 
-xGovernor's orchestration layer, xg-go, uses a selectable algorithm to
-coordinate multiple Agents and branches on coding tasks in isolated
-environments. It delivers a patch and run record for review. MCTS is the
-algorithm included in the bundle.
-
-## Components
-
-| Module group | Role |
-| --- | --- |
-| [Execution platform](platform/README.md) | Execution environments, operations, checkpoints and Agent adapters shared by both products. |
-| [Orchestration](orchestration/README.md) | Run management, algorithms, tasks, and the xg-go CLI, MCP server, plugins, Skill and [replay viewer](docs/viewer.md). |
-| [Session service](session/server/README.md) | xg-server provides HTTP/SSE sessions and hosts xg-go runs using an installation on the same machine. |
-
-```mermaid
-flowchart TD
-    Agent[OpenCode, xiaoO] --> Go[xg-go]
-    Shell[Command line] --> Go
-    Client[HTTP or MCP client] --> Server[xg-server]
-    Server --> Go
-    Server --> Platform[Shared execution platform]
-    Go --> Platform
-```
+`xg-go` can have coding agents try several approaches to the same task in parallel.
+It uses the bundled MCTS search algorithm to compare scores and pick a patch for you to review alongside the run record.
 
 ## Quick start
 
-1. Install xg-go as described in the [installation guide](docs/install.md),
-   configure your Agent and E2B credentials, and run the greeting example to
-   verify the installation.
-2. To host and manage multiple Agents centrally on a server, install and deploy
-   xg-server as described in [deployment and operations](docs/deploy.md).
+Only run `xg-go` on code you trust. The agent can run commands with your permissions and access the network.
 
-## Documentation
+1. [Install `xg-go`](docs/install.md) and select an agent you've set up with a model.
+2. [Run the greeting example](docs/install.md#第一次运行) to have the agent add an exclamation point.
 
-- [Installation guide](docs/install.md): install, configure, first run, agent plugins
-- [Usage guide](docs/usage.md): commands, plugins, results and replay, known limitations
-- [Configuration reference](docs/configuration.md)
-- [Deployment and operations](docs/deploy.md): xg-server, uninstall checks, experimental backends
-- [Building from source](docs/build.md)
-- Developer documentation
-  [protocols](docs/protocols.md), [protocol boundaries](docs/protocol_boundaries.md),
-  [dependencies](docs/transitional_dependencies.md) and [session HTTP API](session/docs/http_api.md)
+A successful check prints one line.
+
+```text
+ok
+```
+
+## Next steps
+
+- [Run a task in your own repository](docs/usage.md) or [replay a run](docs/viewer.md)
+- [Change your settings](docs/configuration.md)
+- [Deploy `xg-server`](docs/deploy.md)
+- [Build from source](docs/build.md)
+
+## Project structure
+
+- [Execution platform](platform/README.md) provides the environments where agents and their tools run.
+- [Orchestration](orchestration/README.md) schedules work using search algorithms and records each run.
+- [Session service](session/server/README.md) uses `xg-server` to manage sessions and host tasks.
 
 ## License
 
-[Mulan Permissive Software License, Version 2](License/LICENSE).
+[Mulan Permissive Software License, Version 2](License/LICENSE)
