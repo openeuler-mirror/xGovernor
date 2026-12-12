@@ -1,0 +1,5 @@
+[
+  {"run_id": "run", "sequence": 1, "source": {"source": "worker", "source_sequence": 1}, "timestamp": "2026-11-19T09:00:00Z", "type": "score", "payload": {"node_id": "a", "metrics": {"score": 1.0}, "evaluation_version": "benchmark-v1:oracle-v1"}},
+  {"run_id": "run", "sequence": 2, "source": {"source": "worker", "source_sequence": 2}, "timestamp": "2026-11-19T09:00:00Z", "type": "extension", "payload": {"namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:events:1", "name": "author_round", "data": {"node_id": "author", "round": 2, "phase": "completed", "revision": 2, "trigger_nodes": ["a"], "base_revision": 1}}},
+  {"run_id": "run", "sequence": 3, "source": {"source": "worker", "source_sequence": 3}, "timestamp": "2026-11-19T09:00:00Z", "type": "extension", "payload": {"namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:events:1", "name": "evaluation", "data": {"node_id": "n", "purpose": "epoch_retest", "revision": 2, "score": 0.9, "feedback": "9/10"}}}
+]

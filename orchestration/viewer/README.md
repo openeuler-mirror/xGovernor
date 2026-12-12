@@ -40,8 +40,18 @@ seconds while a run is unfinished and, with 跟随 on, moves to each new event.
 The summary bar, graph, events and result are built from the common event
 payloads: lifecycle, node, score, selection, artifact and execution. Nodes are
 placed by their first recorded parent; further parents are drawn as dashed
-edges. The selected candidates and every ancestor are highlighted. The primary
-score is the `score` metric, otherwise the first metric by name.
+edges. The selected candidates and every ancestor are highlighted. The [follow display](../mcp/src/follow.rs) and [replay](static/replay.js)
+use the same rules for [MCTS events](../algorithms/mcts/resources/events-v1.schema.json).
+
+| Event | Effect on the node's current score |
+| --- | --- |
+| `score` | Use the `score` metric or the first metric by name, with `evaluation_version`. Empty metrics clear the score. |
+| `mcts.evaluation` for `solver` | Show details only. The separate `score` event supplies the score. |
+| `mcts.evaluation` for `parent_retest`, `epoch_retest` or `challenge_retest` | Replace the score with the reported value at `oracle-v<revision>` when the revision is an integer. |
+
+The highest current score wins, with the smallest node ID breaking ties.
+Once the author publishes a revision, only scores whose last colon-separated
+version component matches that `oracle-v<revision>` count toward the best.
 
 Extensions in the `mcts` namespace mark node expansion, test oracle revisions,
 failed turns and the reason the search stopped. New runs also record author round

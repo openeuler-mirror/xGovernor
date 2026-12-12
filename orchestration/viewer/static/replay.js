@@ -16,6 +16,7 @@
     node_budget: "节点数上限", no_candidates: "无候选", challenge_satisfied: "挑战达成",
   };
   const STAGE_TEXT = { forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
+  const RETEST_PURPOSES = new Set(["parent_retest", "epoch_retest", "challenge_retest"]);
   const PURPOSE_TEXT = { solver: "解题评分", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
   const PHASE_TEXT = { started: "开始", completed: "完成", failed: "失败", unchanged: "未改动" };
   const MODE_TEXT = { all_pass: "全部通过", any_pass: "任一通过" };
@@ -308,7 +309,7 @@
             feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
           }, at));
           // Solver scores also arrive as public `score` events; retests only arrive here.
-          if (data.purpose !== "solver" && typeof data.score === "number") {
+          if (RETEST_PURPOSES.has(data.purpose) && Number.isInteger(data.revision) && typeof data.score === "number") {
             node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}`, purpose: data.purpose });
           }
         } else if (name === "branch_message") {
@@ -330,7 +331,7 @@
         const node = nodeOf(state, id, sequence);
         node.oracleRevision = data.revision === undefined ? null : data.revision;
         node.sequences.push(sequence);
-        if (node.role === "author") {
+        if (id === "author") {
           state.revision = node.oracleRevision;
           if (!state.explicitRounds) authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
         }
