@@ -859,7 +859,10 @@ class BenchmarkStrategy:
         executor.extension("node_stage", node_id=child.node_id, stage="pending_score",
                            state_ref=solution_snapshot["state_id"])
         if child.stop_reason:
-            patch = host.diff(child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms())
+            with candidate_rpc("host.diff"):
+                patch = host.diff(
+                    child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(),
+                )
             oracle = excluded_oracle(self.task.spec) or self.task.spec.oracle_rel_path
             if not filter_workspace_patch(patch, oracle=oracle):
                 raise ExpansionFailed(f"Solver stopped with {child.stop_reason} without a product change")
