@@ -13,7 +13,9 @@ For bound sessions the workspace is supplied by the service.
 
 Command: $ARGUMENTS
 
-Show the `confirmation_required` receipt verbatim. On approval, append
+On `confirmation_required`, show the goal, algorithm, parameters, workspace,
+missing submodules and upload manifest as applicable. Keep the token private.
+Wait for the user's approval, then append
 `--confirm <confirm_token>` to the same command and retry.
 Repeat pending receipts according to the Skill. On acceptance, show the run ID and
 immediately follow an accepted MCTS run unless the user requested detach. For another algorithm, follow only on explicit request.

@@ -76,7 +76,17 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 
 需要在 E2B 沙箱运行本机仓库时，用 JSON 请求显式选择 `config.backend: {"selection":"explicit","backend":"e2b"}`。上传前请核对文件清单、排除项和警告。
 
-确认只对当时的文件和上传目标有效。文件或目标有变化，或者更换了 E2B 密钥、批准密钥，需要重新确认。在脚本中用 JSON 请求上传本机仓库时，先用 `xg-go run --request request.json --json </dev/null` 取得预览，核对后用 `--confirm-workspace` 原样传回预览中的 `workspace_approval.manifest_ref`。
+确认只对当时的文件和上传目标有效。文件或目标有变化，或者更换了 E2B 密钥、批准密钥，需要重新确认。脚本可以用请求文件取得预览。
+
+```sh
+xg-go run --request request.json --json </dev/null
+```
+
+收到 `confirmation_required` 后，核对缺少的子模块或上传清单。确认继续时，把返回的 `confirm_token` 填到下面的 `TOKEN` 处，使用同一份请求文件。
+
+```sh
+xg-go run --request request.json --confirm TOKEN --json
+```
 
 ## 平台插件与 Skill
 
@@ -84,8 +94,8 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 
 | Agent | 写入位置 | 工具名示例 |
 | --- | --- | --- |
-| OpenCode | `~/.config/opencode` 下的 `plugins/xg-go.js`、`commands/xg-go.md`、`skills/xg-go/` | `xg-go_run_start` |
-| xiaoO | `~/.config/xiaoo/mcp.json` 的 `mcpServers.xg-go`，Skill 在 `~/.xiaoo/skills/xg-go/` | `mcp__xg-go__run_start` |
+| OpenCode | `~/.config/opencode` 下的 `plugins/xg-go.js`、`commands/xg-go.md`、`skills/xg-go/` | `xg-go_xg_go_command` |
+| xiaoO | `~/.config/xiaoo/mcp.json` 的 `mcpServers.xg-go`，Skill 在 `~/.xiaoo/skills/xg-go/` | `mcp__xg-go__xg_go_command` |
 
 xiaoO 中显式的 MCP 配置或工作区 `.mcp.json` 优先于用户配置，请确认其中包含 `xg-go`。
 
@@ -130,15 +140,30 @@ worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新�
 
 | 工具 | 参数 |
 | --- | --- |
-| `xg_go_command` | `{"command":"…"}`，命令与 CLI 相同，如 `"<目标>"`、`"status RUN_ID"` |
-| `run_start` | JSON 请求（`start_key`、`goal`、`content`、`code_source`、`config`、`approval`），可选 `algorithm` 和 `algorithm_parameters` |
+| `xg_go_command` | `command` 写目标和选项或查询命令。启动时还可传 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters` 和 `source_session` |
 | `run_follow` | 首次传 `run_id`、`after_sequence: 0`，重连可省略游标取当前快照，续读传返回的 `next_sequence` |
 | `run_status` | `run_id`。指定 `after_sequence` 或 `limit`（1–1000）读取事件页并取得续读游标 |
 | `run_list` | `limit`，可选 `source_session_id`、`cursor` |
 | `run_result` | `run_id` |
 | `run_cancel` | `run_id`、`reason` |
 
-确认令牌 `confirm_token` 只用于核对确认的请求与预览一致；访问权限由 bearer 令牌和会话的写者租约决定。会话中的接口细节见[会话 HTTP API](../session/docs/http_api.md#hosted-xg-go)。
+例如，在本机仓库启动 MCTS，传给 `xg_go_command` 的参数如下。
+
+```json
+{
+  "command": "修复问候语的标点 --algorithm mcts",
+  "start_key": "greeting-1",
+  "code_source": {
+    "kind": "local_repository",
+    "path": "/work/greeting"
+  },
+  "algorithm_parameters": {
+    "branching": 1
+  }
+}
+```
+
+需要确认时，核对预览，在原命令末尾加上 `--confirm TOKEN`，其余字段保持不变。确认令牌 `confirm_token` 只用于核对确认的请求与预览一致；访问权限由 bearer 令牌和会话的写者租约决定。会话中的接口细节见[会话 HTTP API](../session/docs/http_api.md#hosted-xg-go)。
 
 ## 已知限制
 

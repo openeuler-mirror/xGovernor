@@ -1,10 +1,7 @@
 //! Translate text commands to the existing run operations.
-use super::{
-    admitted_service, normalize_start_request, public_error, start, workspace, WorkspaceConsent,
-};
+use super::{normalize_start_request, public_error};
 use crate::{
     config::{Configuration, SolverAgentKind},
-    service::Service,
     Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -26,6 +23,7 @@ pub struct Command {
     text: String,
     options: Map<String, Value>,
     parameters: Map<String, Value>,
+    fields: Map<String, Value>,
 }
 
 fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -155,7 +153,45 @@ impl Command {
             text: goal_text(original, &text),
             options: std::mem::take(allowed),
             parameters,
+            fields: Map::new(),
         })
+    }
+
+    pub fn with_fields(mut self, fields: Map<String, Value>) -> Result<Self> {
+        if !self.verb.is_empty() && !fields.is_empty() {
+            return Err(invalid("queries accept only command text"));
+        }
+        self.fields = fields;
+        Ok(self)
+    }
+
+    pub fn file(value: Value) -> Result<Self> {
+        let Value::Object(mut fields) = value else {
+            return Err(invalid("expected a request object"));
+        };
+        let Some(Value::String(goal)) = fields.remove("goal") else {
+            return Err(invalid("expected a goal"));
+        };
+        for name in ["start_key", "content", "code_source", "config"] {
+            if !fields.contains_key(name) {
+                return Err(invalid(format!("missing {name}")));
+            }
+        }
+        let mut command = Self::words(vec![], true)?;
+        command.text = goal;
+        command.with_fields(fields)
+    }
+
+    pub fn has_confirmation(&self) -> bool {
+        self.options.get("confirm").is_some_and(Value::is_string)
+    }
+
+    pub fn set_confirmation(&mut self, token: String) -> Result<()> {
+        if self.has_confirmation() {
+            return Err(invalid("repeated option --confirm"));
+        }
+        self.options.insert("confirm".into(), Value::String(token));
+        Ok(())
     }
 
     pub fn needs_run_id(&self) -> bool {
@@ -238,10 +274,24 @@ impl Command {
         hint: Option<&str>,
     ) -> Result<(StartRequest, Option<String>)> {
         let options = Value::Object(self.options);
+        let mut fields = self.fields;
+        if fields.contains_key("approval") {
+            return Err(invalid("use --confirm with the preview token"));
+        }
         let repo = options["repo"].as_str();
         let task = options["task"].as_str();
         let reference = options["ref"].as_str();
         let code_source = match (source, repo, task, reference) {
+            (origin, ..) if fields.contains_key("code_source") => {
+                let code = fields.remove("code_source").unwrap();
+                if matches!(origin, CommandSource::Session)
+                    || repo.or(task).or(reference).is_some()
+                    || !matches!(code["kind"].as_str(), Some("local_repository" | "task"))
+                {
+                    return Err(invalid("invalid or conflicting code source"));
+                }
+                code
+            }
             (CommandSource::Session, None, None, None) => {
                 json!({"kind":"snapshot","state_id":"session_workspace"})
             }
@@ -272,19 +322,49 @@ impl Command {
         }
         let mut parameters = self.parameters;
         if let Some(preset) = options["preset"].as_str() {
-            if algorithm.or(hint).unwrap_or("mcts") != "mcts" {
+            if algorithm
+                .or(hint)
+                .or_else(|| fields.get("algorithm")?.as_str())
+                .or_else(|| fields.get("config")?["algorithm"]["namespace"].as_str())
+                .unwrap_or("mcts")
+                != "mcts"
+            {
                 return Err(invalid("--preset applies only to MCTS"));
             }
             if parameters.insert("preset".into(), json!(preset)).is_some() {
                 return Err(invalid("repeated algorithm parameter preset"));
             }
         }
-        let wire = json!({"start_key":"command", "goal":options["goal"].as_str().unwrap_or(&self.text),
-            "content":options["content"].as_str().unwrap_or(""), "code_source":code_source,
-            "config":{}, "approval":{}});
-        let request =
-            normalize_start_request(wire, algorithm.or(hint), Some(parameters), Some(config))?;
-        Ok((request, options["confirm"].as_str().map(str::to_owned)))
+        let token = options["confirm"].as_str();
+        if !fields.contains_key("start_key") {
+            let key = match token {
+                None => uuid::Uuid::new_v4().to_string(),
+                Some(token) => token
+                    .split_once('.')
+                    .filter(|(encoded, _)| encoded.len() <= 344)
+                    .and_then(|(encoded, _)| URL_SAFE_NO_PAD.decode(encoded).ok())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .ok_or_else(|| invalid("invalid confirmation token"))?,
+            };
+            fields.insert("start_key".into(), json!(key));
+        }
+        fields.insert(
+            "goal".into(),
+            json!(options["goal"].as_str().unwrap_or(&self.text)),
+        );
+        fields
+            .entry("content")
+            .or_insert_with(|| json!(options["content"].as_str().unwrap_or("")));
+        fields.insert("code_source".into(), code_source);
+        fields.entry("config").or_insert_with(|| json!({}));
+        fields.insert("approval".into(), json!({}));
+        let request = normalize_start_request(
+            Value::Object(fields),
+            algorithm.or(hint),
+            (!parameters.is_empty()).then_some(parameters),
+            Some(config),
+        )?;
+        Ok((request, token.map(str::to_owned)))
     }
 }
 
@@ -317,68 +397,45 @@ fn digest(request: &StartRequest, manifest: &str) -> String {
     format!("{:x}", Sha256::digest(value.to_string()))
 }
 
-pub struct Confirmation<'a> {
-    pub token: Option<&'a str>,
-    pub start_key: Option<&'a str>,
+pub(super) fn verify<'a>(
+    request: &StartRequest,
+    token: &'a str,
+    worktree: bool,
+) -> Result<Option<&'a str>> {
+    let local = matches!(request.code_source, CodeSource::LocalRepository { .. });
+    let mismatch = || {
+        RunError::new(
+            if local {
+                RunErrorCode::WorkspaceApprovalMismatch
+            } else {
+                RunErrorCode::InvalidRequest
+            },
+            "confirmation does not match the run request",
+        )
+    };
+    let (identity, digest_value) = token.rsplit_once('.').ok_or_else(mismatch)?;
+    let (encoded, manifest) = identity.split_once('.').ok_or_else(mismatch)?;
+    let upload = local && !worktree;
+    if encoded != URL_SAFE_NO_PAD.encode(&request.start_key)
+        || upload == manifest.is_empty()
+        || digest_value != digest(request, manifest)
+    {
+        return Err(mismatch().into());
+    }
+    Ok(upload.then_some(manifest))
 }
 
-impl<'a> Confirmation<'a> {
-    pub fn bind(self, request: &mut StartRequest) -> Result<Option<&'a str>> {
-        self.bind_for(request, false)
+pub fn confirm_run(request: &StartRequest, token: Option<&str>) -> Result<Option<Value>> {
+    if let Some(token) = token {
+        verify(request, token, false)?;
+        return Ok(None);
     }
-
-    pub(super) fn bind_for(
-        self,
-        request: &mut StartRequest,
-        worktree: bool,
-    ) -> Result<Option<&'a str>> {
-        let Some(token) = self.token else {
-            request.start_key = self
-                .start_key
-                .map(str::to_owned)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            super::validate_start_request(request)?;
-            return Ok(None);
-        };
-        let local = matches!(request.code_source, CodeSource::LocalRepository { .. });
-        let mismatch = || {
-            RunError::new(
-                if local {
-                    RunErrorCode::WorkspaceApprovalMismatch
-                } else {
-                    RunErrorCode::InvalidRequest
-                },
-                "confirmation does not match the run request",
-            )
-        };
-        let (identity, digest_value) = token.rsplit_once('.').ok_or_else(mismatch)?;
-        let (encoded, manifest) = identity.split_once('.').ok_or_else(mismatch)?;
-        if encoded.len() > 344 || (local && !worktree) == manifest.is_empty() {
-            return Err(mismatch().into());
-        }
-        let key = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).map_err(|_| mismatch())?)
-            .map_err(|_| mismatch())?;
-        if key.trim().is_empty()
-            || key.len() > 256
-            || self.start_key.is_some_and(|expected| expected != key)
-        {
-            return Err(mismatch().into());
-        }
-        request.start_key = key;
-        if digest_value != digest(request, manifest) {
-            return Err(mismatch().into());
-        }
-        Ok((local && !worktree).then_some(manifest))
-    }
+    Ok(Some(confirmation(request, None)))
 }
 
-pub fn confirmation(request: &StartRequest, workspace: Option<Value>) -> Value {
+pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) -> Value {
     let algorithm = &request.config.algorithm;
-    let manifest = workspace
-        .as_ref()
-        .and_then(|value| value.pointer("/workspace_approval/manifest_ref"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let manifest = workspace.as_ref().map_or("", |(_, reference)| *reference);
     let token = format!(
         "{}.{}.{}",
         URL_SAFE_NO_PAD.encode(&request.start_key),
@@ -388,51 +445,12 @@ pub fn confirmation(request: &StartRequest, workspace: Option<Value>) -> Value {
     let mut receipt = json!({"status":"confirmation_required","goal":request.goal,
         "algorithm":algorithm.namespace,"parameters":algorithm.parameters,
         "start_key":request.start_key,"confirm_token":token});
-    if let Some(workspace) = workspace {
+    if let Some((workspace, _)) = workspace {
         receipt["workspace"] = workspace;
+    } else if matches!(request.code_source, CodeSource::Snapshot { .. }) {
+        receipt["code_source"] = json!(request.code_source);
     }
     receipt
-}
-
-pub async fn start_command(
-    service: &Service,
-    config: &Configuration,
-    mut request: StartRequest,
-    token: Option<&str>,
-) -> Result<Value> {
-    let worktree = super::select_local_worktree(service, config, &request);
-    if let (true, Some(token)) = (worktree, token) {
-        return start(service, config, request, WorkspaceConsent::Binding(token)).await;
-    }
-    let manifest = Confirmation {
-        token,
-        start_key: None,
-    }
-    .bind(&mut request)?;
-    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic")
-        && service.manager.local_entry
-    {
-        return Err(invalid(
-            "start a generic task with --repo instead of --task generic",
-        ));
-    }
-    if token.is_some() || worktree {
-        let consent = manifest.map_or(WorkspaceConsent::Preview, WorkspaceConsent::Binding);
-        return start(service, config, request, consent).await;
-    }
-    let preview = if let CodeSource::LocalRepository { path } = &request.code_source {
-        let admitted = admitted_service(service, config, &request).await?;
-        let backend = admitted.manager.workspace_backend(&request)?;
-        match workspace::admit(config, &request, path, backend, WorkspaceConsent::Preview)? {
-            workspace::Admission::Preview(preview) => Some(preview),
-            workspace::Admission::Confirmed(_) => {
-                unreachable!("command preview has no upload approval")
-            }
-        }
-    } else {
-        None
-    };
-    Ok(confirmation(&request, preview))
 }
 
 pub fn command_error(error: Box<dyn std::error::Error + Send + Sync>) -> RunError {

@@ -136,13 +136,6 @@ async fn admitted_service_on_path(
 const SUBMODULE_HINT: &str =
     "Run git submodule update --init to check out the listed paths, or confirm to continue without them.";
 
-/// Where to obtain consent for starting a local repository run.
-pub enum WorkspaceConsent<'a> {
-    Preview,
-    Binding(&'a str),
-    Prompt(fn(&Value) -> Result<()>),
-}
-
 fn select_local_worktree(
     service: &Service,
     config: &Configuration,
@@ -183,7 +176,7 @@ pub async fn start(
     service: &Service,
     config: &Configuration,
     mut request: StartRequest,
-    consent: WorkspaceConsent<'_>,
+    token: Option<&str>,
 ) -> Result<Value> {
     validate_start_request(&request)?;
     config.limits.validate_run_input(&request)?;
@@ -201,21 +194,15 @@ pub async fn start(
     let local = match &request.code_source {
         CodeSource::LocalRepository { path } if worktree => Some(checkout(path)?.0),
         CodeSource::LocalRepository { path } => Some(std::path::absolute(path)?),
-        _ if matches!(consent, WorkspaceConsent::Binding(_)) => {
-            return Err("--confirm-workspace requires a local repository".into())
-        }
         _ => None,
     };
     if let Some(path) = &local {
         request.code_source = CodeSource::LocalRepository { path: path.clone() };
     }
-    if let (true, WorkspaceConsent::Binding(token)) = (worktree, &consent) {
-        command::Confirmation {
-            token: Some(token),
-            start_key: None,
-        }
-        .bind_for(&mut request, true)?;
-    }
+    let manifest = token
+        .map(|token| command::verify(&request, token, worktree))
+        .transpose()?
+        .flatten();
     if request.start_key.starts_with("hosted-") {
         return Err(RunError::new(
             RunErrorCode::InvalidRequest,
@@ -231,13 +218,9 @@ pub async fn start(
                 retry.config.backend = previous.config.backend.clone();
             }
             let approval = previous.approval.workspace.as_ref();
-            let confirmed = match consent {
-                WorkspaceConsent::Binding(token) if !worktree => {
-                    approval.is_some_and(|value| value.manifest_ref == token)
-                }
-                _ => true,
-            };
-            if !confirmed {
+            if manifest
+                .is_some_and(|token| !approval.is_some_and(|value| value.manifest_ref == token))
+            {
                 return Err(RunError::new(
                     RunErrorCode::WorkspaceApprovalMismatch,
                     "workspace confirmation does not match the accepted request",
@@ -258,6 +241,9 @@ pub async fn start(
         let _ = service.spawn_accepted(existing.clone());
         return Ok(serde_json::to_value(existing)?);
     }
+    if local.is_none() && !service.manager.local_entry && token.is_none() {
+        return Ok(command::confirmation(&request, None));
+    }
     if worktree {
         let path = local.expect("local worktree path");
         let missing = WorktreeProvider::uninitialized_submodules(&path).map_err(|error| {
@@ -266,22 +252,12 @@ pub async fn start(
                 format!("could not inspect submodules: {error}"),
             )
         })?;
-        if !missing.is_empty() {
+        if !missing.is_empty() && token.is_none() {
             let mut receipt = command::confirmation(&request, None);
             receipt["backend"] = json!("worktree");
             receipt["uninitialized_submodules"] = json!(missing);
             receipt["submodule_hint"] = json!(SUBMODULE_HINT);
-            match consent {
-                WorkspaceConsent::Preview => return Ok(receipt),
-                WorkspaceConsent::Prompt(prompt) => {
-                    prompt(&confirmation_view(
-                        &receipt,
-                        config,
-                        &request.config.backend,
-                    ))?;
-                }
-                WorkspaceConsent::Binding(_) => {}
-            }
+            return Ok(receipt);
         }
         let service = admitted_service(service, config, &request).await?;
         let accepted = service.manager.start_worktree(request, &missing)?;
@@ -293,11 +269,16 @@ pub async fn start(
     }
     let path = local.expect("local upload path");
     let backend = service.manager.workspace_backend(&request)?;
-    request.config.backend = BackendSelection::Explicit(backend);
-    let approval = match workspace::admit(config, &request, &path, backend, consent)? {
-        workspace::Admission::Preview(preview) => return Ok(preview),
+    let approval = match workspace::admit(config, &request, &path, backend, manifest)? {
+        workspace::Admission::Preview(preview, proof) => {
+            return Ok(command::confirmation(
+                &request,
+                Some((preview, &proof.manifest_ref)),
+            ))
+        }
         workspace::Admission::Confirmed(approval) => approval,
     };
+    request.config.backend = BackendSelection::Explicit(backend);
     request.approval.workspace = Some(approval);
     Ok(serde_json::to_value(service.start_run(request)?)?)
 }
@@ -547,13 +528,7 @@ assert not sys.stdin.readline()
         );
         config.agent = Some(SolverAgentKind::Opencode);
         fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
-        let retry = start(
-            &service,
-            &config,
-            request.clone(),
-            WorkspaceConsent::Preview,
-        )
-        .await?;
+        let retry = start(&service, &config, request.clone(), None).await?;
         assert_eq!(retry["run_id"], run_id);
         assert_eq!(retry["status"], "accepted");
         // Recovery can inspect and reap without starting the recorded executable.

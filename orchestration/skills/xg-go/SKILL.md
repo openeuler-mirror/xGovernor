@@ -9,19 +9,18 @@ Handle questions, explanations, translations, chat, and read-only analysis direc
 
 Before a new MCTS run (including the default algorithm), ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
 
-Pass the user's command to `xg_go_command` as `{"command":"..."}`.
+Pass the user's command to `xg_go_command` in the `command` field.
 Use `GOAL [--algorithm NAME] [--preset LEVEL] [--param KEY=VALUE]...`.
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the workspace.
-Show the confirmation details. Append `--confirm TOKEN` after user approval. Retry while `preparing`.
+On `confirmation_required`, show the goal, algorithm, parameters and workspace details. Keep the token private.
+Wait for approval, then append `--confirm TOKEN` using `confirm_token`. Keep all other fields unchanged.
 If confirmation lists uninitialized submodules, tell the user they can initialize them first or confirm to continue.
 Query with `status [RUN_ID] [--after N] [--limit N]`, `result [RUN_ID]`,
 `cancel [RUN_ID] [--reason TEXT]`, or `list [--limit N] [--cursor C]`. Only bound sessions can omit the run ID.
 
-For structured API calls, use the following tools.
-
-Call `run_start` with `start_key`, `goal`, `content`, `code_source`, `config` and `approval`. Reuse that key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
+To pass structured values, add `start_key`, `content`, `code_source`, `config`, `algorithm_parameters` or `source_session` alongside `command`. Reuse the same key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
 For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
 In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
 It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
@@ -36,24 +35,23 @@ Runs started from a terminal or a remote entry continue in the background after 
 
 Acceptance means the run has been received. The solver Agent uses its own model configuration.
 
-For a bound xGovernor session, use the already prepared workspace with
-`code_source: {"kind":"snapshot","state_id":"session_workspace"}`. The service
+For a bound xGovernor session, omit `code_source` and `source_session`. The service
 checks the session writer lease and prepares the snapshot in the background.
 If the receipt is `preparing`, repeat the same request and start key until a run
 ID or rejection is returned. Query writeback progress via `run_result`.
 
 The installed algorithms are @ALGORITHMS@. Trigger phrases include @TRIGGERS@.
 When starting a run for an explicitly requested algorithm, follow the confirmation
-workflow above and pass that name to `run_start`.
-
-Select an installed algorithm with the top-level `algorithm` string in
-`run_start`, for example `"algorithm": "mcts"`. Set overrides in the top-level
-`algorithm_parameters` object, for example `{"branching": 1}`. With no selection,
+workflow above and include `--algorithm NAME` in `command`. Use
+`algorithm_parameters` for structured overrides. With no selection,
 the tool uses MCTS. A full `config.algorithm` carries its own namespace,
 version, schema and parameters. Any top-level selection or parameters supplied
 alongside it must agree. An unavailable algorithm is rejected before acceptance.
 
-For a local Git checkout, set `code_source.kind` to `local_repository` and supply the repository path. Omit `approval.workspace` on the first call. When `run_start` returns `workspace_confirmation_required`, show the user the upload manifest, including the target provider, included files, exclusions and warnings. After the user confirms, repeat the request with the same start key and copy the returned `workspace_approval` to `approval.workspace`. Preserve `manifest_ref` as an opaque server-issued string. If the checkout, upload target or its credentials change, obtain and confirm a new preview.
+For a local Git checkout, supply the repository path with `--repo` or a
+`local_repository` object in `code_source`. Before an upload, show the provider,
+included files, exclusions and warnings from `workspace.manifest`. Obtain a new
+preview if the checkout, upload target or credentials change.
 
 Use these arguments for the first queries and for cancellation.
 

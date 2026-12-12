@@ -68,46 +68,55 @@ fn worktree_submodule_confirmation_binds_the_command_and_records_omissions() {
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let run = |goal: &str, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_xg-go"))
-            .current_dir(&repo)
-            .env("PATH", &path)
-            .args([
-                "--config",
-                root.join("config.json").to_str().unwrap(),
-                "--json",
-                "run",
-                "--detach",
-                goal,
-            ])
-            .args(args)
-            .output()
-            .unwrap()
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
     };
-    let response = |output: std::process::Output| -> Value {
-        assert!(
-            output.status.success(),
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .current_dir(&repo)
+        .env("PATH", path)
+        .env_remove("XG_GO_MCP_URL")
+        .arg("--config")
+        .arg(root.join("config.json"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut run = |goal: &str, key: &str| -> Value {
+        writeln!(
+            mcp.stdin.as_mut().unwrap(),
             "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"xg_go_command","arguments":{"command":goal,"start_key":key}}
+            })
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let result = &response["result"];
+        if result["isError"] == true {
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        } else {
+            result["structuredContent"]["result"].clone()
+        }
     };
-    let preview = response(run("repair", &[]));
+    let preview = run("repair", "missing");
     assert_eq!(preview["status"], "confirmation_required");
     assert_eq!(
         preview["uninitialized_submodules"],
         json!(["vendor/module"])
     );
-    assert!(preview["submodule_hint"]
-        .as_str()
-        .unwrap()
-        .contains("git submodule update --init"));
     let token = preview["confirm_token"].as_str().unwrap();
-    assert!(!run("different goal", &["--confirm", token])
-        .status
-        .success());
-    let accepted = response(run("repair", &["--confirm", token]));
+    assert_eq!(
+        run(&format!("different goal --confirm {token}"), "missing")["code"],
+        "workspace_approval_mismatch"
+    );
+    let confirmed = format!("repair --confirm {token}");
+    let accepted = run(&confirmed, "missing");
     assert_eq!(accepted["status"], "accepted");
+    assert_eq!(run(&confirmed, "missing")["run_id"], accepted["run_id"]);
     let events: String = rusqlite::Connection::open(root.join("runs/runs.sqlite"))
         .unwrap()
         .query_row(
@@ -118,7 +127,8 @@ fn worktree_submodule_confirmation_binds_the_command_and_records_omissions() {
         .unwrap();
     assert!(events.contains("vendor/module"));
     git(&repo, &["submodule", "update", "--init"]);
-    assert_eq!(response(run("repair", &[]))["status"], "accepted");
+    assert_eq!(run("repair", "initialized")["status"], "accepted");
+    assert!(mcp.wait().unwrap().success());
 }
 
 #[test]
@@ -178,8 +188,7 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         "config":{
             "network_policy":"offline",
             "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false}
-        },
-        "approval":{}
+        }
     });
     std::fs::write(root.join("request.json"), request.to_string()).unwrap();
     let search_path = std::env::join_paths(
@@ -216,15 +225,13 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         String::from_utf8_lossy(&preview.stderr)
     );
     let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
-    assert_eq!(preview["status"], "workspace_confirmation_required");
-    let confirmation = preview["workspace_approval"]["manifest_ref"]
-        .as_str()
-        .unwrap();
+    assert_eq!(preview["status"], "confirmation_required");
+    let confirmation = preview["confirm_token"].as_str().unwrap();
 
     change(root, &mut config);
     let stale = run(
         &config,
-        &["-a", "mcts", "--confirm-workspace", confirmation],
+        &["-a", "mcts", "--confirm", confirmation],
         &search_path,
     );
     assert!(!stale.status.success());
@@ -248,13 +255,12 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
     .unwrap();
     let mut request = json!({
         "start_key":"selection", "goal":"test selection", "content":"",
-        "code_source":{"kind":"snapshot","state_id":"test"},
+        "code_source":{"kind":"local_repository","path":"."},
         "config":{
             "network_policy":"offline",
             "requirements":{"capabilities":[],"isolation":"none","joint_snapshots":false,"independent_branches":false},
             "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}
-        },
-        "approval":{}
+        }
     });
     let run = |request: &Value| {
         std::fs::write(root.join("request.json"), request.to_string()).unwrap();
@@ -417,10 +423,10 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         "{}",
         json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/call",
-            "params":{"name":"run_start","arguments":{
-                "start_key":"stdio-parity", "goal":goal, "content":"",
+            "params":{"name":"xg_go_command","arguments":{
+                "start_key":"stdio-parity", "command":format!("--algorithm mcts {goal}"), "content":"",
                 "code_source":{"kind":"local_repository","path":repo},
-                "config":{}, "approval":{}, "algorithm":"mcts",
+                "config":{},
                 "algorithm_parameters":{"preset":"Low","branching":1}
             }}
         })

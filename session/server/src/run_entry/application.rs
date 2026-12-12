@@ -10,14 +10,11 @@ use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
 use orchestration_run_manager::{
     config::installed_algorithms,
-    entry::command::{
-        command_error, confirmation, start_command, Command, CommandSource, Confirmation,
-    },
-    entry::{normalize_start_request, public_error, start, HostedStartError, WorkspaceConsent},
+    entry::command::{command_error, confirm_run, Command, CommandSource},
+    entry::{public_error, start, HostedStartError},
     Result,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use session_contract::{
     SessionCheckpointDeleteRequest, SessionCheckpointRequest, SessionLeaseClaim, SessionTurnRequest,
 };
@@ -33,24 +30,7 @@ use super::{
 const SESSION_WORKSPACE: &str = "session_workspace";
 const HOSTED_KEY_PREFIX: &str = "hosted-";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SlashOptions {
-    #[serde(default, deserialize_with = "present_value")]
-    config: Option<Value>,
-    #[serde(default, deserialize_with = "present_value")]
-    approval: Option<Value>,
-    #[serde(default, deserialize_with = "present_value")]
-    algorithm: Option<Value>,
-    #[serde(default, deserialize_with = "present_value")]
-    algorithm_parameters: Option<Value>,
-}
-
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
+pub(crate) struct SlashOptions(Map<String, Value>);
 
 fn algorithm_trigger(
     text: &str,
@@ -67,12 +47,20 @@ fn algorithm_trigger(
 }
 
 impl SlashOptions {
-    pub(crate) fn from_turn(turn: &SessionTurnRequest) -> serde_json::Result<Option<Self>> {
-        turn.ext
-            .get("xg_go")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
+    pub(crate) fn from_turn(turn: &SessionTurnRequest) -> Result<Option<Self>> {
+        let Some(raw) = turn.ext.get("xg_go") else {
+            return Ok(None);
+        };
+        let fields = raw.as_object().ok_or("invalid xg_go options")?;
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "config" | "algorithm" | "algorithm_parameters"
+            )
+        }) {
+            return Err("invalid xg_go option".into());
+        }
+        Ok(Some(Self(fields.clone())))
     }
 }
 
@@ -211,82 +199,31 @@ impl SessionRunApplication {
         algorithm_hint: Option<&str>,
         options: Option<SlashOptions>,
     ) -> std::result::Result<Value, EntryError> {
-        if options.as_ref().is_some_and(|options| {
-            options.config.is_none()
-                && (options.algorithm.is_some()
-                    || options.algorithm_parameters.is_some()
-                    || options.approval.is_some())
-        }) {
+        let mut fields = options.map(|value| value.0).unwrap_or_default();
+        let structured = !fields.is_empty();
+        let command = Command::parse(goal, algorithm_hint.is_some()).map_err(command_error)?;
+        if structured
+            && (!fields.contains_key("config")
+                || (command.has_confirmation() && turn.client_request_id.is_none()))
+        {
             return Err(RunError::new(
                 RunErrorCode::InvalidRequest,
-                "ext.xg_go.config is required with algorithm or approval",
+                "provide ext.xg_go.config and supply client_request_id on confirmation",
             )
             .into());
         }
-        let Some(SlashOptions {
-            config: Some(config),
-            approval,
-            algorithm,
-            algorithm_parameters,
-        }) = options
-        else {
-            return self
-                .client(ctx.clone(), Some((turn.runtime_id, turn.lease)))
-                .dispatch(
-                    Command::parse(goal, algorithm_hint.is_some()).map_err(command_error)?,
-                    algorithm_hint,
-                    turn.client_request_id.as_deref(),
-                )
-                .await;
-        };
-        if approval.is_some() && turn.client_request_id.is_none() {
-            return Err(RunError::new(
-                RunErrorCode::InvalidRequest,
-                "client_request_id is required for structured xg_go approval",
-            )
-            .into());
+        if command.verb.is_empty() {
+            if let Some(key) = turn.client_request_id {
+                fields.insert("start_key".into(), json!(key));
+            }
         }
-        let preview = approval.is_none().then_some(Confirmation {
-            token: None,
-            start_key: turn.client_request_id.as_deref(),
-        });
-        let raw = Self::slash_request(
-            turn.client_request_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            goal,
-            config,
-            approval.unwrap_or_else(|| json!({})),
-            algorithm,
-            algorithm_parameters,
-        );
-        let request = normalize_start_request(raw, algorithm_hint, None, Some(&self.entry.config))?;
-        self.prepare(ctx, &turn.runtime_id, &turn.lease, request, preview, false)
+        self.client(ctx.clone(), Some((turn.runtime_id, turn.lease)))
+            .dispatch(
+                command.with_fields(fields).map_err(command_error)?,
+                algorithm_hint,
+                !structured,
+            )
             .await
-    }
-
-    fn slash_request(
-        start_key: String,
-        goal: &str,
-        config: Value,
-        approval: Value,
-        algorithm: Option<Value>,
-        algorithm_parameters: Option<Value>,
-    ) -> Value {
-        let mut raw = json!({
-            "start_key": start_key,
-            "goal": goal, "content": "", "code_source": {
-                "kind": "snapshot", "state_id": SESSION_WORKSPACE,
-            },
-            "config": config, "approval": approval,
-        });
-        if let Some(algorithm) = algorithm {
-            raw["algorithm"] = algorithm;
-        }
-        if let Some(parameters) = algorithm_parameters {
-            raw["algorithm_parameters"] = parameters;
-        }
-        raw
     }
 
     async fn prepare(
@@ -295,7 +232,7 @@ impl SessionRunApplication {
         runtime_id: &str,
         lease: &SessionLeaseClaim,
         mut request: StartRequest,
-        command: Option<Confirmation<'_>>,
+        token: Option<&str>,
         summarize_goal: bool,
     ) -> std::result::Result<Value, EntryError> {
         let generation = self.sessions.hosted_run_generation(ctx, runtime_id).await?;
@@ -320,12 +257,8 @@ impl SessionRunApplication {
             .into());
         }
         request.source_session = Some(source);
-        if let Some(command) = command {
-            let preview = command.token.is_none();
-            command.bind(&mut request).map_err(command_error)?;
-            if preview {
-                return Ok(confirmation(&request, None));
-            }
+        if let Some(preview) = confirm_run(&request, token).map_err(command_error)? {
+            return Ok(preview);
         }
         let key = request.start_key.clone();
         let id = format!(
@@ -558,11 +491,7 @@ impl SessionRunApplication {
         Ok(())
     }
 
-    async fn start_standalone(
-        &self,
-        request: StartRequest,
-        confirm: Option<Option<&str>>,
-    ) -> Result<Value> {
+    async fn start_standalone(&self, request: StartRequest, token: Option<&str>) -> Result<Value> {
         if request.source_session.as_ref().is_some_and(|source| {
             !source
                 .session_id
@@ -606,20 +535,7 @@ impl SessionRunApplication {
                 .into())
             }
         }
-        match confirm {
-            Some(token) => {
-                start_command(&self.entry.service, &self.entry.config, request, token).await
-            }
-            None => {
-                start(
-                    &self.entry.service,
-                    &self.entry.config,
-                    request,
-                    WorkspaceConsent::Preview,
-                )
-                .await
-            }
-        }
+        start(&self.entry.service, &self.entry.config, request, token).await
     }
 }
 
@@ -679,7 +595,7 @@ impl SessionRunClient {
         &self,
         command: Command,
         hint: Option<&str>,
-        start_key: Option<&str>,
+        summarize_goal: bool,
     ) -> std::result::Result<Value, EntryError> {
         if !command.verb.is_empty() {
             return self
@@ -699,19 +615,12 @@ impl SessionRunClient {
         match &self.binding {
             Some((runtime, lease)) => {
                 self.app
-                    .prepare(
-                        &self.ctx,
-                        runtime,
-                        lease,
-                        request,
-                        Some(Confirmation { token, start_key }),
-                        true,
-                    )
+                    .prepare(&self.ctx, runtime, lease, request, token, summarize_goal)
                     .await
             }
             None => self
                 .app
-                .start_standalone(request, Some(token))
+                .start_standalone(request, token)
                 .await
                 .map_err(|error| command_error(error).into()),
         }
@@ -735,40 +644,18 @@ impl SessionRunClient {
 
 #[async_trait]
 impl RunClient for SessionRunClient {
-    fn normalize_start(
+    async fn command(
         &self,
-        request: serde_json::Value,
-        algorithm: Option<&str>,
-        parameters: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> std::result::Result<StartRequest, RunError> {
-        orchestration_run_manager::entry::normalize_start_request(
-            request,
-            algorithm,
-            parameters,
-            Some(&self.app.entry.config),
-        )
-    }
-
-    async fn start_entry(&self, request: StartRequest) -> std::result::Result<Value, String> {
-        match &self.binding {
-            Some((runtime, lease)) => self
-                .app
-                .prepare(&self.ctx, runtime, lease, request, None, false)
-                .await
-                .map_err(EntryError::public),
-            None => self
-                .app
-                .start_standalone(request, None)
-                .await
-                .map_err(public_error),
-        }
-    }
-
-    async fn command(&self, text: &str) -> std::result::Result<Value, String> {
+        text: &str,
+        fields: Map<String, Value>,
+    ) -> std::result::Result<Value, String> {
+        let summarize = fields.is_empty();
         self.dispatch(
-            Command::parse(text, false).map_err(public_error)?,
+            Command::parse(text, false)
+                .and_then(|cmd| cmd.with_fields(fields))
+                .map_err(public_error)?,
             None,
-            None,
+            summarize,
         )
         .await
         .map_err(EntryError::public)
@@ -881,63 +768,17 @@ mod tests {
 
     #[test]
     fn slash_forwards_algorithm_shorthand_and_conflicts() {
-        let mut raw = json!({
-            "start_key":"parity","goal":"repair","content":"",
-            "code_source":{"kind":"snapshot","state_id":SESSION_WORKSPACE},
-            "config":{},"approval":{},
-            "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
-        });
-        let slash = |text: &str, raw: &Value| {
-            let (goal, algorithm) =
-                algorithm_trigger(text, |name| name == "mcts").unwrap_or(("repair".into(), None));
-            let turn = serde_json::from_value(json!({
-                "runtime_id":"source","text":text,"client_request_id":"parity",
-                "ext":{"xg_go":{
-                    "config":raw["config"],"approval":raw["approval"],
-                    "algorithm":raw["algorithm"],"algorithm_parameters":raw["algorithm_parameters"],
-                }},
-            }))
-            .unwrap();
-            let mut options = SlashOptions::from_turn(&turn).unwrap().unwrap();
-            if raw.get("algorithm").is_none() {
-                options.algorithm = None;
-            }
-            normalize_start_request(
-                SessionRunApplication::slash_request(
-                    turn.client_request_id.unwrap(),
-                    &goal,
-                    options.config.unwrap(),
-                    options.approval.unwrap(),
-                    options.algorithm,
-                    options.algorithm_parameters,
-                ),
-                algorithm.as_deref(),
-                None,
-                None,
-            )
+        let config =
+            serde_json::from_value(json!({"runs_dir":"runs","algorithms_dir":"algorithms"}))
+                .unwrap();
+        let (goal, hint) = algorithm_trigger("/mcts repair", |name| name == "mcts").unwrap();
+        let request = |fields: Value| {
+            Command::parse(&goal, true)?
+                .with_fields(fields.as_object().unwrap().clone())?
+                .request(&config, CommandSource::Session, hint.as_deref())
         };
-        assert_eq!(
-            slash("/Xg-Go repair", &raw).unwrap(),
-            normalize_start_request(raw.clone(), None, None, None).unwrap()
-        );
-        let mut shorthand = raw.clone();
-        shorthand.as_object_mut().unwrap().remove("algorithm");
-        assert_eq!(
-            slash("/mcts repair", &shorthand).unwrap(),
-            slash("/xg-go repair", &raw).unwrap()
-        );
-        raw["algorithm"] = json!("alternate");
-        assert_eq!(
-            slash("/mcts repair", &raw).unwrap_err().code,
-            RunErrorCode::InvalidRequest
-        );
-        raw["algorithm"] = json!("mcts");
-        raw["config"]["algorithm"] = json!({
-            "namespace":"mcts", "version":"1", "schema":"v1", "parameters":{"branching":2}
-        });
-        assert_eq!(
-            slash("/xg-go repair", &raw).unwrap_err().code,
-            RunErrorCode::InvalidRequest
-        );
+        let (run, _) = request(json!({"algorithm_parameters":{"branching":1}})).unwrap();
+        assert_eq!(run.config.algorithm.parameters["branching"], 1);
+        assert!(request(json!({"algorithm":"alternate"})).is_err());
     }
 }

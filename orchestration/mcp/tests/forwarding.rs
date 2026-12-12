@@ -1,8 +1,5 @@
 use async_trait::async_trait;
-use orchestration_contract::{
-    execution::{Isolation, NetworkPolicy},
-    run::*,
-};
+use orchestration_contract::run::*;
 use orchestration_mcp::{McpServer, RunClient};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -12,13 +9,11 @@ use tokio::io::BufReader;
 struct LocalClient {
     polls: AtomicUsize,
     response: Result<Reply, String>,
-    request_fixture: Option<Value>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Reply {
-    Start(StartResponse),
     StatusAfterPolls(StatusResponse),
     FailedStatus(StatusResponse),
     Result(ResultResponse),
@@ -26,22 +21,6 @@ enum Reply {
 
 #[async_trait]
 impl RunClient for &LocalClient {
-    fn normalize_start(
-        &self,
-        _request: Value,
-        _algorithm: Option<&str>,
-        _parameters: Option<serde_json::Map<String, Value>>,
-    ) -> Result<StartRequest, RunError> {
-        serde_json::from_value(self.request_fixture.clone().unwrap())
-            .map_err(|_| RunError::new(RunErrorCode::InvalidRequest, "bad fixture"))
-    }
-
-    async fn start_entry(&self, _request: StartRequest) -> Result<Value, String> {
-        match self.response.clone()? {
-            Reply::Start(response) => Ok(json!(response)),
-            _ => panic!("unexpected action"),
-        }
-    }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
         let polls = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
         match self.response.clone()? {
@@ -96,15 +75,9 @@ impl RunClient for &LocalClient {
     }
 }
 
-async fn call(
-    name: &str,
-    arguments: impl Serialize,
-    request_fixture: Option<Value>,
-    reply: Reply,
-) -> Value {
+async fn call(name: &str, arguments: impl Serialize, reply: Reply) -> Value {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
-        request_fixture,
         response: Ok(reply),
     };
     let answer = McpServer::new(&client)
@@ -129,71 +102,12 @@ fn summary(status: RunStatus) -> RunSummary {
 }
 
 #[tokio::test]
-async fn start_forwards_acceptance_without_running_the_task() {
-    let request = StartRequest {
-        start_key: "stable-key".into(),
-        goal: "Fix the task".into(),
-        content: "Task description".into(),
-        code_source: CodeSource::Task {
-            task: "generic".into(),
-            reference: "example".into(),
-        },
-        config: RunConfig {
-            network_policy: NetworkPolicy::Offline,
-            backend: BackendSelection::Explicit(BackendKind::E2b),
-            requirements: ExecutionRequirements {
-                can_reset_history: false,
-                capabilities: Default::default(),
-                isolation: Isolation::Sandbox,
-                joint_snapshots: true,
-                independent_branches: true,
-            },
-            algorithm: AlgorithmConfig {
-                namespace: "mcts".into(),
-                version: "1".into(),
-                schema: "urn:xgovernor:mcts:run-config:1".into(),
-                parameters: [
-                    ("max_iters".into(), json!(1)),
-                    ("branching".into(), json!(1)),
-                    ("max_concurrent".into(), json!(1)),
-                    (
-                        "task".into(),
-                        json!({"mode":"generic","arguments":{"task_id":"example"}}),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            },
-        },
-        approval: StartApproval { workspace: None },
-        source_session: None,
-    };
-    let mut wire = json!(request);
-    wire["config"].as_object_mut().unwrap().remove("algorithm");
-    wire["algorithm"] = json!("mcts");
-    wire["algorithm_parameters"] = json!({"branching": 1});
-    let result = call(
-        "run_start",
-        wire,
-        Some(json!(request)),
-        Reply::Start(StartResponse {
-            run_id: "run-1".into(),
-            status: RunStatus::Accepted,
-        }),
-    )
-    .await;
-    assert_eq!(result["run_id"], "run-1");
-    assert_eq!(result["status"], "accepted");
-}
-
-#[tokio::test]
 async fn result_preserves_summary_and_artifact_references() {
     let result = call(
         "run_result",
         ResultRequest {
             run_id: "run-1".into(),
         },
-        None,
         Reply::Result(ResultResponse {
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Completed),
@@ -226,7 +140,6 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     let page_end = events.last().unwrap().sequence;
     let client = LocalClient {
         polls: AtomicUsize::new(0),
-        request_fixture: None,
         response: Ok(Reply::FailedStatus(StatusResponse {
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Failed),
@@ -252,7 +165,6 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
 async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
-        request_fixture: None,
         response: Ok(Reply::StatusAfterPolls(StatusResponse {
             run: summary(RunStatus::Completed),
             patch_view: PatchView::Unregistered,

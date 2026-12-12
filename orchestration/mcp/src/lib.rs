@@ -1,4 +1,4 @@
-//! MCP stdio adapter for the run application's five entry actions.
+//! MCP stdio adapter for the run application's operations.
 pub mod display;
 pub mod follow;
 mod json;
@@ -50,7 +50,6 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunAction {
-    Start,
     Command,
     Follow,
     Status,
@@ -62,7 +61,6 @@ pub enum RunAction {
 impl RunAction {
     fn name(self) -> &'static str {
         match self {
-            Self::Start => "run_start",
             Self::Command => "xg_go_command",
             Self::Follow => "run_follow",
             Self::Status => "run_status",
@@ -78,15 +76,7 @@ impl RunAction {
 /// Errors must be safe for display to the invoking agent.
 #[async_trait]
 pub trait RunClient: Send + Sync {
-    fn normalize_start(
-        &self,
-        request: Value,
-        algorithm: Option<&str>,
-        parameters: Option<Map<String, Value>>,
-    ) -> Result<StartRequest, RunError>;
-    /// Entry applications may return a workspace confirmation preview before acceptance.
-    async fn start_entry(&self, request: StartRequest) -> Result<Value, String>;
-    async fn command(&self, _text: &str) -> Result<Value, String> {
+    async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, String> {
         Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
     }
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
@@ -141,7 +131,7 @@ impl<C: RunClient> McpServer<C> {
                         .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "If a local workspace manifest is returned, present it and obtain user consent before retrying with the supplied workspace approval. Never apply patches automatically."
+                    "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Never apply patches automatically."
                 })
             }
             "ping" => json!({}),
@@ -197,30 +187,22 @@ impl<C: RunClient> McpServer<C> {
                         }
                     }
                     RunAction::Command => {
-                        match arguments
-                            .as_object()
-                            .filter(|object| object.len() == 1)
-                            .and_then(|object| object.get("command"))
-                            .and_then(Value::as_str)
-                        {
-                            Some(text) => self.client.command(text).await,
-                            None => Err(RunError::new(
+                        let schema = command_schema(self.scope);
+                        let text = arguments.as_object_mut().and_then(|f| f.remove("command"));
+                        match (text, arguments) {
+                            (Some(Value::String(text)), Value::Object(fields))
+                                if fields
+                                    .keys()
+                                    .all(|key| schema["properties"].get(key).is_some()) =>
+                            {
+                                self.client.command(&text, fields).await
+                            }
+                            _ => Err(RunError::new(
                                 RunErrorCode::InvalidRequest,
-                                "command must be a string",
+                                "invalid command arguments",
                             )
                             .json()),
                         }
-                    }
-                    RunAction::Start => {
-                        let request = match self.client.normalize_start(arguments, None, None) {
-                            Ok(request) => request,
-                            Err(error) => {
-                                return Some(json!({"jsonrpc":"2.0","id":id,"error":{
-                                    "code":-32602,"message":error.message,"data":error
-                                }}))
-                            }
-                        };
-                        self.client.start_entry(request).await.map(encode)
                     }
                     RunAction::Status | RunAction::List => {
                         let limit = arguments["limit"]
@@ -361,9 +343,8 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn actions() -> [RunAction; 7] {
+fn actions() -> [RunAction; 6] {
     [
-        RunAction::Start,
         RunAction::Command,
         RunAction::Status,
         RunAction::Cancel,
@@ -376,18 +357,13 @@ fn actions() -> [RunAction; 7] {
 fn tools(scope: StartScope) -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
-            RunAction::Start => (
-                "Start a background run. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. Select an installed algorithm with algorithm and pass parameters in algorithm_parameters. Omit selection for MCTS. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice as algorithm_parameters.preset. Reuse start_key on retry. For local_repository, omit approval.workspace to request the upload manifest, then resend with the returned approval only after user consent. Acceptance returns a run ID.",
-                scoped_start_schema(scope),
-            ),
             RunAction::Follow => (
                 "Follow an accepted run in this conversation. Show text verbatim, then repeat with next_sequence until terminal or detached. Stopping observation leaves the run active.",
                 json!({"type":"object","properties":{"run_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":MAX_PAGE_SIZE}},"required":["run_id"],"additionalProperties":false}),
             ),
             RunAction::Command => (
-                "Run an xg-go command or query using the user's command text. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator.",
-                json!({"type":"object","properties":{"command":{"type":"string"}},
-                    "required":["command"],"additionalProperties":false}),
+                "Run an xg-go command or query using the user's command text. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. Use start_key for retries. Show confirmation details and wait for consent before appending --confirm TOKEN.",
+                command_schema(scope),
             ),
             RunAction::List => (
                 "List runs using the run application's session filter and pagination.",
@@ -449,7 +425,7 @@ fn build_start_schema() -> Value {
             )
         });
     config["properties"]["algorithm"]["description"] =
-        json!("Full algorithm configuration. If supplied with top-level algorithm or algorithm_parameters, the corresponding values must agree.");
+        json!("Full algorithm configuration. If supplied with --algorithm or algorithm_parameters, the corresponding values must agree.");
     schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
     schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
     fn close_objects(schema: &mut Value) {
@@ -466,7 +442,7 @@ fn build_start_schema() -> Value {
     schema
 }
 
-fn scoped_start_schema(scope: StartScope) -> Value {
+fn command_schema(scope: StartScope) -> Value {
     let mut schema = start_schema().clone();
     let sources = &mut schema["properties"]["code_source"];
     sources["oneOf"]
@@ -474,10 +450,6 @@ fn scoped_start_schema(scope: StartScope) -> Value {
         .expect("code source variants")
         .retain_mut(
             |variant| match (scope, variant["properties"]["kind"]["enum"][0].as_str()) {
-                (StartScope::BoundSession, Some("snapshot")) => {
-                    variant["properties"]["state_id"] = json!({"const":"session_workspace"});
-                    true
-                }
                 (StartScope::Stdio | StartScope::Http { .. }, Some("task")) => true,
                 (
                     StartScope::Stdio
@@ -489,16 +461,17 @@ fn scoped_start_schema(scope: StartScope) -> Value {
                 _ => false,
             },
         );
-    if matches!(scope, StartScope::BoundSession) {
-        schema["properties"]["approval"]["properties"]
-            .as_object_mut()
-            .unwrap()
-            .remove("workspace");
-        schema["properties"]
-            .as_object_mut()
-            .unwrap()
-            .remove("source_session");
+    let fields = schema["properties"].as_object_mut().unwrap();
+    for key in ["approval", "goal", "algorithm"] {
+        fields.remove(key);
     }
+    if matches!(scope, StartScope::BoundSession) {
+        fields.remove("code_source");
+        fields.remove("source_session");
+    }
+    fields.insert("command".into(), json!({"type":"string"}));
+    schema["required"] = json!(["command"]);
+    schema["title"] = json!("Command");
     schema
 }
 

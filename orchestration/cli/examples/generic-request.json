@@ -18,6 +18,5 @@
         "task": {"mode": "generic", "arguments": {}}
       }
     }
-  },
-  "approval": {}
+  }
 }

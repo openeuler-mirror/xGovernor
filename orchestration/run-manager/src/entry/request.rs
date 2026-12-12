@@ -39,7 +39,7 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
 pub fn normalize_start_request(
     mut value: Value,
     cli_name: Option<&str>,
-    parameters: Option<Map<String, Value>>,
+    options: Option<Map<String, Value>>,
     deployment: Option<&Configuration>,
 ) -> Result<StartRequest, RunError> {
     orchestration_mcp::validate_start_fields(&value)?;
@@ -57,14 +57,23 @@ pub fn normalize_start_request(
         return Err(invalid_start("--algorithm conflicts with algorithm"));
     }
     let name = name.as_deref().or(cli_name);
-    let parameters = fields
+    let mut parameters = fields
         .remove("algorithm_parameters")
         .map(|parameters| {
             serde_json::from_value::<Map<String, Value>>(parameters)
                 .map_err(|_| invalid_start("algorithm_parameters must be an object"))
         })
-        .transpose()?
-        .or(parameters);
+        .transpose()?;
+    if let Some(options) = options {
+        let merged = parameters.get_or_insert_with(Map::new);
+        for (key, value) in options {
+            if merged.insert(key.clone(), value).is_some() {
+                return Err(invalid_start(&format!(
+                    "repeated algorithm parameter {key}"
+                )));
+            }
+        }
+    }
     let task = value["code_source"]["task"].as_str().unwrap_or("generic");
     let network = deployment
         .and_then(|config| config.task(task))
