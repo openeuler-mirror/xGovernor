@@ -2861,7 +2861,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         use std::{future::poll_fn, sync::atomic::Ordering, task::Poll};
 
         use orchestration_backend_own::OwnBackend;
-        use platform_agent_opencode::OpenCodeRuntime;
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
             e2b::E2bProvider,
@@ -2888,7 +2887,9 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let provider = Arc::new(E2bProvider::new());
         let own = OwnBackend::open(
             &dir.path().join("backend.sqlite"),
-            Arc::new(OpenCodeRuntime::new("unused")),
+            Arc::new(platform_agent_acp::AcpRuntime::new(
+                xg_opencode_acp::OpenCodeAgent::new("unused"),
+            )),
             Arc::new(InstanceManager::new(
                 provider.clone(),
                 provider,

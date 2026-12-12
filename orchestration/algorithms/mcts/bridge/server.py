@@ -35,13 +35,7 @@ class LifecycleServer:
             self.transport.send(payload)
 
     def _handle_wait_async(self, request_id, params):
-        """Run plugin.wait off the serve loop so host.* RPC replies stay readable.
-
-        The serve loop is the only stdin reader. Blocking it inside registry.wait
-        (up to the 30s schema cap) leaves host.fork / host.agent_turn responses
-        sitting unread, which shows up as a ~30s gap between session create and
-        the first prompt even though the OpenCode HTTP calls themselves are fast.
-        """
+        """Run plugin.wait off the serve loop so host.* RPC replies stay readable."""
         try:
             value = self.registry.wait(
                 params['run_id'],

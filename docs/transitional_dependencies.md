@@ -4,8 +4,8 @@ The xiaoO adapter launches the external `xiaoo acp` subcommand and communicates
 with it over ACP v1 on stdio. Deployments use a pinned preview build until a
 compatible release is available. See the [xiaoO ACP adapter setup](../platform/agents/xiaoo/README.md).
 
-The legacy OpenCode host stays within `orchestration/legacy`. Its algorithm
-and task dependencies retire with that host.
+For OpenCode, install `xg-opencode-acp` alongside `xg-go` and make sure
+`opencode` is on your `PATH`. The `xg-go` package includes the adapter.
 
 The adapters use `platform/agents/support` for the host bridge and execution
 context. Pi tests use test-only dependencies on `session/core` and

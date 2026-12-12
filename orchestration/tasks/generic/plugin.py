@@ -25,7 +25,6 @@ MODES.register(
         oracle_rel_path=ORACLE_PATH,
         oracle_host_name=ORACLE_PATH.rsplit("/", 1)[-1],
         exclude_oracle_from_patch=True,
-        runtime_backend="docker",
         configure_cli=configure_cli,
         snapshot_scoring_oracle=True,
         evaluation_checks=scorer.checks,

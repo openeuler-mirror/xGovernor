@@ -15,7 +15,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-mult
 async-trait.workspace = true
 axum.workspace = true
 platform-agent-acp = { path = "../../agents/acp" }
-platform-agent-opencode = { path = "../../agents/opencode" }
 platform-agent-xiaoo = { path = "../../agents/xiaoo" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }

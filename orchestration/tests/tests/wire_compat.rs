@@ -50,7 +50,7 @@ fn cancel_results_pass_existing_host_client_validator() {
         status: CancelJobStatus::Stopped,
     });
     algorithm(
-        "from xgovernor_mcts.engine.mcts_protocol import validate_result\nvalidate_result('host.cancel_job', json.load(sys.stdin))",
+        "from xgovernor_sdk.protocol import validate_result\nvalidate_result('host.cancel_job', json.load(sys.stdin))",
         Some(&serde_json::to_string(&result).unwrap()),
     );
 }

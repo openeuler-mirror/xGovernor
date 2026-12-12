@@ -8,14 +8,12 @@ use std::{
 
 use orchestration_contract::run::{RunError, RunErrorCode};
 use platform_agent_acp::AcpRuntime;
-use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_xiaoo::XiaooRuntime;
-use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeExtensions};
+use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind};
 use platform_execution::{
-    admit_executable, AdmittedExecutable, ExecutableRequirement, VersionRequirement,
-    EXECUTABLE_PROBE_TIMEOUT,
+    admit_executable, AdmittedExecutable, VersionRequirement, EXECUTABLE_PROBE_TIMEOUT,
 };
-use serde_json::json;
+use xg_opencode_acp::{OpenCodeAgent, MIN_OPENCODE_VERSION};
 
 use crate::{config::*, Result};
 
@@ -73,7 +71,7 @@ pub(super) async fn admit(
         version: None,
         build_commit: None,
     };
-    let admitted = admit_installation(&identity, supported_installation(kind).as_ref()).await?;
+    let admitted = admit_installation(&identity).await?;
     identity.executable = admitted.path;
     if kind == SolverAgentKind::Opencode {
         identity.version = Some(admitted.identity.version);
@@ -82,58 +80,39 @@ pub(super) async fn admit(
     Ok(identity)
 }
 
-pub(super) fn legacy(backend: &BackendDescriptor) -> Result<SolverIdentity> {
-    let executable = match (&backend.e2b, &backend.docker) {
-        (Some(e2b), None) => &e2b.opencode_executable,
-        (None, Some(docker)) => &docker.opencode_executable,
-        _ => return Err("run has no recorded solver".into()),
-    };
-    Ok(legacy_opencode(executable))
-}
-
-pub(super) fn legacy_opencode(executable: &Path) -> SolverIdentity {
+// Reaping a run without a recorded solver does not launch a process.
+pub(super) fn cleanup_identity() -> SolverIdentity {
     SolverIdentity {
         kind: SolverAgentKind::Opencode,
-        executable: executable.into(),
+        executable: "opencode".into(),
         version: None,
         build_commit: None,
     }
 }
 
 pub(super) async fn verify(identity: &SolverIdentity) -> Result<()> {
-    let expected = supported_installation(identity.kind);
-    if expected.as_ref().is_some_and(|expected| {
-        identity.version.as_deref().is_some_and(|version| {
-            !expected.version.satisfied_by(version)
-                || identity.build_commit != expected.build_commit
+    if identity.kind == SolverAgentKind::Opencode
+        && identity.version.as_deref().is_some_and(|version| {
+            !VersionRequirement::AtLeast(MIN_OPENCODE_VERSION.into()).satisfied_by(version)
+                || identity.build_commit.is_some()
         })
-    }) {
+    {
         return Err(RunError::new(
             RunErrorCode::BackendUnavailable,
-            "Recorded solver version or build commit is unsupported",
+            "Recorded OpenCode version or build commit is unsupported",
         )
         .into());
     }
-    admit_installation(identity, expected.as_ref()).await?;
+    admit_installation(identity).await?;
     Ok(())
 }
 
-fn supported_installation(kind: SolverAgentKind) -> Option<ExecutableRequirement> {
-    (kind == SolverAgentKind::Opencode).then(|| ExecutableRequirement {
-        version: VersionRequirement::AtLeast(MIN_OPENCODE_VERSION.into()),
-        build_commit: None,
-    })
-}
-
-async fn admit_installation(
-    identity: &SolverIdentity,
-    expected: Option<&ExecutableRequirement>,
-) -> Result<AdmittedExecutable> {
+async fn admit_installation(identity: &SolverIdentity) -> Result<AdmittedExecutable> {
     let adapter = runtime(identity, None, &Default::default(), None);
     let probe = adapter
         .executable_probe()
         .map_err(|error| RunError::new(RunErrorCode::BackendUnavailable, format!("{error:?}")))?;
-    let admitted = admit_executable(probe, expected, Instant::now() + EXECUTABLE_PROBE_TIMEOUT)
+    let admitted = admit_executable(probe, None, Instant::now() + EXECUTABLE_PROBE_TIMEOUT)
         .await
         .map_err(|error| {
             let mut message = error.message;
@@ -168,9 +147,7 @@ pub(super) fn runtime(
                 .into_iter()
                 .flat_map(|r| r.values())
                 .filter_map(|role| role["model"].as_str());
-            let mut agent = OpenCodeRuntime::new(&identity.executable)
-                .with_limits(limits.agent())
-                .with_role_models(models);
+            let mut agent = OpenCodeAgent::new(&identity.executable).with_role_models(models);
             if let Some(model) = run.and_then(|run| run.opencode_model.as_ref()) {
                 agent = agent.with_model(&model.provider_id, &model.id, model.variant.as_deref());
             }
@@ -180,27 +157,15 @@ pub(super) fn runtime(
             }))
         }
         SolverAgentKind::Xiaoo => Arc::new(AcpRuntime::new(
-            XiaooRuntime::with_caller_deadline(&identity.executable).with_limits(limits.agent()),
+            XiaooRuntime::with_executable(&identity.executable).with_limits(limits.agent()),
         )),
     }
-}
-
-pub(super) fn bootstrap(kind: SolverAgentKind) -> RuntimeExtensions {
-    let mut extensions = RuntimeExtensions::default();
-    if kind == SolverAgentKind::Xiaoo {
-        let options = json!({
-                "system_prompt": "Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available.",
-                "allow_interaction": false,
-        });
-        extensions.insert("xiaoo".into(), options);
-    }
-    extensions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn selection_prefers_override_then_config_then_available_default() -> Result<()> {
@@ -210,8 +175,8 @@ mod tests {
         let path = Some(directory.path().as_os_str());
         let opencode = directory.path().join("opencode");
         let xiaoo = directory.path().join("xiaoo");
-        write_fixture(&opencode, Opencode, "2.4.0", true)?;
-        write_fixture(&xiaoo, Xiaoo, "9.9.9", true)?;
+        write_fixture(&opencode)?;
+        write_fixture(&xiaoo)?;
         assert_eq!(select(Some(Xiaoo), Some(Opencode), path)?.0, Xiaoo);
         assert_eq!(select(Some(Opencode), Some(Xiaoo), path)?.0, Opencode);
         assert_eq!(select(None, Some(Xiaoo), path)?.0, Xiaoo);
@@ -220,125 +185,111 @@ mod tests {
         assert_eq!(select(None, None, path)?.0, Xiaoo);
         for (explicit, configured) in [(Some(Opencode), Some(Xiaoo)), (None, Some(Opencode))] {
             let error = select(explicit, configured, path).unwrap_err();
-            assert!(error.to_string().contains("OpenCode was not found on PATH"));
+            assert_eq!(
+                error.downcast_ref::<RunError>().map(|e| e.code),
+                Some(RunErrorCode::BackendUnavailable)
+            );
         }
         fs::remove_file(xiaoo)?;
         let error = select(None, None, path).unwrap_err();
-        assert!(error.to_string().contains("Install OpenCode or xiaoO"));
+        assert_eq!(
+            error.downcast_ref::<RunError>().map(|e| e.code),
+            Some(RunErrorCode::BackendUnavailable)
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn executable_admission_rejects_invalid_installations_for_both_solvers() -> Result<()> {
+    async fn executable_admission_checks_both_solvers() -> Result<()> {
+        use crate::entry::tests::ACP_PROBE;
+        use std::{os::unix::fs::symlink, time::Duration};
+        use SolverAgentKind::{Opencode, Xiaoo};
+
         let root = tempfile::tempdir()?;
-        let executable = root.path().join("solver");
-        for kind in [SolverAgentKind::Opencode, SolverAgentKind::Xiaoo] {
-            let expected = supported_installation(kind);
-            let mut identity = legacy_opencode(Path::new("relative"));
-            identity.kind = kind;
-            for (path, rejection) in [
-                (Path::new("relative"), ExecutionFailureKind::InvalidRequest),
-                (&root.path().join("missing"), ExecutionFailureKind::NotFound),
-                (&executable, ExecutionFailureKind::BindingConflict),
-            ] {
-                if rejection == ExecutionFailureKind::BindingConflict {
-                    write_fixture(&executable, kind, "1.0.0", false)?;
+        let path = root.path();
+        let wrapper = path.join("xg-opencode-acp");
+        write_fixture(&wrapper)?;
+        for kind in [Opencode, Xiaoo] {
+            let executable = path.join(kind.command());
+            let identity = SolverIdentity {
+                kind,
+                executable: executable.clone(),
+                version: None,
+                build_commit: None,
+            };
+            let error = verify(&identity).await.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("command -v {}", kind.command())),
+                "{error}"
+            );
+
+            let probe = |program: &Path| -> Box<dyn AgentRuntime> {
+                match kind {
+                    Opencode => Box::new(AcpRuntime::new(
+                        OpenCodeAgent::new(program).with_wrapper(wrapper.clone()),
+                    )),
+                    Xiaoo => Box::new(AcpRuntime::new(XiaooRuntime::with_executable(program))),
                 }
-                identity.executable = path.into();
-                let adapter = runtime(&identity, None, &Default::default(), None);
-                let error = admit_executable(
-                    adapter.executable_probe().unwrap(),
-                    expected.as_ref(),
-                    Instant::now() + EXECUTABLE_PROBE_TIMEOUT,
-                )
+            };
+            let relative = probe(Path::new(kind.command()));
+            let deadline = || Instant::now() + EXECUTABLE_PROBE_TIMEOUT;
+            let error = admit_executable(relative.executable_probe().unwrap(), None, deadline())
                 .await
                 .unwrap_err();
-                let rejection = if kind == SolverAgentKind::Xiaoo
-                    && rejection == ExecutionFailureKind::BindingConflict
-                {
-                    ExecutionFailureKind::WorkerUnavailable
-                } else {
-                    rejection
-                };
-                assert_eq!(error.kind, rejection, "{kind:?}: {error:?}");
-            }
+            assert_eq!(error.kind, ExecutionFailureKind::InvalidRequest);
 
-            let missing = SolverIdentity {
-                executable: root.path().join("missing"),
-                ..identity.clone()
-            };
-            let error = verify(&missing).await.unwrap_err().to_string();
-            let command = match kind {
-                SolverAgentKind::Opencode => "command -v opencode",
-                SolverAgentKind::Xiaoo => "command -v xiaoo",
-            };
-            assert!(error.contains(command), "{error}");
-            let adapter = runtime(&identity, None, &Default::default(), None);
-            let probe = adapter.executable_probe().unwrap();
-            fs::write(&executable, "#!/bin/sh\nexec sleep 30\n")?;
-            let error = admit_executable(
-                probe,
-                expected.as_ref(),
-                Instant::now() + Duration::from_secs(1),
-            )
-            .await
-            .unwrap_err();
+            let target = path.join(format!("{}-bin", kind.command()));
+            write_fixture(&target)?;
+            symlink(&target, &executable)?;
+            let runtime = probe(&executable);
+            let probe = runtime.executable_probe().unwrap();
+            fs::write(&target, "#!/bin/sh\nexec sleep 30\n")?;
+            let error = admit_executable(probe, None, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap_err();
             assert_eq!(
                 error.kind,
                 ExecutionFailureKind::DeadlineExceeded,
                 "{kind:?}"
             );
 
-            let version = match kind {
-                SolverAgentKind::Opencode => {
-                    identity.version = Some(MIN_OPENCODE_VERSION.into());
-                    "2.4.0"
-                }
-                SolverAgentKind::Xiaoo => "9.9.9",
+            let (bad, good, rejection) = match kind {
+                Opencode => (
+                    "#!/bin/sh\necho 'opencode v2.2.6'\n".into(),
+                    "#!/bin/sh\necho 'opencode v2.4.0'\n".into(),
+                    ExecutionFailureKind::BindingConflict,
+                ),
+                Xiaoo => (
+                    ACP_PROBE.replace("MODE", "controlled-text"),
+                    ACP_PROBE.replace("MODE", "controlled-coding"),
+                    ExecutionFailureKind::WorkerUnavailable,
+                ),
             };
-            write_fixture(&executable, kind, version, true)?;
-            verify(&identity).await?;
-            let admitted = admit_installation(&identity, expected.as_ref()).await?;
-            assert_eq!(admitted.path, executable.canonicalize()?);
+            fs::write(&target, bad)?;
+            assert_eq!(
+                admit_executable(probe, None, deadline())
+                    .await
+                    .unwrap_err()
+                    .kind,
+                rejection
+            );
+            assert!(admit(Some(kind), None, Some(path.as_os_str()))
+                .await
+                .is_err());
+            fs::write(&target, good)?;
+            let admitted = admit_executable(probe, None, deadline()).await.unwrap();
+            assert_eq!(admitted.path, target.canonicalize()?);
             assert_eq!(
                 admitted.identity.version,
-                if kind == SolverAgentKind::Xiaoo {
-                    ""
-                } else {
-                    version
-                }
+                if kind == Opencode { "2.4.0" } else { "" }
             );
             assert_eq!(admitted.identity.build_commit, None);
         }
         Ok(())
     }
 
-    fn write_fixture(
-        path: &Path,
-        kind: SolverAgentKind,
-        version: &str,
-        compatible: bool,
-    ) -> Result<()> {
-        let script = match kind {
-            SolverAgentKind::Opencode => format!("#!/bin/sh\nprintf 'opencode v{version}\\n'\n"),
-            SolverAgentKind::Xiaoo => {
-                let response = json!({
-                    "jsonrpc": "2.0", "id": 1,
-                    "result": {
-                        "protocolVersion": 1,
-                        "agentInfo": {"name": "xiaoo", "version": version},
-                        "agentCapabilities": {"loadSession": true, "_meta": {
-                            "org.openeuler.xiaoo/acp": {
-                                "mode": if compatible { "controlled-coding" } else { "controlled-text" },
-                                "state": {"format": "xiaoo-acp-conversation", "readVersions": [1], "writeVersions": [1]}
-                            }
-                        }}
-                    }
-                });
-                format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{response}'\n")
-            }
-        };
-        fs::write(path, script)?;
+    fn write_fixture(path: &Path) -> Result<()> {
+        fs::write(path, "#!/bin/sh\n")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }

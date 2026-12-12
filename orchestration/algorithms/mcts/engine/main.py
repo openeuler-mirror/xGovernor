@@ -5,7 +5,6 @@ wire data and intentionally has no benchmark-specific mode field.
 """
 from __future__ import annotations
 import argparse
-from functools import partial
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_sdk.stdio_transport import StdioTransport
 from xgovernor_mcts.bridge.server import LifecycleServer
@@ -19,8 +18,6 @@ def main(argv=None):
     if not preliminary.mode:
         parser.error('--mode is required for a production benchmark server')
     spec = MODES.get(preliminary.mode)
-    if spec.runtime_backend == 'opencode':
-        parser.error(f'{spec.id} requires xgovernor_opencode_host.run_opencode_mcts run --mode {spec.id}')
     if spec.configure_cli:
         spec.configure_cli(parser)
     args = parser.parse_args(argv)
@@ -30,7 +27,7 @@ def main(argv=None):
     LifecycleServer(
         StdioTransport(),
         RunRegistry(),
-        executor_factory=partial(RunExecutor, legacy_host_timeouts=False),
+        executor_factory=RunExecutor,
         strategy_factory=strategy_factory,
     ).serve_forever()
 if __name__=='__main__': main()

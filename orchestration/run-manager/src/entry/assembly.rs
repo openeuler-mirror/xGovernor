@@ -74,7 +74,6 @@ pub(super) async fn assemble(
         &config.limits,
         Some(run_config),
     );
-    let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();
     let store = directory.join("backend.sqlite");
     let (mut own, manager) = if let Some(e2b) = &descriptor.e2b {
@@ -102,7 +101,7 @@ pub(super) async fn assemble(
             grants(true),
             policy,
             llm,
-            bootstrap,
+            Default::default(),
         )?;
         if resolve_files {
             own.record_recovery_connection(&e2b_recovery_descriptor(e2b))?;
@@ -132,7 +131,7 @@ pub(super) async fn assemble(
             grants(false),
             policy,
             None,
-            bootstrap,
+            Default::default(),
             provider,
             source.to_str().ok_or("worktree path must be UTF-8")?.into(),
         )?;
@@ -178,7 +177,7 @@ pub(super) async fn assemble(
             grants(false),
             policy,
             llm,
-            bootstrap,
+            Default::default(),
             &provider,
         )
         .await
@@ -261,7 +260,6 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
             let options = e2b_provider_options(settings, true, None)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 Arc::new(E2bProvider::new().with_cleanup_options(options)),
-                solver::legacy_opencode(&settings.opencode_executable),
                 deployment_db(),
                 e2b_recovery_descriptor(settings),
             ))
@@ -316,7 +314,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 .as_ref()
                 .and_then(|(_, identity)| identity.as_ref())
                 .cloned()
-                .unwrap_or_else(|| solver::legacy_opencode(Path::new("opencode")));
+                .unwrap_or_else(solver::cleanup_identity);
             match OwnBackend::reap_local_run(
                 &path,
                 id,
@@ -338,7 +336,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                         let Some(_lock) = orchestration_backend_own::lock_run(&path)? else {
                             return Ok(0);
                         };
-                        platform_agent_opencode::OpenCodeRuntime::reap_run_directory(&path)
+                        xg_opencode_acp::OpenCodeAgent::reap_run_directory(&path)
                     })();
                     if let Err(error) = cleanup {
                         results.push(
@@ -347,12 +345,10 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     }
                 }
             }
-            if let Some(Ok((provider, legacy, db, descriptor))) = &e2b {
-                let identity = match recorded {
-                    Some((Some(BackendKind::E2b), Some(identity))) => identity,
-                    Some((Some(kind), _)) if kind != BackendKind::E2b => continue,
-                    _ => legacy.clone(),
-                };
+            if let Some(Ok((provider, db, descriptor))) = &e2b {
+                if matches!(recorded, Some((Some(kind), _)) if kind != BackendKind::E2b) {
+                    continue;
+                }
                 match OwnBackend::reap_expired_e2b(
                     &path,
                     db,
@@ -360,7 +356,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     OWN_BACKEND_OWNER,
                     descriptor,
                     provider.clone(),
-                    solver::runtime(&identity, None, &config.limits, None),
+                    solver::runtime(&local_solver, None, &config.limits, None),
                 )
                 .await
                 {

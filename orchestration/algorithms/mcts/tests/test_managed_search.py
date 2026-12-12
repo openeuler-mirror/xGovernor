@@ -357,13 +357,16 @@ class ManagedSearchTests(unittest.TestCase):
                                         "Work inside the repository with the tools available to you."
                                     ))
                                 else:
-                                    self.assertEqual(payload["input"], (
-                                        "Continue the previous attempt based on the verification results below.\n\n"
-                                        "score=1.0\n\nPASS checked\n\n"
-                                        "Fix the product code if necessary.\n"
-                                        "If you identify a checker defect, report it to the Author using <query>.\n\n"
-                                        "Keep the original task requirements."
+                                    prompt = payload["input"]
+                                    self.assertEqual(payload["profile"], "solver-step")
+                                    self.assertTrue(prompt.startswith(
+                                        "Continue the previous attempt based on the verification results below."
                                     ))
+                                    self.assertIn("score=1.0\n\nPASS checked", prompt)
+                                    self.assertIn("Fix the product code if necessary.", prompt)
+                                    self.assertIn("If you identify a checker defect, report it to the Author using <query>.", prompt)
+                                    self.assertTrue(prompt.endswith("Keep the original task requirements."))
+                                    self.assertNotIn(params["goal"], prompt)
                             usage = (
                                 {"observed_total_tokens": 1}
                                 if payload["idempotency_key"].endswith(":solve") and solver_turns == 2

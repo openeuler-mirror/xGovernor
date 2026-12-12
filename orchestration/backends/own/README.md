@@ -68,8 +68,13 @@ Special files are rejected. Over-limit exports never publish a partial
 destination. Exported artifacts survive `reclaim_run`. Reclamation waits for
 running work and retains unknown resource and operation identities.
 
-Hosts pass OpenCode as the runtime implementation. The execution layer
-supplies the run-owned operation backend, and the adapter owns operation token
-and turn generations. Restores receive the current host model configuration
-and environment credential reference explicitly; credentials are not restored
-from snapshots. Model overrides are not sent during a turn.
+Use `--agent opencode` or `--agent xiaoo` with `xg-go run` to choose the solver.
+Sign in with that Agent before starting or resuming a run. Snapshots do not
+include credentials.
+
+To choose a model for a role, set `algorithm_parameters.mcts.roles` in the
+[configuration file](../../../docs/configuration.md). The Agent switches
+models before that role's turn. Without a selection, the role uses the message
+model and variant from when the same Agent initiated the task, including after
+snapshot recovery. If no applicable source is available, it falls back to the
+Agent default.

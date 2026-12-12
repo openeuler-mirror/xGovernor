@@ -2,7 +2,6 @@
 use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
-use platform_agent_opencode::OpenCodeRuntime;
 use platform_contracts_sandbox::ProviderKind;
 use platform_sandbox::{
     docker::{DockerConfig, DockerProvider},
@@ -11,9 +10,10 @@ use platform_sandbox::{
 };
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
+use xg_opencode_acp::OpenCodeAgent;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires local Linux Docker, a SWE image, OpenCode and host model credentials"]
+#[ignore = "requires local Linux Docker, a SWE image, OpenCode, COMPAT_OPENCODE_ACP and host model credentials"]
 async fn execution_interface_on_docker() {
     let root = PathBuf::from(std::env::var("OWN_DOCKER_STATE_DIR").unwrap());
     let owner = std::env::var("OWN_RESOURCE_OWNER").unwrap_or_else(|_| "docker-compat".into());
@@ -29,21 +29,10 @@ async fn execution_interface_on_docker() {
         ProviderKind("docker".into()),
         InstanceManagerConfig::new(max_containers),
     ));
-    let runtime = Arc::new(OpenCodeRuntime::new(
-        std::env::var_os("OPENCODE_EXECUTABLE").unwrap(),
+    let runtime = Arc::new(platform_agent_acp::AcpRuntime::new(
+        OpenCodeAgent::new(std::env::var_os("OPENCODE_EXECUTABLE").unwrap())
+            .with_wrapper(std::env::var_os("COMPAT_OPENCODE_ACP").unwrap().into()),
     ));
-    let llm = platform_contracts_agent::ResolvedModel {
-        profile: "solver".into(),
-        revision: 1,
-        provider: "deepseek".into(),
-        model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
-        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
-        api: platform_contracts_agent::LlmApi::OpenaiCompletions,
-        capabilities: None,
-        credential: platform_contracts_agent::ModelCredential::new(
-            std::env::var("MODEL_API_KEY").unwrap().into_bytes(),
-        ),
-    };
     for case in [
         "prepare_root",
         "renew_run_lease",
@@ -104,7 +93,7 @@ async fn execution_interface_on_docker() {
             ]
             .into(),
             NetworkPolicy::Offline,
-            Some(llm.clone()),
+            None,
             Default::default(),
             &provider,
         )

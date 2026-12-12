@@ -322,33 +322,25 @@ async fn caller_deadline_stops_the_native_turn() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("xiaoo");
     fixture(&binary, "4.0.0-fixture");
-    let solver = XiaooRuntime::with_caller_deadline(&binary);
     let session = Arc::new(XiaooRuntime::with_executable(&binary));
 
-    let mut pending = Vec::new();
-    for (id, runtime) in [("solver", &solver), ("session", session.as_ref())] {
-        let context = RuntimeExecutionContext {
-            network_policy: AgentNetworkPolicy::Offline,
-            operation_backend: platform_sandbox::local::local_backend(
-                dir.path().into(),
-                None,
-                None,
-                None,
-            )
-            .unwrap(),
-        };
-        runtime.start(start(id, None), context).await.unwrap();
-        let mut events = runtime.submit_turn(request(id, "wait")).await.unwrap();
-        let started = timeout(Duration::from_secs(5), events.recv())
-            .await
-            .unwrap();
-        assert!(
-            matches!(started, Some(RuntimeEvent::OutputDelta { delta, .. }) if delta == "ready")
-        );
-        pending.push(events);
-    }
-    let mut session_events = pending.pop().unwrap();
-    let mut solver_events = pending.pop().unwrap();
+    let id = "session";
+    let context = RuntimeExecutionContext {
+        network_policy: AgentNetworkPolicy::Offline,
+        operation_backend: platform_sandbox::local::local_backend(
+            dir.path().into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    };
+    session.start(start(id, None), context).await.unwrap();
+    let mut session_events = session.submit_turn(request(id, "wait")).await.unwrap();
+    let started = timeout(Duration::from_secs(5), session_events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(started, Some(RuntimeEvent::OutputDelta { delta, .. }) if delta == "ready"));
 
     pause();
     advance(Duration::from_secs(601)).await;
@@ -356,7 +348,6 @@ async fn caller_deadline_stops_the_native_turn() {
         session_events.try_recv(),
         Err(TryRecvError::Empty)
     ));
-    assert!(matches!(solver_events.try_recv(), Err(TryRecvError::Empty)));
 
     let gate = Arc::new(platform_execution::TurnGate::default());
     gate.claim("session", "wait").unwrap();
@@ -388,16 +379,6 @@ async fn caller_deadline_stops_the_native_turn() {
             && error.details["observed_usage"]["input_tokens"] == 7));
     assert!(session.check_alive("session").await.unwrap());
 
-    solver
-        .cancel(RuntimeCancelRequest {
-            runtime_id: "solver".into(),
-            turn_id: Some("wait".into()),
-        })
-        .await
-        .unwrap();
-    let (_, terminal) = terminal_output(solver_events).await;
-    assert!(matches!(terminal, RuntimeEvent::Failed { error, .. } if error.code == "cancelled"));
-    assert!(solver.check_alive("solver").await.unwrap());
     assert!(matches!(
         turn(&session, "session", "follow up").await.1,
         RuntimeEvent::Completed {
@@ -405,7 +386,6 @@ async fn caller_deadline_stops_the_native_turn() {
             ..
         }
     ));
-    solver.stop("solver").await.unwrap();
     session.stop("session").await.unwrap();
 }
 

@@ -5,7 +5,6 @@ import os
 import socket
 import sys
 import tomllib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -69,75 +68,6 @@ def xiaoo():
         send(id=request["id"], result=result)
 
 
-def opencode():
-    if sys.argv[1:] == ["--version"]:
-        print("opencode v" + settings["version"])
-        return
-    if sys.argv[1:4] == ["api", "GET", "/api/config"]:
-        print(json.dumps([{"path": str(origin / "opencode.json"),
-                           "info": {"model": {"providerID": "fixture", "model": "test"},
-                                    "providers": {"fixture": {"settings": {"apiKey": "fixture-key"}}}}}]))
-        return
-    if sys.argv[1:3] == ["auth", "list"]:
-        print("[]")
-        return
-    if sys.argv[1:3] == ["auth", "export"]:
-        print("[]")
-        return
-    if sys.argv[1:3] == ["auth", "import"]:
-        sys.stdin.read()
-        print("Imported 1 credential")
-        return
-    config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-    bridge = os.environ["XG_OPERATION_URL"]
-    tmp = Path(os.environ["TMPDIR"])
-    if fail_start:
-        record(tmp.parent, bridge)
-    Path(os.environ["XDG_DATA_HOME"], "opencode").mkdir()
-
-    class Handler(BaseHTTPRequestHandler):
-        def send_json(self, body, status=200):
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(body).encode())
-
-        def do_GET(self):
-            if not self.headers.get("Authorization"):
-                return self.send_json({}, 401)
-            if self.path == "/api/info":
-                return self.send_json({
-                    "version": settings["version"], "urls": [url],
-                    "capabilities": {"persistentPty": True}, "paths": {"tmp": str(tmp)},
-                })
-            if self.path == "/api/plugin":
-                return self.send_json({"data": [
-                    {"id": plugin, "state": {"status": "active"}}
-                    for plugin in config["plugins"] if not plugin.startswith("-")
-                ]})
-            if self.path == "/api/experimental/session/fixture/export":
-                return self.send_json({"data": {"info": {"id": "fixture"}, "messages": []}})
-            assert self.path == "/api/agent/build"
-            self.send_json({"data": config["agents"]["build"]})
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            assert self.path == "/api/session"
-            self.send_json({"data": {} if fail_start else {"id": "fixture"}})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    url = f"http://127.0.0.1:{server.server_port}"
-    tools = ["shell", "read", "write", "edit", "glob", "grep"]
-    tools.extend(json.loads(os.environ["XG_OPERATION_WEB_TOOLS"]))
-    ready = Request(bridge + "/ready", data=json.dumps({"tools": tools}).encode(),
-                    headers={"Authorization": "Bearer " + os.environ["XG_OPERATION_TOKEN"],
-                             "Content-Type": "application/json"})
-    with urlopen(ready, timeout=5):
-        pass
-    print("server listening on " + url, flush=True)
-    server.serve_forever()
-
-
 def pi_echo():
     def emit(kind, **fields):
         print(json.dumps(dict(type=kind, **fields)), flush=True)
@@ -193,4 +123,4 @@ def pi():
     os.execv(executable, [executable, *sys.argv[1:]])
 
 
-{"opencode": opencode, "xiaoo": xiaoo, "pi": pi}[settings["adapter"]]()
+{"xiaoo": xiaoo, "pi": pi}[settings["adapter"]]()
