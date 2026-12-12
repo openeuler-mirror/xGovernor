@@ -238,6 +238,7 @@ function Tree(props) {
         <text fg={props.fg}>{summary()}{expanded() ? " · 点击收起" : " · 点击展开回溯"}</text>
       </box>
     </Show>
+    <Show when={result()?.patch_message}><text fg={props.fg}>{result().patch_message}</text></Show>
     <Show when={!collapsed()}>
       <Show when={error()}><text fg={props.fg}>{error()}</text></Show>
       <Show when={author()}><text fg={props.fg}>{author()}{authorActive() && running() && props.live ? " " + frames[frame()] : ""}</text></Show>

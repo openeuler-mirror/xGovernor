@@ -824,7 +824,7 @@ impl RunClient for SessionRunClient {
     async fn result_entry(&self, request: ResultRequest) -> std::result::Result<Value, String> {
         let (result, job) = self.checked_result(request).await?;
         let patch = result.patch_view.clone();
-        let mut result = json!(result);
+        let mut result = orchestration_mcp::result_value(result);
         if let Some(job) = job {
             let delivered = matches!(job.feedback, Feedback::Delivered { .. });
             result["writeback"] = json!({"delivery": job.feedback, "waiting": job.waiting});

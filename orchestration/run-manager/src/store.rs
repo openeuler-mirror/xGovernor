@@ -488,6 +488,7 @@ impl RunManager {
         }
         let record = Record {
             summary: RunSummary {
+                patch_application: None,
                 run_id: Uuid::new_v4().to_string(),
                 status: RunStatus::Accepted,
                 summary,
@@ -748,10 +749,15 @@ impl RunManager {
                     ) = (status, record.summary.backend, &record.request.code_source)
                     {
                         let patch = self.root.join(run_id).join("selected.patch");
-                        if let Some(message) = crate::application::apply(path, &patch) {
+                        let applied = crate::application::apply(path, &patch, &self.secrets);
+                        if let Some(outcome) = &applied {
                             result.summary.push('\n');
+                            let message = orchestration_mcp::follow::patch_message(outcome, None);
                             result.summary.push_str(&message);
                         }
+                        record.summary.patch_application = applied;
+                    } else {
+                        record.summary.patch_application = Some(PatchApplication::NotAttempted);
                     }
                 }
                 crate::redaction::result_fields(&mut result, &self.secrets);
@@ -1633,6 +1639,7 @@ mod tests {
             )?;
             let record = Record {
                 summary: RunSummary {
+                    patch_application: None,
                     run_id: id.into(),
                     status: RunStatus::Completed,
                     summary: String::new(),

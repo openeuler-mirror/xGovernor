@@ -1,14 +1,18 @@
 use crate::Result;
+use orchestration_contract::run::PatchApplication;
 use std::{path::Path, process::Command};
 
-pub(crate) fn apply(root: &Path, patch: &Path) -> Option<String> {
+pub(crate) fn apply(root: &Path, patch: &Path, secrets: &[String]) -> Option<PatchApplication> {
+    let redact = |path: &Path| crate::redaction::text(path.display().to_string(), secrets);
     match apply_patch(root, patch) {
-        Ok(true) => Some(format!("Applied patch: {}", patch.display())),
+        Ok(true) => Some(PatchApplication::Applied {
+            repository: redact(root),
+        }),
         Ok(false) => None,
-        Err(error) => Some(format!(
-            "Patch could not be applied: {error}. Patch: {}",
-            patch.display()
-        )),
+        Err(error) => Some(PatchApplication::Failed {
+            reason: crate::redaction::text(error.to_string(), secrets),
+            patch: redact(patch),
+        }),
     }
 }
 
@@ -29,6 +33,7 @@ fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
         }
         let output = git
             .current_dir(root)
+            .env("LC_ALL", "C")
             .arg("apply")
             .args(options)
             .arg("--")
@@ -128,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_patch_leaves_the_checkout_unchanged() -> Result<()> {
+    fn records_conflict_without_partial_changes_then_applies_after_resolution() -> Result<()> {
         let root = tempfile::tempdir()?;
         let git = |args: &[&str]| -> Result<()> {
             let status = Command::new("git")
@@ -166,14 +171,16 @@ diff --git a/b b/b
 +after
 ",
         )?;
-        let message = apply(root.path(), &patch).unwrap();
-        assert!(message.contains("patch does not apply"));
-        assert!(message.contains(patch.to_str().unwrap()));
+        use PatchApplication::{Applied, Failed};
+        let attempt = || apply(root.path(), &patch, &[]);
+        assert!(matches!(attempt(), Some(Failed { reason, .. }) if !reason.is_empty()));
         assert_eq!(std::fs::read_to_string(root.path().join("a"))?, "before\n");
         assert_eq!(
             std::fs::read_to_string(root.path().join("b"))?,
             "conflict\n"
         );
+        std::fs::write(root.path().join("b"), "before\n")?;
+        assert!(matches!(attempt(), Some(Applied { .. })));
         Ok(())
     }
 }

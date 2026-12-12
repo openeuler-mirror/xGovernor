@@ -101,7 +101,7 @@ pub trait RunClient: Send + Sync {
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
     async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
     async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
-        self.result(request).await.map(encode)
+        self.result(request).await.map(result_value)
     }
     async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
 }
@@ -343,6 +343,14 @@ impl<C: RunClient> McpServer<C> {
 
 fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T, serde_json::Error> {
     serde_json::from_value(arguments)
+}
+
+pub fn result_value(reply: ResultResponse) -> Value {
+    let mut value = encode(&reply);
+    if reply.result.is_some() && reply.failure.is_none() {
+        value["patch_message"] = follow::patch_line(&reply.run, &reply.patch_view, None).into();
+    }
+    value
 }
 
 fn encode<T: Serialize>(response: T) -> Value {
