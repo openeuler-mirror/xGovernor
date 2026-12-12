@@ -39,14 +39,17 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
     .unwrap();
     db.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET start_key='uncommitted' WHERE id='run';")
         .unwrap();
-    for args in [vec!["status", "run"], vec!["result", "run"], vec!["list"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+    let query = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .arg("--config")
             .arg(&config)
             .args(args)
             .arg("--json")
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    for args in [vec!["status", "run"], vec!["result", "run"], vec!["list"]] {
+        let output = query(&args);
         assert!(
             output.status.success(),
             "{}",
@@ -58,6 +61,17 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
             "completed"
         );
     }
+    let inline = query(&["status", "run", "--after=0", "--limit=10"]);
+    let spaced = query(&["status", "run", "--after-sequence", "0", "--limit", "10"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inline.stdout).unwrap(),
+        serde_json::from_slice::<Value>(&spaced.stdout).unwrap()
+    );
+    let invalid = query(&["status", "run", "--after_sequence", "0"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stderr).unwrap()["code"],
+        "invalid_request"
+    );
     let ids = |options: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xg-go"))
             .arg("--config")

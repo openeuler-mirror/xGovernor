@@ -80,3 +80,15 @@ test("a failed revision retains the published oracle and closes its challenge", 
   assert.equal(round.retainedVersion, 0);
   assert.equal(round.failureReason, "snapshot rejected");
 });
+
+test("follow and replay retain parent order, latest stage, retest score and selected ancestors", () => {
+  const state = R.project({ events: require("./follow-events.json") });
+  const a = state.nodes.get("a");
+  assert.deepEqual(R.layout(state).edges, [
+    { from: "root", to: "a", primary: true }, { from: "b", to: "a", primary: false },
+    { from: "root", to: "b", primary: true },
+  ]);
+  assert.equal(a.status, "completed");
+  assert.deepEqual(R.nodeScore(a), { name: "score", value: 0.9, version: "oracle-v2" });
+  assert.deepEqual(R.selectedPath(state), new Set(["a", "b", "root"]));
+});

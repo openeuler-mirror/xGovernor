@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 orchestration-contract = { path = "../contract", features = ["json-schema"] }
 schemars = "0.8.22"
-tokio = { workspace = true, features = ["io-util", "macros", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

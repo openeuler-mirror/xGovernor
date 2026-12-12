@@ -14,7 +14,8 @@ use crossterm::{
 use orchestration_mcp::{
     display::Settings,
     follow::{Follow, REFRESH},
-    RunClient, MAX_PAGE_SIZE,
+    query::DEFAULT_LIMIT,
+    RunClient,
 };
 use orchestration_run_manager::Result;
 
@@ -52,7 +53,7 @@ pub async fn run(
         client,
         run,
         after,
-        limit.unwrap_or(MAX_PAGE_SIZE),
+        limit.unwrap_or(DEFAULT_LIMIT),
         screen.is_some(),
         agent.as_deref(),
         &mut history,

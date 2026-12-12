@@ -119,7 +119,8 @@ function nodeDetail(node, turn, runStatus, result, live) {
   const nodeEnded = Replay.TERMINAL.has(node.status) || node.status?.endsWith("_failed")
   if (nodeEnded || Replay.TERMINAL.has(runStatus)) {
     if ((node.id === "root" || result?.result?.selected_candidate_id === node.id) && result) {
-      const outcome = result.failure?.message || result.result?.answer || result.result?.summary
+      const outcome = runStatus === "failed" ? result.run.summary :
+        result.result?.answer || result.result?.summary || result.run?.summary
       if (outcome) return "最终结果 · " + outcome
     }
     if (node.failure || ["failed", "interrupted", "cancelled"].includes(node.status) || node.status?.endsWith("_failed")) {
@@ -129,9 +130,8 @@ function nodeDetail(node, turn, runStatus, result, live) {
       return "最终结果 · " + Replay.STATUS_TEXT[runStatus]
     }
     const answer = node.messages.at(-1)?.summary?.trim() || turn?.reply?.trim()
-    const solution = answer?.match(/<solution>([\s\S]*?)(?:<\/solution>|$)/)?.[1]?.trim()
     const score = Replay.nodeScore(node)
-    return "最终结果 · " + (solution || answer || (score && "分数 " + Replay.formatNumber(score.value)) ||
+    return "最终结果 · " + (answer || (score && "分数 " + Replay.formatNumber(score.value)) ||
       Replay.STATUS_TEXT[node.status] || Replay.STATUS_TEXT[runStatus] || "未记录结果")
   }
   if (!live) return "已脱离 · " + (Replay.STAGE_TEXT[node.status] || statuses[node.status] || node.status)
@@ -147,6 +147,7 @@ function nodeDetail(node, turn, runStatus, result, live) {
 }
 
 function Tree(props) {
+  const [mcts, setMcts] = createSignal()
   const [graph, setGraph] = createSignal()
   const [inspectedId, setInspectedId] = createSignal()
   const [hoveredId, setHoveredId] = createSignal()
@@ -180,6 +181,7 @@ function Tree(props) {
   const [error, setError] = createSignal("")
   createEffect(() => {
     const id = props.id
+    if (!id) return
     const live = props.live
     const current = new Map(), turns = new Map()
     setTrace({ current, turns })
@@ -191,6 +193,11 @@ function Tree(props) {
       try {
         const page = await query(["status", id, "--after-sequence", String(cursor), "--limit", "128"], controller.signal)
         if (controller.signal.aborted) return
+        if (cursor === 0) {
+          const matched = isMctsPage(id, page)
+          setMcts(matched)
+          if (!matched) return
+        }
         let traceChanged = false
         for (const event of page.events) {
           if (event.sequence > cursor && recordActivity(current, turns, event)) traceChanged = true
@@ -230,7 +237,7 @@ function Tree(props) {
     refresh()
     onCleanup(() => { controller.abort(); clearTimeout(timer) })
   })
-  return <box flexDirection="column" flexShrink={0}>
+  const tree = () => <box flexDirection="column" flexShrink={0}>
     <Show when={ended()} fallback={
       <text fg={props.fg}>MCTS 树 · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
     }>
@@ -268,6 +275,15 @@ function Tree(props) {
       </Show>
     </Show>
   </box>
+  return <Show when={mcts() || !props.collapsible || props.active}>
+    <Frame fg={props.fg}>
+      <Show when={mcts()} fallback={<Show when={!props.collapsible}>
+        <text fg={props.fg}>{mcts() === false ? "该运行不是 MCTS 任务" : error() || header()}</text>
+      </Show>}>{tree()}</Show>
+      <Show when={props.active?.id} keyed>{() => <FollowPanel fg={props.fg} page={props.active?.state.metadata}
+        maxHeight={mcts() ? 3 : Infinity} />}</Show>
+    </Frame>
+  </Show>
 }
 
 function FollowPanel(props) {
@@ -287,56 +303,36 @@ function FollowPanel(props) {
   </box>
 }
 
-// OpenCode stores a submitted Markdown command as the expanded user message.
-function isNewMctsCommand(text) {
-  if (!text?.includes('Pass "mcts" as the algorithm by prepending "--algorithm mcts"')) return false
-  const args = text.match(/^Command: (.*)$/m)?.[1]?.trim()
-  return args && !/^(?:status|result|list|cancel|follow)(?:\s|$)/.test(args)
+function isMctsPage(id, page) {
+  return page.run.run_id === id && page.algorithm === "mcts"
 }
 
-function startReceipt(state) {
+function acceptedRunId(state) {
   for (const item of state.content ?? []) {
     if (item.type !== "text") continue
     try {
       const receipt = JSON.parse(item.text)
-      if (receipt?.status) return receipt
+      if (receipt?.status && !("effective" in receipt) && typeof receipt.run_id === "string") return receipt.run_id
     } catch { /* Some command responses contain display text only. */ }
   }
 }
 
-// Work backwards within this session. A new /mcts submission supersedes its
-// predecessor immediately, including the interval before the host assigns an ID.
 function sessionTree(messages) {
-  let turnEnded = false
-  let calledXgGo = false
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
-    if (message.type === "idle") {
-      turnEnded = true
-      calledXgGo = false
-    }
-    if (message.type === "user" && isNewMctsCommand(message.text)) {
-      if (turnEnded && !calledXgGo) return
-      return { pending: "等待任务受理…" }
-    }
     if (message.type !== "assistant") continue
     for (let j = message.content.length - 1; j >= 0; j--) {
       const part = message.content[j]
       if (part.type !== "tool") continue
-      if (part.name.startsWith("xg-go_") || part.name === "xg_go_live_follow") calledXgGo = true
       const state = part.state
-      const args = state.input ?? part.input ?? {}
       if (part.name === "xg_go_live_follow" || part.name === "xg-go_run_follow") {
-        const id = args.run_id ?? state.metadata?.run_id
-        if (id) return { id, tool: part, live: part.name === "xg-go_run_follow" || state.status === "running" }
+        const id = state.input?.run_id ?? part.input?.run_id ?? state.metadata?.run_id
+        if (id) return { id, tool: part, live: state.status === "running" }
       }
-      if (part.name !== "xg-go_xg_go_command" ||
-          !/(?:^|\s)--algorithm(?:=|\s+)mcts(?:\s|$)/.test(args.command ?? "")) continue
-      const receipt = startReceipt(state)
-      if (receipt?.status === "accepted" && typeof receipt.run_id === "string")
-        return { id: receipt.run_id, live: !/(?:^|\s)--detach(?:\s|$)/.test(args.command) }
-      if (receipt?.status?.endsWith("confirmation_required")) return { pending: "等待确认" }
-      if (state.status === "error") return { pending: "请求失败，请查看工具回执" }
+      if (part.name === "xg-go_xg_go_command") {
+        const id = acceptedRunId(state)
+        if (id) return { id, live: false }
+      }
     }
   }
 }
@@ -397,7 +393,7 @@ export default {
             context.ui.toast.show({ message: "请输入有效的运行 ID", variant: "error" })
             return
           }
-          context.ui.dialog.show(() => <Frame fg={context.theme.text.base}><Tree fg={context.theme.text.base} id={id} live height={Math.max(3, Math.floor(process.stdout.rows / 2) || 12)} /></Frame>)
+          context.ui.dialog.show(() => <Tree fg={context.theme.text.base} id={id} live height={Math.max(3, Math.floor(process.stdout.rows / 2) || 12)} />)
           context.ui.dialog.set({ size: "large", centered: true })
         },
       }],
@@ -406,25 +402,20 @@ export default {
       append: "session.composer.top",
       render(input) {
         const view = createMemo(() => sessionTree(context.data.session.message.list(input.sessionID)))
-        const id = () => local && view()?.id
         const active = () => {
           const part = view()?.tool
           return part?.name === "xg_go_live_follow" && part.state.status === "running" && part.state.metadata?.output && part
         }
-        return <Show when={id() || (local && view()?.pending) || active()}>
-          <Frame fg={context.theme.text.base}>
-          <Show when={local && view()?.pending}>{label => <text fg={context.theme.text.base}>MCTS 树 · {label()}</text>}</Show>
-          <Show when={id()} keyed>{run => <Tree fg={context.theme.text.base} id={run} live={view()?.live} collapsible
+        return <Show when={local ? view()?.id : active()?.id} keyed>{run =>
+          <Tree fg={context.theme.text.base} id={local && run} live={view()?.live} active={active()} collapsible
             sidebarVisible={sidebarSession() === input.sessionID}
-            registerInspector={source => {
+            registerInspector={local ? source => {
               const entry = { ...source, session: input.sessionID }
               setInspector(entry)
               onCleanup(() => setInspector(current => current === entry ? undefined : current))
-            }}
-            height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />}</Show>
-          <Show when={active()?.id} keyed>{() => <FollowPanel fg={context.theme.text.base} page={active()?.state.metadata} maxHeight={id() ? 3 : Infinity} />}</Show>
-          </Frame>
-        </Show>
+            } : undefined}
+            height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />
+        }</Show>
       },
     })
   },

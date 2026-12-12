@@ -23,7 +23,9 @@ impl Arguments {
                 *detach |= take_flag(direct, "--detach");
                 direct
             }
-            Action::Result(query) => &mut query.words,
+            Action::Status(query) | Action::Cancel(query) | Action::Result(query) => {
+                &mut query.words
+            }
             Action::List { ids, query } => {
                 *ids |= take_flag(&mut query.words, "--ids");
                 &mut query.words
@@ -208,7 +210,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     }
     let manager = if matches!(
         args.action,
-        Action::Status { .. } | Action::Result(_) | Action::List { .. }
+        Action::Status(_) | Action::Result(_) | Action::List { .. }
     ) {
         RunManager::open_read_only(&config.runs_dir)?
     } else {
@@ -222,6 +224,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     };
     let ids = matches!(args.action, Action::List { ids: true, .. });
     let query_verb = match &args.action {
+        Action::Status(_) => "status",
         Action::Cancel(_) => "cancel",
         Action::Result(_) => "result",
         Action::List { .. } => "list",
@@ -255,61 +258,50 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .manager
                 .with_solver_override(command.solver_override(agent)?);
             let client = start::McpEntry { service, config };
-            let value =
+            let (value, auto_follow) =
                 start::command(&client, command, algorithm.as_deref(), true, !args.json).await?;
             if human {
                 output::run(&value);
-                if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
+                if let Some(run) = value["run_id"].as_str().filter(|_| auto_follow && !detach) {
                     follow::run(&client, run, None, None).await?;
                 }
                 return Ok(());
             }
             value
         }
-        Action::Status {
-            run_id,
-            after_sequence,
-            limit,
-        } => {
-            let client = start::McpEntry { service, config };
-            if human {
-                return follow::run(&client, &run_id, after_sequence, limit).await;
-            }
-            let mut words = vec!["status".to_owned()];
-            if let Some(after) = after_sequence {
-                words.extend(["--after-sequence".into(), after.to_string()]);
-            }
-            if let Some(limit) = limit {
-                words.extend(["--limit".into(), limit.to_string()]);
-            }
-            words.extend(["--".into(), run_id.clone()]);
-            let mut status = Command::words(words, false)?.query(&client, None).await?;
-            if let Some(agent) = client.service.manager.solver_agent(&run_id)? {
-                status["agent"] = serde_json::to_value(agent)?;
-            }
-            status
-        }
-        Action::Cancel(query) | Action::Result(query) | Action::List { query, .. } => {
+        Action::Status(query)
+        | Action::Cancel(query)
+        | Action::Result(query)
+        | Action::List { query, .. } => {
+            use orchestration_mcp::query::Query;
             let words = std::iter::once(query_verb.to_owned())
                 .chain(query.words)
                 .collect();
             let client = start::McpEntry { service, config };
-            let command = Command::words(words, false)?;
+            let query = Command::words(words, false)?.into_query(None)?;
+            if let Query::Status(req, snapshot) = &query {
+                if human {
+                    let after = (!snapshot).then_some(req.after_sequence);
+                    return follow::run(&client, &req.run_id, after, Some(req.limit)).await;
+                }
+            }
             if ids {
-                let request = command.list_request()?;
+                let Query::List(request) = query else {
+                    unreachable!()
+                };
                 let page = client.service.manager.list_recent_runs(request)?;
                 for run in page.runs {
                     println!("{}", run.run_id);
                 }
                 return Ok(());
             }
-            let mut value = command.query(&client, None).await?;
-            if !human && query_verb == "result" {
+            let mut value = query.execute(&client, false).await?;
+            if !human {
                 value.as_object_mut().unwrap().remove("display");
             }
             match (human, query_verb) {
                 (true, "result") => return output::result(&client, value).await,
-                (true, "list") => return output::list(&client, value).await,
+                (true, "list") => return output::list(value),
                 _ => value,
             }
         }

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use orchestration_contract::execution::Failure;
 use orchestration_contract::run::*;
-use orchestration_mcp::{McpServer, RunClient};
+use orchestration_mcp::{query::StatusPage, McpServer, RunClient};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +20,13 @@ enum Reply {
     Result(ResultResponse),
 }
 
+fn failure() -> Failure {
+    Failure {
+        code: "execution_failed".into(),
+        message: r#"algorithm failed: {"code":"NoCandidates","message":"OpenCode has no default model configured"}"#.into(),
+    }
+}
+
 #[async_trait]
 impl RunClient for &LocalClient {
     async fn command(
@@ -34,7 +41,17 @@ impl RunClient for &LocalClient {
         Some(std::path::Path::new("runs"))
     }
 
-    async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
+    async fn status(&self, request: StatusRequest) -> Result<StatusPage, String> {
+        let status = |mut page: StatusResponse| {
+            if page.run.status == RunStatus::Failed {
+                page.run = orchestration_mcp::query::summary(&page.run, Some(&failure()));
+            }
+            Ok(StatusPage {
+                page,
+                algorithm: "mcts".into(),
+                agent: None,
+            })
+        };
         let polls = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
         match self.response.clone()? {
             Reply::StatusAfterPolls(mut response) if polls <= 2 => {
@@ -46,7 +63,7 @@ impl RunClient for &LocalClient {
                     .events
                     .last()
                     .map_or(request.after_sequence, |event| event.sequence);
-                Ok(response)
+                status(response)
             }
             Reply::StatusAfterPolls(mut response) | Reply::FailedStatus(mut response) => {
                 if !response.events.is_empty() {
@@ -60,7 +77,7 @@ impl RunClient for &LocalClient {
                         .last()
                         .map_or(request.after_sequence, |row| row.sequence);
                 }
-                Ok(response)
+                status(response)
             }
             _ => panic!("unexpected action"),
         }
@@ -86,10 +103,7 @@ impl RunClient for &LocalClient {
                     continuation: None,
                     limitations: vec![],
                 }),
-                failure: (r.run.status == RunStatus::Failed).then(|| Failure {
-                    code: "execution_failed".into(),
-                    message: "OpenCode has no default model configured".into(),
-                }),
+                failure: (r.run.status == RunStatus::Failed).then(failure),
                 run: r.run,
             }),
         }
@@ -208,7 +222,28 @@ async fn failed_run_reports_the_reason_and_preserves_the_saved_patch_location() 
 }
 
 #[tokio::test]
-async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
+async fn explicit_zero_cursor_requests_the_first_hundred_events() {
+    let fixture: Vec<orchestration_contract::event::RunEvent> =
+        serde_json::from_str(include_str!("../../viewer/tests/follow-events.json")).unwrap();
+    let mut events = vec![fixture[0].clone(); 101];
+    for (index, event) in events.iter_mut().enumerate() {
+        event.sequence = index as u64 + 1;
+    }
+    let reply = Reply::FailedStatus(StatusResponse {
+        patch_view: PatchView::Unregistered,
+        run: summary(RunStatus::Failed),
+        events,
+        next_sequence: 101,
+        has_more: false,
+    });
+    let args = json!({"run_id":"run","after_sequence":0});
+    let page = call("run_status", args, reply).await;
+    let page = &page["structuredContent"]["result"];
+    assert_eq!(page["next_sequence"], 100);
+    assert_eq!(page["has_more"], true);
+}
+
+fn follow_client() -> (LocalClient, u64) {
     let events: Vec<orchestration_contract::event::RunEvent> =
         serde_json::from_str(include_str!("../../viewer/tests/follow-events.json")).unwrap();
     let page_end = events.last().unwrap().sequence;
@@ -222,6 +257,12 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
             has_more: false,
         })),
     };
+    (client, page_end)
+}
+
+#[tokio::test]
+async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor() {
+    let (client, page_end) = follow_client();
     let page = McpServer::new(&client)
         .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
         "params":{"name":"run_follow","arguments":{"run_id":"run","after_sequence":2}}}))
@@ -238,6 +279,7 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     assert_eq!(body.matches(finished).count(), 1);
     assert!(finished.ends_with(&long_answer()));
     assert!(body.contains("OpenCode has no default model configured"));
+    assert!(!body.contains("NoCandidates"));
     assert!(body.ends_with(finished));
     assert_eq!(result["next_sequence"], page_end);
     assert_eq!(result["terminal"], true);
@@ -310,4 +352,41 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         caller_output.shutdown().await.unwrap();
     },);
     served.unwrap();
+}
+
+#[tokio::test]
+async fn stdio_sends_the_whole_tree_before_the_unchanged_follow_reply() {
+    let (client, _) = follow_client();
+    let server = McpServer::new(&client);
+    let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize",
+        "params":{"protocolVersion":orchestration_mcp::PROTOCOL}});
+    let mut call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"run_follow","arguments":{"run_id":"run","after_sequence":5}
+    }});
+    let plain = call.to_string();
+    call["params"]["_meta"] = json!({"progressToken":"watch"});
+    let input = format!("{init}\n{plain}\n{call}\n");
+    let mut output = Vec::new();
+    server.serve(input.as_bytes(), &mut output).await.unwrap();
+    let messages: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let [_, reply, frame, last] = messages.as_slice() else {
+        panic!("expected one notification across two calls")
+    };
+    assert_eq!(reply["id"], 1);
+    assert_eq!(frame["method"], "notifications/progress");
+    let params = &frame["params"];
+    assert_eq!(params["progressToken"], "watch");
+    let tree = params["message"].as_str().unwrap();
+    let rows: Vec<_> = tree.lines().skip(1).collect();
+    let [root, a, b] = rows[..] else {
+        panic!("expected the full tree");
+    };
+    assert!(root.starts_with("root") && root.contains('◇'));
+    assert!(a.starts_with("├─ a") && a.contains("完成") && a.contains("0.9 v2"));
+    assert!(a.contains("↖ b") && a.contains('◆'));
+    assert!(b.starts_with("└─ b") && b.contains('◇'));
+    assert_eq!(reply, last);
 }

@@ -6,7 +6,10 @@ use crate::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use orchestration_contract::run::*;
-use orchestration_mcp::{validate_page_size, RunClient};
+use orchestration_mcp::{
+    query::{self, Query},
+    RunAction, RunClient,
+};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -18,8 +21,7 @@ pub enum CommandSource {
 }
 
 pub struct Command {
-    pub verb: String,
-    snapshot: bool,
+    pub action: Option<RunAction>,
     text: String,
     options: Map<String, Value>,
     parameters: Map<String, Value>,
@@ -27,7 +29,7 @@ pub struct Command {
 }
 
 fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
-    RunError::new(RunErrorCode::InvalidRequest, message).into()
+    query::invalid(message).into()
 }
 
 impl Command {
@@ -43,6 +45,14 @@ impl Command {
     }
 
     pub fn parse(text: &str, force_start: bool) -> Result<Self> {
+        let cmd = Self::turn(text, force_start)?;
+        if cmd.action == Some(RunAction::Follow) {
+            return Err(invalid("Use run_follow with the run ID to follow a run."));
+        }
+        Ok(cmd)
+    }
+
+    pub fn turn(text: &str, force_start: bool) -> Result<Self> {
         Self::parse_words(text.split_whitespace().collect(), force_start, Some(text))
     }
 
@@ -59,20 +69,16 @@ impl Command {
         force_start: bool,
         original: Option<&str>,
     ) -> Result<Self> {
-        let verb = match words.first().copied() {
-            Some("follow" | "status" | "result" | "cancel" | "list") if !force_start => {
-                words.remove(0)
-            }
-            _ => "",
-        };
-        let mut allowed = match verb {
-            "follow" => json!({"after_sequence":null}),
-            "status" => json!({"after_sequence":0,"limit":100}),
-            "list" => json!({"limit":100,"cursor":null,"source_session_id":null}),
-            "cancel" => json!({"reason":"user requested cancellation"}),
-            "result" => json!({}),
-            _ => json!({"algorithm":null,"repo":null,"task":null,"ref":null,
-                "confirm":null,"goal":null,"content":null,"preset":null}),
+        let action = words
+            .first()
+            .filter(|_| !force_start)
+            .and_then(|word| query::action(word));
+        let mut allowed = if let Some(action) = action {
+            words.remove(0);
+            query::schema(action)["properties"].take()
+        } else {
+            json!({"algorithm":null,"repo":null,"task":null,"ref":null,
+                "confirm":null,"goal":null,"content":null,"preset":null})
         };
         if force_start && original.is_none() {
             allowed["agent"] = Value::Null;
@@ -82,7 +88,7 @@ impl Command {
         while let Some(word) = words.next() {
             if word == "--" {
                 let mut tail: Vec<_> = words.collect();
-                if original.is_some() && verb.is_empty() {
+                if original.is_some() && action.is_none() {
                     if let [.., "--confirm", token] = tail.as_slice() {
                         if options.insert("confirm".into(), json!(token)).is_some() {
                             return Err(invalid("repeated option --confirm"));
@@ -93,6 +99,12 @@ impl Command {
                 text.extend(tail);
                 break;
             }
+            let (word, inline) = match word.split_once('=') {
+                Some((name, value)) if action.is_some() && name.starts_with("--") => {
+                    (name, Some(value))
+                }
+                _ => (word, None),
+            };
             let inline_preset = word.strip_prefix("--preset=");
             let key = match word {
                 _ if inline_preset.is_some() => "preset".into(),
@@ -104,8 +116,8 @@ impl Command {
                     continue;
                 }
             };
-            let param = key == "param" && verb.is_empty();
-            if original.is_some()
+            let param = key == "param" && action.is_none();
+            if (action.is_some() || original.is_some())
                 && (word.contains('_')
                     || matches!(key.as_str(), "goal" | "content")
                     || (!param && allowed.get(&key).is_none()))
@@ -114,7 +126,8 @@ impl Command {
                     "unknown option {word}; use -- to separate the goal from options"
                 )));
             }
-            let value = inline_preset
+            let value = inline
+                .or(inline_preset)
                 .or_else(|| words.next())
                 .ok_or_else(|| invalid(format!("{word} requires a value")))?;
             if param {
@@ -131,7 +144,7 @@ impl Command {
                 );
                 continue;
             }
-            if allowed.get(&key).is_none() || options.contains_key(&key) {
+            if key == "run_id" || allowed.get(&key).is_none() || options.contains_key(&key) {
                 return Err(invalid(format!("unknown or repeated option {word}")));
             }
             let value = match key.as_str() {
@@ -144,21 +157,17 @@ impl Command {
             };
             options.insert(key, value);
         }
-        let allowed = allowed.as_object_mut().unwrap();
-        let snapshot = verb == "status" && options.is_empty();
-        allowed.append(&mut options);
         Ok(Self {
-            verb: verb.into(),
-            snapshot,
+            action,
             text: goal_text(original, &text),
-            options: std::mem::take(allowed),
+            options,
             parameters,
             fields: Map::new(),
         })
     }
 
     pub fn with_fields(mut self, fields: Map<String, Value>) -> Result<Self> {
-        if !self.verb.is_empty() && !fields.is_empty() {
+        if self.action.is_some() && !fields.is_empty() {
             return Err(invalid("queries accept only command text"));
         }
         self.fields = fields;
@@ -195,79 +204,23 @@ impl Command {
     }
 
     pub fn needs_run_id(&self) -> bool {
-        matches!(
-            self.verb.as_str(),
-            "follow" | "status" | "result" | "cancel"
-        ) && self.text.is_empty()
+        self.action != Some(RunAction::List) && self.text.is_empty()
     }
 
-    fn validate_query_limit(&self) -> Result<()> {
-        let limit = self.options["limit"]
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(0);
-        Ok(validate_page_size(limit)?)
-    }
-
-    pub fn list_request(self) -> Result<ListRequest> {
-        self.validate_query_limit()?;
+    pub fn into_query(mut self, latest: Option<String>) -> Result<Query> {
         if !self.text.is_empty() {
-            return Err(invalid("list does not take a run ID"));
+            self.options.insert("run_id".into(), self.text.into());
+        } else if let Some(id) = latest {
+            self.options.insert("run_id".into(), id.into());
         }
-        Ok(serde_json::from_value(Value::Object(self.options))?)
+        Ok(Query::parse(
+            self.action.ok_or_else(|| invalid("expected query"))?,
+            Value::Object(self.options),
+        )?)
     }
 
-    pub async fn query(mut self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
-        if matches!(self.verb.as_str(), "list" | "status") {
-            self.validate_query_limit()?;
-        }
-        if self.verb != "list" {
-            let run_id = if self.text.is_empty() {
-                latest.ok_or_else(|| invalid("a run ID is required"))?
-            } else {
-                self.text
-            };
-            self.options.insert("run_id".into(), json!(run_id));
-        } else if !self.text.is_empty() {
-            return Err(invalid("list does not take a run ID"));
-        }
-        let args = Value::Object(self.options);
-        macro_rules! query {
-            ($operation:ident) => {
-                client
-                    .$operation(serde_json::from_value(args)?)
-                    .await
-                    .map(|result| json!(result))
-            };
-        }
-        match self.verb.as_str() {
-            "follow" => orchestration_mcp::follow::Follow::default()
-                .read(
-                    client,
-                    args["run_id"].as_str().expect("resolved run ID"),
-                    args["after_sequence"].as_u64(),
-                )
-                .await
-                .map(|page| {
-                    let mut result = json!(page);
-                    result["run_id"] = args["run_id"].clone();
-                    result["after_sequence"] = args["after_sequence"].clone();
-                    if let Some(body) = page.finished {
-                        result["display"] = body.into();
-                    }
-                    result
-                }),
-            "status" if self.snapshot => {
-                orchestration_mcp::follow::snapshot(client, serde_json::from_value(args)?).await
-            }
-            "status" => {
-                orchestration_mcp::follow::status(client, serde_json::from_value(args)?).await
-            }
-            "list" => query!(list),
-            "cancel" => query!(cancel),
-            _ => orchestration_mcp::result::query(client, serde_json::from_value(args)?).await,
-        }
-        .map_err(|error| client_error(error).into())
+    pub async fn query(self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
+        Ok(self.into_query(latest)?.execute(client, false).await?)
     }
 
     pub fn request(
@@ -390,10 +343,6 @@ fn goal_text(original: Option<&str>, words: &[&str]) -> String {
     goal
 }
 
-fn client_error(error: String) -> RunError {
-    serde_json::from_str(&error).unwrap_or_else(|_| RunError::new(RunErrorCode::Internal, error))
-}
-
 fn digest(request: &StartRequest, manifest: &str) -> String {
     let mut value = json!([request, manifest]);
     value.sort_all_objects();
@@ -457,5 +406,5 @@ pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) ->
 }
 
 pub fn command_error(error: Box<dyn std::error::Error + Send + Sync>) -> RunError {
-    client_error(public_error(error))
+    query::client_error(public_error(error))
 }

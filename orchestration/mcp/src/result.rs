@@ -24,8 +24,10 @@ pub(crate) fn unavailable(
 
 pub async fn query(client: &impl RunClient, request: ResultRequest) -> Result<Value, String> {
     let mut entry = client.result_entry(request).await?;
-    let reply =
+    let mut reply: ResultResponse =
         serde::Deserialize::deserialize(&entry).map_err(|e: serde_json::Error| e.to_string())?;
+    reply.run = crate::query::summary(&reply.run, reply.failure.as_ref());
+    entry["run"]["summary"] = reply.run.summary.clone().into();
     entry["display"] = handoff(&reply, client, &entry["writeback"]).into();
     Ok(entry)
 }
@@ -34,10 +36,7 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient, writeback: &Value) -
     let run = &reply.run;
     let id = &run.run_id;
     let status = run.status;
-    let reason = match (&reply.failure, status) {
-        (Some(failure), RunStatus::Failed) => &failure.message,
-        _ => &run.summary,
-    };
+    let reason = &run.summary;
     let directory = client.local_runs_dir().map(|dir| dir.join(id));
     let mut patch = patch_line(run, &reply.patch_view, directory.as_deref());
     match (&run.patch_application, &reply.patch_view) {

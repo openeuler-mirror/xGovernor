@@ -39,7 +39,7 @@ seconds while a run is unfinished and, with 跟随 on, moves to each new event.
 
 The summary bar, graph, events and result are built from the common event
 payloads: lifecycle, node, score, selection, artifact and execution. Nodes are
-placed by their first recorded parent; further parents are drawn as dashed
+placed by their first known parent; further parents are drawn as dashed
 edges. The selected candidates and every ancestor are highlighted. The [follow display](../mcp/src/follow.rs) and [replay](static/replay.js)
 use the same rules for [MCTS events](../algorithms/mcts/resources/events-v1.schema.json).
 
@@ -52,6 +52,17 @@ use the same rules for [MCTS events](../algorithms/mcts/resources/events-v1.sche
 The highest current score wins, with the smallest node ID breaking ties.
 Once the author publishes a revision, only scores whose last colon-separated
 version component matches that `oracle-v<revision>` count toward the best.
+
+The viewer and OpenCode use `replay.js`. MCP progress uses the same events
+to draw a complete text tree in `Follow`.
+
+| Rule | Replay and OpenCode | MCP progress |
+| --- | --- | --- |
+| Parents from `node`, `expansion` and `node_stage`, in first-seen order without duplicates | First known non-author parent places the node, extra edges are dashed | Indent under that parent and mark other parents with ↖ |
+| Latest `node` status or `node_stage` stage, even after completion | Node label | Text beside the ID |
+| Author excluded from the solver tree | Separate rounds | Current round and phase in the header |
+| Latest score and version per the rules above | Node score | Score and version beside the stage |
+| Last `selection` and all ancestors across every parent | Highlighted path | ◆ for a candidate and ◇ for its ancestors |
 
 Extensions in the `mcts` namespace mark node expansion, test oracle revisions,
 failed turns and the reason the search stopped. New runs also record author round
