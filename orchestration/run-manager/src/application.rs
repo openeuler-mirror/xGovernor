@@ -56,14 +56,19 @@ pub(crate) fn statistics(patch: &Path) -> Option<Vec<FileStat>> {
         .collect()
 }
 
-fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
-    if patch.metadata()?.len() == 0 {
-        return Ok(false);
-    }
+pub(crate) fn check_checkout_root(root: &Path) -> Result<()> {
     let (checkout, _) = platform_sandbox::worktree::WorktreeProvider::source_checkout(root)?;
     if checkout != root {
         return Err("the original Git checkout is unavailable".into());
     }
+    Ok(())
+}
+
+fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
+    if patch.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    check_checkout_root(root)?;
     for options in [&["--check"][..], &[]] {
         let output = git()
             .current_dir(root)
