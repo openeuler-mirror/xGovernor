@@ -6,6 +6,7 @@ members = [
     "orchestration/run-manager",
     "orchestration/cli",
     "platform/agents/support",
+    "platform/agents/acp",
     "platform/deployment",
     "platform/execution",
     "platform/agents/pi",

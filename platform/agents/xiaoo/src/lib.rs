@@ -256,6 +256,7 @@ impl XiaooRuntime {
             wire.exchange(
                 IMPORT,
                 json!({"state":snapshot.conversation,"cwd":logical_root,"mcpServers":[]}),
+                None,
             )
             .await?
         } else {
@@ -276,8 +277,12 @@ impl XiaooRuntime {
                 )
                 .await?;
             }
-            wire.exchange("session/new", json!({"cwd":logical_root,"mcpServers":[]}))
-                .await?
+            wire.exchange(
+                "session/new",
+                json!({"cwd":logical_root,"mcpServers":[]}),
+                None,
+            )
+            .await?
         };
         let id = session_id(&response)?;
         options
@@ -349,7 +354,7 @@ impl Session {
         let id = connection.id.clone();
         let result = connection
             .wire
-            .exchange(EXPORT, json!({"sessionId":id}))
+            .exchange(EXPORT, json!({"sessionId":id}), Some(&self.poisoned))
             .await?;
         let conversation = result
             .get("state")
@@ -524,7 +529,11 @@ impl AgentRuntime for XiaooRuntime {
                 let id = connection.id.clone();
                 let _ = connection
                     .wire
-                    .exchange("session/close", json!({"sessionId":id}))
+                    .exchange(
+                        "session/close",
+                        json!({"sessionId":id}),
+                        Some(&session.poisoned),
+                    )
                     .await;
             }
             connection.wire.terminate().await;
@@ -712,6 +721,7 @@ impl AgentRuntime for XiaooRuntime {
             .exchange(
                 IMPORT,
                 json!({"state":snapshot.conversation,"cwd":session.logical_root,"mcpServers":[]}),
+                Some(&session.poisoned),
             )
             .await?;
         let new_id = session_id(&response)?;
@@ -728,7 +738,11 @@ impl AgentRuntime for XiaooRuntime {
         if new_id == previous
             || connection
                 .wire
-                .exchange("session/close", json!({"sessionId":previous}))
+                .exchange(
+                    "session/close",
+                    json!({"sessionId":previous}),
+                    Some(&session.poisoned),
+                )
                 .await
                 .is_err()
         {

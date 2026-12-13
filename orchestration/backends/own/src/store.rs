@@ -228,9 +228,8 @@ impl Store {
         let mut args = args;
         // The wait budget may change on retry; the dispatched payload may not.
         args.as_object_mut().unwrap().remove("timeout_ms");
-        let args = serde_json::to_string(&args).map_err(internal)?;
-        let previous = if let Some((original, result)) = existing {
-            if original != args {
+        let (args, previous) = if let Some((original, result)) = existing {
+            if serde_json::from_str::<Value>(&original).map_err(internal)? != args {
                 return Err(error(
                     ErrorCode::IdempotencyConflict,
                     "idempotency arguments changed",
@@ -245,9 +244,10 @@ impl Store {
             if !pre_capture_rejection(method, &receipt) {
                 return Ok(Some(receipt));
             }
-            result
+            // Match the stored bytes in the conditional update below.
+            (original, result)
         } else {
-            None
+            (serde_json::to_string(&args).map_err(internal)?, None)
         };
         if reserve {
             db.query_row(

@@ -1,0 +1,16 @@
+[package]
+name = "platform-agent-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-client-protocol-schema = { version = "1.24.0", default-features = false, features = ["unstable_end_turn_token_usage"] }
+platform-agent-support = { path = "../support" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "sync", "time"] }
+tokio-util.workspace = true
