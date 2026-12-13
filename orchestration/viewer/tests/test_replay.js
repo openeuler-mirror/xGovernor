@@ -32,6 +32,12 @@ test("projecting successive pages preserves the same tree as replaying the compl
   assert.deepEqual(state, R.project(record));
 });
 
+test("a retest without a separate score supplies the current best", () => {
+  const record = { events: require("./retest-events.json") };
+  const { best } = R.summarize(record, R.project(record), true);
+  assert.deepEqual([best.node, best.value], ["n", 0.9]);
+});
+
 const stateFile = (patch_view = { status: "unregistered" }) => JSON.stringify({ run_id: "r", status: "completed", patch_view });
 
 test("checks projected patch byte length and UTF-8 before delivery", () => {

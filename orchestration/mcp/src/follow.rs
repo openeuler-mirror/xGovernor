@@ -408,7 +408,13 @@ impl Follow {
                             self.active.insert(node.into(), stage.into());
                         }
                     }
-                } else if name == "evaluation" && data["purpose"] == "parent_retest" {
+                } else if name == "evaluation"
+                    && matches!(
+                        data["purpose"].as_str(),
+                        Some("parent_retest" | "epoch_retest" | "challenge_retest")
+                    )
+                    && !node.is_empty()
+                {
                     if let (Some(score), Some(version)) =
                         (data["score"].as_f64(), data["revision"].as_i64())
                     {
@@ -431,23 +437,26 @@ impl Follow {
         })
     }
 
-    fn current(&self, page: &StatusResponse, terminal: bool) -> String {
-        let active = self.active.keys().map(String::as_str).collect::<Vec<_>>();
+    fn best_score(&self) -> Option<(&str, f64)> {
         let suffix = self.revision.map(|v| format!("oracle-v{v}"));
-        let best = self
-            .scores
+        self.scores
             .iter()
-            .filter(|(_, (v, _))| {
-                suffix.as_ref().is_none_or(|s| {
-                    v.rsplit(':')
-                        .next()
-                        .is_some_and(|tail| tail == s || Some(tail) == s.strip_prefix("oracle-v"))
-                })
+            .filter(|(_, (version, _))| {
+                suffix
+                    .as_deref()
+                    .is_none_or(|s| version.rsplit(':').next() == Some(s))
             })
             .max_by(|(left_id, (_, left)), (right_id, (_, right))| {
                 left.total_cmp(right).then_with(|| right_id.cmp(left_id))
             })
-            .map(|(id, (_, score))| format!("{score} {id}"))
+            .map(|(id, (_, score))| (id.as_str(), *score))
+    }
+
+    fn current(&self, page: &StatusResponse, terminal: bool) -> String {
+        let active = self.active.keys().map(String::as_str).collect::<Vec<_>>();
+        let best = self
+            .best_score()
+            .map(|(id, score)| format!("{score} {id}"))
             .unwrap_or_else(|| "—".into());
         let phase = self
             .phase
@@ -809,4 +818,15 @@ fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> S
         },
         page.run.cleanup
     )
+}
+
+#[test]
+fn retest_without_a_separate_score_supplies_the_current_best() {
+    let events: Vec<RunEvent> =
+        serde_json::from_str(include_str!("../../viewer/tests/retest-events.json")).unwrap();
+    let mut follow = Follow::default();
+    for event in events {
+        follow.consume(event);
+    }
+    assert_eq!(follow.best_score(), Some(("n", 0.9)));
 }
