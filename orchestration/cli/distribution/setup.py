@@ -282,9 +282,7 @@ def agent_reply(agent, command):
             except (OSError, RuntimeError):
                 return False, "could not lock OpenCode configuration and credentials"
         try:
-            status, output, stderr = run_probe(probe, directory, env, 45)
-        except subprocess.TimeoutExpired:
-            return False, "the agent did not respond in time"
+            status, output, stderr = run_probe(probe, directory, env, 30)
         except OSError:
             return False, "the agent could not start"
         reply = []
@@ -355,6 +353,13 @@ def setup(config, requested, log, upgrade, warnings, errors):
         print(f"  Checking {AGENTS[selected]} model ... ", end="", flush=True)
         try:
             ok, detail = agent_reply(selected, command)
+        except subprocess.TimeoutExpired as error:
+            print("timed out", flush=True)
+            warn(
+                f"{AGENTS[selected]} did not answer within {error.timeout} s. "
+                "Installation is complete. Run xg-go setup to check again."
+            )
+            return 0
         except KeyboardInterrupt:
             print("failed", flush=True)
             raise
