@@ -67,5 +67,5 @@ Page lengths are 1–1000. Use `run_result` with `{"run_id":"RUN_ID"}` for the
 summary, selected candidate and artifact references. Score and selection
 details are in the events or CLI export. For cumulative usage, use the
 exported record or local run viewer. Report cleanup status, unresolved
-failures and patch or workspace locations. Present the patch for user review
-and obtain confirmation before applying it.
+failures and patch or workspace locations. Show `patch_message` from the result.
+Never reapply an applied patch. Ask before applying a patch manually.

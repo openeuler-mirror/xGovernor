@@ -118,6 +118,7 @@ async fn call(
 
 fn summary(status: RunStatus) -> RunSummary {
     RunSummary {
+        patch_application: None,
         run_id: "run-1".into(),
         status,
         summary: "Selected candidate".into(),

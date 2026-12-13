@@ -3,6 +3,7 @@ use crate::display::Settings;
 pub use crate::display::REFRESH;
 use crate::{RunClient, MAX_PAGE_SIZE};
 use chrono::{DateTime, Utc};
+use orchestration_contract::run::PatchApplication::{self, Applied, Failed, NotAttempted};
 use orchestration_contract::{
     event::{EventPayload, RunEvent},
     run::{PatchView, ResultRequest, RunStatus, RunSummary, StatusRequest, StatusResponse},
@@ -761,6 +762,35 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+pub fn patch_message(outcome: &PatchApplication, path: Option<&std::path::Path>) -> String {
+    let line = match (outcome, path) {
+        (Applied { repository }, _) => format!("Patch: applied to {repository} (uncommitted)"),
+        (Failed { reason, patch }, _) => {
+            let reason = first_line(reason);
+            format!("Patch not applied: {reason}. Apply {patch} manually.")
+        }
+        (NotAttempted, Some(p)) => format!("Patch: {} (saved for manual application)", p.display()),
+        (NotAttempted, None) => "Patch saved for manual application".into(),
+    };
+    printable(&line).replace('\n', " ")
+}
+
+pub fn patch_line(run: &RunSummary, view: &PatchView, dir: Option<&std::path::Path>) -> String {
+    match view {
+        PatchView::Delivered { bytes: 0 } => "Patch: no changes".into(),
+        PatchView::Delivered { .. } | PatchView::Omitted { .. } => {
+            let path = dir.map(|dir| dir.join("selected.patch"));
+            match (&run.patch_application, path.as_deref()) {
+                (Some(outcome), path) => patch_message(outcome, path),
+                (None, Some(p)) => format!("Patch: {} (application unknown)", p.display()),
+                (None, None) => "Patch saved (application unknown)".into(),
+            }
+        }
+        PatchView::Unregistered => "Patch: none".into(),
+        PatchView::Damaged => "Patch: damaged".into(),
+    }
+}
+
 fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> String {
     if let Some(reason) = reason {
         return format!(
@@ -768,14 +798,7 @@ fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> S
             page.run.cleanup
         );
     }
-    let patch = match page.patch_view {
-        PatchView::Delivered { bytes: 0 } => "No changes".into(),
-        PatchView::Delivered { bytes } | PatchView::Omitted { bytes } => {
-            format!("Patch saved ({bytes} bytes)")
-        }
-        PatchView::Unregistered => "No patch".into(),
-        PatchView::Damaged => "Patch damaged".into(),
-    };
+    let patch = patch_line(&page.run, &page.patch_view, None);
     format!(
         "Finished · {:?} · Selected {} · Cleanup {:?} · {patch}",
         page.run.status,

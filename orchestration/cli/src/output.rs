@@ -1,5 +1,5 @@
-use orchestration_contract::run::{ListResponse, PatchView, ResultResponse, RunSummary};
-use orchestration_mcp::follow::{failure_reason, failure_summary, solution, Follow};
+use orchestration_contract::run::{ListResponse, ResultResponse, RunSummary};
+use orchestration_mcp::follow::{failure_reason, failure_summary, patch_line, solution, Follow};
 use orchestration_run_manager::{Result, Usage};
 use serde_json::Value;
 
@@ -186,16 +186,7 @@ pub async fn result(
         Some(usage) => println!("Tokens: {}", usage.tokens),
         None => println!("Tokens: —"),
     }
-    match response.patch_view {
-        PatchView::Delivered { bytes: 0 } => println!("Patch: no changes"),
-        PatchView::Delivered { .. } | PatchView::Omitted { .. } => {
-            println!(
-                "Patch: {} (saved for manual application)",
-                directory.join("selected.patch").display()
-            );
-        }
-        PatchView::Unregistered => println!("Patch: none"),
-        PatchView::Damaged => println!("Patch: damaged"),
-    }
+    let patch = patch_line(run, &response.patch_view, Some(&directory));
+    println!("{patch}");
     Ok(())
 }

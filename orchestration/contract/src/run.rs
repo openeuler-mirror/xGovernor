@@ -177,7 +177,17 @@ pub struct StatusRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PatchApplication {
+    Applied { repository: String },
+    Failed { reason: String, patch: String },
+    NotAttempted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_application: Option<PatchApplication>,
     pub run_id: String,
     pub status: RunStatus,
     pub summary: String,
