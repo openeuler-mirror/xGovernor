@@ -243,6 +243,7 @@ class BenchmarkStrategy:
     _author_worker: AuthorWorker | None = field(default=None, init=False, repr=False)
     _retest_gate: RetestGate | None = field(default=None, init=False, repr=False)
     _last_memory_json: str = field(default="{}", init=False, repr=False)
+    _author_update_failed: bool = field(default=False, init=False, repr=False)
     _initial_author: tuple[str, dict | None] | None = field(default=None, init=False, repr=False)
     _initial_author_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -447,14 +448,18 @@ class BenchmarkStrategy:
         try:
             self._sync_author_once(executor, query, triggers, reason=reason)
         except (ExpansionFailed, ExpansionStopped):
-            return False
+            pass
         except Exception as exc:
-            if any(host_rpc_rejected(exc, method) for method in (
+            if not any(host_rpc_rejected(exc, method) for method in (
                 "host.fork", "host.agent_turn", "host.file_read", "host.file_write", "host.snapshot",
             )):
-                return False
-            raise
-        return True
+                raise
+        else:
+            return True
+        # A fetched finding is not retried, so subsequent idle rounds cannot
+        # establish that all findings were successfully reviewed.
+        self._author_update_failed = True
+        return False
 
     def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
         if not query.strip() or not self.author_state_id:
@@ -583,7 +588,29 @@ class BenchmarkStrategy:
         delta = {key: value for key, value in current.items() if key not in prior}
         return json.dumps(delta, ensure_ascii=False)
 
+    def settled_oracle_version(self) -> int | None:
+        """Called between Solver batches. Never wait for an active Author."""
+        if not self._oracle_lock.acquire(blocking=False):
+            return None
+        try:
+            if (not self.oracle_ready.is_set() or self.author_error is not None
+                    or not self.author_state_id or self._author_update_failed):
+                return None
+            if self._memory is not None:
+                worker = self._author_worker
+                if worker is None or worker.error is not None or not self._memory.is_settled():
+                    return None
+            return self.oracle_version
+        finally:
+            self._oracle_lock.release()
+
     def _consume_memory(self, executor: "RunExecutor") -> None:
+        # Fetch marks findings as consumed before the Author starts its turn.
+        # Cover that gap with the same lock as the Oracle publication.
+        with self._oracle_lock:
+            self._consume_memory_locked(executor)
+
+    def _consume_memory_locked(self, executor: "RunExecutor") -> None:
         if self._memory is None:
             return
         snapshot = self._memory.fetch()
@@ -889,6 +916,8 @@ class RunExecutor:
         self.fork_policy = resolve_fork_policy(self.managed_parameters)
         self.challenge = bool(mp.get("challenge", False))
         self.challenge_mode = str(mp.get("challenge_mode", "any_pass"))
+        self.early_stop = bool(mp.get("early_stop", False))
+        self.early_stop_patience = int(mp.get("early_stop_patience", 3))
 
         self.should_fork = should_fork
         self._fork_disabled_reason = None
@@ -1343,6 +1372,8 @@ class RunExecutor:
                 fork_policy=self.fork_policy,
                 challenge=self.challenge,
                 challenge_mode=self.challenge_mode,
+                early_stop_revision=strategy.settled_oracle_version if self.early_stop else None,
+                early_stop_patience=self.early_stop_patience,
                 observe=self.extension if self.managed_parameters is not None else None,
                 abort_requested=lambda: (self._initial_author_failure is not None
                                          or self._background_author_error() is not None),
@@ -1438,11 +1469,21 @@ class RunExecutor:
                 selection_reason += "; " + "; ".join(selection_notes)
             self.event("selection", candidate_ids=[selected.node_id] if selected else [],
                        reason=selection_reason)
+            stop_details = {}
             if getattr(self.coordinator, "challenge_satisfied", False):
                 stop_reason = "challenge_satisfied"
+            elif self.coordinator.early_stop_path:
+                stop_reason = "early_stop_satisfied"
+                stop_details = {
+                    "patience": self.early_stop_patience,
+                    "consecutive_nodes": self.coordinator.early_stop_path,
+                    "oracle_version": required_revision,
+                    "expansion_count": self.coordinator.expansion_count,
+                    "remaining_expansions": self.coordinator.max_expansions - self.coordinator.expansion_count,
+                }
             else:
                 stop_reason = "node_budget"
-            self.extension("search_stopped", reason=stop_reason, tokens=self.tokens)
+            self.extension("search_stopped", reason=stop_reason, tokens=self.tokens, **stop_details)
             managed = self.managed_parameters is not None
             final_artifact = ""
             final_files = None if managed else {}

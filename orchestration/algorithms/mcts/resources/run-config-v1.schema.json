@@ -11,6 +11,8 @@
     "fork_policy": {"type": "string", "enum": ["fixed", "dynamic", "pre_write"], "default": "fixed"},
     "challenge": {"type": "boolean", "default": false},
     "challenge_mode": {"type": "string", "enum": ["all_pass", "any_pass"], "default": "any_pass"},
+    "early_stop": {"type": "boolean", "default": false},
+    "early_stop_patience": {"type": "integer", "minimum": 1, "default": 3},
     "task": {
       "type": "object",
       "required": ["mode"],

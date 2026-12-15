@@ -50,6 +50,22 @@ unknown fields. Beyond the `task` object, the search-related parameters are:
 | `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` starts one solver at the root and schedules siblings on a recognized write-tool event. |
 | `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
 | `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
+| `early_stop` | boolean, default `false` | `true`, `false` | Stop between batches when a full-score path exists and the Author is idle. |
+| `early_stop_patience` | integer, default `3` | `>= 1` | Required number of consecutive Solver nodes scoring 1.0 on one parent-child path. |
+
+For example, `xg-go run "<goal>" --preset High --param early_stop=true --param early_stop_patience=3`
+checks for three consecutive full scores under the latest Oracle. Siblings do
+not count towards a streak. Challenge runs first. In `versioned` mode, the
+coordinator checks the tree after rescoring. In `default` mode it uses existing
+evaluations for the latest revision only.
+
+While memory merges, unread findings or an Author turn are pending, search
+continues to the next batch. A failed Author update disables early stopping for
+the rest of the run. On early stop, the usual selector considers eligible full
+scores across the entire tree at that revision. The `search_stopped` event
+records `early_stop_satisfied`, the triggering path, patience, Oracle version,
+and used and remaining expansion counts. If no budget remains, the normal
+`node_budget` reason applies.
 
 Combination rules:
 

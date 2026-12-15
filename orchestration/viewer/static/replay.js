@@ -13,6 +13,7 @@
   };
   const CLEANUP_TEXT = { pending: "进行中", complete: "已完成", unknown: "未确认", failed: "失败" };
   const STOP_TEXT = {
+    early_stop_satisfied: "连续满分且 Author 已空闲",
     node_budget: "节点数上限", no_candidates: "无候选", challenge_satisfied: "挑战达成",
   };
   const STAGE_TEXT = { forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };

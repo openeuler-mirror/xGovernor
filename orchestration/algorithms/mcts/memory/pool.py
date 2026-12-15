@@ -149,17 +149,23 @@ class MemoryPool:
 
     def has_unfetched(self) -> bool:
         """True when the store has canonical items not yet included in a fetch."""
+        return self._unfetched_status() is True
 
+    def is_settled(self) -> bool:
+        """Check after producers finish. An unavailable store cannot confirm convergence."""
+        return not self.is_merge_pending() and self._unfetched_status() is False
+
+    def _unfetched_status(self) -> bool | None:
         with self._lock:
             if self._closed or self._closing or self._disabled_reason is not None:
-                return False
+                return None
             store = self._store
         if store is None:
-            return False
+            return None
         try:
             return store.has_unfetched()
         except Exception:
-            return False
+            return None
 
     def is_merge_pending(self) -> bool:
         """True when queued or in-flight merge work has not settled yet."""
