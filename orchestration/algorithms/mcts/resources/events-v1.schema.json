@@ -475,9 +475,16 @@
                 "required": ["reason"],
                 "properties": {
                   "reason": {
-                    "enum": ["node_budget", "no_candidates", "challenge_satisfied"]
-                  }
-                }
+                    "enum": ["node_budget", "no_candidates", "challenge_satisfied", "early_stop_satisfied"]
+                  },
+                  "patience": {"type": "integer", "minimum": 1},
+                  "consecutive_nodes": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                  "oracle_version": {"type": "integer", "minimum": 0},
+                  "expansion_count": {"type": "integer", "minimum": 1},
+                  "remaining_expansions": {"type": "integer", "minimum": 1}
+                },
+                "if": {"properties": {"reason": {"const": "early_stop_satisfied"}}},
+                "then": {"required": ["patience", "consecutive_nodes", "oracle_version", "expansion_count", "remaining_expansions"]}
               }
             }
           }

@@ -14,6 +14,7 @@ from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemCl
 from .branch_release import RecoveredBranchBusy, release_branch
 from .fork_policy import ForkContext, ForkDecision, is_write_event
 from .mcts_protocol import host_rpc_rejected
+from .submission_selector import candidate_eligible
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
@@ -182,6 +183,8 @@ class Coordinator:
                  should_fork: ForkDecision | None = None, search_policy: str = "default",
                  fork_policy: str = "fixed", challenge: bool = False,
                  challenge_mode: str = "any_pass", observe=None,
+                 early_stop_revision: Callable[[], int | None] | None = None,
+                 early_stop_patience: int = 3,
                  abort_requested: Callable[[], bool] | None = None, emit=None, check=None,
                  on_completed=None):
         run_context = run_context or run
@@ -222,6 +225,9 @@ class Coordinator:
         self.batch_scores: dict[int, list[tuple[str, float]]] = {}
         self.challenged_batches: set[tuple[int, int | None]] = set()
         self.challenge_satisfied = False
+        self.early_stop_revision = early_stop_revision
+        self.early_stop_patience = early_stop_patience
+        self.early_stop_path: list[str] = []
         self._pre_write_done: set[str] = set()
 
     @property
@@ -238,7 +244,35 @@ class Coordinator:
             return self._run_concurrent()
         return self._run_serial()
 
+    def _full_score_path(self, revision: int) -> list[str]:
+        """Find a contiguous run anywhere in the tree, including after a rescore."""
+        stack = [(child, 0) for child in self.root.children]
+        while stack:
+            node, length = stack.pop()
+            if (node.state_id and candidate_eligible(node, revision)
+                    and node.evaluations[revision][0] == 1.0):
+                length += 1
+                if length == self.early_stop_patience:
+                    path = []
+                    for _ in range(length):
+                        path.append(node.node_id)
+                        node = node.parent
+                    return path[::-1]
+            else:
+                length = 0
+            stack.extend((child, length) for child in node.children)
+        return []
+
     def _choose_parent(self):
+        # Both schedulers choose a parent only between batches, after Challenge
+        # and any queued epoch retests, while there is still budget to save.
+        if self.early_stop_revision and self.expansion_count >= self.early_stop_patience:
+            revision = self.early_stop_revision()
+            if revision is not None and self._pending_epoch_revision is None:
+                self.early_stop_path = self._full_score_path(revision)
+                if self.early_stop_path:
+                    self.required_revision = revision
+                    return None
         leaves = self._eligible_leaves(self.root)
         if not self.observe:
             return next(leaves, None)

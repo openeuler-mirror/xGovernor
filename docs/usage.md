@@ -40,10 +40,11 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
 
 三档都使用 `challenge=false` 和 `challenge_mode=any_pass`。同一次请求仍可覆盖单项，例如 `--preset High --param max_concurrent=2`。
 
-- **搜索开关**：控制 MCTS 的重测、分叉和挑战行为，均通过 `--param KEY=VALUE` 传入。
+- **搜索开关**：控制 MCTS 的重测、分叉、挑战和早停行为，均通过 `--param KEY=VALUE` 传入。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
   - `fixed` 在每批开始时创建 `branching` 个求解分支。可用 `--param fork_policy=pre_write` 尝试复用第一层的读取前缀。它依赖宿主上报求解者的写工具事件，无法识别 shell 命令中的写入。缺少事件时，调度器会在首个求解分支正常完成且搜索仍在继续时从根补建其余分支。`dynamic` 由 fork judge 决定是否继续分叉，缺少宿主的 `job_progress` 能力时回退到 `fixed`。
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
+  - `--param early_stop=true --param early_stop_patience=3` 开启连续满分早停。默认关闭，连续节点数默认为 3，最小为 1。每批结束后，如果同一条父子路径上连续 3 个 Solver 节点在最新 Oracle 下都得 1.0，且没有待合并、待处理的 finding 或进行中的 Author 更新，就从全树该版本的合格满分节点中按原规则选点。Challenge 和版本重测优先执行。Author 更新失败后，本次运行不再触发连续满分早停。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 
 本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，worktree 的改动应用到其工作区且不提交，未初始化时会列出路径供确认。

@@ -11,6 +11,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jsonschema
+
 from xgovernor_mcts.bridge import managed
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, HostJobFailed, RunExecutor
 from xgovernor_mcts.engine.mcts_coordinator import Expansion
@@ -65,9 +67,21 @@ class ManagedSearchTests(unittest.TestCase):
                 self.assertEqual((root / str(index) / "search.log").read_text(), task_id)
 
     def test_managed_search_continues_after_partial_usage(self):
-        self._run_managed_search()
+        completion, turns, stopped = self._run_managed_search()
+        self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))
+        self.assertEqual(stopped["reason"], "node_budget")
 
-    def _run_managed_search(self):
+    def test_early_stop_returns_selected_artifact_and_reports_saved_budget(self):
+        completion, turns, stopped = self._run_managed_search(early_stop=True)
+        self.assertEqual((completion["stop_reason"], turns), ("early_stop_satisfied", 3))
+        self.assertEqual(stopped["reason"], "early_stop_satisfied")
+        self.assertEqual(stopped["consecutive_nodes"], ["root/c0", "root/c0/c0", "root/c0/c0/c0"])
+        self.assertEqual(stopped["oracle_version"], 0)
+        self.assertEqual(stopped["patience"], 3)
+        self.assertEqual(stopped["expansion_count"], 3)
+        self.assertEqual(stopped["remaining_expansions"], 3)
+
+    def _run_managed_search(self, **options):
         class BlockingTransport(MockTransport):
             def recv(self, timeout=None):
                 with self._condition:
@@ -81,6 +95,7 @@ class ManagedSearchTests(unittest.TestCase):
         answer_file = "./answer.py"
         product = "answer = 42\n"
         solver_turns = 0
+        stopped = None
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
              patch.object(managed, "StdioTransport", return_value=transport), \
              patch.dict(os.environ, {"TMPDIR": directory, "XGOVERNOR_TASK_RUNTIME": "runtime.json"}):
@@ -88,6 +103,7 @@ class ManagedSearchTests(unittest.TestCase):
             Path("runtime.json").write_text(json.dumps({"request": {"config": {"algorithm": {
                 "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:run-config:1",
                 "parameters": {"max_iters": 5, "branching": 1, "max_concurrent": 1,
+                               **options,
                                "task": {"mode": "generic", "arguments": {"goal": "match token=old"}}},
             }}}}))
             transport.inject(request("initialize", "plugin.initialize", {
@@ -111,6 +127,12 @@ class ManagedSearchTests(unittest.TestCase):
                     payload = message["params"]
                     if method == "plugin.failed":
                         self.fail(payload["failure"])
+                    if method == "plugin.progress" and payload["summary"].startswith("mcts.event.v1 "):
+                        event = json.loads(payload["summary"].removeprefix("mcts.event.v1 "))
+                        if event["payload"].get("name") == "search_stopped":
+                            schema = managed.SCHEMA_PATH.with_name("events-v1.schema.json")
+                            jsonschema.validate(event, json.loads(schema.read_text()))
+                            stopped = event["payload"]["data"]
                     if method == "plugin.completed":
                         completion = payload["result"]
                         break
@@ -163,6 +185,7 @@ class ManagedSearchTests(unittest.TestCase):
             finally:
                 transport.close()
                 server.join(timeout=2)
+            return completion, solver_turns, stopped
 
     def _run_with_fork_rejections(self, rejected, *, max_concurrent=3):
         fork_started = threading.Barrier(3) if max_concurrent > 1 else None
