@@ -129,22 +129,6 @@ npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0
 
 在 OpenCode 里登录模型服务商，选好默认模型。
 
-#### dsh
-
-1. 安装 dsh。要执行 shell 命令，还需要 Bubblewrap（`bwrap`）或 Landlock。
-
-   ```bash
-   npm install --global --prefix "$HOME/.local" @deepseek-ai/dsh@0.2.2-rc.1
-   ```
-
-2. 启动 dsh 的网页服务。
-
-   ```bash
-   dsh web --host 127.0.0.1 --no-open
-   ```
-
-3. 在浏览器里打开本机的 dsh 页面，设置模型。
-
 #### xiaoO
 
 请用 xiaoO v0.2.0 或更高版本。装好 Rust 后，在 xiaoO 源码目录中运行下面的命令，详情见 xiaoO 项目说明。
@@ -177,12 +161,6 @@ xg-go setup
 - 本机任务通常会直接开始，进度显示在当前对话里。
 - 如果中途停止查看，把运行编号发给 Agent，让它继续显示进度或查询结果。
 
-dsh 插件需要单独安装。
-
-```bash
-xg-go install --target dsh
-```
-
 ## 升级与卸载
 
 1. 查看正在运行的任务。等它们结束，或[取消任务](usage.md#取消与清理)。
@@ -210,12 +188,6 @@ xg-go install --target dsh
    ```bash
    xg-go install --target opencode --uninstall
    xg-go install --target xiaoo --uninstall
-   ```
-
-   如果还装了 dsh 插件，也要卸载它。
-
-   ```bash
-   xg-go install --target dsh --uninstall
    ```
 
 2. 卸载 `xg-go`。这会删除配置和安装器创建的凭据，运行记录保留在 `~/.local/share/xg-go/runs`。

@@ -1,7 +1,17 @@
 # dsh plugin
 
-See the [installation guide](../../../docs/install.md#安装平台插件) and
-[platform usage](../../../docs/usage.md#平台插件与-skill).
+`xg-go setup` registers the OpenCode and xiaoO plugins. If you already use
+dsh, register its plugin separately after installing `xg-go`.
+
+```sh
+xg-go install --target dsh
+```
+
+To remove the plugin, run this command before uninstalling `xg-go`.
+
+```sh
+xg-go install --target dsh --uninstall
+```
 
 The installer edits its marked block in the dsh home patch. The installed
 registration launches `xg-go --config /absolute/path/config.json mcp` using
