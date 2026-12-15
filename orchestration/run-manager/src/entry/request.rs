@@ -197,6 +197,37 @@ mod tests {
     }
 
     #[test]
+    fn installed_early_stop_defaults_survive_presets_and_allow_run_overrides() {
+        let config: Configuration =
+            serde_json::from_str(include_str!("../../../cli/examples/config.json")).unwrap();
+        let start = |parameters: Value| {
+            normalize_start_request(
+                json!({
+                    "start_key":"key", "goal":"fix", "content":"",
+                    "code_source":{"kind":"local_repository","path":"."},
+                    "config":{}, "approval":{}, "algorithm_parameters":parameters,
+                }),
+                None,
+                None,
+                Some(&config),
+            )
+            .unwrap()
+            .config
+            .algorithm
+            .parameters
+        };
+        for preset in ["Low", "Medium", "High", "Custom"] {
+            let params = start(json!({"preset":preset}));
+            assert_eq!(params["early_stop"], true);
+            assert_eq!(params["early_stop_patience"], 3);
+        }
+        assert_eq!(start(json!({}))["early_stop"], true);
+        let params = start(json!({"preset":"High", "early_stop":false, "early_stop_patience":2}));
+        assert_eq!(params["early_stop"], false);
+        assert_eq!(params["early_stop_patience"], 2);
+    }
+
+    #[test]
     fn configured_algorithm_defaults_are_between_built_in_and_run_parameters() {
         let root = tempfile::tempdir().unwrap();
         let config = Configuration::load(&write_algorithm_parameter_config(

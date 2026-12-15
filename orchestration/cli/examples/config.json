@@ -1,6 +1,12 @@
 {
   "runs_dir": "./runs",
   "algorithms_dir": "./algorithms",
+  "algorithm_parameters": {
+    "mcts": {
+      "early_stop": true,
+      "early_stop_patience": 3
+    }
+  },
   "python_executable": "python3",
   "package_directory": ".",
   "backends": [
