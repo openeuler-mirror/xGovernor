@@ -19,6 +19,7 @@ import install
 
 class InstallTest(unittest.TestCase):
     def release_fixture(self, root):
+        root = root.resolve()
         bundle = root / "xg-go"
         release = root / "release"
         home = root / "home"
@@ -57,9 +58,8 @@ case "$3" in
 esac
 """)
         binary.chmod(0o755)
-        (bundle / "examples/config.json").write_text(
-            '{"backends": []}'
-        )
+        shutil.copy2(Path(install.__file__).resolve().parents[1] / "examples/config.json",
+                     bundle / "examples/config.json")
         shutil.copy2(install.__file__, bundle / "install.py")
         shutil.copy2(Path(install.__file__).with_name("setup.py"), bundle / "plugins")
         orchestration = Path(install.__file__).resolve().parents[2]
@@ -86,6 +86,8 @@ esac
         (agents / "xiaoo").write_text("#!/bin/sh\necho 'xiaoo 0.2.0'\n")
         for executable in agents.iterdir():
             executable.chmod(0o755)
+        # The launcher must use the same Python version as the fixture bundle.
+        (agents / "python3").symlink_to(sys.executable)
         with ZipFile(
             bundle / "wheelhouse/fixture-1-py3-none-any.whl", "w"
         ) as wheel:
@@ -139,6 +141,9 @@ esac
             publish, command, env, config, _ = self.release_fixture(Path(directory))
             publish("a" * 40)
             subprocess.run(command, check=True, env=env, capture_output=True)
+            mcts = json.loads(config.read_bytes())["algorithm_parameters"]["mcts"]
+            self.assertIs(mcts["early_stop"], True)
+            self.assertEqual(mcts["early_stop_patience"], 3)
             subprocess.run(["xg-go", "--config", str(config), "algorithms"],
                            check=True, env=env, capture_output=True)
 
@@ -148,11 +153,17 @@ esac
             publish("a" * 40)
             subprocess.run(command, check=True, env=env, capture_output=True)
             setup = [str(manifest.parent / "bin/xg-go"), "--config", str(config), "setup"]
-            subprocess.run(
-                ["script", "-qe", "-c", shlex.join(setup), "/dev/null"],
-                input="xiaoo\n", check=True, env=env, capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(json.loads(config.read_bytes())["agent"], "xiaoo")
+            tty = (["script", "-q", "/dev/null", *setup] if sys.platform == "darwin"
+                   else ["script", "-qe", "-c", shlex.join(setup), "/dev/null"])
+            # macOS script sends EOF ahead of the input if stdin closes immediately.
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as answer:
+                answer.write(b"xiaoo\n")
+                answer.flush()
+                subprocess.run(tty, stdin=source, check=True, env=env, capture_output=True, timeout=60)
+            settings = json.loads(config.read_bytes())
+            self.assertEqual(settings["agent"], "xiaoo")
+            self.assertIs(settings["algorithm_parameters"]["mcts"]["early_stop"], True)
 
     def test_upgrade_preserves_configuration_and_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +172,7 @@ esac
             subprocess.run(command, check=True, env=env, capture_output=True)
             settings = json.loads(config.read_bytes())
             settings["export_max_bytes"] = 42
+            settings["algorithm_parameters"]["mcts"]["early_stop"] = False
             config.write_text(json.dumps(settings))
             config.chmod(0o640)
             original = config.read_bytes()
@@ -193,7 +205,7 @@ esac
 
     def test_viewer_service_lifecycle_and_missing_user_manager(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             unit = root / "systemd/user/xg-go-viewer.service"
             with (
                 patch.dict(os.environ, XDG_CONFIG_HOME=str(root)),
