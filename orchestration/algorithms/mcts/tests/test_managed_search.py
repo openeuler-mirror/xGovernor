@@ -91,6 +91,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         transport = BlockingTransport()
         params = _params()
+        params["granted_capabilities"].append("diff")
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
         params["search"]["branching"] = 1
         answer_file = "./answer.py"
@@ -139,6 +140,14 @@ class ManagedSearchTests(unittest.TestCase):
                         break
                     if not method.startswith("host."):
                         continue
+                    if method == "host.agent_turn" and payload["idempotency_key"].startswith("selector:"):
+                        prompt = payload["input"]
+                        self.assertEqual(prompt.count("You are the final submission reviewer"), 1)
+                        self.assertEqual(prompt.count("SELECTED: candidate_XX"), 1)
+                        if payload["idempotency_key"].startswith("selector:turn:"):
+                            self.assertEqual(prompt.count("diff --git a/answer.py b/answer.py"), solver_turns)
+                            self.assertNotIn(".xgovernor/verify.sh", prompt)
+                            self.assertNotIn("### ./", prompt)
                     serial += 1
                     outcome = {}
                     if method == "host.fork":
@@ -147,6 +156,15 @@ class ManagedSearchTests(unittest.TestCase):
                         response = {"state_id": f"state-{serial}", "expires_at": "2099-01-01T00:00:00Z"}
                     elif method == "host.release":
                         response = {"released": True}
+                    elif method == "host.diff":
+                        response = {"content": (
+                            "diff --git a/answer.py b/answer.py\n"
+                            "--- a/answer.py\n+++ b/answer.py\n@@ -1 +1 @@\n"
+                            f"-answer = 0\n+answer = {serial}\n"
+                            "diff --git a/.xgovernor/verify.sh b/.xgovernor/verify.sh\n"
+                            "new file mode 100755\n--- /dev/null\n+++ b/.xgovernor/verify.sh\n"
+                            "@@ -0,0 +1 @@\n+echo PASS\n"
+                        )}
                     elif method == "host.file_read":
                         data = product if payload["path"] == answer_file else "#!/bin/sh\necho PASS\n"
                         response = {"content_base64": base64.b64encode(data.encode()).decode()}
@@ -154,6 +172,8 @@ class ManagedSearchTests(unittest.TestCase):
                         response = {"written_bytes": len(base64.b64decode(payload["content_base64"]))}
                     elif method in {"host.agent_turn", "host.exec"}:
                         output, usage = "", {}
+                        if payload["idempotency_key"].startswith("selector:repair:"):
+                            output = "SELECTED: candidate_01"
                         if method == "host.agent_turn":
                             if payload["idempotency_key"].endswith(":solve"):
                                 solver_turns += 1

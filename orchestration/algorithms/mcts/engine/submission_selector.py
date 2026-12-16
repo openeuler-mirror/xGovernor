@@ -1,48 +1,28 @@
-"""只读的 LLM 提交选择器：在满分/并列最高分节点里挑最终提交物。
-
-确定性回退选“最深叶子”；选择器运行环境从 author 最新版 fork（不继承候选补丁）；
-输出为 ``SELECTED: candidate_XX`` 单行，不再要求结构化 JSON。
-
-候选产物类型与评分维度仍由模式注册层决定；``prompt_submission_selector.txt``
-里的 ``DIMENSIONS:`` 行声明评分维度（名字:上限，逗号分隔）。
-"""
+"""Review candidate Git diffs in the Author session and select one submission."""
 
 from __future__ import annotations
 
 import hashlib
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
 
 from xgovernor_mcts import limits
-from xgovernor_mcts.bridge.launch_spec import LaunchSpecError, resolve_profile_source
 from xgovernor_mcts.engine.branch_release import BranchReleaseFailed, release_branch
 from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key
+from xgovernor_tasks.common.patch_export import task_patch
 
 
 PROFILE_ID = "submission-selector"
 MAX_CANDIDATES = 10
-
-_DIMENSIONS_RE = re.compile(
-    r"^\s*DIMENSIONS\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
-)
-_DEFAULT_DIMENSIONS = [
-    ("task_alignment", 35.0),
-    ("root_cause", 25.0),
-    ("regression_safety", 25.0),
-    ("implementation_quality", 15.0),
-]
 
 
 @dataclass(frozen=True)
 class Candidate:
     label: str
     node: Any
-    artifact_sha256: str
-    status: str
     artifact: str
 
 
@@ -56,52 +36,8 @@ def _node_score(node: Any) -> float:
     return float(node.score)
 
 
-def _selector_prompt_path(task: Any) -> Path | None:
-    """Resolve the registered selector profile."""
-    mode = getattr(getattr(task, "spec", None), "id", None)
-    if mode == "opencode-generic":
-        mode = "generic"
-    try:
-        path = resolve_profile_source(mode, "submission-selector")
-    except LaunchSpecError:
-        return None
-    return path if path.is_file() else None
-
-
-def _rubric_text(task: Any = None) -> str:
-    """从模式提示词目录读 selector rubric（含 DIMENSIONS: 行）。"""
-    path = _selector_prompt_path(task)
-    if path is not None:
-        return path.read_text(encoding="utf-8")
-    return (
-        "You are the final submission reviewer. Select the single candidate most "
-        "likely to satisfy the task. Every candidate passed the self-tests (admission "
-        "gate only); judge the actual artifact, not claims. Extract atomic requirements "
-        "from the task, evaluate every candidate against every requirement with concrete "
-        "evidence, score independently, and mark eligible=false only for direct evidence "
-        "of a fatal flaw.\n"
-    )
-
-
-def _dimensions(task: Any = None) -> list[tuple[str, float]]:
-    """解析模式提示词里的 DIMENSIONS: 行；缺省用 SWE 风格维度。"""
-    text = _rubric_text(task)
-    m = _DIMENSIONS_RE.search(text)
-    if not m:
-        return _DEFAULT_DIMENSIONS
-    dims: list[tuple[str, float]] = []
-    for part in m.group(1).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        bits = re.split(r"\s*[:：]\s*", part, maxsplit=1)
-        if len(bits) != 2 or not bits[1].strip().replace(".", "", 1).isdigit():
-            continue
-        dims.append((bits[0].strip(), float(bits[1].strip())))
-    return dims or _DEFAULT_DIMENSIONS
-
-
-def _read_artifact(node, task, host, wait_job, *, emit=None, check=None):
+def _read_artifact(node, task, host, base_state_id, *, emit=None, check=None) -> str:
+    """Compare the cumulative product changes against the clean search root."""
     try:
         branch = host.fork(node.state_id, timeout_ms=limits.host_operation_ms(),
                            idempotency_key=f"selector:{node.node_id}:artifact-fork")
@@ -112,13 +48,8 @@ def _read_artifact(node, task, host, wait_job, *, emit=None, check=None):
         host, branch_id, timeout_ms=limits.host_operation_ms(),
         idempotency_key=f"selector:{node.node_id}:artifact-release", emit=emit, check=check,
     ):
-        material = task_ops.export(
-            task, node.node_id, host=host, branch_id=branch_id, wait_job=wait_job,
-            with_identity=True,
-        )
-        if not material[1].strip():
-            raise RuntimeError("empty artifact")
-        return material
+        patch = host.diff(branch_id, base_state_id, timeout_ms=limits.host_operation_ms())
+        return task_patch(task.spec, patch)
 
 
 def candidate_rank(node: Any) -> tuple[int, bool, int]:
@@ -155,36 +86,27 @@ def collect_candidates(
             report(f"Candidate {node.node_id}: candidate count reached ({MAX_CANDIDATES})")
             continue
         try:
-            status, artifact, *identity = _read_artifact(node, task, host, wait_job, emit=emit, check=check)
+            artifact = _read_artifact(node, task, host, root.state_id, emit=emit, check=check)
         except BranchReleaseFailed:
             raise
         except Exception as exc:
             report(f"Candidate {node.node_id} excluded: artifact {exc}")
             continue
-        digest = identity[0] if identity else hashlib.sha256(artifact.encode()).hexdigest()
+        digest = hashlib.sha256(artifact.encode()).hexdigest()
         previous = unique.get(digest)
         if previous is None:
-            unique[digest] = Candidate(f"candidate_{len(unique) + 1:02d}", node, digest,
-                                       status, artifact)
+            unique[digest] = Candidate(f"candidate_{len(unique) + 1:02d}", node, artifact)
         elif (_node_score(node), candidate_rank(node)) > (_node_score(previous.node), candidate_rank(previous.node)):
             report(f"Candidate {previous.node.node_id} duplicates {node.node_id}")
-            unique[digest] = Candidate(previous.label, node, digest, status, artifact)
+            unique[digest] = Candidate(previous.label, node, artifact)
         else:
             report(f"Candidate {node.node_id} duplicates {previous.node.node_id}")
     return list(unique.values())
 
 
 def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
-    dims = _dimensions(task)
-    dim_desc = "; ".join(f"{name} 0-{maximum:g}" for name, maximum in dims)
-    parts = [
-        _rubric_text(task).strip(),
-        "All candidates carry the tree's top self-test scores — admission gate only; "
-        "do not award points for test results or candidate claims. Judge the actual "
-        "artifact.",
-        f"Score independently (total sums to 100): {dim_desc}.",
-        "\n[TASK]\n" + task_ops.describe(task),
-    ]
+    # The host prepends the submission-selector profile exactly once.
+    parts = ["[TASK]\n" + task_ops.describe(task)]
     remaining = limits.selection_material_chars()
     for candidate in candidates:
         artifact = candidate.artifact[:remaining]
@@ -193,24 +115,10 @@ def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
                 suffix = "\n... (material limit reached)"
                 artifact = (artifact[:max(0, remaining - len(suffix))] + suffix)[:remaining]
             remaining -= len(artifact)
-        label = "artifact omitted (material limit reached)" if candidate.artifact and not artifact else "artifact"
-        parts.append(
-            f"\n[{candidate.label}]\n"
-            f"node={candidate.node.node_id}\n"
-            + (f"stop_reason={candidate.node.stop_reason}\n" if getattr(candidate.node, "stop_reason", None) else "")
-            +
-            f"status:\n{candidate.status or '(clean except shown artifact)'}\n"
-            f"{label}:\n{artifact if candidate.artifact else '(empty artifact)'}"
-        )
-    parts.append(
-        "\nInternally evaluate every candidate using the dimensions above, then "
-        "select the single candidate most likely to satisfy the task.\n"
-        "Do not output JSON. You may inspect the repository with read-only tools "
-        "(read, grep, glob, list). Do not edit, write, or run commands.\n"
-        "Your final answer must end with exactly one line:\n"
-        "SELECTED: candidate_XX"
-    )
-    return "\n".join(parts)
+        if not artifact:
+            artifact = "(diff omitted: material limit reached)" if candidate.artifact else "(no product changes)"
+        parts.append(f"[{candidate.label}]\n{artifact}")
+    return "\n\n".join(parts)
 
 
 _SELECTED_RE = re.compile(r"SELECTED:\s*(candidate_\d+)", re.IGNORECASE)
@@ -305,8 +213,7 @@ def select_node(
                 repair_prompt = (
                     "Your previous response did not contain a valid final selection.\n"
                     f"Parser error: {parse_error}\n"
-                    "Reply with exactly one line:\n"
-                    "SELECTED: candidate_XX"
+                    "Choose one of the previous candidates using the required format."
                 )
                 receipt = host.agent_turn(
                     branch["branch_id"], repair_prompt, profile=PROFILE_ID,
