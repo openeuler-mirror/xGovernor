@@ -102,6 +102,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         transport = BlockingTransport()
         params = _params()
+        params["granted_capabilities"].append("diff")
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
         params["search"].update(max_iters=max_iters, branching=branching)
         answer_file = "./answer.py"
@@ -128,6 +129,8 @@ class ManagedSearchTests(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 8
                 serial = 0
+                author_branch = None
+                released = []
                 while time.monotonic() < deadline:
                     message = transport.take_sent(.02)
                     if message is None:
@@ -146,10 +149,26 @@ class ManagedSearchTests(unittest.TestCase):
                             jsonschema.validate(event, json.loads(schema.read_text()))
                             stopped = event["payload"]["data"]
                     if method == "plugin.completed":
+                        self.assertEqual(released.count(author_branch), 1)
                         completion = payload["result"]
                         break
                     if not method.startswith("host."):
                         continue
+                    if method == "host.agent_turn" and payload["idempotency_key"].startswith("selector:"):
+                        self.assertIsNotNone(author_branch)
+                        self.assertEqual(payload["branch_id"], author_branch)
+                        self.assertNotIn(author_branch, released)
+                        prompt = payload["input"]
+                        self.assertEqual(prompt.count("You are the final submission reviewer"), 1)
+                        self.assertEqual(prompt.count("SELECTED: candidate_XX"), 1)
+                        if payload["idempotency_key"].startswith("selector:turn:"):
+                            self.assertEqual(prompt.count("diff --git a/answer.py b/answer.py"), solver_turns)
+                            self.assertNotIn(".xgovernor/verify.sh", prompt)
+                            self.assertNotIn("### ./", prompt)
+                    if method == "host.agent_turn" and payload["idempotency_key"].endswith(":author:init"):
+                        author_branch = payload["branch_id"]
+                    if method == "host.release":
+                        released.append(payload["branch_id"])
                     serial += 1
                     outcome = {}
                     if method == "host.fork":
@@ -158,6 +177,15 @@ class ManagedSearchTests(unittest.TestCase):
                         response = {"state_id": f"state-{serial}", "expires_at": "2099-01-01T00:00:00Z"}
                     elif method == "host.release":
                         response = {"released": True}
+                    elif method == "host.diff":
+                        response = {"content": (
+                            "diff --git a/answer.py b/answer.py\n"
+                            "--- a/answer.py\n+++ b/answer.py\n@@ -1 +1 @@\n"
+                            f"-answer = 0\n+answer = {serial}\n"
+                            "diff --git a/.xgovernor/verify.sh b/.xgovernor/verify.sh\n"
+                            "new file mode 100755\n--- /dev/null\n+++ b/.xgovernor/verify.sh\n"
+                            "@@ -0,0 +1 @@\n+echo PASS\n"
+                        )}
                     elif method == "host.file_read":
                         data = product if payload["path"] == answer_file else "#!/bin/sh\necho PASS\n"
                         response = {"content_base64": base64.b64encode(data.encode()).decode()}
@@ -165,6 +193,8 @@ class ManagedSearchTests(unittest.TestCase):
                         response = {"written_bytes": len(base64.b64decode(payload["content_base64"]))}
                     elif method in {"host.agent_turn", "host.exec"}:
                         output, usage = "", {}
+                        if payload["idempotency_key"].startswith("selector:repair:"):
+                            output = "SELECTED: candidate_01"
                         if method == "host.agent_turn":
                             if payload["idempotency_key"].endswith(":author:init"):
                                 prompt = payload["input"]
@@ -384,7 +414,9 @@ class ManagedSearchTests(unittest.TestCase):
             run.record_completed = lambda *_: started.wait(5)
 
             def select(root, task, fallback, **kwargs):
-                self.assertEqual(host.branches, {"branch-root"})
+                author = next(data["branch_id"] for _, data in host.calls if data.get("profile") == "author-init")
+                self.assertEqual(kwargs["selector_branch_id"], author)
+                self.assertEqual(host.branches, {"branch-root", author})
                 return fallback
 
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=select) as selector:

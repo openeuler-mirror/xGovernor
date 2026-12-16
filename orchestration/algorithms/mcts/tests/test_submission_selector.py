@@ -17,7 +17,7 @@ class SubmissionSelectorParsingTests(unittest.TestCase):
         def read(node, *args, **kwargs):
             if node is unreadable:
                 raise RuntimeError("cannot read candidate")
-            return "", node.node_id
+            return node.node_id
 
         for readable in ([preferred], [other, preferred]):
             with self.subTest(readable=len(readable)), \

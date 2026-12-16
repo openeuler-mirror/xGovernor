@@ -47,7 +47,7 @@ class DrainEpochTests(unittest.TestCase):
         self.assertEqual(target, 1)
         self.assertFalse(candidate_eligible(stale, target))
         self.assertFalse(candidate_eligible(untested, target))
-        with patch("xgovernor_mcts.engine.submission_selector._read_artifact", return_value=("", "patch")) as read:
+        with patch("xgovernor_mcts.engine.submission_selector._read_artifact", return_value="patch") as read:
             candidates = collect_candidates(root, None, min_score=0.5, required_revision=target)
         self.assertEqual([candidate.node.node_id for candidate in candidates], [scored.node_id])
         read.assert_called_once()

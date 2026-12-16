@@ -1941,7 +1941,7 @@ class OpenCodeAdapter:
         )
         return filter_workspace_patch(completed.stdout, oracle=f"{ORACLE_DIRECTORY}/")
 
-    def diff(self, branch_id: str, base_state_id: str) -> str:
+    def diff(self, branch_id: str, base_state_id: str, *, timeout_ms: int | None = None) -> str:
         with self._lock:
             branch = self.branches.get(branch_id)
             base = self.states.get(base_state_id)

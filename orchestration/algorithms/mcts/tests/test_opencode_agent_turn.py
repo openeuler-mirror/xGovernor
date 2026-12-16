@@ -420,8 +420,7 @@ class AgentTurnExecTests(unittest.TestCase):
             for name in ("author-init", "author-step", "solver-init"):
                 self.assertNotIn("/home/user/workspace/repo", profiles[name].prompt)
 
-    def test_collect_candidates_uses_spec_artifact_reader(self) -> None:
-        """Regression: missing artifact_reader_fn used to yield candidates=0."""
+    def test_selector_reads_cumulative_diff_and_delivery_keeps_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = _init_repo(root)
@@ -434,6 +433,13 @@ class AgentTurnExecTests(unittest.TestCase):
             bid = branch["branch_id"]
             wt = adapter.branches[bid].worktree
             (wt / "app.py").write_text("print('fixed')\n", encoding="utf-8")
+            (wt / "remove.py").write_text("placeholder\n", encoding="utf-8")
+            parent = adapter.snapshot(bid, timeout_ms=1000, idempotency_key="parent", run_id="run")
+            (wt / "remove.py").unlink()
+            (wt / "new.py").write_text("added = True\n", encoding="utf-8")
+            (wt / "test_ok.sh").unlink()
+            (wt / ORACLE_DIRECTORY).mkdir(exist_ok=True)
+            (wt / ORACLE_PATH).write_text("echo PASS\n", encoding="utf-8")
             snap = adapter.snapshot(bid, timeout_ms=1000, idempotency_key="s", run_id="run")
             adapter.release(bid, timeout_ms=1000, idempotency_key="r", run_id="run")
 
@@ -442,18 +448,24 @@ class AgentTurnExecTests(unittest.TestCase):
                 oracle_dir=root / "oracles",
                 task_id="selector-case",
             )
-            node = Node("root/c0", state_id=snap["state_id"])
-            node.score = 1.0
             tree = Node("root", state_id=state)
-            tree.children.append(node)
-            node.parent = tree
+            first = Node("root/c0", state_id=parent["state_id"], parent=tree)
+            tree.children.append(first)
+            node = Node("root/c0/c0", state_id=snap["state_id"], parent=first, score=1.0)
+            first.children.append(node)
 
             candidates = collect_candidates(
                 tree, task, min_score=1.0, host=adapter, wait_job=waiter.wait_job
             )
             self.assertEqual(len(candidates), 1, candidates)
-            self.assertEqual(candidates[0].node.node_id, "root/c0")
-            self.assertIn("print('fixed')", candidates[0].artifact)
+            self.assertIs(candidates[0].node, node)
+            diff = candidates[0].artifact
+            self.assertIn("-print('hi')", diff)
+            self.assertIn("+print('fixed')", diff)
+            self.assertIn("+++ b/new.py", diff)
+            self.assertIn("--- a/test_ok.sh", diff)
+            self.assertNotIn("remove.py", diff)
+            self.assertNotIn(ORACLE_DIRECTORY, diff)
 
             executor = RunExecutor(
                 {"plugin_id": "mcts", "run_id": "run", "root_state_id": state,
