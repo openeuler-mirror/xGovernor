@@ -14,6 +14,30 @@ fn fake_opencode(path: &Path, script: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+#[test]
+fn session_model_is_pinned_per_runtime_and_optional_for_legacy_runs() {
+    let plain = OpenCodeRuntime::new("opencode");
+    let payload = |runtime: &OpenCodeRuntime| runtime.session_payload("workspace".into());
+    assert!(payload(&plain).get("model").is_none());
+    let first = plain
+        .clone()
+        .with_model("one", "family/alpha", Some("high"));
+    let second = plain.with_model("two", "beta", None);
+    assert_eq!(
+        payload(&first)["model"],
+        json!({"providerID":"one","id":"family/alpha","variant":"high"})
+    );
+    assert_eq!(
+        first.model.as_ref().unwrap().config_name(),
+        "one/family/alpha#high"
+    );
+    assert_eq!(
+        payload(&second)["model"],
+        json!({"providerID":"two","id":"beta"})
+    );
+    assert_eq!(second.model.as_ref().unwrap().config_name(), "two/beta");
+}
+
 #[tokio::test]
 async fn imports_login_or_resolved_config_key_into_private_home() -> TestResult {
     let account = tempfile::tempdir()?;
@@ -42,7 +66,8 @@ if args == ["api", "GET", "/api/config", "--standalone"]:
     }[source]
     info = {
         "model": {"providerID": "test", "model": "model"},
-        "providers": {"test": {"settings": {"apiKey": key}}},
+        "providers": {"test": {"settings": {"apiKey": key}},
+                      "other": {"settings": {"apiKey": "selected-key"}}},
     }
     if source == "disabled-search":
         info["websearch"] = False
@@ -51,6 +76,8 @@ elif args == ["auth", "list", "--format", "json", "--standalone"]:
     connection = {"type": "credential", "method": "key", "id": "cred_search"}
     print(json.dumps([{"id": "tavily", "connections": [connection]}]
                      if source in ("search", "disabled-search") else []))
+elif args == ["auth", "export", "other", "--standalone"]:
+    print("[]")
 elif args == ["auth", "export", "test", "--standalone"]:
     errors = {
         "missing-integration": "Integration not found: test",
@@ -84,8 +111,8 @@ else:
         std::fs::write(account.path().join("source"), source)?;
         let root = checked(private_runtime_directory(None).await)?;
         let (config, provider, search) =
-            checked(import_credentials(&executable, root.path(), &data_dir, true).await)?;
-        assert_eq!(config, account.path().join("opencode.json"));
+            checked(import_credentials(&executable, root.path(), &data_dir, true, None).await)?;
+        assert_eq!(config, Some(account.path().join("opencode.json")));
         assert_eq!(provider, "test");
         let data: Value =
             serde_json::from_slice(&std::fs::read(root.path().join("home/imported.json"))?)?;
@@ -99,10 +126,20 @@ else:
             assert_eq!(data.as_array().unwrap().len(), 1);
         }
     }
+    let root = checked(private_runtime_directory(None).await)?;
+    let (_, selected, _) = checked(
+        import_credentials(&executable, root.path(), &data_dir, false, Some("other")).await,
+    )?;
+    assert_eq!(selected, "other");
+    let imported: Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("home/imported.json"))?)?;
+    assert_eq!(imported.as_array().unwrap().len(), 1);
+    assert_eq!(imported[0]["integrationID"], "other");
+    assert_eq!(imported[0]["value"]["key"], "selected-key");
     std::fs::write(account.path().join("source"), "missing")?;
     let root = checked(private_runtime_directory(None).await)?;
     let RuntimeError::InvalidRequest { message, .. } =
-        import_credentials(&executable, root.path(), &data_dir, false)
+        import_credentials(&executable, root.path(), &data_dir, false, None)
             .await
             .unwrap_err()
     else {
@@ -119,7 +156,7 @@ else:
         ("credential-in-stderr", "[redacted]"),
     ] {
         std::fs::write(account.path().join("source"), source)?;
-        let error = import_credentials(&executable, root.path(), &data_dir, false)
+        let error = import_credentials(&executable, root.path(), &data_dir, false, None)
             .await
             .unwrap_err();
         let RuntimeError::WorkerUnavailable { message, .. } = error else {
@@ -180,8 +217,8 @@ esac
     let first = checked(private_runtime_directory(None).await)?;
     let second = checked(private_runtime_directory(None).await)?;
     let (first, second) = tokio::join!(
-        import_credentials(&executable, first.path(), &first_data, false),
-        import_credentials(&executable, second.path(), &second_data, false),
+        import_credentials(&executable, first.path(), &first_data, false, None),
+        import_credentials(&executable, second.path(), &second_data, false, None),
     );
     checked(first)?;
     checked(second)?;

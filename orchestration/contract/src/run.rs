@@ -52,7 +52,21 @@ pub struct AlgorithmConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeModel {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RunConfig {
+    /// OpenCode message model at submission. Credentials remain on the execution host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_model: Option<OpenCodeModel>,
     /// Effective task default or explicit override, persisted with the run.
     pub network_policy: NetworkPolicy,
     pub backend: BackendSelection,

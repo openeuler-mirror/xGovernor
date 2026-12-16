@@ -128,7 +128,7 @@ async fn admit_installation(
     identity: &SolverIdentity,
     expected: Option<&ExecutableRequirement>,
 ) -> Result<AdmittedExecutable> {
-    let adapter = runtime(identity, None, &Default::default());
+    let adapter = runtime(identity, None, &Default::default(), None);
     let probe = adapter
         .executable_probe()
         .map_err(|error| RunError::new(RunErrorCode::BackendUnavailable, format!("{error:?}")))?;
@@ -155,10 +155,14 @@ pub(super) fn runtime(
     identity: &SolverIdentity,
     run_directory: Option<&Path>,
     limits: &crate::limits::Limits,
+    model: Option<&orchestration_contract::run::OpenCodeModel>,
 ) -> Arc<dyn AgentRuntime> {
     match identity.kind {
         SolverAgentKind::Opencode => {
-            let agent = OpenCodeRuntime::new(&identity.executable).with_limits(limits.agent());
+            let mut agent = OpenCodeRuntime::new(&identity.executable).with_limits(limits.agent());
+            if let Some(model) = model {
+                agent = agent.with_model(&model.provider_id, &model.id, model.variant.as_deref());
+            }
             Arc::new(match run_directory {
                 Some(directory) => agent.with_run_directory(directory),
                 None => agent,
@@ -231,7 +235,7 @@ mod tests {
                     write_fixture(&executable, kind, "1.0.0", false)?;
                 }
                 identity.executable = path.into();
-                let adapter = runtime(&identity, None, &Default::default());
+                let adapter = runtime(&identity, None, &Default::default(), None);
                 let error = admit_executable(
                     adapter.executable_probe().unwrap(),
                     expected.as_ref(),
@@ -259,7 +263,7 @@ mod tests {
                 SolverAgentKind::Xiaoo => "command -v xiaoo",
             };
             assert!(error.contains(command), "{error}");
-            let adapter = runtime(&identity, None, &Default::default());
+            let adapter = runtime(&identity, None, &Default::default(), None);
             let probe = adapter.executable_probe().unwrap();
             fs::write(&executable, "#!/bin/sh\nexec sleep 30\n")?;
             let error = admit_executable(

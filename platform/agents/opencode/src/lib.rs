@@ -103,8 +103,29 @@ pub struct OpenCodeRuntime {
     executable: PathBuf,
     limits: AgentLimits,
     run_directory: Option<PathBuf>,
+    model: Option<ModelSelection>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
 }
+#[derive(Clone, serde::Serialize)]
+struct ModelSelection {
+    #[serde(rename = "providerID")]
+    provider: String,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant: Option<String>,
+}
+
+impl ModelSelection {
+    fn config_name(&self) -> String {
+        let mut name = format!("{}/{}", self.provider, self.id);
+        if let Some(variant) = &self.variant {
+            name.push('#');
+            name.push_str(variant);
+        }
+        name
+    }
+}
+
 struct Session {
     child: Mutex<ControlledChild>,
     _background: Background,
@@ -432,7 +453,8 @@ async fn import_credentials(
     root: &Path,
     data_dir: &Path,
     allow_web: bool,
-) -> Result<(PathBuf, String, Option<&'static str>), RuntimeError> {
+    selected_provider: Option<&str>,
+) -> Result<(Option<PathBuf>, String, Option<&'static str>), RuntimeError> {
     let user_command = || {
         // OpenCode expands configuration references with the caller's HOME and environment.
         let mut command = Command::new(executable);
@@ -458,16 +480,27 @@ async fn import_credentials(
         .ok_or_else(|| failure("Cannot read OpenCode global configuration"))?;
     let sources: Vec<Value> = serde_json::from_slice(&config.stdout)
         .map_err(|_| failure("Cannot read OpenCode global configuration"))?;
-    let (config, provider) = sources
-        .iter()
-        .rev()
-        .find_map(|source| {
-            Some((
-                PathBuf::from(source["path"].as_str()?),
-                source["info"]["model"]["providerID"].as_str()?.to_owned(),
-            ))
-        })
-        .ok_or_else(|| invalid("OpenCode has no default model configured"))?;
+    let default_model = sources.iter().rev().find_map(|source| {
+        Some((
+            PathBuf::from(source["path"].as_str()?),
+            source["info"]["model"]["providerID"].as_str()?.to_owned(),
+        ))
+    });
+    let (config, provider) = if let Some(provider) = selected_provider {
+        // A signed-in provider can be selected without any global default model.
+        let path = sources.iter().rev().find_map(|source| {
+            source["info"]["providers"].get(provider)?;
+            source["path"].as_str().map(PathBuf::from)
+        });
+        (
+            path.or_else(|| default_model.map(|(path, _)| path)),
+            provider.to_owned(),
+        )
+    } else {
+        let (path, provider) =
+            default_model.ok_or_else(|| invalid("OpenCode has no default model configured"))?;
+        (Some(path), provider)
+    };
 
     let mut credentials = export_login(user_command(), &provider).await?;
     if credentials.is_empty() {
@@ -773,12 +806,31 @@ impl OpenCodeRuntime {
             executable: executable.into(),
             limits: AgentLimits::default(),
             run_directory: None,
+            model: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
     pub fn with_limits(mut self, limits: AgentLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Pin all sessions and restored forks for this run to its submitting message.
+    pub fn with_model(mut self, provider: &str, id: &str, variant: Option<&str>) -> Self {
+        self.model = Some(ModelSelection {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+            variant: variant.map(str::to_owned),
+        });
+        self
+    }
+
+    fn session_payload(&self, workspace: PathBuf) -> Value {
+        let mut payload = json!({"location":{"directory":workspace},"title":"Workspace session"});
+        if let Some(model) = &self.model {
+            payload["model"] = json!(model);
+        }
+        payload
     }
 
     pub fn with_run_directory(mut self, directory: &Path) -> Self {
@@ -840,8 +892,14 @@ impl OpenCodeRuntime {
             std::env::home_dir().as_deref(),
         )
         .ok_or_else(|| failure("Cannot locate user data directory for the OpenCode lock"))?;
-        let (user_config, provider, search_provider) =
-            import_credentials(&self.executable, root.path(), &data_dir, allow_web).await?;
+        let (user_config, provider, search_provider) = import_credentials(
+            &self.executable,
+            root.path(),
+            &data_dir,
+            allow_web,
+            self.model.as_ref().map(|model| model.provider.as_str()),
+        )
+        .await?;
         let config_dir = root.path().join("config");
         create_private_dir(&config_dir)
             .await
@@ -870,17 +928,25 @@ impl OpenCodeRuntime {
             .map_err(|_| failure("Cannot start operation bridge"))?;
         let mut background = Background(vec![bridge_task]);
         let provider_plugin = format!("opencode.provider.{provider}");
-        let config = controlled_config(
+        let mut config = controlled_config(
             &provider,
             &provider_plugin,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
             web_tools,
             search_provider,
         );
+        if let Some(model) = &self.model {
+            // Config uses provider/model#variant, while the session API uses Model.Ref.
+            let name = model.config_name();
+            config["model"] = json!(name);
+            config["agents"]["build"]["model"] = json!(name);
+        }
         let mut command = private_opencode_command(&self.executable, root.path());
+        if let Some(path) = user_config {
+            command.env("OPENCODE_CONFIG", path);
+        }
         command
             .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-            .env("OPENCODE_CONFIG", user_config)
             .env("OPENCODE_CONFIG_DIR", &config_dir)
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .env("OPENCODE_PASSWORD", &password)
@@ -967,7 +1033,13 @@ impl OpenCodeRuntime {
                 return Err(invalid("OpenCode control plane requires authentication"));
             }
             session.check_logs(&mut *session.gate.lock().await).await?;
-            let created=session.api.post("/api/session",json!({"location":{"directory":session.root.path().join("workspace")},"title":"Workspace session"})).await?;
+            let created = session
+                .api
+                .post(
+                    "/api/session",
+                    self.session_payload(session.root.path().join("workspace")),
+                )
+                .await?;
             let id = created["data"]["id"]
                 .as_str()
                 .ok_or_else(|| failure("OpenCode omitted session identity"))?
@@ -1494,9 +1566,7 @@ impl AgentRuntime for OpenCodeRuntime {
         "opencode"
     }
     fn capabilities(&self) -> BTreeSet<RuntimeCapability> {
-        BTreeSet::from([
-            RuntimeCapability::StateExport,
-        ])
+        BTreeSet::from([RuntimeCapability::StateExport])
     }
     async fn start(
         &self,

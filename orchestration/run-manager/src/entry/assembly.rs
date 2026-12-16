@@ -26,12 +26,13 @@ pub(super) async fn assemble(
     config: &Configuration,
     directory: &Path,
     context: CallContext,
-    policy: NetworkPolicy,
+    run_config: &orchestration_contract::run::RunConfig,
     resolve_files: bool,
     borrowed: Option<orchestration_backend_own::BorrowedRoot>,
     upload: Option<&super::workspace::Upload>,
     local: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
+    let policy = run_config.network_policy;
     if descriptor.driver != "own" {
         return Err("backend kind/driver is not supported by this distribution".into());
     }
@@ -71,6 +72,7 @@ pub(super) async fn assemble(
         (resolve_files && matches!(descriptor.kind, BackendKind::E2b | BackendKind::Worktree))
             .then_some(directory),
         &config.limits,
+        run_config.opencode_model.as_ref(),
     );
     let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();
@@ -309,7 +311,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 &path,
                 id,
                 OWN_BACKEND_OWNER,
-                solver::runtime(&local_solver, Some(&path), &config.limits),
+                solver::runtime(&local_solver, Some(&path), &config.limits, None),
             )
             .await
             {
@@ -348,7 +350,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     OWN_BACKEND_OWNER,
                     descriptor,
                     provider.clone(),
-                    solver::runtime(&identity, None, &config.limits),
+                    solver::runtime(&identity, None, &config.limits, None),
                 )
                 .await
                 {

@@ -113,10 +113,77 @@ async function follow(args, context) {
   return detached();
 }
 
+const commandTool = "xg-go_xg_go_command";
+
+function startsSearch(tool, input) {
+  return tool === commandTool && typeof input.command === "string"
+    && !/^\s*(?:status|follow|list|cancel|result)(?:\s|$)/.test(input.command);
+}
+
+function modelRef(model) {
+  if (!model?.providerID || !model.id) throw new Error("Cannot identify the OpenCode model for this message");
+  const { providerID, id, variant } = model;
+  return { providerID, id, ...(variant ? { variant } : {}) };
+}
+
+function withModel(input, model) {
+  return { ...input, config: { ...input.config, opencode_model: model } };
+}
+
+// Scope retries to one session. Never store message contents or credentials.
+function modelBindings() {
+  const pending = new Map();
+  const key = (session, kind, token) => JSON.stringify([session, kind, token]);
+  function remember(session, kind, token, model) {
+    if (!token) return;
+    const id = key(session, kind, token);
+    pending.delete(id);
+    if (pending.size >= 128) pending.delete(pending.keys().next().value);
+    pending.set(id, model);
+  }
+  return {
+    async resolve(session, input, current) {
+      const confirm = input.command.match(/(?:^|\s)--confirm\s+(\S+)/)?.[1];
+      const model = (confirm && pending.get(key(session, "confirm", confirm)))
+        || (input.start_key && pending.get(key(session, "start", input.start_key)))
+        || await current();
+      remember(session, "start", input.start_key, model);
+      return model;
+    },
+    record(session, model, result) {
+      let receipt = result.structuredContent?.result;
+      if (!receipt) {
+        const content = result.content ?? result.output;
+        const text = Array.isArray(content) ? content.find(part => part.type === "text")?.text : content;
+        try { receipt = JSON.parse(text); } catch { return; }
+      }
+      remember(session, "confirm", receipt?.confirm_token, model);
+      remember(session, "start", receipt?.start_key, model);
+    },
+  };
+}
+
 export default {
   id: "xg-go",
   async setup(ctx) {
+    const bindings = modelBindings();
     await ctx.tool.transform((editor) => {
+      if (editor.list().some(tool => tool.id === commandTool)) {
+        editor.update(commandTool, tool => {
+          const execute = tool.execute;
+          tool.execute = async (input, context) => {
+            if (!startsSearch(commandTool, input)) return execute(input, context);
+            const { sessionID, messageID } = context;
+            const model = await bindings.resolve(sessionID, input, async () => {
+              const messages = await ctx.session.context({ sessionID });
+              return modelRef(messages.find(message => message.id === messageID)?.model);
+            });
+            const result = await execute(withModel(input, model), context);
+            bindings.record(sessionID, model, result);
+            return result;
+          };
+        });
+      }
       // The live tool consumes MCP pages internally and streams them in one tool call.
       if (editor.list().some(tool => tool.id === "xg-go_run_follow")) editor.remove("xg-go_run_follow");
       editor.add({
@@ -132,8 +199,36 @@ export default {
       editor.set("xg-go", { ...connection(), codemode: false });
     });
   },
-  async server() {
+  async server({ client } = {}) {
+    const bindings = modelBindings();
     return {
+      async "tool.execute.before"(event, output) {
+        if (!startsSearch(event.tool, output.args)) return;
+        const model = await bindings.resolve(event.sessionID, output.args, async () => {
+          const path = { id: event.sessionID };
+          let info;
+          if (event.messageID) {
+            const { data } = await client.session.message({ path: { ...path, messageID: event.messageID } });
+            info = data?.info;
+          } else if (event.callID) {
+            // Older V1 hooks identify a tool call without its enclosing message ID.
+            const { data } = await client.session.messages({ path });
+            info = data?.findLast(message => message.parts.some(
+              part => part.type === "tool" && part.callID === event.callID,
+            ))?.info;
+          }
+          return modelRef({
+            providerID: info?.providerID ?? info?.model?.providerID,
+            id: info?.modelID ?? info?.model?.modelID ?? info?.model?.id,
+            variant: info?.variant ?? info?.model?.variant,
+          });
+        });
+        Object.assign(output.args, withModel(output.args, model));
+      },
+      async "tool.execute.after"(event, output) {
+        const model = event.args?.config?.opencode_model;
+        if (event.tool === commandTool && model) bindings.record(event.sessionID, modelRef(model), output);
+      },
       async config(config) {
         config.mcp ??= {};
         if (Object.hasOwn(config.mcp, "xg-go")) {

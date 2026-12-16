@@ -69,6 +69,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn model_selection_is_part_of_the_confirmed_run_and_not_an_algorithm_parameter() {
+        let config =
+            serde_json::from_value(json!({"runs_dir":"runs","algorithms_dir":"algorithms"}))
+                .unwrap();
+        let model = json!({"providerID":"one","id":"family/alpha","variant":"high"});
+        let request = |selection| {
+            Command::parse("--algorithm mcts fix", false)
+                .unwrap()
+                .with_fields(
+                    serde_json::from_value(json!({
+                        "start_key":"same-key",
+                        "config":{"opencode_model":selection}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+                .request(&config, CommandSource::Local, None)
+        };
+        let (run, _) = request(model.clone()).unwrap();
+        let wire = json!(run);
+        assert_eq!(wire["config"]["opencode_model"], model);
+        assert!(wire["config"]["algorithm"]["parameters"]
+            .get("opencode_model")
+            .is_none());
+        let restored: StartRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, run);
+        let (other, _) = request(json!({"providerID":"two","id":"beta"})).unwrap();
+        assert_ne!(
+            confirmation(&run, None)["confirm_token"],
+            confirmation(&other, None)["confirm_token"]
+        );
+        assert!(request(json!({"providerID":"--help","id":"beta"})).is_err());
+        assert!(request(json!({"providerID":"*","id":"beta"})).is_err());
+        assert!(serde_json::from_value::<OpenCodeModel>(
+            json!({"providerID":"one","id":"alpha","apiKey":"secret"})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn confirmation_redacts_secrets_and_omits_token() {
         let config = serde_json::from_value(json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms",
