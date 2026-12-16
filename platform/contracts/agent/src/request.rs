@@ -5,6 +5,53 @@ use std::collections::BTreeMap;
 
 pub type RuntimeExtensions = BTreeMap<String, Value>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    #[default]
+    Allow,
+    Deny,
+    Ask,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolPolicy {
+    pub read: ToolEffect,
+    pub write: ToolEffect,
+    pub exec: ToolEffect,
+}
+
+impl ToolPolicy {
+    pub const DENY_ALL: Self = Self {
+        read: ToolEffect::Deny,
+        write: ToolEffect::Deny,
+        exec: ToolEffect::Deny,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    Read,
+    Write,
+    Exec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPermission {
+    pub category: ToolCategory,
+    pub title: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    Reject,
+}
+
 /// Runtime-neutral workspace description supplied at process/session start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeWorkspace {

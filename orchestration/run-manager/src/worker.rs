@@ -1054,8 +1054,36 @@ impl<'a> Worker<'a> {
         let mut tick = tokio::time::interval(CONTROL_POLL_INTERVAL);
         let mut deadline = Instant::now() + Duration::from_secs(10);
         let mut stop: Option<Instant> = None;
+        let (sender, mut queries) =
+            tokio::sync::mpsc::channel::<platform_execution::PermissionQuery>(1);
+        let permission_broker = platform_execution::PermissionBroker {
+            sender,
+            timeout: self
+                .config
+                .limits
+                .permission_timeout_ms
+                .map(Duration::from_millis),
+        };
+        let mut decisions = BTreeMap::new();
+        let mut next_permission = 0_u64;
         loop {
             tokio::select! {
+                Some(query) = queries.recv() => {
+                    if stop.is_some() || query.reply.is_closed()
+                        || query.run_id != self.run_id
+                        || !self.resources.turn_jobs.contains(&query.job_id)
+                    {
+                        continue;
+                    }
+                    let id = format!("manager-permission-{next_permission}");
+                    next_permission += 1;
+                    let params = PermissionParams {
+                        run_id: query.run_id, branch_id: query.branch_id,
+                        job_id: query.job_id, permission: query.permission,
+                    };
+                    send(input, json!({"jsonrpc":"2.0","id":id,"method":"plugin.permission","params":params})).await?;
+                    decisions.insert(id, query.reply);
+                }
                 next = receiver.recv() => {
                     let value: Value = match next {
                         Some(frame) => {
@@ -1067,7 +1095,15 @@ impl<'a> Worker<'a> {
                         None => return Err("algorithm exited without a confirmed terminal".into()),
                     };
                     if value["jsonrpc"] != "2.0" { return Err("invalid algorithm JSON-RPC version".into()); }
-                    if value["id"] == "manager-initialize" && value.get("method").is_none() {
+                    if let Some(id) = value["id"].as_str().filter(|id|
+                        id.starts_with("manager-permission-") && value.get("method").is_none()
+                    ) {
+                        if let Some(reply) = decisions.remove(id).filter(|_| value.get("error").is_none()) {
+                            if let Ok(result) = serde_json::from_value::<PermissionResult>(value["result"].clone()) {
+                                let _ = reply.send(result.decision);
+                            }
+                        }
+                    } else if value["id"] == "manager-initialize" && value.get("method").is_none() {
                         let receipt: InitializeResult = serde_json::from_value(value["result"].clone())?;
                         if initialized || receipt.api_version != API_VERSION || !receipt.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
                         let start = StartParams {
@@ -1095,6 +1131,7 @@ impl<'a> Worker<'a> {
                                 cancelled?;
                                 let reason = "user_cancelled";
                                 stop = Some(Instant::now());
+                                decisions.clear();
                                 send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id,reason:reason.into()}})).await?;
                                 continue;
                             }
@@ -1105,7 +1142,9 @@ impl<'a> Worker<'a> {
                             }, if stop.is_some() => {
                                 return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
                             }
-                            result = self.dispatch(&value) => result,
+                            result = platform_execution::PERMISSION_BROKER.scope(
+                                Some(permission_broker.clone()), self.dispatch(&value)
+                            ) => result,
                         };
                         let envelope = match response {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -1195,10 +1234,12 @@ impl<'a> Worker<'a> {
                     } else if value.get("error").is_some() { return Err(format!("algorithm lifecycle rejected: {}", value["error"]).into()); }
                 }
                 _ = tick.tick() => {
+                    decisions.retain(|_, reply| !reply.is_closed());
                     let state = self.status().await?;
                     if stop.is_none() && state == RunStatus::Cancelling {
                         let reason = "user_cancelled";
                         stop = Some(Instant::now());
+                        decisions.clear();
                         send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id:self.run_id.clone(),reason:reason.into()}})).await?;
                     }
                     if stop.is_some_and(|since| since.elapsed() >= CANCELLATION_GRACE) {
@@ -1447,7 +1488,26 @@ impl<'a> Worker<'a> {
                     .await
             }
             "host.snapshot" => mutation!(SnapshotRequest, snapshot),
-            "host.agent_turn" => mutation!(AgentTurnRequest, agent_turn),
+            "host.agent_turn" => {
+                let allowed = [
+                    "plugin_id",
+                    "run_id",
+                    "timeout_ms",
+                    "idempotency_key",
+                    "branch_id",
+                    "input",
+                    "profile",
+                    "tool_policy",
+                ];
+                if let Some(field) = params.as_object().and_then(|params| {
+                    params
+                        .keys()
+                        .find(|field| !allowed.contains(&field.as_str()))
+                }) {
+                    return Err(format!("unknown field `{field}`").into());
+                }
+                mutation!(AgentTurnRequest, agent_turn)
+            }
             "host.cancel_job" => {
                 let value = mutation!(CancelJobRequest, cancel_job)?;
                 let backend_result: CancelJobResponse = serde_json::from_value(value)?;
@@ -2171,6 +2231,60 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn stopped_adapter_turns_reach_search_and_require_a_scored_artifact() -> Result<()> {
+        let (_directory, run) =
+            run_worktree_plugin(include_str!("../tests/fixtures/stopped_turn_search.py")).await?;
+        let patch = std::fs::read_to_string(run.join("selected.patch"))?;
+        assert!(patch.lines().any(|line| line == "+verified"));
+        assert!(!patch.lines().any(|line| line == "+unverified"));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn concurrent_permissions_follow_reply_ids_within_one_turn() -> Result<()> {
+        let plugin = r#"
+import json
+
+def send(**message):
+    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+def receive():
+    return json.loads(input())
+
+init = receive()
+send(id=init["id"], result=dict(api_version="mcts.rpc.v1", plugin_version="1",
+    required_host_capabilities=["fork", "agent_turn"], optional_host_capabilities=[]))
+start = receive()
+params = start["params"]
+identity = {key: params[key] for key in ("plugin_id", "run_id")}
+send(id=start["id"], result=dict(run_id=params["run_id"], status="accepted"))
+send(id=1, method="host.fork", params=dict(**identity, idempotency_key="fork",
+    parent_state_id=params["root_state_id"]))
+branch = receive()["result"]["branch_id"]
+send(id=2, method="host.agent_turn", params=dict(**identity, idempotency_key="turn",
+    branch_id=branch, input="write both files", tool_policy={"write": "ask"}))
+job = receive()["result"]["job_id"]
+assert receive()["method"] == "host.job.started"
+requests = [receive(), receive()]
+for request in reversed(requests):
+    assert request["method"] == "plugin.permission"
+    tool = request["params"]
+    assert (tool["run_id"], tool["branch_id"], tool["job_id"]) == (params["run_id"], branch, job)
+    decision = "allow" if tool["paths"] == ["first"] else "reject"
+    send(id=request["id"], result={"decision": decision})
+done = receive()
+assert done["method"] == "host.job.completed" and done["params"]["job_id"] == job
+assert done["params"]["outcome"] == "policy_rejected"
+assert json.loads(done["params"]["output"]) == [True, False]
+send(method="plugin.completed", params=dict(**identity, sequence=1,
+    result=dict(status="completed", summary="done", stop_reason="completed")))
+"#;
+        tokio::time::timeout(Duration::from_secs(30), run_worktree_plugin(plugin)).await??;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn run_worktree_plugin(script: &str) -> Result<(tempfile::TempDir, PathBuf)> {
         use platform_contracts_agent::*;
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
@@ -2188,6 +2302,9 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
 
         #[async_trait::async_trait]
         impl AgentRuntime for FixtureAgent {
+            fn supports_tool_policy(&self) -> bool {
+                true
+            }
             fn runtime_kind(&self) -> &str {
                 "fixture"
             }
@@ -2230,8 +2347,51 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 &self,
                 request: RuntimeTurnRequest,
             ) -> std::result::Result<RuntimeEventReceiver, RuntimeError> {
-                let turn = self.turns.fetch_add(1, Ordering::SeqCst);
                 let (sender, receiver) = tokio::sync::mpsc::channel(2);
+                if request.ext.contains_key("tool_policy") {
+                    let policy = platform_execution::ToolPolicyContext::from_turn(&request)?;
+                    let root = self.workspaces.lock().unwrap()[&request.runtime_id].clone();
+                    tokio::spawn(async move {
+                        let write = async |path: &str| {
+                            let decision = policy
+                                .decide(ToolPermission {
+                                    category: ToolCategory::Write,
+                                    title: "write".into(),
+                                    paths: vec![path.into()],
+                                })
+                                .await;
+                            if decision == PermissionDecision::Allow {
+                                std::fs::write(root.join(path), b"data").unwrap();
+                            }
+                            decision
+                        };
+                        let (first, second) = tokio::join!(write("first"), write("second"));
+                        let files = ["first", "second"].map(|name| root.join(name).exists());
+                        sender
+                            .send(RuntimeEvent::OutputDelta {
+                                stream_id: "assistant".into(),
+                                sequence: 1,
+                                delta: json!(files).to_string(),
+                            })
+                            .await
+                            .unwrap();
+                        let outcome = if [first, second].contains(&PermissionDecision::Reject) {
+                            RuntimeTurnOutcome::PolicyRejected
+                        } else {
+                            RuntimeTurnOutcome::Complete
+                        };
+                        sender
+                            .send(RuntimeEvent::Completed {
+                                outcome,
+                                usage: RuntimeUsage::default(),
+                                trace: None,
+                            })
+                            .await
+                            .unwrap();
+                    });
+                    return Ok(receiver);
+                }
+                let turn = self.turns.fetch_add(1, Ordering::SeqCst);
                 let output = match turn {
                     0 => "unusable step-limited reply",
                     1 => "truncated model reply",
@@ -2316,10 +2476,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
                 plugin.join(format!("xgovernor_{package}")),
             )?;
         }
-        std::fs::write(
-            plugin.join("__main__.py"),
-            include_str!("../tests/fixtures/stopped_turn_search.py"),
-        )?;
+        std::fs::write(plugin.join("__main__.py"), script)?;
         let git = |args: &[&str]| -> Result<String> {
             let output = std::process::Command::new("git")
                 .current_dir(&source)
@@ -2430,10 +2587,7 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             "{:?}",
             result.failure
         );
-        let patch = std::fs::read_to_string(manager.run_directory(&id)?.join("selected.patch"))?;
-        assert!(patch.lines().any(|line| line == "+verified"));
-        assert!(!patch.lines().any(|line| line == "+unverified"));
-        Ok(())
+        Ok((directory, manager.run_directory(&id)?))
     }
 
     #[tokio::test]

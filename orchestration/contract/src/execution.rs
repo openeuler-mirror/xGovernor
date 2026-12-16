@@ -242,6 +242,8 @@ pub struct AgentTurnRequest {
     pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<platform_contracts_agent::ToolPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +364,7 @@ pub enum AgentTurnOutcome {
     MaxTurns,
     /// The model stopped because its output limit was reached.
     ModelOutputLimit,
+    PolicyRejected,
 }
 
 /// Empty usage means unavailable, never a measured zero. A completed command

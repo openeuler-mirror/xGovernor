@@ -31,14 +31,15 @@ impl XiaooStart {
                 .map_err(|_| configuration_conflict())?;
         }
         let settings = Settings::read(&request.ext)?;
-        if settings.tools_enabled == Some(false)
-            && snapshot.as_ref().is_some_and(|state| state.coding)
-        {
+        if let Some(policy) = &settings.tool_policy {
+            policy.validate_categories()?;
+        }
+        if settings.tools_denied() && snapshot.as_ref().is_some_and(|state| state.coding) {
             return Err(unsupported("xiaoo_checkpoint_tool_policy_conflict"));
         }
         let coding = snapshot
             .as_ref()
-            .map_or(settings.tools_enabled != Some(false), |state| state.coding);
+            .map_or(!settings.tools_denied(), |state| state.coding);
         let options = match &snapshot {
             Some(saved) => saved.options.clone(),
             None => SessionOptions::new(&settings, coding)?,
