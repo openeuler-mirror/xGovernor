@@ -17,16 +17,9 @@ class GenericPrompts:
         self.task = task
 
     def init_solver(self) -> str:
-        goal = self.task.issue_text()
-        return "\n\n".join(
-            [
-                f"Repository: {self.task.prompt_repo}",
-                "Task: implement or fix the product code so it satisfies the requirement below.",
-                goal,
-                "Work inside the repository with the tools available to you. You may run "
-                "your own checks, but the final deliverable is the product code under the "
-                "repository. Do not modify the Author's verification script.",
-            ]
+        return (
+            f"{self.task.issue_text()}\n\n"
+            "Work inside the repository with the tools available to you."
         )
 
     def step_solver(self, prior: dict[str, Any] | None = None) -> str:
@@ -54,29 +47,12 @@ class GenericPrompts:
         )
 
     def init_author(self, *, reference_example_paths: list[str] | None = None) -> str:
-        goal = self.task.issue_text()
-        return "\n\n".join(
-            [
-                "You are the verification author for a generic code task.",
-                f"Repository: {self.task.prompt_repo}",
-                "Write the verification entrypoint at "
-                f"{self.task.prompt_repo}/{self.task.spec.oracle_rel_path} that checks whether the "
-                "product code satisfies the task.",
-                "Read the repository as evidence. Create the script's parent directory "
-                "if needed and write only the verification script.",
-                "Task:",
-                goal,
-            ]
-        )
+        return f"Task: “{self.task.issue_text()}”"
 
     def step_author(self, prior: dict[str, Any], *, node_id: str = "") -> str:
         snapshot = (prior.get("memory") or prior.get("query") or "").strip()
-        return "\n\n".join(
-            [
-                f"Revise the verification script at "
-                f"{self.task.prompt_repo}/{self.task.spec.oracle_rel_path} once "
-                "using these merged solver findings.",
-                snapshot or "(no new findings)",
-                self.task.issue_text(),
-            ]
+        return (
+            f"{snapshot or '(no new findings)'}\n\n"
+            "Keep the original verification requirements.\n"
+            "Reply with only DONE."
         )

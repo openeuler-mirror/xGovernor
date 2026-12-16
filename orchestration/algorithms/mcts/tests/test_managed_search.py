@@ -155,8 +155,28 @@ class ManagedSearchTests(unittest.TestCase):
                     elif method in {"host.agent_turn", "host.exec"}:
                         output, usage = "", {}
                         if method == "host.agent_turn":
+                            if payload["idempotency_key"].endswith(":author:init"):
+                                prompt = payload["input"]
+                                self.assertTrue(prompt.startswith("You are the verification author for a generic code task."))
+                                self.assertEqual(prompt.count("Repository: ."), 1)
+                                self.assertIn("Run the verification script once to validate its mechanism.", prompt)
+                                self.assertIn("Do not implement or simulate the expected product solution", prompt)
+                                self.assertTrue(prompt.endswith(
+                                    "\n\nTask: “repair the answer\n\nmatch token=old\n\npreserve trailing spaces”"
+                                ))
                             if payload["idempotency_key"].endswith(":solve"):
                                 solver_turns += 1
+                                if solver_turns == 1:
+                                    self.assertEqual(payload["input"], (
+                                        "Repository: .\n\n"
+                                        "Task: finish requirement below. Keep debug logs, scratch tests, "
+                                        "and other temporary files outside the repository.\n"
+                                        ' Create a private directory with `mktemp -d "${TMPDIR:-/tmp}/mcts-solver.XXXXXX"`\n'
+                                        " and remove it when finished. Before returning, clean up temporary files your\n"
+                                        " tools created in the repository so the snapshot contains only product changes.\n\n"
+                                        "repair the answer\n\nmatch token=old\n\npreserve trailing spaces\n\n"
+                                        "Work inside the repository with the tools available to you."
+                                    ))
                             usage = (
                                 {"observed_total_tokens": 1}
                                 if payload["idempotency_key"].endswith(":solve") and solver_turns == 2

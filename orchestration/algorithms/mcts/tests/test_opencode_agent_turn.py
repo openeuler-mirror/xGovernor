@@ -13,7 +13,9 @@ from unittest.mock import patch
 from xgovernor_mcts.roles.task_prompts import prompts_for
 from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_sdk.host_api import RunContext
-from xgovernor_opencode_host.opencode_adapter import FakeSessionApi, OpenCodeAdapter, load_agent_profiles
+from xgovernor_opencode_host.opencode_adapter import (
+    FakeSessionApi, OpenCodeAdapter, compose_profile_prompt, load_agent_profiles,
+)
 from xgovernor_mcts.engine.submission_selector import collect_candidates, select_node
 from xgovernor_opencode_host.run_opencode_mcts import (
     OpenCodeGenericTask,
@@ -327,8 +329,8 @@ class AgentTurnExecTests(unittest.TestCase):
             # Dual-tower Expansion.output is harvested <solution> text; FakeSession
             # replies are plain assistant prose, so the solution slot stays empty.
             self.assertEqual(expansion.output, "")
-            self.assertIn("verification author", prompts_for(task).init_author())
-            self.assertIn("implement or fix the product code", prompts_for(task).init_solver())
+            self.assertEqual(prompts_for(task).init_author(), f"Task: “{task.issue_text()}”")
+            self.assertIn(task.issue_text(), prompts_for(task).init_solver())
             # Follow-up expand should include oracle feedback from the parent.
             child.score = expansion.score
             child.feedback = expansion.feedback
@@ -396,12 +398,25 @@ class AgentTurnExecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             task = OpenCodeGenericTask(goal="Fix the issue", oracle_dir=Path(tmp))
             profiles = load_agent_profiles("generic", prompt_repo=task.prompt_repo)
-            self.assertIn("Repository: .", prompts_for(task).init_solver())
+            initial = compose_profile_prompt(prompts_for(task).init_solver(), profiles["solver-init"])
+            self.assertTrue(initial.startswith("Repository: .\n\nTask: finish requirement below."))
+            self.assertTrue(initial.endswith(
+                "\n\nFix the issue\n\nWork inside the repository with the tools available to you."
+            ))
             followup = prompts_for(task).step_solver({"feedback": "FAIL example"})
             self.assertIn("Repository: .", followup)
             self.assertIn("FAIL example", followup)
-            self.assertIn(f"./{ORACLE_PATH}", prompts_for(task).init_author())
-            self.assertIn(f"./{ORACLE_PATH}", prompts_for(task).step_author({}))
+            author = compose_profile_prompt(prompts_for(task).init_author(), profiles["author-init"])
+            self.assertIn(f"./{ORACLE_PATH}", author)
+            self.assertTrue(author.endswith("\n\nTask: “Fix the issue”"))
+            revision = prompts_for(task).step_author({"memory": "missing check"})
+            self.assertEqual(compose_profile_prompt(revision, profiles["author-step"]), (
+                "Review the following solver findings and revise\n"
+                "./.xgovernor/verify.sh if necessary.\n\n"
+                "missing check\n\n"
+                "Keep the original verification requirements.\n"
+                "Reply with only DONE."
+            ))
             for name in ("author-init", "author-step", "solver-init"):
                 self.assertNotIn("/home/user/workspace/repo", profiles[name].prompt)
 
