@@ -21,6 +21,14 @@ enum Reply {
 
 #[async_trait]
 impl RunClient for &LocalClient {
+    async fn command(
+        &self,
+        _: &str,
+        fields: serde_json::Map<String, Value>,
+    ) -> Result<Value, String> {
+        Ok(Value::Object(fields))
+    }
+
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String> {
         let polls = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
         match self.response.clone()? {
@@ -87,6 +95,26 @@ async fn call(name: &str, arguments: impl Serialize, reply: Reply) -> Value {
         .unwrap();
     assert_eq!(answer["result"]["isError"], false);
     answer["result"]["structuredContent"]["result"].clone()
+}
+
+#[tokio::test]
+async fn command_forwards_opencode_model_in_run_config() {
+    let model = json!({"providerID":"one","id":"family/alpha","variant":"high"});
+    let client = LocalClient {
+        polls: AtomicUsize::new(0),
+        response: Err("unexpected query".into()),
+    };
+    let answer = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"xg_go_command","arguments":{
+            "command":"--algorithm mcts fix","config":{"opencode_model":model}
+        }}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer["result"]["structuredContent"]["result"]["config"]["opencode_model"],
+        model
+    );
 }
 
 fn summary(status: RunStatus) -> RunSummary {

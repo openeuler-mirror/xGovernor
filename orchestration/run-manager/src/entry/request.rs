@@ -10,6 +10,27 @@ fn invalid_start(message: &str) -> RunError {
 }
 
 pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunError> {
+    if let Some(model) = &request.config.opencode_model {
+        // Provider is also used as an auth CLI argument and a policy resource.
+        let valid = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 256
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.:/@+".contains(&b))
+        };
+        if !valid(&model.provider_id)
+            || model.provider_id.starts_with('-')
+            || model.provider_id.contains('/')
+            || !valid(&model.id)
+            || model
+                .variant
+                .as_deref()
+                .is_some_and(|variant| !valid(variant))
+        {
+            return Err(invalid_start("invalid OpenCode model selection"));
+        }
+    }
     if request.start_key.trim().is_empty()
         || request.start_key.len() > 256
         || request.goal.trim().is_empty()
