@@ -47,7 +47,12 @@ class ScriptedHost(FakeHostCapabilities):
 
     def fork(self, parent_state_id, *, timeout_ms, idempotency_key):
         result = super().fork(parent_state_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key)
-        self.files.update({(result["branch_id"], path): data for (branch, path), data in list(self.files.items()) if branch == self.states[parent_state_id]})
+        files = self.snapshots.get(parent_state_id)
+        if files is None:  # The initial root is supplied directly by the host.
+            files = {path: data for (branch, path), data in self.files.items()
+                     if branch == self.states[parent_state_id]}
+        for path, data in files.items():
+            self.files[result["branch_id"], path] = data
         return result
 
     def snapshot(self, branch_id, *, timeout_ms, idempotency_key):
@@ -107,6 +112,48 @@ class ExecutorStub:
 
 
 class BenchmarkStrategyTests(unittest.TestCase):
+    def test_failed_revision_discards_session_and_restores_last_publication_once(self):
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False,
+        ):
+            host = ScriptedHost()
+            executor = ExecutorStub(host)
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "testcases.py"))
+            strategy.initialize(executor)
+            original = strategy.author_branch_id
+            self.assertTrue(strategy._sync_author(executor, "update"))
+            self.assertEqual(strategy.author_branch_id, original)
+            state = strategy.author_state_id
+            published = strategy.oracle_bytes
+            self.assertEqual(strategy.oracle_version, 1)
+
+            path = "/home/user/workspace/repo/testcases.py"
+            def corrupt(receipt):
+                host.files[original, path] = b"if ("
+                return {"output": "DONE"}
+
+            with patch.object(executor, "wait_job", side_effect=corrupt):
+                self.assertFalse(strategy._sync_author(executor, "bad edit"))
+            self.assertNotIn(original, host.branches)
+            self.assertIsNone(strategy.author_branch_id)
+            self.assertEqual(strategy.author_state_id, state)
+            self.assertEqual(strategy.task.oracle_host_path.read_bytes(), published)
+
+            with patch.object(executor, "wait_job", return_value={"output": "DONE"}):
+                self.assertTrue(strategy._sync_author(executor, "retry"))
+                restored = strategy.author_branch_id
+                self.assertNotEqual(restored, original)
+                self.assertEqual(host.files[restored, path], published)
+                self.assertTrue(strategy._sync_author(executor, "next"))
+                self.assertEqual(strategy.author_branch_id, restored)
+            self.assertEqual([p["parent_state_id"] for op, p in host.calls if op == "fork"
+                              and p["idempotency_key"].startswith("author-revision:")], [state])
+            strategy.stop_author_worker(executor)
+            strategy.stop_author_worker(executor)
+            for branch in (original, restored):
+                self.assertEqual(sum(op == "release" and p["branch_id"] == branch
+                                     for op, p in host.calls), 1)
+
     def test_checks_shell_oracle_before_publication_and_distinguishes_revision_outcomes(self):
         class ShellExecutor(ExecutorStub):
             script = b"if true; then\n"

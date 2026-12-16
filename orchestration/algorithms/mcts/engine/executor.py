@@ -234,6 +234,7 @@ class BenchmarkStrategy:
     solver_profile: str = "solver-step"
     author_round: int = 0
     _published_oracle: tuple[int, bytes, str | None] = (0, b"", None)
+    author_branch_id: str | None = field(default=None, init=False)
     search_root_state_id: str | None = None
     inherit_scoring_history: bool = True
     _oracle_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
@@ -301,7 +302,14 @@ class BenchmarkStrategy:
             claim=lambda: self._take_initial_author() is not None,
         ):
             self._prepare_initial_oracle(executor, host, branch_id, number)
-        self.start_author_worker(executor)
+            # Transfer ownership only after v0 is published. A concurrent stop
+            # may already have claimed the initial job for cancellation.
+            with self._initial_author_lock:
+                if self._initial_author is None:
+                    return
+                self._initial_author = None
+                self.author_branch_id = branch_id
+                self.start_author_worker(executor)
 
     def _prepare_initial_oracle(self, executor, host, branch_id, number):
         try:
@@ -461,6 +469,32 @@ class BenchmarkStrategy:
         self._author_update_failed = True
         return False
 
+    def _release_author(self, executor: "RunExecutor") -> None:
+        branch_id = self.author_branch_id
+        if branch_id is None:
+            return
+        self.author_branch_id = None
+        with release_branch(
+            executor.host, branch_id, timeout_ms=executor.operation_timeout_ms(),
+            idempotency_key=operation_key(branch_id, "author:release"),
+            emit=executor.emit, check=executor.check,
+        ):
+            pass
+
+    @contextmanager
+    def _revision_branch(self, executor: "RunExecutor", state: str, scope: str):
+        # Only a discarded session needs to be restored from the last good snapshot.
+        if self.author_branch_id is None:
+            branch = executor.host.fork(state, timeout_ms=executor.operation_timeout_ms(),
+                                        idempotency_key=f"{scope}:fork")
+            self.author_branch_id = branch["branch_id"]
+        try:
+            yield self.author_branch_id
+        except BaseException:
+            # Never let an invalid or interrupted revision leak into a later turn.
+            self._release_author(executor)
+            raise
+
     def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
         if not query.strip() or not self.author_state_id:
             return
@@ -468,13 +502,8 @@ class BenchmarkStrategy:
             version, original, state = self._published_oracle
             host = executor.host
             scope = operation_key(state, "author-revision", [number, query])
-            branch = host.fork(state, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:fork")
-            branch_id = branch["branch_id"]
             repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
-            with release_branch(
-                host, branch_id, timeout_ms=executor.operation_timeout_ms(),
-                idempotency_key=f"{scope}:release", emit=executor.emit, check=executor.check,
-            ):
+            with self._revision_branch(executor, state, scope) as branch_id:
                 prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
                 _turn_binding(executor, receipt, "author", author_round=number)
@@ -533,7 +562,10 @@ class BenchmarkStrategy:
                 {"summary": f"MemoryPool disabled, falling back to sync Author turns: {exc}"},
             )
 
-    def stop_author_worker(self, executor: "RunExecutor") -> None:
+    def stop_author_worker(self, executor: "RunExecutor", *, keep_session: bool = False) -> None:
+        # Take ownership before release so a concurrent Author exit cannot
+        # dispatch a second release on the same branch.
+        initial_author = self._take_initial_author(require_job=True)
         worker = self._author_worker
         if worker is not None:
             worker.request_stop()
@@ -545,9 +577,6 @@ class BenchmarkStrategy:
                 worker.join()
         self._author_worker = None
         self._memory = None
-        # Take ownership before release so a concurrent Author exit cannot
-        # dispatch a second release on the same branch.
-        initial_author = self._take_initial_author(require_job=True)
         if initial_author is not None:
             branch_id, receipt = initial_author
             with release_branch(
@@ -560,6 +589,10 @@ class BenchmarkStrategy:
                     timeout_ms=executor.operation_timeout_ms(),
                     idempotency_key=f"{executor.context.run_id}:author:init:cancel",
                 )
+
+        if not keep_session:
+            with self._oracle_lock:
+                self._release_author(executor)
 
     def ingest_memory(self, executor: "RunExecutor", query: str, node_id: str) -> None:
         """Route a Solver ``<query>`` through MemoryPool or sync Author."""
@@ -1405,7 +1438,7 @@ class RunExecutor:
                 author_thread.join(timeout=0.1)
             worker = getattr(strategy, "_author_worker", None)
             if isinstance(worker, AuthorWorker):
-                strategy.stop_author_worker(self)
+                strategy.stop_author_worker(self, keep_session=True)
                 if worker.error is not None:
                     raise worker.error
             self.check()
@@ -1469,6 +1502,7 @@ class RunExecutor:
                     on_event=self.emit, on_exclusion=selection_notes.append,
                     selector_parent_state_id=selector_parent_state_id,
                     selector_inherit_history=True,
+                    selector_branch_id=getattr(strategy, "author_branch_id", None),
                     required_revision=required_revision,
                     check=self.check,
                 )
@@ -1548,6 +1582,8 @@ class RunExecutor:
                 limitations=limitations,
                 files=final_files,
             )
+            if isinstance(strategy, BenchmarkStrategy):
+                strategy.stop_author_worker(self)
             self.check()
             self.emit("plugin.completed", {"result": result})
         except RunCancelled as exc:

@@ -97,9 +97,21 @@ notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
 Failed Solver paths are excluded from expansion and selection. Other paths
-continue, including when the host rejects a search branch fork. A failed Author
-revision retains the previous oracle. Failure to publish the initial oracle
-stops the search and cancels active Solver jobs.
+continue, including when the host rejects a search branch fork. Failure to
+publish the initial oracle stops the search and cancels active Solver jobs.
+
+The Author keeps one live branch from initialization through revisions and
+final selection. Each published oracle has a snapshot for scoring and recovery.
+An invalid or interrupted revision discards the affected session. The next
+revision or review can resume from the last published snapshot.
+
+Before selection, the coordinator cancels pending memory work, waits for
+active Author turns, and handles any remaining `versioned` retests.
+The selector compares each
+candidate against the clean search root on an isolated branch. It deduplicates
+the resulting product diffs and sends only distinct patches and the task to
+the Author session for review. The selector profile supplies the review rules.
+The run releases the Author branch at shutdown.
 
 When the search finishes with an eligible candidate, it uses the usual export
 and official evaluation steps. If no candidate is eligible, the run ends in

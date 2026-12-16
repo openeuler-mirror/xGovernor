@@ -118,6 +118,8 @@ class ManagedSearchTests(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 8
                 serial = 0
+                author_branch = None
+                released = []
                 while time.monotonic() < deadline:
                     message = transport.take_sent(.02)
                     if message is None:
@@ -136,11 +138,15 @@ class ManagedSearchTests(unittest.TestCase):
                             jsonschema.validate(event, json.loads(schema.read_text()))
                             stopped = event["payload"]["data"]
                     if method == "plugin.completed":
+                        self.assertEqual(released.count(author_branch), 1)
                         completion = payload["result"]
                         break
                     if not method.startswith("host."):
                         continue
                     if method == "host.agent_turn" and payload["idempotency_key"].startswith("selector:"):
+                        self.assertIsNotNone(author_branch)
+                        self.assertEqual(payload["branch_id"], author_branch)
+                        self.assertNotIn(author_branch, released)
                         prompt = payload["input"]
                         self.assertEqual(prompt.count("You are the final submission reviewer"), 1)
                         self.assertEqual(prompt.count("SELECTED: candidate_XX"), 1)
@@ -148,6 +154,10 @@ class ManagedSearchTests(unittest.TestCase):
                             self.assertEqual(prompt.count("diff --git a/answer.py b/answer.py"), solver_turns)
                             self.assertNotIn(".xgovernor/verify.sh", prompt)
                             self.assertNotIn("### ./", prompt)
+                    if method == "host.agent_turn" and payload["idempotency_key"].endswith(":author:init"):
+                        author_branch = payload["branch_id"]
+                    if method == "host.release":
+                        released.append(payload["branch_id"])
                     serial += 1
                     outcome = {}
                     if method == "host.fork":
@@ -373,7 +383,9 @@ class ManagedSearchTests(unittest.TestCase):
             run.record_completed = lambda *_: started.wait(5)
 
             def select(root, task, fallback, **kwargs):
-                self.assertEqual(host.branches, {"branch-root"})
+                author = next(data["branch_id"] for _, data in host.calls if data.get("profile") == "author-init")
+                self.assertEqual(kwargs["selector_branch_id"], author)
+                self.assertEqual(host.branches, {"branch-root", author})
                 return fallback
 
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=select) as selector:

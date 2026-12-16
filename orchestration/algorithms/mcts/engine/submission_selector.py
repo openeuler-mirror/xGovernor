@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -136,6 +137,26 @@ def _parse_selection(raw: str, labels: set[str], task: Any = None) -> str:
     return winner
 
 
+@contextmanager
+def _review_branch(host, branch_id, state_id, prompt, inherit_history, on_event, check):
+    if branch_id is not None:
+        # The caller owns this session, including its final release.
+        yield branch_id
+        return
+    branch = host.fork(
+        state_id, timeout_ms=limits.host_operation_ms(),
+        idempotency_key=operation_key(state_id, "selector:fork", prompt),
+        **({"inherit_history": False} if inherit_history is False else {}),
+    )
+    branch_id = branch["branch_id"]
+    with release_branch(
+        host, branch_id, timeout_ms=limits.host_operation_ms(),
+        idempotency_key=operation_key(branch_id, "selector:release"),
+        emit=on_event, check=check,
+    ):
+        yield branch_id
+
+
 def select_node(
     root: Any,
     task: Any,
@@ -148,6 +169,7 @@ def select_node(
     on_exclusion: Callable[[str], None] | None = None,
     selector_parent_state_id: str | None = None,
     selector_inherit_history: bool | None = None,
+    selector_branch_id: str | None = None,
     required_revision: int | None = None,
     check=None,
 ) -> Any:
@@ -184,22 +206,12 @@ def select_node(
         prompt = _build_prompt(task, candidates)
         labels = {c.label for c in candidates}
         fork_state_id = selector_parent_state_id or getattr(fallback, "state_id", None)
-        if not fork_state_id:
+        if selector_branch_id is None and not fork_state_id:
             return fallback
-        inherit_history = True if selector_inherit_history is None else bool(selector_inherit_history)
-        fresh_session = {} if inherit_history else {"inherit_history": False}
-        branch = host.fork(
-            fork_state_id, timeout_ms=limits.host_operation_ms(),
-            idempotency_key=operation_key(fork_state_id, "selector:fork", prompt),
-            **fresh_session,
-        )
-        with release_branch(
-            host, branch["branch_id"], timeout_ms=limits.host_operation_ms(),
-            idempotency_key=operation_key(branch["branch_id"], "selector:release"),
-            emit=on_event, check=check,
-        ):
-            receipt = host.agent_turn(branch["branch_id"], prompt, profile=PROFILE_ID,
-                                      timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch["branch_id"], "selector:turn", prompt))
+        with _review_branch(host, selector_branch_id, fork_state_id, prompt,
+                            selector_inherit_history, on_event, check) as branch_id:
+            receipt = host.agent_turn(branch_id, prompt, profile=PROFILE_ID,
+                                      timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch_id, "selector:turn", prompt))
             completed = wait_job(receipt)
             outcome = completed.get("outcome") if isinstance(completed, dict) else getattr(completed, "outcome", None)
             if outcome in INCOMPLETE_TURN_OUTCOMES:
@@ -216,9 +228,9 @@ def select_node(
                     "Choose one of the previous candidates using the required format."
                 )
                 receipt = host.agent_turn(
-                    branch["branch_id"], repair_prompt, profile=PROFILE_ID,
+                    branch_id, repair_prompt, profile=PROFILE_ID,
                     timeout_ms=limits.selection_model_ms(),
-                    idempotency_key=operation_key(branch["branch_id"], "selector:repair", repair_prompt),
+                    idempotency_key=operation_key(branch_id, "selector:repair", repair_prompt),
                 )
                 completed = wait_job(receipt)
                 raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
