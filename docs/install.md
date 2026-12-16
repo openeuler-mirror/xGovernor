@@ -108,11 +108,11 @@
 xg-go result RUN_ID
 ```
 
-最后一行说明补丁有没有写回。下面是写回成功和失败时的样子。
+任务成功时，结果首行说明补丁有没有写回。下面是写回成功和失败时的样子。
 
 ```text
-Patch: applied to /home/you/xg-go-greeting (uncommitted)
-Patch not applied: <原因>. Apply <补丁文件> manually.
+Finished · Completed · Patch: applied to /home/you/xg-go-greeting (uncommitted)
+Finished · Completed · Patch not applied: <原因>. Apply <补丁文件> manually.
 ```
 
 如果任务失败，结果里会显示原因。也可以[回放运行](viewer.md)，查看 Agent 做了什么。
@@ -155,7 +155,7 @@ cargo install --path apps/endside
 
 在 `~/.config/xiaoo/config.toml` 的 `[llm]` 中设置模型。把密钥放在 `api_key_env` 指定的环境变量里。
 
-用 xiaoO 解题或托管 xiaoO 会话时，需使用 [支持 ACP 的 xiaoO](build.md#准备-xiaoo-acp)。
+用 xiaoO 解题时，需使用 [支持 ACP 的 xiaoO](build.md#准备-xiaoo-acp)。
 
 ### 安装平台插件
 
@@ -166,6 +166,14 @@ xg-go setup
 ```
 
 如果已选过默认 Agent，按回车就能保留。
+
+- **xiaoO 提示已有同名服务**。安装器默认检查 `~/.config/xiaoo/config.toml` 中的 `xg-go`，目标文件为 `~/.config/xiaoo/mcp.json`。如果想保留现有服务，可直接停止安装。
+
+  如果改用插件管理，先备份并检查原配置。接着只把旧服务改为未使用的名称，再重试 `xg-go install --target xiaoo`。曾使用 `--config-dir` 时，这两个文件都在该目录下，重试时继续沿用。
+
+- **OpenCode 提示命令文件冲突**。请先按报错路径确认文件归属。如果是安装器生成、你修改过的 `commands/xg-go.md`，请将修改版移出插件目录，再重试 `xg-go install --target opencode`。
+
+  此操作无需原版备份。你的修改会留在移出的文件中，不会自动合并。不要移动或覆盖整份共享配置，也不要手改安装清单。
 
 设置完成后重启 Agent。在对话里输入以下任一条命令，把 `<目标>` 换成你想做的事。
 
@@ -178,6 +186,8 @@ xg-go setup
 - 如果中途停止查看，把运行编号发给 Agent，让它继续显示进度或查询结果。
 
 ## 升级与卸载
+
+保留旧记录不保证可读。缺少 `auto_apply` 可能导致查询和列表失败。升级前请先用旧版取回补丁，升级后需重新预览并确认 E2B 上传。
 
 1. 查看正在运行的任务。等它们结束，或[取消任务](usage.md#取消与清理)。
 
@@ -197,21 +207,25 @@ xg-go setup
 
 换用新版本的发布地址或安装包，重新执行[安装命令](#安装)。升级会保留配置、凭据和运行记录。
 
+安装脚本会识别已有安装，只升级 `xg-go` 这一个包。也可以在解包后的新版本目录运行 `python3 install.py --upgrade`。
+
 升级失败或中断时，安装器会撤销本次插件注册，恢复升级前的程序、配置和查看器服务状态。模型连通性检查的警告不影响升级。
 
 如果安装器被强制终止，请重新运行安装命令。安装器会先恢复上次未完成的升级。若恢复失败，请保留报错中列出的备份目录，按提示处理未恢复的项目后再重试。
 
 ### 卸载
 
-1. 逐个卸载已注册的插件。默认安装的两个插件都要卸载。
+卸载 `xg-go` 时，卸载程序会一并移除默认位置的插件注册。
 
-   ```bash
-   xg-go install --target opencode --uninstall
-   xg-go install --target xiaoo --uninstall
-   ```
+如果只想移除某个插件，按需执行下面一条命令。注册时指定过 `--config-dir` 的插件，请在卸载程序前用相同的目录参数单独移除。
 
-2. 卸载 `xg-go`。这会删除配置和安装器创建的凭据，运行记录保留在 `~/.local/share/xg-go/runs`。
+```bash
+xg-go install --target opencode --uninstall
+xg-go install --target xiaoo --uninstall
+```
 
-   ```bash
-   python3 ~/.local/share/xg-go/uninstall.py --uninstall
-   ```
+要卸载整个 `xg-go`，运行下面的命令。它会删除配置和安装器创建的凭据，保留 `~/.local/share/xg-go/runs` 中的运行记录。
+
+```bash
+python3 ~/.local/share/xg-go/uninstall.py --uninstall
+```

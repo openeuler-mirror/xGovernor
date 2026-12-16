@@ -113,7 +113,7 @@ cleanup. It sends no ordinary RPC error that could encourage a new-key retry.
 `RpcError::try_from` rejects OutcomeUnknown so callers must handle this explicitly.
 
 Run admission rejects with `run::RunError` (`code`, `message`) and no run ID.
-CLI emits that JSON; MCP and session adapters carry the same JSON rejection.
+The CLI and MCP adapter return the same JSON rejection.
 Backend selection, capability mismatch, workspace approval mismatch and
 start-key conflicts have stable codes. Isolation satisfaction is ordered none,
 workspace, container, sandbox: bare worktrees have no security isolation, Docker

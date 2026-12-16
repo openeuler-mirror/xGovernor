@@ -20,22 +20,21 @@ Pass the user's command to `xg_go_command` in the `command` field.
 Use `GOAL [--algorithm NAME] [--preset LEVEL] [--param KEY=VALUE]...`.
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
-For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the workspace.
 On `confirmation_required`, show the goal, algorithm, parameters and workspace details. Keep the token private.
 For uploads, show `workspace.patch` before requesting approval and explain whether approval also authorizes attempting to apply the selected patch to the local checkout on success or only saving it for manual application.
 Wait for approval, then append `--confirm TOKEN` using `confirm_token`. Keep all other fields unchanged.
 If confirmation lists uninitialized submodules, tell the user they can initialize them first or confirm to continue.
-Use these queries in `command`. Only bound sessions can omit the run ID.
+Use these queries in `command`.
 
 ```text
-status [RUN_ID] [--after N] [--limit N]
-result [RUN_ID]
-cancel [RUN_ID] [--reason TEXT]
+status RUN_ID [--after N] [--limit N]
+result RUN_ID
+cancel RUN_ID [--reason TEXT]
 list [--limit N] [--cursor C]
 ```
 
 To pass structured values, add `start_key`, `content`, `code_source`, `config`, `algorithm_parameters` or `source_session` alongside `command`. Reuse the same key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
-To follow without an ID in a bound session, query `status` once and keep the returned run ID. Set `after_sequence` to zero on acceptance or omit it for a reconnect snapshot.
+Set `after_sequence` to zero on acceptance or omit it for a reconnect snapshot.
 In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
 It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
 On other hosts, use the live follow tool if available. With MCP alone, call `run_follow` with that
@@ -46,15 +45,10 @@ When the host displays the live tree, keep following without repeating each page
 Stopping follow only detaches observation. Stop the tool or stop requesting updates.
 Reattach using the same run ID.
 When the Agent that started a run through local stdio exits and closes its MCP connection, xg-go cancels that run.
-Runs started from a terminal or a remote entry continue in the background after the caller exits.
+Runs started from a terminal continue in the background after the caller exits.
 
 Acceptance means the run has been received. The OpenCode plugin passes the model
 and optional variant from the initiating message and reuses them on confirmation retries.
-
-For a bound xGovernor session, omit `code_source` and `source_session`. The service
-checks the session writer lease and prepares the snapshot in the background.
-If the receipt is `preparing`, repeat the same request and start key until a run
-ID or rejection is returned. Query writeback progress via `run_result`.
 
 The installed algorithms are @ALGORITHMS@. Trigger phrases include @TRIGGERS@.
 When starting a run for an explicitly requested algorithm, follow the confirmation

@@ -166,9 +166,8 @@ inherit. The extension checks both tool exposure and actual tool calls.
 
 The adapter disables native extension, skill, prompt template, theme and context
 file discovery at launch. It loads `index.ts` explicitly, and model probes use
-the same discovery flags with `probe.ts`. Both files are installed in
-`share/xgovernor/pi-extension` under the service installation prefix.
-Deployments can set `XGOVERNOR_PI_EXTENSION_DIR` to an absolute location.
+the same discovery flags with `probe.ts`. Set `XGOVERNOR_PI_EXTENSION_DIR` to the absolute
+path of the directory containing both files when configuring the adapter.
 Requests cannot set `ext.runtime_pi.executable`, `ext.runtime_pi.extension_dir`
 or `ext.runtime_pi.discovery`.
 

@@ -1,8 +1,7 @@
 # Docker provider
 
-Use E2B in production. Docker is experimental. See the
-[installation guide](../../../../docs/deploy.md#实验后端) for deployment
-options.
+Docker support is on hold. For local repositories, use
+[worktree](../worktree/README.md) or [E2B](../../../../docs/configuration.md#在-e2b-上运行).
 
 ## Supported features
 
@@ -32,8 +31,7 @@ Build the bundled tool image from this directory's `image/` build context.
 docker build -t xgovernor-tool-prototype:v2 platform/sandbox/src/docker/image
 ```
 
-For xg-server, set `XGOVERNOR_DOCKER_TEMPLATES` to the deployment template
-file. Set `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` for an installation that keeps the
+Set `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` for an installation that keeps the
 bootstrap files at another deployment-owned absolute path. Tool file transfers
 and command output have no default size limit. Set
 `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` or `XGOVERNOR_DOCKER_OUTPUT_BYTES` for
@@ -42,8 +40,7 @@ explicit tool limits. Search has no default entry limit. With
 number of entries reports the limit and actual match count as a truncated search. Narrow the query or raise the configured limit to retrieve more matches. Artifact export
 reads in chunks under the caller's export
 limit. Rebuild older tool images or update the deployment bootstrap files with the bundled protocol 4 helper before deploying.
-The HTTP body limit is configured separately. Set
-`XGOVERNOR_DOCKER_SNAPSHOT_ENABLED=1` to enable filesystem snapshots.
+The `xg-go` backend enables filesystem snapshots.
 Set the network policy in the backend configuration. The policy is fixed
 for runs using that backend. Use `network_mode: "none"` for offline
 operation. A network-enabled backend requires inter-container
@@ -57,20 +54,20 @@ snapshot images locally available until their references are released.
 
 ## Resource expiry
 
-Use a distinct `XGOVERNOR_DOCKER_DEPLOYMENT` and a durable, host-only
-`XGOVERNOR_DOCKER_STATE_DIR` for each deployment. Use its name and labels to
-identify resources in Docker. Container and snapshot lifetimes are fixed
+For `xg-go` runs the deployment label is `xg-go-<run_id>` and the state
+directory is `docker-state` inside the run directory. Use the matching
+label and state directory to identify resources in Docker. Container and snapshot lifetimes are fixed
 at creation by `XGOVERNOR_DOCKER_RESOURCE_TTL_SECS` and
 `XGOVERNOR_DOCKER_SNAPSHOT_TTL_SECS`, defaulting to 24 hours each. Set the
 container lifetime to cover the expected branch execution time.
 
 Set up a periodic job to run the expiry sweep independently of xGovernor.
 Use the same deployment ID, state directory, local Docker socket and CLI
-as the provider.
+as the provider. Set `RUN_DIRECTORY` and `RUN_ID` for the affected run.
 
 ```sh
 python3 platform/sandbox/src/docker/reap_expired.py \
-  --state-dir /var/lib/xgovernor/docker-state --deployment my-deployment
+  --state-dir "$RUN_DIRECTORY/docker-state" --deployment "xg-go-$RUN_ID"
 ```
 
 The sweep checks Docker labels against the deployment records. It skips
@@ -79,23 +76,18 @@ information can remain on disk.
 
 ## Known issues
 
-- A service crash can leave containers or snapshot images behind. An
+- A worker crash can leave containers or snapshot images behind. An
   interrupted restore can also leave a snapshot reference or reservation
   outstanding. A missing container in one listing gives an incomplete view
-  of the original request. Keep the run or session record and check Docker
+  of the original request. Keep the run record and check Docker
   before attempting the restore again.
 - Automatic expiry can miss unrecorded containers or snapshots that were
-  being created. If the first configured template image is missing, periodic
-  maintenance can also skip the remaining templates. Check the service log
-  and verify the configured images are present.
+  being created. Check the worker log and verify the configured image is present.
 - A slow Docker Engine can serialize restore creation and snapshot operations.
-  Check the service log for cleanup errors even when a maintenance pass returns.
-- Docker SWE-bench runs use the deployment's bootstrap files. See the
-  [batch runner setup](../../../../tools/swebench/README.md#依赖与配置) for
-  configuring their location when running a server built from source.
+  Check the worker log for cleanup errors even when a maintenance pass returns.
 
-To check a failed run or session, first stop the affected worker or session
-service. Set `DEPLOYMENT` to its deployment label and use the same Docker
+To check a failed run, first stop the affected worker. Set `DEPLOYMENT`
+to its deployment label and use the same Docker
 socket as xGovernor. For example, on the default local socket:
 
 ```sh
@@ -106,7 +98,7 @@ docker image ls -a --no-trunc \
 ```
 
 Inspect the full IDs and labels with `docker container inspect` and
-`docker image inspect`. Compare them with the affected run or session.
+`docker image inspect`. Compare them with the affected run.
 Remove a verified stopped container with `docker container rm ID`.
 Use `docker image rm ID` only after checking that no container or retained
 snapshot uses that image. Keep resources with uncertain ownership, along with
