@@ -3,29 +3,58 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import jsonschema
 
-from xgovernor_mcts.bridge.lifecycle import RunRegistry
-from xgovernor_mcts.bridge.launch_spec import resolve_profile_source
-from xgovernor_mcts.bridge.server import LifecycleServer
 from xgovernor_sdk.stdio_transport import StdioTransport
-from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
-from xgovernor_tasks.common.mode import MODES
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "resources" / "run-config-v1.schema.json"
+SCHEMA = json.loads(SCHEMA_PATH.read_text())
+DEFAULTS = {key: spec["default"] for key, spec in SCHEMA["properties"].items() if "default" in spec}
+
+
+def validate_parameters(parameters):
+    jsonschema.validate(parameters, SCHEMA)
+    # JSON Schema accepts integral numbers such as 2.0. The RPC uses integers.
+    effective = DEFAULTS | parameters
+    for key, spec in SCHEMA["properties"].items():
+        if spec.get("type") == "integer" and key in effective:
+            effective[key] = int(effective[key])
+    return effective
+
+
+def normalize_parameters(layers):
+    parameters = {}
+    for layer in layers:
+        if "preset" in layer:
+            name = layer.pop("preset")
+            preset = SCHEMA["x-presets"].get(name.lower()) if isinstance(name, str) else None
+            if preset is None:
+                raise ValueError("invalid preset")
+            if preset:
+                for key in ("fork_policy", "search_policy", "challenge", "challenge_mode"):
+                    parameters[key] = DEFAULTS[key]
+                parameters.update(preset)
+        parameters.update(layer)
+    return validate_parameters(parameters)
 
 
 def main():
+    from xgovernor_mcts.bridge.launch_spec import resolve_profile_source
+    from xgovernor_mcts.bridge.lifecycle import RunRegistry
+    from xgovernor_mcts.bridge.server import LifecycleServer
+    from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+    from xgovernor_tasks.common.mode import MODES
+
     runtime = json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())
     request = runtime["request"]
     algorithm = request["config"]["algorithm"]
     if (algorithm["namespace"] != "mcts" or algorithm["version"] != "1"
-            or algorithm["schema"] != "urn:xgovernor:mcts:run-config:1"):
+            or algorithm["schema"] != SCHEMA["$id"]):
         raise ValueError("expected MCTS configuration version 1")
-    parameters = algorithm["parameters"]
-    jsonschema.validate(parameters, json.loads(SCHEMA_PATH.read_text()))
+    parameters = validate_parameters(algorithm["parameters"])
     temporary = Path("tmp").resolve()
     temporary.mkdir(exist_ok=True)
     os.environ["TMPDIR"] = str(temporary)
@@ -50,3 +79,15 @@ def main():
 
     LifecycleServer(StdioTransport(), RunRegistry(), executor_factory=executor_factory,
                     strategy_factory=strategy_factory).serve_forever()
+
+
+if __name__ == "__main__":
+    # Admission sends defaults, deployment settings and request overrides in order.
+    try:
+        result = normalize_parameters(json.load(sys.stdin.buffer))
+    except jsonschema.ValidationError as error:
+        detail = error.message if error.validator in ("required", "additionalProperties") else error.validator
+        result = f"invalid algorithm parameter {error.json_path}: {detail}"
+    except ValueError as error:
+        result = str(error)
+    print(json.dumps(result))

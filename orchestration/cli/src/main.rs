@@ -367,7 +367,7 @@ mod tests {
     fn direct_flags_build_the_same_request_as_json() {
         let flags = concat!(
             "--goal repair --repo repo ",
-            "-a mcts --param branching=1 --param label=fast",
+            "-a mcts --param branching=1 --param search_policy=versioned",
         );
         let text = flags.strip_prefix("--goal ").unwrap();
         let repeated = format!("{text} --param branching=2");
@@ -405,10 +405,13 @@ mod tests {
             "start_key":direct.start_key, "goal":"repair", "content":"",
             "code_source":{"kind":"local_repository","path":std::path::absolute("repo").unwrap()},
             "config":{},
-            "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
+            "algorithm":"mcts","algorithm_parameters":{"branching":1,"search_policy":"versioned"},
         });
         assert_eq!(direct.config.algorithm.parameters["branching"], 1);
-        assert_eq!(direct.config.algorithm.parameters["label"], "fast");
+        assert_eq!(
+            direct.config.algorithm.parameters["search_policy"],
+            "versioned"
+        );
         assert_eq!(
             direct,
             Command::file(wire)
