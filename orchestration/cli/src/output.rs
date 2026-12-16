@@ -1,5 +1,5 @@
 use orchestration_contract::run::{ListResponse, RunSummary};
-use orchestration_mcp::follow::{failure_reason, Follow};
+use orchestration_mcp::follow::Follow;
 use orchestration_run_manager::{Result, Usage};
 use serde_json::Value;
 
@@ -92,14 +92,10 @@ fn summary(run: &RunSummary, detail: &str) -> String {
     }
 }
 
-pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> Result<()> {
+pub fn list(value: Value) -> Result<()> {
     let page: ListResponse = serde_json::from_value(value)?;
     for run in page.runs {
-        let reason = failure_reason(client, &run).await;
-        println!(
-            "{}",
-            summary(&run, reason.as_deref().unwrap_or(&run.summary))
-        );
+        println!("{}", summary(&run, &run.summary));
     }
     if let Some(cursor) = page.next_cursor {
         println!("Next page: --cursor {cursor}");

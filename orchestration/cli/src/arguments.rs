@@ -44,13 +44,7 @@ enum Action {
         confirm: Option<String>,
     },
     /// Follow a run in the terminal, or return one snapshot for scripts.
-    Status {
-        run_id: String,
-        #[arg(long, alias = "after")]
-        after_sequence: Option<u64>,
-        #[arg(long)]
-        limit: Option<u32>,
-    },
+    Status(Query),
     Cancel(Query),
     Result(Query),
     /// Write a portable JSON run record to a new file.

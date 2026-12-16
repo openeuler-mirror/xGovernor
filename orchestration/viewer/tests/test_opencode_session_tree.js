@@ -9,34 +9,27 @@ const { compileFunction } = require("node:vm");
 const tui = resolve(__dirname, "../../plugins/opencode/tui.tsx");
 const source = readFileSync(tui, "utf8");
 // Evaluate the production selector without loading the Solid JSX components.
-const selection = source.slice(source.indexOf("function isNewMctsCommand("), source.indexOf("export default {"));
-const sessionTree = compileFunction(selection + "\nreturn sessionTree", [], { filename: tui })();
+const selection = source.slice(source.indexOf("function isMctsPage("), source.indexOf("export default {"));
+const { sessionTree, isMctsPage } = compileFunction(selection + "\nreturn { sessionTree, isMctsPage }", [], { filename: tui })();
 
-const slash = {
-  type: "user",
-  text: 'Pass "mcts" as the algorithm by prepending "--algorithm mcts" to the command text.\nCommand: Explain the GIL',
-};
-const reply = { type: "assistant", content: [{ type: "text", text: "The GIL is the Global Interpreter Lock." }] };
-const idle = { type: "idle", outcome: "succeeded" };
-
-function accepted(id) {
-  return {
-    type: "assistant",
-    content: [{
-      type: "tool",
-      name: "xg-go_xg_go_command",
-      state: {
-        status: "completed",
-        input: { command: "--algorithm mcts Explain the GIL" },
-        content: [{ type: "text", text: JSON.stringify({ status: "accepted", run_id: id }) }],
-      },
-    }],
-  };
+function receipt(data) {
+  return { type: "assistant", content: [{
+    type: "tool", name: "xg-go_xg_go_command",
+    state: { status: "completed", content: [{ type: "text", text: JSON.stringify(data) }] },
+  }] };
 }
 
-test("shows the run accepted after a follow-up to a direct answer", () => {
-  const messages = [slash, reply, idle, { type: "user", text: "Run MCTS anyway" }, accepted("new-run")];
-  assert.deepEqual(sessionTree(messages), { id: "new-run", live: true });
+test("uses the latest run ID and its first status page to identify an MCTS tree", () => {
+  const messages = [receipt({ status: "accepted", run_id: "old" }), receipt({ status: "accepted", run_id: "new" }),
+    receipt({ status: "completed", run_id: "old", effective: false })];
+  const view = sessionTree(messages);
+  assert.deepEqual(view, { id: "new", live: false });
+  const run = { run_id: "new" };
+  assert.ok(isMctsPage(view.id, { run, algorithm: "mcts" }));
+  assert.ok(!isMctsPage(view.id, { run, algorithm: "other" }));
+  messages.push({ type: "assistant", content: [{ type: "tool", name: "xg_go_live_follow",
+    state: { status: "running", metadata: { run_id: "attached" } } }] });
+  assert.ok(sessionTree(messages).live && sessionTree(messages).id === "attached");
 });
 
 test("node inspector switches from live tool activity to the selected node's final result", () => {
@@ -55,5 +48,9 @@ test("node inspector switches from live tool activity to the selected node's fin
   add("agent", "turn_trace", {});
   node.status = "completed";
   node.messages.push({summary: "<solution>Fixed</solution><query>old question</query>"});
-  assert.ok(detail("completed", {result: {selected_candidate_id: "child", answer: "Delivered"}}).includes("Delivered"));
+  const selected = { selected_candidate_id: node.id, answer: "Delivered" };
+  assert.ok(detail("completed", { result: selected }).includes(selected.answer));
+  node.id = "root";
+  const failed = { run: { summary: "No usable patch" }, failure: { message: "raw error" } };
+  assert.ok(detail("failed", failed).includes(failed.run.summary));
 });

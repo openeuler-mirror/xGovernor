@@ -48,7 +48,7 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
   - 每批结束后、下一批开始前检查早停。达到阈值的评分必须来自最新 Oracle，且 Author 没有待合并、待处理的 finding 或进行中的更新。满足条件时，从全树该版本的合格满分节点中按原规则选点。Challenge 和版本重测优先执行。Author 更新失败后，本次运行不再触发满分早停。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 
-本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端中受理后自动跟随，结束时显示结果和补丁位置，使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离观察后，可用 `xg-go status RUN_ID` 继续查看仍在后台进行的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，worktree 的改动应用到其工作区且不提交，未初始化时会列出路径供确认。
+本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端默认跟随 MCTS 运行，结束时显示结果和补丁位置。使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离后，可用下方状态命令接回任意算法的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，worktree 的改动应用到其工作区且不提交，未初始化时会列出路径供确认。
 
 需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。上传本机仓库时仍需确认上传文件。
 
@@ -61,7 +61,12 @@ generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、�
 通过本机插件发起运行时，由启动该插件的 Agent 解题。在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
 通过 SSH 使用终端版 OpenCode 和本机 xg-go 时，提交新的 `/mcts <目标>` 后，输入框上方立即切换到本次任务并显示等待受理；收到运行 ID 后自动刷新 MCTS 树、出题轮次、评分脚本版本和得分。绿色标出选中路径，◆ 标出选中的节点。运行结束后树状图自动折叠为摘要条（已完成 · N 节点），后续对话中不再重复展开大树；点击摘要条可展开回溯，再次点击收起。输入 `/mcts-tree RUN_ID` 可单独查看实时树或最终树，也可输入 `/mcts-tree` 选择运行。点击标有「详情 ›」的节点，当前查看的卡片会显示双线边框和「● 查看中」。右侧栏在 Agent 执行期间显示当前模型和正在运行的工具。节点评分时显示评分阶段，节点结束后只显示最终结果。根节点在运行结束后显示整次运行的结果。点击另一张卡片可切换节点，再点当前卡片可收起。侧栏隐藏时或在 `/mcts-tree` 窗口中，详情在树下方展开，仍可点击其他节点。按 Esc 关闭查看窗口。
 
-OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在 xiaoO 托管会话中，`/xg-go status` 查看最近运行。HTTP 客户端为 `/sessions/turns` 请求设置 `Accept: text/event-stream`，可用 `/xg-go follow RUN_ID --after N` 从序号 N 持续接收进度和终态。普通 JSON 调用返回本次查询的画面。
+OpenCode 的本机与远程插件会在同一个工具进度区更新画面。xiaoO 的 MCP 客户端按页追加新事件，每页附当前状态与续读序号。在托管会话中，下面第一条命令查看最近运行，第二条从序号 N 之后跟随指定运行。向 `/api/v1/sessions/turns` 发送跟随请求时，设置 `Accept: text/event-stream` 可持续接收进度，普通 JSON 请求立即返回一页。
+
+```text
+/xg-go status
+/xg-go follow RUN_ID --after N
+```
 
 ```sh
 xg-go status RUN_ID                  # 从当前状态开始跟随
@@ -113,7 +118,7 @@ OpenCode 在每次启动时读取这些变量；xiaoO 在安装插件时读取�
 
 ## 结果、导出与回放
 
-`xg-go status RUN_ID` 显示本次解题 Agent，JSON 输出使用 `agent` 字段。
+状态查询的 JSON 用 `algorithm` 表示算法，有解题 Agent 记录时还会返回 `agent`。
 
 - `xg-go result RUN_ID`：运行结论、选中的候选和交付文件。`--json` 中的 `stop_reason` 为 `no_candidates` 时没有可交付的补丁，原因见 `limitations`。
 - 交付文件在运行目录 `~/.local/share/xg-go/runs/RUN_ID/` 下，如 `selected.patch`（选中的补丁）、`workspace.tar`，具体视任务而定。完整事件通过状态页或导出读取。
@@ -151,12 +156,14 @@ xg-go status RUN_ID    # 查看回收后的清理状态
 
 | 工具 | 参数 |
 | --- | --- |
-| `xg_go_command` | `command` 写目标和选项或查询命令。启动时还可传 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters` 和 `source_session` |
-| `run_follow` | 首次传 `run_id`、`after_sequence: 0`，重连可省略游标取当前快照，续读传返回的 `next_sequence` |
-| `run_status` | `run_id`。指定 `after_sequence` 或 `limit`（1–1000）读取事件页并取得续读游标 |
-| `run_list` | `limit`，可选 `source_session_id`、`cursor` |
+| `xg_go_command` | `command` 写目标和选项或查询（`status`、`list`、`cancel`、`result`）。启动时还可传 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters` 和 `source_session` |
+| `run_follow` | 传 `run_id`，从头跟随将 `after_sequence` 设为 0，重连可省略游标取当前画面，续读传返回的 `next_sequence` |
+| `run_status` | `run_id`。指定 `after_sequence` 或 `limit` 读取事件页并取得续读游标 |
+| `run_list` | 可选 `limit`、`source_session_id`、`cursor`，下一页用返回的 `next_cursor` |
 | `run_result` | `run_id` |
-| `run_cancel` | `run_id`、`reason` |
+| `run_cancel` | `run_id`，可选 `reason`，以 `effective` 判断是否生效 |
+
+状态事件、跟随和列表每页默认 100 条，可用 `limit` 指定 1–1000 条。绑定会话跟随最近运行时，先用命令工具查一次 `status`，后续始终使用返回的运行 ID。
 
 例如，在本机仓库启动 MCTS，传给 `xg_go_command` 的参数如下。
 

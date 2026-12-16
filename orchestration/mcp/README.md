@@ -10,15 +10,16 @@ Starts also accept `start_key`, `content`, `code_source`, `config`,
 `algorithm_parameters` and `source_session`. Bound sessions supply the source.
 On `confirmation_required`, show the preview without the token. After consent,
 append `--confirm TOKEN` using `confirm_token` and repeat the same request.
-Queries through this tool take only `command`.
+For `status`, `list`, `cancel` and `result`, send only `command`. Follow with `run_follow`.
+In a bound session, query `status` once to get the latest run ID and keep it for every page.
 
-The four typed `RunClient` methods use `orchestration_contract::run` directly.
-Their request and response types are `StatusRequest`/`StatusResponse`,
-`CancelRequest`/`CancelResponse`, `ResultRequest`/`ResultResponse`, and
-`ListRequest`/`ListResponse`. MCP arguments are decoded into these types before
-forwarding. Pass `after_sequence` or `limit` for a status event page. Use the returned
-`next_sequence` as the cursor for the next query. The MCP result includes JSON
-text and `structuredContent.result`; application failures set `isError: true`.
+`run_status` returns a snapshot with the algorithm and any recorded solver agent.
+Pass `after_sequence` or `limit` to read events. Resume status and follow from `next_sequence`.
+Status, follow and list default to 100 items per page (1–1000). Start `run_list` with no
+arguments and pass `next_cursor` as `cursor` to continue. For `run_cancel`, omit `reason`
+to record a user request and check `effective` to see whether it took effect.
+Read the structured response in `structuredContent.result`. Invalid query arguments
+set `isError` and return the error code `invalid_request` in the text content.
 
 The application must enforce workspace confirmations and admission, deduplicate
 start keys, persist acceptance before returning the run ID, own background

@@ -25,6 +25,10 @@ use crate::Result;
 const CHECKPOINT_INTERVAL: u64 = 1000;
 const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
 
+fn read_follow(path: &Path) -> Result<Option<Follow>> {
+    Ok(export::read_optional_json(path)?.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub tokens: u64,
@@ -577,8 +581,8 @@ impl RunManager {
             };
             let boundary = head - head % CHECKPOINT_INTERVAL;
             let path = self.root.join(&record.summary.run_id).join(format!("follow-{boundary}.json"));
-            let (mut state, offset) = match export::read_optional_json(&path)? {
-                Some(value) => (serde_json::from_value::<Follow>(value)?, boundary),
+            let (mut state, offset) = match read_follow(&path)? {
+                Some(state) => (state, boundary),
                 None if latest => (Follow::default(), 0),
                 None => return Ok(None),
             };
@@ -606,14 +610,14 @@ impl RunManager {
     }
 
     pub fn status_run(&self, request: StatusRequest) -> Result<StatusResponse> {
-        self.status_with_patch_limit(request, None)
+        Ok(self.status_with_patch_limit(request, None)?.page)
     }
 
     pub fn status_with_patch_limit(
         &self,
         request: StatusRequest,
         patch_limit: impl Into<Option<u64>>,
-    ) -> Result<StatusResponse> {
+    ) -> Result<orchestration_mcp::query::StatusPage> {
         orchestration_mcp::validate_page_size(request.limit)?;
         self.read(&request.run_id, |tx, record| {
             let mut query = tx.prepare(
@@ -627,7 +631,12 @@ impl RunManager {
             let events: Vec<_> = events.into_iter().take(request.limit as usize).collect();
             let next_sequence = events.last().map_or(request.after_sequence, |event| event.sequence);
             let patch_view = self.patch_metadata(record, patch_limit.into());
-            Ok(StatusResponse { run: record.summary.clone(), patch_view, events, next_sequence, has_more })
+            let run = orchestration_mcp::query::summary(&record.summary, record.failure.as_ref());
+            Ok(orchestration_mcp::query::StatusPage {
+                page: StatusResponse { run, patch_view, events, next_sequence, has_more },
+                algorithm: record.request.config.algorithm.namespace.clone(),
+                agent: record.solver_agent.as_ref().map(|a| a.kind.command().into()),
+            })
         })
     }
 
@@ -1012,7 +1021,12 @@ impl RunManager {
         let mut runs = Vec::new();
         let mut cursor = None;
         for id in ids {
-            let run = self.read(&id?, |_, record| Ok(record.summary.clone()))?;
+            let run = self.read(&id?, |_, record| {
+                Ok(orchestration_mcp::query::summary(
+                    &record.summary,
+                    record.failure.as_ref(),
+                ))
+            })?;
             if request.source_session_id.as_ref().is_some_and(|filter| {
                 run.source_session.as_ref().map(|s| &s.session_id) != Some(filter)
             }) {
@@ -1352,10 +1366,9 @@ impl RunManager {
             let path = directory.join(format!("follow-{boundary}.json"));
             if !path.exists() {
                 let previous = boundary - interval;
-                let checkpoint =
-                    export::read_optional_json(&directory.join(format!("follow-{previous}.json")))?;
+                let checkpoint = read_follow(&directory.join(format!("follow-{previous}.json")))?;
                 let (mut state, offset) = match checkpoint {
-                    Some(value) => (serde_json::from_value::<Follow>(value)?, previous),
+                    Some(state) => (state, previous),
                     None => (Follow::default(), 0),
                 };
                 let mut recent = tx.prepare(
