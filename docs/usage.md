@@ -54,6 +54,8 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
 
 generic 模式用私有执行请求构题。题面的顺序是顶层 `goal`、显式 `config.algorithm.parameters.task.arguments.goal`、顶层 `content`。其中非空且互不重复的段落用空行连接，保留段落原文。
 
+在 OpenCode 中，先切换模型和变体，再提交 `/mcts <目标>` 或 `/xg-go <目标>`。插件会把提交消息实际使用的提供商、模型和可选变体保存到本次运行中。出题、求解和从父节点继续探索都沿用这次选择。运行中切换模型只影响下次提交。xg-go 在执行机器上按提供商读取凭据，启动请求只携带模型标识。直接使用 CLI 且未指定模型时，仍沿用 OpenCode 的默认模型。
+
 ## 实时跟随
 
 通过本机插件发起运行时，由启动该插件的 Agent 解题。在已安装插件的入口输入 `/mcts <目标>`，确认受理后会显示运行 ID 并跟随解题。
