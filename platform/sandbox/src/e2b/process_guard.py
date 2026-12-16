@@ -43,6 +43,7 @@ def main():
 
     code, timed_out = run_command(
         sys.argv[6:], cwd or None, env, timeout_ms, grace_ms, lambda: stopping, output,
+        stop_on_exit=True,
     )
     receipt = json.dumps([code, timed_out, sizes["stdout"], sizes["stderr"], stopping]).encode()
     sys.stdout.buffer.write(b"\x01" + prefix[1:] + receipt + b"\0")
