@@ -23,7 +23,7 @@ use crate::config::Configuration;
 use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::stdio::{receive, Writer};
-use crate::store::{atomic_json, atomic_write};
+use crate::store::{atomic_write, cleanup_status, redacted_json};
 use crate::{Result, RunManager, Usage};
 
 fn terminate_algorithm_group(pid: Option<u32>) {
@@ -592,12 +592,8 @@ impl<'a> Worker<'a> {
     async fn write_json(&self, name: &str, value: impl Serialize + Send + 'static) -> Result<()> {
         let path = self.directory.join(name);
         let secrets = self.manager.secrets.clone();
-        self.blocking(move || {
-            let mut value = serde_json::to_value(value)?;
-            crate::redaction::value(&mut value, &secrets);
-            atomic_json(&path, &value)
-        })
-        .await
+        self.blocking(move || redacted_json(&path, value, &secrets))
+            .await
     }
 
     async fn persist(&self) -> Result<()> {
@@ -736,9 +732,10 @@ impl<'a> Worker<'a> {
         }
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
-                let _ = self.write_json("cleanup.json", reclaimed.clone()).await;
-                match reclaimed.status {
-                    ReclaimStatus::Complete if reclaimed.remaining.is_empty() => {
+                let status = cleanup_status(&reclaimed);
+                let _ = self.write_json("cleanup.json", reclaimed).await;
+                match status {
+                    CleanupStatus::Complete => {
                         self.resources.states.clear();
                         self.resources.branches.clear();
                         self.resources
@@ -753,8 +750,7 @@ impl<'a> Worker<'a> {
                         let _ = self.persist().await;
                         CleanupStatus::Complete
                     }
-                    ReclaimStatus::Failed => CleanupStatus::Failed,
-                    _ => CleanupStatus::Unknown,
+                    other => other,
                 }
             }
             Err(error) => {
@@ -1963,6 +1959,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn remaining_resources_prevent_complete_cleanup() {
+        let receipt = RunReclaimed {
+            status: ReclaimStatus::Complete,
+            remaining: vec![ResourceIdentity {
+                kind: "branch".into(),
+                id: "one".into(),
+            }],
+            message: String::new(),
+        };
+        assert_eq!(cleanup_status(&receipt), CleanupStatus::Unknown);
+    }
+
     fn test_request(namespace: &str) -> StartRequest {
         serde_json::from_value(json!({
             "start_key":"test", "goal":"repair", "content":"",
@@ -2896,7 +2905,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
 
         manager.reconcile_interruption(&run_id)?;
         for _ in 0..2 {
-            atomic_json(&journal_path, &initial)?;
+            crate::store::atomic_json(&journal_path, &initial)?;
             let usage =
                 reconcile_interrupted_usage(&manager, &config, backend.clone(), &run_id).await?;
             assert_eq!(
