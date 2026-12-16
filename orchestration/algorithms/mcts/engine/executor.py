@@ -536,13 +536,13 @@ class BenchmarkStrategy:
     def stop_author_worker(self, executor: "RunExecutor") -> None:
         worker = self._author_worker
         if worker is not None:
-            worker.stop()
-        memory = self._memory
-        if memory is not None:
-            try:
-                memory.close(cancel_pending=True)
-            except Exception:
-                pass
+            worker.request_stop()
+        try:
+            if self._memory is not None:
+                self._memory.close(cancel_pending=True)
+        finally:
+            if worker is not None:
+                worker.join()
         self._author_worker = None
         self._memory = None
         # Take ownership before release so a concurrent Author exit cannot
@@ -859,7 +859,10 @@ class BenchmarkStrategy:
         executor.extension("node_stage", node_id=child.node_id, stage="pending_score",
                            state_ref=solution_snapshot["state_id"])
         if child.stop_reason:
-            patch = host.diff(child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms())
+            with candidate_rpc("host.diff"):
+                patch = host.diff(
+                    child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(),
+                )
             oracle = excluded_oracle(self.task.spec) or self.task.spec.oracle_rel_path
             if not filter_workspace_patch(patch, oracle=oracle):
                 raise ExpansionFailed(f"Solver stopped with {child.stop_reason} without a product change")
@@ -1397,10 +1400,17 @@ class RunExecutor:
                 raise
             if self._initial_author_failure is not None and not self.context.cancelled:
                 author_thread.join()
-            self.check()
             while author_thread.is_alive():
                 self.check()
                 author_thread.join(timeout=0.1)
+            worker = getattr(strategy, "_author_worker", None)
+            if isinstance(worker, AuthorWorker):
+                strategy.stop_author_worker(self)
+                if worker.error is not None:
+                    raise worker.error
+            self.check()
+            # A revision can be published after the last expansion finishes.
+            self.coordinator._drain_epoch_if_ready((), {})
             self.check()
             nodes = []
             selection_notes = []
@@ -1538,11 +1548,6 @@ class RunExecutor:
                 limitations=limitations,
                 files=final_files,
             )
-            worker = getattr(strategy, "_author_worker", None)
-            if isinstance(worker, AuthorWorker):
-                strategy.stop_author_worker(self)
-                if worker.error is not None:
-                    raise worker.error
             self.check()
             self.emit("plugin.completed", {"result": result})
         except RunCancelled as exc:

@@ -100,10 +100,12 @@ class AuthorWorker:
     def wake(self) -> None:
         self._wake.set()
 
-    def stop(self, *, timeout: float = 10.0) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
         self._wake.set()
-        self._thread.join(timeout)
+
+    def join(self) -> None:
+        self._thread.join()
 
     def _has_pending(self) -> bool:
         memory = getattr(self.strategy, "_memory", None)
@@ -116,9 +118,10 @@ class AuthorWorker:
 
     def _run(self) -> None:
         while True:
-            if self._stop.is_set() and not self._has_pending():
+            pending = self._has_pending()
+            if self._stop.is_set():
                 return
-            if self._has_pending():
+            if pending:
                 try:
                     self.strategy._consume_memory(self.executor)
                 except Exception as exc:

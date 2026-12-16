@@ -342,7 +342,9 @@ class Coordinator:
                 if self._stop_requested():
                     queue.clear()
                 else:
-                    self._drain_epoch_if_ready(queue, futures)
+                    # The final epoch runs after background revisions settle.
+                    if self.expansion_count < self.max_expansions:
+                        self._drain_epoch_if_ready(queue, futures)
                     self._append_requested_sibling(queue, futures)
                 self._pump(pool, queue, futures)
                 if not futures and not queue:

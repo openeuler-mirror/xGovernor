@@ -16,6 +16,7 @@ import jsonschema
 from xgovernor_mcts.bridge import managed
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, HostJobFailed, RunExecutor
 from xgovernor_mcts.engine.mcts_coordinator import Expansion
+from test_memory_integration import _dedup_complete, _query
 from test_plugin_safety_gates import _params
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
 from xgovernor_sdk.protocol import ProtocolError, error, notification, request, result
@@ -314,18 +315,96 @@ class ManagedSearchTests(unittest.TestCase):
             self.assertEqual(terminal, "plugin.failed")
             self.assertIn("HTTP 502", data["failure"]["message"])
 
-    def test_candidate_rpc_rejection_keeps_scored_siblings(self):
+    def test_final_revision_finishes_before_selection(self):
+        self._run_with_pending_memory("author-step")
+
+    def test_final_merge_releases_without_starting_a_revision(self):
+        self._run_with_pending_memory("memory-merge")
+
+    def test_cancel_during_final_revision(self):
+        self._run_with_pending_memory("author-step", cancel=True)
+
+    def _run_with_pending_memory(self, profile, *, cancel=False):
+        started = threading.Event()
+        events = []
+
+        class Host(_RunMockHost):
+            def agent_turn(self, branch_id, text, **kwargs):
+                receipt = super().agent_turn(branch_id, text, **kwargs)
+                job = self.stub.wait_job(receipt)
+                if kwargs["profile"] == "solver-init":
+                    job["output"] = _query("test_bug")
+                elif kwargs["profile"] == "memory-merge":
+                    job["output"] = _dedup_complete([{"content": text}])
+                if kwargs["profile"] == profile:
+                    job["status"] = "running"
+                    self.pending = job
+                    started.set()
+                return receipt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            params = _params()
+            params["search"].update(max_iters=0, branching=1)
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
+            run = RunExecutor(params, None, lambda m, d: events.append(m), strategy=strategy,
+                              managed_parameters={})
+            host = run.host = Host()
+            # Keep the final batch open until the background job is running.
+            run.record_completed = lambda *_: started.wait(5)
+
+            def select(root, task, fallback, **kwargs):
+                self.assertEqual(host.branches, {"branch-root"})
+                return fallback
+
+            with patch("xgovernor_mcts.engine.executor.select_node", side_effect=select) as selector:
+                run.thread.start()
+                try:
+                    self.assertTrue(started.wait(5))
+                    self.assertTrue(strategy._author_worker._stop.wait(5))
+                    self.assertFalse(selector.called)
+                    self.assertFalse({"plugin.completed", "plugin.cancelled", "plugin.failed"} & set(events))
+                    if cancel:
+                        run.cancel("cancel")
+                    else:
+                        host.pending["status"] = "completed"
+                    run.thread.join(5)
+                    self.assertFalse(run.thread.is_alive())
+                finally:
+                    if run.thread.is_alive():
+                        run.cancel("test cleanup")
+                        run.thread.join(5)
+                self.assertEqual(events[-1], "plugin.cancelled" if cancel else "plugin.completed")
+                self.assertEqual(selector.call_count, 0 if cancel else 1)
+                self.assertEqual(host.branches, {"branch-root"})
+                if profile == "memory-merge":
+                    self.assertNotIn("author-step", [data.get("profile") for _, data in host.calls])
+
+    def _run_candidate_rejections(self, rejected):
         class Host(_RunMockHost):
             def agent_turn(self, *args, **kwargs):
-                if kwargs["idempotency_key"].endswith("root/c0:solve"):
+                key = kwargs["idempotency_key"]
+                rejection = rejected.get(key.split(":")[1]) if key.endswith(":solve") else None
+                if rejection == "host.agent_turn":
                     raise ProtocolError("host RPC host.agent_turn failed: -32603 rejected operation")
                 receipt = super().agent_turn(*args, **kwargs)
-                self.stub.wait_job(receipt)
+                job = self.stub.wait_job(receipt)
+                if rejection == "host.diff":
+                    job["outcome"] = "model_output_limit"
                 return receipt
+
+            def diff(self, *args, **kwargs):
+                raise ProtocolError("host RPC host.diff failed: -32603 rejected operation")
+
+            def fork(self, *args, **kwargs):
+                key = kwargs["idempotency_key"]
+                if key.endswith(":score-fork") and rejected.get(key.split(":")[1]) == "host.fork":
+                    raise ProtocolError("host RPC host.fork failed: -32603 rejected operation")
+                return super().fork(*args, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:
             events = []
             params = _params()
+            params["granted_capabilities"].append("diff")
             params["search"].update(max_iters=0, branching=2)
             strategy = BenchmarkStrategy(Task(Path(directory) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
@@ -333,7 +412,27 @@ class ManagedSearchTests(unittest.TestCase):
             host = run.host = Host()
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
                 run.run()
-            terminal, payload = events[-1]
-            self.assertEqual(terminal, "plugin.completed")
-            self.assertEqual(payload["result"]["selected_candidate_id"], "root/c1")
             self.assertEqual(host.branches, {"branch-root"})
+            stages = {"host.agent_turn": "solving", "host.fork": "scoring", "host.diff": "pending_score"}
+            self.assertEqual(
+                {n.node_id: n.stage for n in run.coordinator.root.children if n.failed},
+                {node: stages[method] for node, method in rejected.items()},
+            )
+            return events[-1]
+
+    def test_candidate_rpc_rejection_keeps_scored_siblings(self):
+        for method, rejected, selected in (
+            ("host.agent_turn", "root/c0", "root/c1"),
+            ("host.fork", "root/c1", "root/c0"),
+            ("host.diff", "root/c1", "root/c0"),
+        ):
+            with self.subTest(method=method):
+                terminal, payload = self._run_candidate_rejections({rejected: method})
+                self.assertEqual(terminal, "plugin.completed")
+                self.assertEqual(payload["result"]["selected_candidate_id"], selected)
+
+    def test_all_rejected_candidates_report_first_failure(self):
+        terminal, payload = self._run_candidate_rejections({"root/c0": "host.diff", "root/c1": "host.fork"})
+        self.assertEqual(terminal, "plugin.failed")
+        self.assertEqual(payload["failure"]["code"], "NoCandidates")
+        self.assertIn("host.diff", payload["failure"]["message"])
