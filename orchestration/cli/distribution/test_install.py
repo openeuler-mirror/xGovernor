@@ -36,16 +36,8 @@ class InstallTest(unittest.TestCase):
         binary = bundle / "bin/xg-go"
         binary.write_text("""#!/bin/sh
 if [ "$3" = algorithms ]; then
-    exec python3 -B - "$2" <<'PYTHON'
-from pathlib import Path
-import json
-import sys
-
-config = Path(sys.argv[1])
-if "swebench_python" in json.loads(config.read_bytes()):
-    sys.exit(f"{config} is not valid for this version: unknown field `swebench_python`")
-print("[]")
-PYTHON
+    echo '[]'
+    exit 0
 fi
 plugins=$(dirname "$0")/../plugins
 case "$3" in
@@ -195,12 +187,22 @@ esac
             executable = manifest.parent / "bin/xg-go-native"
             original_program = executable.read_bytes()
 
+            bundle = Path(directory) / "xg-go"
+            (bundle / "bin/xg-go").write_text("""#!/bin/sh
+if [ "$3" = algorithms ] && grep -q swebench_python "$2"; then
+    echo "$2 is not valid for this version: unknown field swebench_python" >&2
+    exit 1
+fi
+""")
             publish("b" * 40)
-            failed = subprocess.run(command, env=env, capture_output=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertEqual(config.read_bytes(), original_config)
-            self.assertEqual(manifest.read_bytes(), original_manifest)
-            self.assertEqual(executable.read_bytes(), original_program)
+            direct = [sys.executable, str(bundle / "install.py"), "--upgrade"]
+            for upgrade in (direct, command):
+                with self.subTest(upgrade=upgrade):
+                    failed = subprocess.run(upgrade, env=env, capture_output=True)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(config.read_bytes(), original_config)
+                    self.assertEqual(manifest.read_bytes(), original_manifest)
+                    self.assertEqual(executable.read_bytes(), original_program)
             subprocess.run(["xg-go"], check=True, env=env, capture_output=True)
 
     def test_viewer_service_lifecycle_and_missing_user_manager(self):
