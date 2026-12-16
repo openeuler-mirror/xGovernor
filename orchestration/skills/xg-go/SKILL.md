@@ -1,11 +1,18 @@
 ---
 name: xg-go
-description: Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. Installed algorithms are @ALGORITHMS@.
+description: Use xg-go for Git changes with several viable approaches and a test or script to compare them, or when the user explicitly requests xg-go or an installed algorithm. If an explicit request clearly needs no code changes, explain why in one line and answer directly. Run that task only if explicitly asked again in a later turn. Installed algorithms are @ALGORITHMS@.
 ---
 
-Use xg-go for code changes in a Git repository when several approaches are worth comparing and a test or script can judge the result, or when the user explicitly requests xg-go or an installed algorithm.
+Use xg-go for a Git coding task with multiple viable approaches and a test or
+script to compare them, or when the user explicitly requests xg-go or an
+installed algorithm. Runs usually take several minutes and start multiple Agent
+sessions. Use ordinary editing tools for small changes by default.
 
-Handle questions, explanations, translations, chat, and read-only analysis directly, and use ordinary editing tools for small edits by default. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions.
+Handle questions, explanations, translations, chat, and read-only analysis directly.
+Even when the user explicitly asks to use xg-go or an installed algorithm, if
+the goal clearly needs no code changes, give a one-line reason why search is
+unnecessary and answer directly. Start that goal only if the user explicitly
+asks again in a later turn.
 
 Before a new MCTS run (including the default algorithm), ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
 
@@ -15,6 +22,7 @@ For local stdio add `--repo` with the absolute workspace path before any `--` un
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the workspace.
 On `confirmation_required`, show the goal, algorithm, parameters and workspace details. Keep the token private.
+For uploads, show `workspace.patch` before requesting approval and explain whether approval also authorizes attempting to apply the selected patch to the local checkout on success or only saving it for manual application.
 Wait for approval, then append `--confirm TOKEN` using `confirm_token`. Keep all other fields unchanged.
 If confirmation lists uninitialized submodules, tell the user they can initialize them first or confirm to continue.
 Use these queries in `command`. Only bound sessions can omit the run ID.
@@ -40,7 +48,8 @@ Reattach using the same run ID.
 When the Agent that started a run through local stdio exits and closes its MCP connection, xg-go cancels that run.
 Runs started from a terminal or a remote entry continue in the background after the caller exits.
 
-Acceptance means the run has been received. The solver Agent uses its own model configuration.
+Acceptance means the run has been received. The OpenCode plugin passes the model
+and optional variant from the initiating message and reuses them on confirmation retries.
 
 For a bound xGovernor session, omit `code_source` and `source_session`. The service
 checks the session writer lease and prepares the snapshot in the background.
@@ -56,17 +65,22 @@ version, schema and parameters. Any top-level selection or parameters supplied
 alongside it must agree. An unavailable algorithm is rejected before acceptance.
 
 For a local Git checkout, supply the repository path with `--repo` or a
-`local_repository` object in `code_source`. Before an upload, show the provider,
-included files, exclusions and warnings from `workspace.manifest`. Obtain a new
-preview if the checkout, upload target or credentials change.
+`local_repository` object in `code_source`. Choosing a preset does not authorize an upload.
+Before an upload, show the upload target (provider and non-sensitive
+configuration fingerprint), included files, exclusions, and warnings from
+`workspace.manifest`. Obtain a new preview if the checkout, upload target
+or credentials change.
 
 For a snapshot, pass the run ID to `run_status`. For events, set `after_sequence` to zero and continue from `next_sequence`.
 Call `run_list` with no arguments for the first page and pass `next_cursor` as `cursor` to continue.
 For `run_cancel`, pass the run ID and an optional `reason`. Report `effective` and check status until terminal when needed.
 
 Status, list and follow default to 100 items per page (1–1000). The final follow page and `run_result` return the same report.
+Only when the selected agent's final answer fails to explain the full selected patch, do the following before answering.
+First inspect this run's `selected.patch` or a diff isolated to this run, and separate the user's pre-existing edits.
+If needed, check the same run's records for the reason. Without enough evidence, state what remains unconfirmed and never guess.
 Start with a brief summary of what changed, why, and whether the patch was applied.
-A local worktree run can apply changes without committing. Check the reported outcome
+A local worktree run, or an E2B run uploading a Git checkout root via local CLI or stdio MCP with explicit writeback confirmation, can apply the patch on success without committing. Check the reported outcome
 before making further edits. Never reapply an applied patch. If manual application
 is needed, give the saved patch location and ask for permission first.
 Report any failure or pending cleanup. If you need the full answer after the host
