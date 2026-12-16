@@ -105,7 +105,7 @@ async function follow(args, context) {
         run_id: args.run_id, title: page.state, output: page.frame, next_sequence: cursor,
         rows: page.rows, height: page.height, width: page.width,
       });
-      if (page.terminal) return { content: `${page.finished}\nnext_sequence=${cursor}` };
+      if (page.terminal) return { content: page.finished };
     }
   } catch (error) {
     if (!signal.aborted) throw error;
@@ -189,7 +189,7 @@ export default {
       editor.add({
         name: "xg_go_live_follow",
         options: { codemode: false },
-        description: "Follow a run in one call. Progress streams until the run ends or you interrupt to detach.",
+        description: "Follow a run in one call. Progress streams until the run ends or you interrupt to detach. Use the final report to briefly explain what changed, why, and whether the patch was applied.",
         input: { type: "object", properties: { run_id: { type: "string" }, after_sequence: { type: "integer", minimum: 0 } }, required: ["run_id"], additionalProperties: false },
         execute: follow,
       });

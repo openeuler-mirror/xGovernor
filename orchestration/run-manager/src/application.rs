@@ -1,5 +1,5 @@
 use crate::Result;
-use orchestration_contract::run::PatchApplication;
+use orchestration_contract::run::{FileStat, PatchApplication};
 use std::{path::Path, process::Command};
 
 pub(crate) fn apply(root: &Path, patch: &Path, secrets: &[String]) -> Option<PatchApplication> {
@@ -16,6 +16,46 @@ pub(crate) fn apply(root: &Path, patch: &Path, secrets: &[String]) -> Option<Pat
     }
 }
 
+fn git() -> Command {
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(key);
+        }
+    }
+    git
+}
+
+pub(crate) fn statistics(patch: &Path) -> Option<Vec<FileStat>> {
+    if patch.metadata().ok()?.len() == 0 {
+        return Some(vec![]);
+    }
+    let output = git()
+        .current_dir(patch.parent()?)
+        .env("GIT_CEILING_DIRECTORIES", patch.parent()?.parent()?)
+        .args(["apply", "--numstat", "-z", "--"])
+        .arg(patch.file_name()?)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_terminator('\0')
+        .map(|row| {
+            let mut fields = row.splitn(3, '\t');
+            let added = fields.next()?.parse().ok();
+            let deleted = fields.next()?.parse().ok();
+            Some(FileStat {
+                path: fields.next()?.into(),
+                added,
+                deleted,
+            })
+        })
+        .collect()
+}
+
 fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
     if patch.metadata()?.len() == 0 {
         return Ok(false);
@@ -25,13 +65,7 @@ fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
         return Err("the original Git checkout is unavailable".into());
     }
     for options in [&["--check"][..], &[]] {
-        let mut git = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
-                git.env_remove(key);
-            }
-        }
-        let output = git
+        let output = git()
             .current_dir(root)
             .env("LC_ALL", "C")
             .arg("apply")
@@ -173,14 +207,24 @@ diff --git a/b b/b
         )?;
         use PatchApplication::{Applied, Failed};
         let attempt = || apply(root.path(), &patch, &[]);
-        assert!(matches!(attempt(), Some(Failed { reason, .. }) if !reason.is_empty()));
+        assert!(
+            matches!(attempt(), Some(Failed { reason, patch: saved }) if !reason.is_empty() && Path::new(&saved) == patch)
+        );
         assert_eq!(std::fs::read_to_string(root.path().join("a"))?, "before\n");
         assert_eq!(
             std::fs::read_to_string(root.path().join("b"))?,
             "conflict\n"
         );
         std::fs::write(root.path().join("b"), "before\n")?;
-        assert!(matches!(attempt(), Some(Applied { .. })));
+        assert!(
+            matches!(attempt(), Some(Applied { repository }) if Path::new(&repository) == root.path())
+        );
+        let files = statistics(&patch).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            (&*files[0].path, files[0].added, files[0].deleted),
+            ("a", Some(1), Some(1))
+        );
         Ok(())
     }
 }

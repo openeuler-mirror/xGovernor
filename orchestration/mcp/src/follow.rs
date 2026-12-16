@@ -53,8 +53,9 @@ enum EventPrefix {
 }
 
 impl EventLine {
-    fn render(&self, reason: Option<&str>, compact: bool, prefix: EventPrefix) -> Option<String> {
-        let text = match (&self.terminal_text, compact) {
+    fn render(&self, compact: bool, prefix: EventPrefix) -> Option<String> {
+        let text: &str = match (&self.terminal_text, compact) {
+            _ if self.failed => "Failed",
             (TerminalText::Short(text), true) => text,
             (TerminalText::InResult, true) => return None,
             _ => &self.text,
@@ -67,10 +68,7 @@ impl EventLine {
                 .map(|(event, start)| elapsed_clock(event.saturating_sub(start).max(0) / 1000))
                 .unwrap_or_else(|| "—".into()),
         };
-        match reason.filter(|_| self.failed) {
-            Some(reason) => Some(format!("{prefix} Failed: {reason}")),
-            None => Some(format!("{prefix} {text}")),
-        }
+        Some(format!("{prefix} {text}"))
     }
 }
 
@@ -102,6 +100,10 @@ pub async fn failure_reason(client: &impl RunClient, run: &RunSummary) -> Option
 
 #[derive(Serialize)]
 pub struct Update {
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub writeback: Value,
+    #[serde(skip)]
+    pub status: RunStatus,
     pub text: String,
     pub state: String,
     pub frame: String,
@@ -281,7 +283,7 @@ impl Follow {
 
     pub fn consume(&mut self, row: RunEvent) -> Option<String> {
         let line = self.event_line(row)?;
-        line.render(None, false, EventPrefix::ElapsedSince(self.first))
+        line.render(false, EventPrefix::ElapsedSince(self.first))
     }
 
     fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
@@ -540,26 +542,24 @@ impl Follow {
                     | RunStatus::Interrupted
                     | RunStatus::Failed
             );
-        let reason = if terminal || details.iter().any(|line| line.failed) {
-            failure_reason(client, &page.run).await
-        } else {
-            None
-        };
-        let reason = reason.as_deref();
         let details: Vec<_> = details
             .iter()
-            .filter_map(|line| line.render(reason, self.compact, prefix))
+            .filter_map(|line| line.render(self.compact, prefix))
             .collect();
         let mut tail: VecDeque<_> = self
             .tail
             .iter()
-            .filter_map(|line| line.render(reason, self.compact, prefix))
+            .filter_map(|line| line.render(self.compact, prefix))
             .flat_map(|line| settings.rows(&line))
             .collect();
         tail.drain(..tail.len().saturating_sub(settings.height));
         let state = printable(&self.current(page, terminal)).replace('\n', " ");
-        let finished =
-            (terminal && !self.compact).then(|| printable(&finish(page, &self.selected, reason)));
+        let finished = if terminal && matches!(prefix, EventPrefix::Sequence) {
+            let reason = failure_reason(client, &page.run).await;
+            Some(printable(&finish(page, &self.selected, reason.as_deref())))
+        } else {
+            None
+        };
         let frame = settings.frame(&state, &tail);
         let mut lines = Vec::new();
         if after.is_none() || !details.is_empty() || terminal {
@@ -572,6 +572,8 @@ impl Follow {
         }
         lines.extend(finished.iter().cloned());
         Update {
+            writeback: Value::Null,
+            status: page.run.status,
             text: lines.join("\n"),
             frame,
             state,
@@ -646,6 +648,47 @@ impl Follow {
         limit: u32,
         settings: Option<Settings>,
     ) -> Result<Update, String> {
+        let mut page = self
+            .read_update(client, run, after, limit, settings)
+            .await?;
+        if let (false, Some(body)) = (self.compact, &page.finished) {
+            page.text.push('\n');
+            page.text.push_str(body);
+        }
+        Ok(page)
+    }
+
+    pub(crate) async fn read_update(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        after: Option<u64>,
+        limit: u32,
+        settings: Option<Settings>,
+    ) -> Result<Update, String> {
+        let mut page = self.progress(client, run, after, limit, settings).await?;
+        if page.terminal {
+            let request = ResultRequest { run_id: run.into() };
+            let body = match crate::result::query(client, request).await {
+                Ok(mut entry) => {
+                    page.writeback = entry["writeback"].take();
+                    entry["display"].as_str().unwrap().to_owned()
+                }
+                Err(error) => crate::result::unavailable(client, run, page.status, &error),
+            };
+            page.finished = Some(body);
+        }
+        Ok(page)
+    }
+
+    pub async fn progress(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        after: Option<u64>,
+        limit: u32,
+        settings: Option<Settings>,
+    ) -> Result<Update, String> {
         crate::validate_page_size(limit).map_err(|error| error.json())?;
         let settings = match settings {
             Some(settings) => settings,
@@ -701,15 +744,9 @@ pub async fn snapshot(
         let page = client.status(request.clone()).await?;
         follow.project(&page, None, &settings);
         if attached || !page.has_more {
+            let prefix = EventPrefix::Sequence;
             let update = follow
-                .render(
-                    client,
-                    &page,
-                    None,
-                    Vec::new(),
-                    &settings,
-                    EventPrefix::Sequence,
-                )
+                .render(client, &page, None, Vec::new(), &settings, prefix)
                 .await;
             let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
             value["display"] = update.text.into();
@@ -742,15 +779,9 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
         }
     }
     let details = follow.project(&page, Some(after), &settings);
+    let prefix = EventPrefix::Sequence;
     let update = follow
-        .render(
-            client,
-            &page,
-            Some(after),
-            details,
-            &settings,
-            EventPrefix::Sequence,
-        )
+        .render(client, &page, Some(after), details, &settings, prefix)
         .await;
     let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
     let text = if update.text.is_empty() {
@@ -802,11 +833,9 @@ pub fn patch_line(run: &RunSummary, view: &PatchView, dir: Option<&std::path::Pa
 }
 
 fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> String {
-    if let Some(reason) = reason {
-        return format!(
-            "Finished · Failed · {reason} · Cleanup {:?}",
-            page.run.cleanup
-        );
+    if page.run.status == RunStatus::Failed {
+        let detail = reason.map(|s| format!(" · {s}")).unwrap_or_default();
+        return format!("Finished · Failed{detail} · Cleanup {:?}", page.run.cleanup);
     }
     let patch = patch_line(&page.run, &page.patch_view, None);
     format!(

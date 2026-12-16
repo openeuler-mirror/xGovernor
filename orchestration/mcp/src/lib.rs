@@ -2,6 +2,7 @@
 pub mod display;
 pub mod follow;
 mod json;
+pub mod result;
 
 pub use self::json::UniqueJson;
 use async_trait::async_trait;
@@ -76,6 +77,10 @@ impl RunAction {
 /// Errors must be safe for display to the invoking agent.
 #[async_trait]
 pub trait RunClient: Send + Sync {
+    /// Only local callers can use filesystem paths and the local result command.
+    fn local_runs_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
     async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, String> {
         Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
     }
@@ -131,7 +136,7 @@ impl<C: RunClient> McpServer<C> {
                         .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Never apply patches automatically."
+                    "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Local worktree runs can apply changes without committing. Check the outcome and ask before manual application. Summarize terminal results briefly. Host tools may truncate or compact long answers."
                 })
             }
             "ping" => json!({}),
@@ -168,11 +173,12 @@ impl<C: RunClient> McpServer<C> {
                         let mut cursor = req.after_sequence;
                         loop {
                             match follow
-                                .read_page(
+                                .read_update(
                                     &self.client,
                                     &req.run_id,
                                     cursor,
                                     req.limit.unwrap_or(MAX_PAGE_SIZE),
+                                    None,
                                 )
                                 .await
                             {
@@ -230,24 +236,34 @@ impl<C: RunClient> McpServer<C> {
                         }
                     }
                     RunAction::Cancel => forward!(cancel, CancelRequest),
-                    RunAction::Result => forward!(result_entry, ResultRequest),
+                    RunAction::Result => {
+                        let Ok(request) = decode::<ResultRequest>(arguments) else {
+                            return Some(rpc_error(id, -32602, "Invalid tool arguments"));
+                        };
+                        result::query(&self.client, request).await
+                    }
                 };
                 match response {
                     Ok(mut value) => {
                         let text = if action == RunAction::Follow {
-                            format!(
+                            let mut text = format!(
                                 "next_sequence={} terminal={}\n{}",
                                 value["next_sequence"],
                                 value["terminal"],
                                 value["text"].as_str().unwrap_or("")
-                            )
+                            );
+                            if let Some(body) = value["finished"].as_str() {
+                                text.push('\n');
+                                text.push_str(body);
+                            }
+                            text
                         } else if let Some(display) = value["display"].as_str() {
                             display.to_owned()
                         } else {
                             value.to_string()
                         };
-                        if action == RunAction::Status {
-                            value.as_object_mut().unwrap().remove("display");
+                        if let Some(fields) = value.as_object_mut() {
+                            fields.remove("display");
                         }
                         json!({
                             "content": [{"type":"text","text":text}], "structuredContent": {"result": value}, "isError": false
@@ -358,11 +374,11 @@ fn tools(scope: StartScope) -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Follow => (
-                "Follow an accepted run in this conversation. Show text verbatim, then repeat with next_sequence until terminal or detached. Stopping observation leaves the run active.",
+                "Follow an accepted run in this conversation. Repeat with next_sequence until terminal or detached. Briefly summarize the final result for the user. Stopping observation leaves the run active.",
                 json!({"type":"object","properties":{"run_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":MAX_PAGE_SIZE}},"required":["run_id"],"additionalProperties":false}),
             ),
             RunAction::Command => (
-                "Run an xg-go command or query using the user's command text. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. Use start_key for retries. Show confirmation details and wait for consent before appending --confirm TOKEN.",
+                "Run an xg-go command or query using the user's command text. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. Use start_key for retries. Show confirmation details and wait for consent before appending --confirm TOKEN. Briefly summarize final results.",
                 command_schema(scope),
             ),
             RunAction::List => (
@@ -389,7 +405,7 @@ fn tools(scope: StartScope) -> Vec<Value> {
                         schema["required"] = json!(["run_id", "reason"]);
                         "Request cancellation and report whether it has taken effect. Do not infer cancellation from a request receipt."
                     }
-                    _ => "Read the run summary and controlled artifact references, including patch and workspace. Never apply patches automatically.",
+                    _ => "Read the run result, patch outcome and selected answer. Summarize briefly. Obtain consent before manual application.",
                 };
                 (description, schema)
             },

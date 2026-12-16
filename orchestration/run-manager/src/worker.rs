@@ -1485,6 +1485,7 @@ impl<'a> Worker<'a> {
 
     async fn deliver(&mut self, mut value: Value) -> Result<(RunStatus, RunResult)> {
         let mut result = RunResult {
+            changed_files: None,
             summary: value["summary"]
                 .as_str()
                 .unwrap_or("algorithm completed")
@@ -1555,7 +1556,12 @@ impl<'a> Worker<'a> {
             let patch = self.selected_patch(&branch_id).await?;
             std::str::from_utf8(&patch)?;
             let path = self.directory.join("selected.patch");
-            self.blocking(move || atomic_write(&path, &patch)).await?;
+            result.changed_files = self
+                .blocking(move || {
+                    atomic_write(&path, &patch)?;
+                    Ok(crate::application::statistics(&path))
+                })
+                .await?;
             result
                 .artifacts
                 .push(artifact("selected.patch", "patch", "text/x-diff"));
@@ -1701,6 +1707,7 @@ fn lifecycle_fields(method: &str, payload: &impl Serialize) -> Result<Value> {
 
 fn stopped_result(reason: &str) -> RunResult {
     RunResult {
+        changed_files: None,
         summary: reason.into(),
         answer: String::new(),
         stop_reason: reason.into(),
@@ -2617,6 +2624,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         .await??;
         let result = manager.result_run(ResultRequest { run_id })?;
         assert_eq!(result.run.status, RunStatus::Cancelled);
+        assert_eq!(result.run.summary, "stop");
         assert_eq!(result.run.cleanup, CleanupStatus::Complete);
         Ok(())
     }

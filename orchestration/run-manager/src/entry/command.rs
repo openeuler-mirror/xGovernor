@@ -252,6 +252,9 @@ impl Command {
                     let mut result = json!(page);
                     result["run_id"] = args["run_id"].clone();
                     result["after_sequence"] = args["after_sequence"].clone();
+                    if let Some(body) = page.finished {
+                        result["display"] = body.into();
+                    }
                     result
                 }),
             "status" if self.snapshot => {
@@ -262,7 +265,7 @@ impl Command {
             }
             "list" => query!(list),
             "cancel" => query!(cancel),
-            _ => query!(result_entry),
+            _ => orchestration_mcp::result::query(client, serde_json::from_value(args)?).await,
         }
         .map_err(|error| client_error(error).into())
     }
