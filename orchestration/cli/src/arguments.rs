@@ -39,9 +39,9 @@ enum Action {
         /// MCTS search level. Custom uses algorithm_parameters.mcts in the active config.
         #[arg(long, value_parser = ["Low", "Medium", "High", "Custom"], ignore_case = true, conflicts_with = "request")]
         preset: Option<String>,
-        /// Non-interactive approval of the displayed local workspace manifest SHA-256.
-        #[arg(long, requires = "request")]
-        confirm_workspace: Option<String>,
+        /// Confirm a preview using its confirm_token.
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// Follow a run in the terminal, or return one snapshot for scripts.
     Status {

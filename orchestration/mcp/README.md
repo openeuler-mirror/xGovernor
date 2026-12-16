@@ -1,13 +1,19 @@
 # Run MCP adapter
 
-`orchestration-mcp` exposes `run_start`, `run_status`, `run_cancel`, `run_result`,
+`orchestration-mcp` exposes `run_status`, `run_cancel`, `run_result`,
 `run_follow`, `xg_go_command` and `run_list` over classic MCP JSON-RPC stdio. It has no run engine or storage.
 The CLI's `xg-go mcp` entry constructs `McpServer::new(client)` and calls
 `serve` with buffered stdin and stdout. Diagnostic output belongs on stderr.
 
-Implement the five typed `RunClient` methods using the same application entry
-as the CLI. Requests and responses use `orchestration_contract::run` directly:
-`StartRequest`/`StartResponse`, `StatusRequest`/`StatusResponse`,
+Use `xg_go_command` to start a run. Send the goal and options in `command`.
+Starts also accept `start_key`, `content`, `code_source`, `config`,
+`algorithm_parameters` and `source_session`. Bound sessions supply the source.
+On `confirmation_required`, show the preview without the token. After consent,
+append `--confirm TOKEN` using `confirm_token` and repeat the same request.
+Queries through this tool take only `command`.
+
+The four typed `RunClient` methods use `orchestration_contract::run` directly.
+Their request and response types are `StatusRequest`/`StatusResponse`,
 `CancelRequest`/`CancelResponse`, `ResultRequest`/`ResultResponse`, and
 `ListRequest`/`ListResponse`. MCP arguments are decoded into these types before
 forwarding. Pass `after_sequence` or `limit` for a status event page. Use the returned

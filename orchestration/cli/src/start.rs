@@ -6,8 +6,8 @@ use orchestration_mcp::RunClient;
 use orchestration_run_manager::{
     config::Configuration,
     entry::{
-        command::{start_command, Command, CommandSource},
-        confirmation_view, public_error, start, WorkspaceConsent,
+        command::{Command, CommandSource},
+        confirmation_view, public_error, start,
     },
     service::Service,
     Result,
@@ -25,7 +25,7 @@ pub async fn command(
         return command.query(entry, None).await;
     }
     let (request, token) = command.request(&entry.config, CommandSource::Local, hint)?;
-    let response = start_command(
+    let response = start(
         &entry.service,
         &entry.config,
         request.clone(),
@@ -34,12 +34,12 @@ pub async fn command(
     .await?;
     if prompt && io::stdin().is_terminal() && response["status"] == "confirmation_required" {
         let preview = confirmation_view(&response, &entry.config, &request.config.backend);
-        if concise {
+        if concise && preview.get("workspace").is_none() {
             confirm(&crate::output::preview(&preview))?;
         } else {
-            confirm_workspace(&preview)?;
+            confirm(&serde_json::to_string_pretty(&preview)?)?;
         }
-        return start_command(
+        return start(
             &entry.service,
             &entry.config,
             request,
@@ -48,10 +48,6 @@ pub async fn command(
         .await;
     }
     Ok(response)
-}
-
-fn confirm_workspace(preview: &Value) -> Result<()> {
-    confirm(&serde_json::to_string_pretty(preview)?)
 }
 
 fn confirm(text: &str) -> Result<()> {
@@ -95,50 +91,6 @@ mod tests {
     }
 }
 
-pub async fn run(
-    service: &Service,
-    config: &Configuration,
-    request: StartRequest,
-    confirmation: Option<String>,
-    concise: bool,
-) -> Result<Value> {
-    if concise
-        && confirmation.is_none()
-        && io::stdin().is_terminal()
-        && matches!(request.code_source, CodeSource::LocalRepository { .. })
-    {
-        let mut preview =
-            start(service, config, request.clone(), WorkspaceConsent::Preview).await?;
-        if let Some(binding) = preview["confirm_token"]
-            .as_str()
-            .or_else(|| preview["workspace_approval"]["manifest_ref"].as_str())
-        {
-            let binding = binding.to_owned();
-            preview["goal"] = request.goal.clone().into();
-            preview["algorithm"] = request.config.algorithm.namespace.clone().into();
-            preview["parameters"] = serde_json::to_value(&request.config.algorithm.parameters)?;
-            let view = confirmation_view(&preview, config, &request.config.backend);
-            confirm(&crate::output::preview(&view))?;
-            return start(
-                service,
-                config,
-                request,
-                WorkspaceConsent::Binding(&binding),
-            )
-            .await;
-        }
-        return Ok(preview);
-    }
-    let consent = if let Some(binding) = confirmation.as_deref() {
-        WorkspaceConsent::Binding(binding)
-    } else if io::stdin().is_terminal() {
-        WorkspaceConsent::Prompt(confirm_workspace)
-    } else {
-        WorkspaceConsent::Preview
-    };
-    start(service, config, request, consent).await
-}
-
 pub struct McpEntry {
     pub service: Service,
     pub config: Configuration,
@@ -146,35 +98,16 @@ pub struct McpEntry {
 
 #[async_trait]
 impl RunClient for McpEntry {
-    fn normalize_start(
+    async fn command(
         &self,
-        request: serde_json::Value,
-        algorithm: Option<&str>,
-        parameters: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> std::result::Result<StartRequest, RunError> {
-        orchestration_run_manager::entry::normalize_start_request(
-            request,
-            algorithm,
-            parameters,
-            Some(&self.config),
-        )
-    }
-
-    async fn start_entry(&self, request: StartRequest) -> std::result::Result<Value, String> {
-        start(
-            &self.service,
-            &self.config,
-            request,
-            WorkspaceConsent::Preview,
-        )
-        .await
-        .map_err(public_error)
-    }
-
-    async fn command(&self, text: &str) -> std::result::Result<Value, String> {
+        text: &str,
+        fields: serde_json::Map<String, Value>,
+    ) -> std::result::Result<Value, String> {
         command(
             self,
-            Command::parse(text, false).map_err(public_error)?,
+            Command::parse(text, false)
+                .and_then(|cmd| cmd.with_fields(fields))
+                .map_err(public_error)?,
             None,
             false,
             false,

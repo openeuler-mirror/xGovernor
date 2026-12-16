@@ -212,16 +212,17 @@ def wait_for_result(call, receipt, heartbeat=lambda: None, session=False, cursor
 
 def run_mcp(server, request):
     call = server.mcp("/mcp")
-    request["approval"].pop("workspace", None)
-    preview = call("run_start", **request)
-    if preview["status"] != "workspace_confirmation_required":
+    request = request.copy()
+    goal = request.pop("goal")
+    if "algorithm" in request:
+        goal = f"--algorithm {request.pop('algorithm')} {goal}"
+    preview = call("xg_go_command", command=goal, **request)
+    if preview["status"] != "confirmation_required":
         raise RuntimeError(f"Expected an upload preview, received {preview['status']}.")
     confirm("Approve this workspace upload?", {
-        "manifest": preview["manifest"],
-        "workspace_approval": preview["workspace_approval"],
+        key: preview[key] for key in ("goal", "algorithm", "parameters", "workspace")
     })
-    request["approval"]["workspace"] = preview["workspace_approval"]
-    receipt = call("run_start", **request)
+    receipt = call("xg_go_command", command=f"{goal} --confirm {preview['confirm_token']}", **request)
     status = wait_for_result(call, receipt)
     if status != "completed":
         raise RuntimeError(f"Run {receipt['run_id']} ended with status={status}.")
@@ -279,14 +280,18 @@ def run_session(server, request, model_profile, template, runtime="pi"):
         with keep_lease(server, claim) as heartbeat:
             turn = {
                 **claim, "text": "/xg-go " + request["goal"], "client_request_id": client_id,
-                "ext": {"xg_go": {"config": request["config"]}},
+                "ext": {"xg_go": {
+                    key: request[key] for key in ("config", "algorithm", "algorithm_parameters") if key in request
+                }},
             }
             preview = server.post("/sessions/turns", turn)
             if preview["status"] != "confirmation_required" or not preview.get("confirm_token"):
                 raise RuntimeError(f"Expected a run preview, received {preview['status']}.")
-            confirm("Approve this run?", {key: preview[key] for key in ("goal", "algorithm", "parameters")})
+            confirm("Use the current session workspace without uploading local files?", {
+                key: value for key, value in preview.items() if key in ("goal", "algorithm", "parameters", "code_source")
+            })
             heartbeat()
-            turn["ext"]["xg_go"]["approval"] = {}
+            turn = {**turn, "text": f"{turn['text']} --confirm {preview['confirm_token']}"}
             receipt = None
             cursor = 0
             terminal = False
@@ -313,6 +318,9 @@ def run_session(server, request, model_profile, template, runtime="pi"):
                     except (OSError, IncompleteRead):
                         if receipt and receipt.get("run_id"):
                             break
+                        sleep(2)
+                        continue
+                    if value.get("status") == "preparing":
                         sleep(2)
                         continue
                     if value is not receipt:

@@ -31,7 +31,7 @@ pub fn preview(value: &Value) -> String {
         ),
         format!(
             "Backend: {}",
-            workspace["workspace_approval"]["backend"]
+            workspace["backend"]
                 .as_str()
                 .or_else(|| value["backend"].as_str())
                 .unwrap_or("auto")

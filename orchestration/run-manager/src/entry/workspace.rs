@@ -1,4 +1,3 @@
-use super::WorkspaceConsent;
 use crate::{
     config::{Configuration, E2bDescriptor, PACKAGE_ROOT, PACKAGE_TEMPLATE},
     store::atomic_json,
@@ -50,7 +49,7 @@ pub(super) struct Upload {
 }
 
 pub(super) enum Admission {
-    Preview(Value),
+    Preview(Value, WorkspaceApproval),
     Confirmed(WorkspaceApproval),
 }
 
@@ -303,7 +302,7 @@ pub(super) fn admit(
     request: &StartRequest,
     path: &Path,
     kind: BackendKind,
-    consent: WorkspaceConsent<'_>,
+    manifest: Option<&str>,
 ) -> Result<Admission> {
     let (allowed, git_roots) = allowed_roots(path)?;
     let key = signing_key(config)?;
@@ -313,21 +312,13 @@ pub(super) fn admit(
         &key,
     )?
     .target;
-    let prior = request.approval.workspace.as_ref();
-    let explicit = match consent {
-        WorkspaceConsent::Binding(token) => Some(token),
-        _ => None,
-    };
-    if let Some(token) = explicit.or_else(|| prior.map(|approval| approval.manifest_ref.as_str())) {
+    if let Some(token) = manifest {
         let preview = load_preview(config, request, &key, token, &allowed, &target)?;
         let approval = WorkspaceApproval {
             digest: preview.archive.clone(),
             manifest_ref: token.into(),
             backend: kind,
         };
-        if prior.is_some_and(|prior| prior != &approval) {
-            return Err(mismatch().into());
-        }
         pack_existing(
             &allowed,
             path,
@@ -364,30 +355,14 @@ pub(super) fn admit(
         &preview,
     )?;
     let mut response = json!({
-        "status": "workspace_confirmation_required",
+        "backend": kind,
         "message": "The selected provider will receive all included files. Path exclusions do not scan file contents for secrets.",
         "manifest": package.manifest(),
-        "workspace_approval": approval,
     });
     if !package.manifest().uninitialized_submodules.is_empty() {
         response["submodule_hint"] = json!(super::SUBMODULE_HINT);
     }
-    if let WorkspaceConsent::Prompt(prompt) = consent {
-        drop(package);
-        prompt(&super::confirmation_view(
-            &response,
-            config,
-            &request.config.backend,
-        ))?;
-        return admit(
-            config,
-            request,
-            path,
-            kind,
-            WorkspaceConsent::Binding(&approval.manifest_ref),
-        );
-    }
-    Ok(Admission::Preview(response))
+    Ok(Admission::Preview(response, approval))
 }
 
 pub(super) fn worker_upload(
@@ -532,15 +507,19 @@ mod tests {
                 &self.request,
                 &self.repo,
                 BackendKind::E2b,
-                WorkspaceConsent::Preview,
+                self.request
+                    .approval
+                    .workspace
+                    .as_ref()
+                    .map(|value| value.manifest_ref.as_str()),
             )
         }
 
         fn preview(&self) -> WorkspaceApproval {
-            let Admission::Preview(value) = self.admit().unwrap() else {
+            let Admission::Preview(_, approval) = self.admit().unwrap() else {
                 panic!("expected preview");
             };
-            serde_json::from_value(value["workspace_approval"].clone()).unwrap()
+            approval
         }
 
         fn assert_mismatch(result: Result<impl Sized>) {

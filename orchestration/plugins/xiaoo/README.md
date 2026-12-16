@@ -13,10 +13,10 @@ defaults to `~/.config/xiaoo`. The Skill always goes to
 under the same account will encounter the first root's Skill as an unowned
 file. Uninstall validates the owned entry and Skill before removing them.
 
-For a workspace upload, show the manifest and obtain confirmation. Send the
-returned `workspace_approval` as `approval.workspace` with the same start
-key. Keep the service-issued `manifest_ref` unchanged. Request a new preview
-after a workspace or upload credential change.
+When `xg_go_command` returns `confirmation_required`, show the preview,
+including any missing submodules and upload manifest. Once the user agrees,
+append `--confirm TOKEN` using `confirm_token` and retry with the same
+arguments. Review a new preview if the workspace or credentials change.
 
 Run the installer test from the repository root.
 

@@ -44,10 +44,11 @@ The entry and worker need access to the same key. Keep the run directory
 private so the worker can retrieve its signed preview records after restart.
 
 The preview binds the manifest and the identities of the allowed root and
-repository to the selected E2B destination, credential and start key. Return
-the approval fields unchanged, including the service-issued `manifest_ref`.
-Changes to the workspace, destination, E2B credential or signing key require a
-fresh preview.
+repository to the selected E2B destination, credential and start key.
+Review `workspace.manifest` with the user. Once they approve, append
+`--confirm TOKEN` to the original command using the returned `confirm_token`.
+Keep the same start key and arguments. Request a new preview if the workspace,
+destination, E2B credential or signing key changes.
 
 
 Runs default to internet access. An explicit network

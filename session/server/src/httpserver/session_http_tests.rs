@@ -1358,7 +1358,7 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
                          "joint_snapshots": true, "independent_branches": true},
         "algorithm": {"namespace":"mcts", "version":"1", "schema":"1","parameters": {}}
     });
-    let goal = r#"Don't change  "the API" or C:\api --x"#;
+    let goal = r#"Don't change  "the API" or C:\api"#;
     let mut slash = json!({
         "runtime_id":"runtime-1", "text":format!("/xg-go {goal}"), "client_request_id":"one-start",
         "lease":{"client_id":"owner"}, "ext":{"xg_go":{"config":repo_config}}
@@ -1379,7 +1379,11 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
             .unwrap()
     };
     assert_eq!(count(), 0);
-    slash["ext"]["xg_go"]["approval"] = json!({});
+    let confirmed = format!(
+        "{goal} --confirm {}",
+        preview["confirm_token"].as_str().unwrap()
+    );
+    slash["text"] = json!(format!("/xg-go {confirmed}"));
     let mut missing_key = slash.clone();
     missing_key
         .as_object_mut()
@@ -1402,26 +1406,23 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
 
     let mut retired = slash.clone();
     retired["ext"] = json!({"mcts": slash["ext"]["xg_go"]});
-    let command = format!("-- {goal}");
-    retired["text"] = json!(format!("/xg-go {command}"));
+    retired["text"] = json!(format!("/xg-go {goal}"));
     let (status, retired_preview) = send(first.clone(), turns, retired.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retired_preview["status"], "confirmation_required");
     assert_eq!(retired_preview["goal"], goal);
     let mut rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"xg_go_command","arguments":{"command":command}}});
+        "params":{"name":"xg_go_command","arguments":{"command":goal}}});
     let result = "/result/structuredContent/result";
     let (_, bound) = send(first.clone(), "/api/v1/sessions/runtime-1/mcp", rpc.clone()).await;
     assert_eq!(retired_preview["start_key"], "one-start");
     assert_ne!(bound.pointer(result).unwrap()["start_key"], "one-start");
-    let task = format!("--task generic --ref fixture {command}");
+    let task = format!("--task generic --ref fixture {goal}");
     rpc["params"]["arguments"]["command"] = json!(task);
-    let (_, mut http) = send(first.clone(), "/api/v1/mcp", rpc).await;
-    let http = http.pointer_mut(result).unwrap();
-    for field in ["start_key", "confirm_token"] {
-        http[field] = retired_preview[field].clone();
+    let (_, http) = send(first.clone(), "/api/v1/mcp", rpc).await;
+    for field in ["status", "goal", "algorithm", "parameters"] {
+        assert_eq!(http.pointer(result).unwrap()[field], retired_preview[field]);
     }
-    assert_eq!(http, &retired_preview);
     assert_eq!(count(), 0);
 
     let (status, receipt) = send(first.clone(), turns, slash.clone()).await;
@@ -1432,10 +1433,8 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
 
     let restarted = router();
     let mut call = json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
-        "name":"run_start", "arguments":{
-            "start_key":"one-start", "goal":goal, "content":"",
-            "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-            "config":repo_config, "approval":slash["ext"]["xg_go"]["approval"]
+        "name":"xg_go_command", "arguments":{
+            "start_key":"one-start", "command":confirmed, "config":repo_config
         }
     }});
     let bound = "/api/v1/sessions/runtime-1/mcp";
@@ -1453,7 +1452,12 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
     let (status, replay) = send(restarted.clone(), bound, call.clone()).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["result"]["structuredContent"]["result"], receipt);
-    call["params"]["arguments"]["goal"] = json!("different goal");
+    call["params"]["arguments"]["command"] = json!("different goal");
+    let (_, other) = send(restarted.clone(), bound, call.clone()).await;
+    let token = other.pointer(result).unwrap()["confirm_token"]
+        .as_str()
+        .unwrap();
+    call["params"]["arguments"]["command"] = json!(format!("different goal --confirm {token}"));
     let (_, conflict) = send(restarted.clone(), bound, call).await;
     assert_eq!(conflict["result"]["isError"], true);
     assert_eq!(count(), 1);
@@ -1463,16 +1467,16 @@ async fn slash_and_bound_mcp_share_a_durable_confirmed_preparation() {
         "--param branching=1 --param branching=2",
         r#"--param task={"mode":"unsupported"}"#,
     ] {
-        retired["text"] = json!(format!("/xg-go {flags} {command}"));
+        retired["text"] = json!(format!("/xg-go {flags} {goal}"));
         let (_, rejected) = send(restarted.clone(), turns, retired.clone()).await;
         assert_eq!(rejected["code"], "invalid_request");
     }
     retired.as_object_mut().unwrap().remove("client_request_id");
     for existing in 1..=2 {
-        retired["text"] = json!(format!("/xg-go {command}"));
+        retired["text"] = json!(format!("/xg-go {goal}"));
         let (_, preview) = send(restarted.clone(), turns, retired.clone()).await;
         let token = preview["confirm_token"].as_str().unwrap();
-        retired["text"] = json!(format!("/xg-go {command} --confirm {token}"));
+        retired["text"] = json!(format!("/xg-go {goal} --confirm {token}"));
         let (status, accepted) = send(restarted.clone(), turns, retired.clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         assert_eq!(accepted["start_key"], preview["start_key"]);

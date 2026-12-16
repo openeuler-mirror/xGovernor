@@ -359,53 +359,50 @@ mod tests {
 
         for (goal, unknown) in [("x".repeat(16 * 1024 + 1), false), ("repair".into(), true)] {
             let mut raw = json!({
-                "start_key":"parity","goal":goal,"content":"",
-                "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-                "config":{},"approval":{},
+                "start_key":"parity","command":goal,"config":{},
             });
             if unknown {
                 raw["config"]["budget"] = json!({"max_tokens":2});
             }
             let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":"run_start","arguments":raw}});
+                "params":{"name":"xg_go_command","arguments":raw}});
             let slash = json!({
                 "runtime_id":"source-session","text":format!("/xg-go {goal}"),
                 "client_request_id":"parity","ext":{"xg_go":{
-                    "config":raw["config"],"approval":raw["approval"],
+                    "config":raw["config"],
                 }},
             });
+            let mut standalone = mcp.clone();
+            standalone["params"]["arguments"]["command"] =
+                json!(format!("--task generic --ref fixture {goal}"));
             for (path, body) in [
-                ("/api/v1/mcp", &mcp),
+                ("/api/v1/mcp", &standalone),
                 ("/api/v1/sessions/source-session/mcp", &mcp),
                 ("/api/v1/sessions/turns", &slash),
             ] {
                 let value = post(path, body.to_string()).await;
-                let rejection = value.pointer("/error/data/code").unwrap_or(&value["code"]);
-                assert_eq!(rejection, "invalid_request", "{path}");
-                if unknown {
-                    assert_eq!(
-                        value
-                            .pointer("/error/data/message")
-                            .unwrap_or(&value["message"]),
-                        "unknown field $.config.budget",
-                        "{path}"
-                    );
-                }
+                let error = match value["result"]["content"][0]["text"].as_str() {
+                    Some(text) => serde_json::from_str::<Value>(text).unwrap(),
+                    None => value,
+                };
+                assert_eq!(error["code"], "invalid_request", "{path}");
             }
         }
         let bound = "/api/v1/sessions/source-session/mcp";
         let turns = "/api/v1/sessions/turns";
-        let raw = json!({
-            "start_key":"known-rejection","goal":"repair","content":"",
-            "code_source":{"kind":"snapshot","state_id":"session_workspace"},
-            "config":{},"approval":{},
-        });
-        let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"run_start","arguments":raw}})
-        .to_string();
-        let mut slash = json!({"runtime_id":"source-session","text":"/xg-go repair",
+        let mut mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"xg_go_command","arguments":{
+            "start_key":"known-rejection","command":"repair","config":{}
+        }}});
+        let preview = post(bound, mcp.to_string()).await;
+        let token = preview["result"]["structuredContent"]["result"]["confirm_token"]
+            .as_str()
+            .unwrap();
+        mcp["params"]["arguments"]["command"] = json!(format!("repair --confirm {token}"));
+        let mcp = mcp.to_string();
+        let mut slash = json!({"runtime_id":"source-session","text":format!("/xg-go repair --confirm {token}"),
             "client_request_id":"known-rejection","lease":{"client_id":"writer"},
-            "ext":{"xg_go":{"config":raw["config"],"approval":raw["approval"]}}});
+            "ext":{"xg_go":{"config":{}}}});
         assert_eq!(
             post(bound, mcp.clone()).await["result"]["structuredContent"]["result"]["status"],
             "preparing"

@@ -235,38 +235,28 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             mut direct,
             algorithm,
             preset,
-            confirm_workspace,
+            confirm,
         } => {
             if let Some(preset) = preset {
                 direct.splice(..0, ["--preset".into(), preset]);
             }
-            let command = Command::words(direct, true)?;
+            let mut command = if let Some(path) = request {
+                let wire =
+                    serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?;
+                Command::file(wire.0)?
+            } else {
+                Command::words(direct, true)?
+            };
+            if let Some(token) = confirm {
+                command.set_confirmation(token)?;
+            }
             let agent = agent.as_deref().map(str::parse).transpose()?;
             service.manager = service
                 .manager
                 .with_solver_override(command.solver_override(agent)?);
             let client = start::McpEntry { service, config };
-            let value = if let Some(path) = request {
-                let wire =
-                    serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?
-                        .0;
-                let request = orchestration_run_manager::entry::normalize_start_request(
-                    wire,
-                    algorithm.as_deref(),
-                    None,
-                    Some(&client.config),
-                )?;
-                start::run(
-                    &client.service,
-                    &client.config,
-                    request,
-                    confirm_workspace,
-                    !args.json,
-                )
-                .await?
-            } else {
-                start::command(&client, command, algorithm.as_deref(), true, !args.json).await?
-            };
+            let value =
+                start::command(&client, command, algorithm.as_deref(), true, !args.json).await?;
             if human {
                 output::run(&value);
                 if let Some(run) = value["run_id"].as_str().filter(|_| !detach) {
@@ -369,7 +359,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestration_run_manager::entry::{command::CommandSource, normalize_start_request};
+    use orchestration_run_manager::entry::command::CommandSource;
     use serde_json::json;
 
     #[test]
@@ -403,23 +393,28 @@ mod tests {
             .request(&config, CommandSource::Local, algorithm.as_deref())
             .unwrap()
             .0;
-        let parsed = Command::parse(text, true)
+        let mut parsed = Command::parse(text, true)
             .unwrap()
             .request(&config, CommandSource::Local, None)
             .unwrap()
             .0;
+        parsed.start_key = direct.start_key.clone();
         assert_eq!(direct, parsed);
         let wire = json!({
             "start_key":direct.start_key, "goal":"repair", "content":"",
             "code_source":{"kind":"local_repository","path":std::path::absolute("repo").unwrap()},
-            "config":{},"approval":{},
+            "config":{},
             "algorithm":"mcts","algorithm_parameters":{"branching":1,"label":"fast"},
         });
         assert_eq!(direct.config.algorithm.parameters["branching"], 1);
         assert_eq!(direct.config.algorithm.parameters["label"], "fast");
         assert_eq!(
             direct,
-            normalize_start_request(wire, None, None, None).unwrap()
+            Command::file(wire)
+                .unwrap()
+                .request(&config, CommandSource::Local, None)
+                .unwrap()
+                .0
         );
         assert!(Arguments::try_parse_from(
             ["xg-go", "run", "--request", "request.json"]
