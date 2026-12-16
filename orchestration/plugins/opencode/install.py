@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the OpenCode xg-go plugin, command, and Skill alongside user configuration."""
+"""Install or uninstall the xg-go plugin for OpenCode."""
 
 import json
 import os

@@ -94,7 +94,7 @@ async function* localFrames(args, signal) {
 async function follow(args, context) {
   const signal = context.signal;
   let cursor = args.after_sequence;
-  const detached = () => ({ content: `已脱离 ${args.run_id} · next_sequence=${cursor ?? 0}` });
+  const detached = () => ({ content: `已脱离 ${args.run_id} · next_sequence=${cursor ?? 0}\n在对话中提供这个运行 ID，请助手继续显示进度。` });
   if (signal.aborted) return detached();
   const binding = connection();
   const pages = binding.type === "remote" ? remoteFrames(binding, args, signal) : localFrames(args, signal);

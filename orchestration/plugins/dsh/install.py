@@ -35,7 +35,7 @@ def _appendable(patch: str) -> str:
     if content == ["[]"]:
         patch = "".join(line for line in lines if line.strip() != "[]")
     elif content and not content[0].startswith("-"):
-        raise ValueError("Use a block sequence for the dsh patch before installing")
+        raise ValueError("Use a YAML list in cordis.patch.yml. Start each entry with a dash and a space ('- ').")
     return patch if not patch or patch.endswith("\n") else patch + "\n"
 
 

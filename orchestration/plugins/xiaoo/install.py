@@ -56,7 +56,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     if toml is not None:
         entries = tomllib.loads(toml.decode("utf-8")).get("mcp", {}).get("servers", [])
         if any(server.get("name") == "xg-go" for server in entries):
-            raise ValueError("Preserving existing TOML xg-go server")
+            raise ValueError("Registration stopped. Kept the existing xg-go MCP server in config.toml.")
     if remote is None:
         entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
         entry["command"] = launch_command()

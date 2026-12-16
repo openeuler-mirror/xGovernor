@@ -5,7 +5,7 @@ export function apply(ctx) {
     for (const [name, prompt] of Object.entries(prompts)) {
       commands.register({
         name,
-        description: name === "xg-go" ? "Run or query xg-go" : `Start an xg-go run using ${name}`,
+        description: name === "xg-go" ? "Start an xg-go task or check its progress" : `Start an xg-go run using ${name}`,
         input: { hint: name === "xg-go" ? "<command>" : "<goal>" },
         handler: ({ agent, rawInput }) => {
           agent.steer({
