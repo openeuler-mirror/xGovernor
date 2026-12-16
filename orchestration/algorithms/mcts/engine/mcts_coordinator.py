@@ -227,7 +227,7 @@ class Coordinator:
         self.challenge_satisfied = False
         self.early_stop_revision = early_stop_revision
         self.early_stop_patience = early_stop_patience
-        self.early_stop_path: list[str] = []
+        self.early_stop_nodes: list[str] = []
         self._pre_write_done: set[str] = set()
 
     @property
@@ -244,33 +244,30 @@ class Coordinator:
             return self._run_concurrent()
         return self._run_serial()
 
-    def _full_score_path(self, revision: int) -> list[str]:
-        """Find a contiguous run anywhere in the tree, including after a rescore."""
-        stack = [(child, 0) for child in self.root.children]
-        while stack:
-            node, length = stack.pop()
-            if (node.state_id and candidate_eligible(node, revision)
-                    and node.evaluations[revision][0] == 1.0):
-                length += 1
-                if length == self.early_stop_patience:
-                    path = []
-                    for _ in range(length):
-                        path.append(node.node_id)
-                        node = node.parent
-                    return path[::-1]
-            else:
-                length = 0
-            stack.extend((child, length) for child in node.children)
+    def _full_score_group(self, revision: int) -> list[str]:
+        """Find one full-score Solver parent and enough full-score direct children."""
+        def full_score(node: Node) -> bool:
+            return (bool(node.state_id) and candidate_eligible(node, revision)
+                    and node.evaluations[revision][0] == 1.0)
+
+        needed = self.early_stop_patience - 1
+        for parent in iter_tree(self.root):
+            if parent is self.root or len(parent.children) < needed or not full_score(parent):
+                continue
+            children = [child.node_id for child in parent.children if full_score(child)]
+            if len(children) >= needed:
+                return [parent.node_id, *children[:needed]]
         return []
 
     def _choose_parent(self):
         # Both schedulers choose a parent only between batches, after Challenge
         # and any queued epoch retests, while there is still budget to save.
-        if self.early_stop_revision and self.expansion_count >= self.early_stop_patience:
+        # Patience counts nodes, and one batch can supply multiple siblings.
+        if self.early_stop_revision and self.expansion_count:
             revision = self.early_stop_revision()
             if revision is not None and self._pending_epoch_revision is None:
-                self.early_stop_path = self._full_score_path(revision)
-                if self.early_stop_path:
+                self.early_stop_nodes = self._full_score_group(revision)
+                if self.early_stop_nodes:
                     self.required_revision = revision
                     return None
         leaves = self._eligible_leaves(self.root)

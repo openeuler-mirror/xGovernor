@@ -233,7 +233,7 @@ fn extension(name: &str, data: &Value) -> Option<String> {
         "search_stopped" => {
             let reason = match data["reason"].as_str().unwrap_or("unknown reason") {
                 "node_budget" => "node limit".into(),
-                "early_stop_satisfied" => "consecutive full scores and idle author".into(),
+                "early_stop_satisfied" => "full-score threshold met and author idle".into(),
                 "challenge_satisfied" => "challenge passed".into(),
                 "no_candidates" => "no candidates".into(),
                 reason => reason.replace('_', " "),
