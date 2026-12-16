@@ -1405,11 +1405,14 @@ dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
  "platform-agent-support",
+ "platform-contracts-agent",
+ "platform-contracts-operation",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1510,6 +1513,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "platform-agent-acp",
  "platform-agent-opencode",
  "platform-agent-pi",
  "platform-agent-xiaoo",
@@ -3312,6 +3316,20 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix 1.1.4",
+]
+
+[[package]]
+name = "xg-opencode-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "platform-agent-acp",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
