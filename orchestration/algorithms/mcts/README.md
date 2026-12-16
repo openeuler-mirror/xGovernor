@@ -50,14 +50,17 @@ unknown fields. Beyond the `task` object, the search-related parameters are:
 | `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` starts one solver at the root and schedules siblings on a recognized write-tool event. |
 | `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
 | `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
-| `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop between batches when a full-score path exists and the Author is idle. |
-| `early_stop_patience` | integer, default `3` | `>= 1` | Required number of consecutive Solver nodes scoring 1.0 on one parent-child path. |
+| `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop between batches when the full-score threshold is met and the Author is idle. |
+| `early_stop_patience` | integer, default `3` | `>= 1` | A threshold of N requires one full-score Solver and at least N − 1 of its direct children scoring 1.0. |
 
 New xg-go installations enable early stopping for Agent and CLI runs across
 all presets. Upgrades preserve the existing configuration. Pass
 `--param early_stop=false` to disable it for one run.
-The default threshold is three consecutive full scores under the latest Oracle. Siblings do
-not count towards a streak. Challenge runs first. In `versioned` mode, the
+By default, one Solver and two of its direct children must each score 1.0
+under the latest Oracle. This can happen in two batches. The initial root
+does not count. A chain of three nodes does not qualify. A threshold of 1
+requires only one eligible full-score Solver.
+Challenge runs first. In `versioned` mode, the
 coordinator checks the tree after rescoring. In `default` mode it uses existing
 evaluations for the latest revision only.
 
@@ -65,8 +68,9 @@ While memory merges, unread findings or an Author turn are pending, search
 continues to the next batch. A failed Author update disables early stopping for
 the rest of the run. On early stop, the usual selector considers eligible full
 scores across the entire tree at that revision. The `search_stopped` event
-records `early_stop_satisfied`, the triggering path, patience, Oracle version,
-and used and remaining expansion counts. If no budget remains, the normal
+records `early_stop_satisfied`, the triggering nodes (parent first, then its
+direct children in `consecutive_nodes`), patience, Oracle version, and used
+and remaining expansion counts. If no budget remains, the normal
 `node_budget` reason applies.
 
 Combination rules:

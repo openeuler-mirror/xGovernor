@@ -73,16 +73,27 @@ class ManagedSearchTests(unittest.TestCase):
         self.assertEqual(stopped["reason"], "node_budget")
 
     def test_early_stop_returns_selected_artifact_and_reports_saved_budget(self):
-        completion, turns, stopped = self._run_managed_search(early_stop=True)
-        self.assertEqual((completion["stop_reason"], turns), ("early_stop_satisfied", 3))
-        self.assertEqual(stopped["reason"], "early_stop_satisfied")
-        self.assertEqual(stopped["consecutive_nodes"], ["root/c0", "root/c0/c0", "root/c0/c0/c0"])
-        self.assertEqual(stopped["oracle_version"], 0)
-        self.assertEqual(stopped["patience"], 3)
-        self.assertEqual(stopped["expansion_count"], 3)
-        self.assertEqual(stopped["remaining_expansions"], 3)
+        for concurrency in (1, 3):
+            with self.subTest(max_concurrent=concurrency):
+                completion, turns, stopped = self._run_managed_search(
+                    early_stop=True, branching=2, max_iters=2, max_concurrent=concurrency,
+                )
+                self.assertEqual((completion["stop_reason"], turns), ("early_stop_satisfied", 4))
+                self.assertEqual(stopped["reason"], "early_stop_satisfied")
+                parent, *children = stopped["consecutive_nodes"]
+                self.assertIn(parent, ("root/c0", "root/c1"))
+                self.assertCountEqual(children, [f"{parent}/c0", f"{parent}/c1"])
+                self.assertEqual(stopped["oracle_version"], 0)
+                self.assertEqual(stopped["patience"], 3)
+                self.assertEqual(stopped["expansion_count"], 2)
+                self.assertEqual(stopped["remaining_expansions"], 1)
 
-    def _run_managed_search(self, **options):
+    def test_early_stop_does_not_count_a_chain_as_two_direct_children(self):
+        completion, turns, stopped = self._run_managed_search(early_stop=True)
+        self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))
+        self.assertNotIn("consecutive_nodes", stopped)
+
+    def _run_managed_search(self, *, max_iters=5, branching=1, **options):
         class BlockingTransport(MockTransport):
             def recv(self, timeout=None):
                 with self._condition:
@@ -92,7 +103,7 @@ class ManagedSearchTests(unittest.TestCase):
         transport = BlockingTransport()
         params = _params()
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
-        params["search"]["branching"] = 1
+        params["search"].update(max_iters=max_iters, branching=branching)
         answer_file = "./answer.py"
         product = "answer = 42\n"
         solver_turns = 0
@@ -103,7 +114,7 @@ class ManagedSearchTests(unittest.TestCase):
             Path("config.json").write_text('{"goal":"[REDACTED]"}')
             Path("runtime.json").write_text(json.dumps({"request": {"config": {"algorithm": {
                 "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:run-config:1",
-                "parameters": {"max_iters": 5, "branching": 1, "max_concurrent": 1,
+                "parameters": {**params["search"], "max_concurrent": 1,
                                **options,
                                "task": {"mode": "generic", "arguments": {"goal": "match token=old"}}},
             }}}}))
@@ -155,8 +166,28 @@ class ManagedSearchTests(unittest.TestCase):
                     elif method in {"host.agent_turn", "host.exec"}:
                         output, usage = "", {}
                         if method == "host.agent_turn":
+                            if payload["idempotency_key"].endswith(":author:init"):
+                                prompt = payload["input"]
+                                self.assertTrue(prompt.startswith("You are the verification author for a generic code task."))
+                                self.assertEqual(prompt.count("Repository: ."), 1)
+                                self.assertIn("Run the verification script once to validate its mechanism.", prompt)
+                                self.assertIn("Do not implement or simulate the expected product solution", prompt)
+                                self.assertTrue(prompt.endswith(
+                                    "\n\nTask: “repair the answer\n\nmatch token=old\n\npreserve trailing spaces”"
+                                ))
                             if payload["idempotency_key"].endswith(":solve"):
                                 solver_turns += 1
+                                if solver_turns == 1:
+                                    self.assertEqual(payload["input"], (
+                                        "Repository: .\n\n"
+                                        "Task: finish requirement below. Keep debug logs, scratch tests, "
+                                        "and other temporary files outside the repository.\n"
+                                        ' Create a private directory with `mktemp -d "${TMPDIR:-/tmp}/mcts-solver.XXXXXX"`\n'
+                                        " and remove it when finished. Before returning, clean up temporary files your\n"
+                                        " tools created in the repository so the snapshot contains only product changes.\n\n"
+                                        "repair the answer\n\nmatch token=old\n\npreserve trailing spaces\n\n"
+                                        "Work inside the repository with the tools available to you."
+                                    ))
                             usage = (
                                 {"observed_total_tokens": 1}
                                 if payload["idempotency_key"].endswith(":solve") and solver_turns == 2

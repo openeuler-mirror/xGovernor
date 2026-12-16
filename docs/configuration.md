@@ -38,7 +38,7 @@ MCTS 当前只接受 `generic` 任务模式。
 }
 ```
 
-新安装的 xg-go 会写入 `early_stop: true` 和 `early_stop_patience: 3`。本机 Agent 和 CLI 使用同一份配置，四个档次都继承这两个参数。升级保留原配置，旧配置缺少 `early_stop` 时仍关闭早停。要开启，请将上例中这两个字段合并到 `algorithm_parameters.mcts`，再重启常驻 MCP 和入口 Agent。
+新安装的 xg-go 会写入 `early_stop: true` 和 `early_stop_patience: 3`。阈值 3 表示一个 Solver 父节点和它的至少两个直接子节点在最新 Oracle 下都得 1.0，具体条件见[使用说明](usage.md)。本机 Agent 和 CLI 使用同一份配置，四个档次都继承这两个参数。升级保留原配置，旧配置缺少 `early_stop` 时仍关闭早停。要开启，请将上例中这两个字段合并到 `algorithm_parameters.mcts`，再重启常驻 MCP 和入口 Agent。
 
 MCTS 的 `preset` 接受 Low、Medium、High 和 Custom，忽略大小写。每层先展开档次，再应用该层的单项参数。本次请求选择的档次优先于部署配置；运行记录保存展开后的参数。命令行使用 `--preset Custom` 时沿用当前配置文件的 `algorithm_parameters.mcts`（上例为 Medium，并发为 2）。配置文件默认在 `~/.config/xg-go/config.json`，也可以用 `xg-go --config <路径> run --preset Custom "<目标>"` 指定。未配置的参数沿用默认值。
 

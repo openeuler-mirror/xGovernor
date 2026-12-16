@@ -1482,11 +1482,11 @@ class RunExecutor:
             stop_details = {}
             if getattr(self.coordinator, "challenge_satisfied", False):
                 stop_reason = "challenge_satisfied"
-            elif self.coordinator.early_stop_path:
+            elif self.coordinator.early_stop_nodes:
                 stop_reason = "early_stop_satisfied"
                 stop_details = {
                     "patience": self.early_stop_patience,
-                    "consecutive_nodes": self.coordinator.early_stop_path,
+                    "consecutive_nodes": self.coordinator.early_stop_nodes,
                     "oracle_version": required_revision,
                     "expansion_count": self.coordinator.expansion_count,
                     "remaining_expansions": self.coordinator.max_expansions - self.coordinator.expansion_count,
