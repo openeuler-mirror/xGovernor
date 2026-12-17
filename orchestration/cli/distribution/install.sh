@@ -40,6 +40,9 @@ group() {
 }
 
 fail() {
+    if [ -z "$work" ]; then
+        printf 'error: %s\n' "$*" >&2
+    fi
     failure=$*
     exit 1
 }
@@ -160,10 +163,6 @@ interrupt() {
     [ -n "$setting_up" ] || exit "$1"
     interrupted=$1
 }
-trap cleanup 0
-trap 'interrupt 129' HUP
-trap 'interrupt 130' INT
-trap 'interrupt 143' TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -232,6 +231,28 @@ esac
 case "$version" in
     ''|*[!a-zA-Z0-9.+-]*) fail "use install.sh from a built release" ;;
 esac
+# Before the first write, report missing tools even if Python cannot start.
+failed=
+transfer=cp
+[ "$mode" = --from ] || transfer=curl
+for tool in sh uname mktemp cat sed awk grep tail rm "$transfer"; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf 'error: install %s on PATH for %s installation.\n' "$tool" "$mode" >&2
+        failed=yes
+    fi
+done
+if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error: install CPython 3.11–3.14 as python3 on PATH.\n' >&2
+    failed=yes
+else
+    python3 -IBS -c @XG_PREFLIGHT@ || failed=yes
+fi
+if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+    printf 'error: set HOME to your home directory.\n' >&2
+    failed=yes
+fi
+[ -z "$failed" ] || exit 1
+
 os=$(uname -s 2>/dev/null) || fail "could not determine the host OS"
 arch=$(uname -m 2>/dev/null) || fail "could not determine the host architecture"
 case "$os/$arch" in
@@ -239,7 +260,12 @@ case "$os/$arch" in
     Darwin/arm64|Darwin/x86_64) platform=darwin ;;
     *) fail "unsupported host: $os $arch" ;;
 esac
-[ -n "${HOME:-}" ] || fail "set HOME to your home directory"
+
+trap cleanup 0
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+
 work=$(mktemp -d 2>/dev/null) || fail "cannot create a temporary directory"
 log=$(create_log 2>/dev/null) || fail "cannot create an installation log"
 
@@ -296,8 +322,6 @@ import tarfile
 
 root, filename, name, version, arch, platform, digest = sys.argv[1:]
 root = Path(root)
-if not (3, 11) <= sys.version_info[:2] <= (3, 14):
-    sys.exit("Use Python 3.11–3.14 matching the bundle")
 with (root / filename).open("rb") as stream:
     if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
         sys.exit("Checksum verification failed")

@@ -1,11 +1,48 @@
 #!/usr/bin/env python3
 """Install, upgrade or remove a native xGovernor bundle."""
+import sys
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+import os
+
+DISTRIBUTION = "distribution.json"
+
+
+def check_direct_install():
+    import runpy
+
+    directory = os.path.dirname(os.path.realpath(__file__))
+    with open(os.path.join(directory, DISTRIBUTION), "rb") as manifest:
+        bundle = json.load(manifest)
+    if bundle["name"] == "xg-go":
+        probe = "plugins/preflight.py"
+        path = os.path.join(directory, probe)
+        with open(path, "rb") as stream:
+            if hashlib.sha256(stream.read()).hexdigest() != bundle["files"][probe]["sha256"]:
+                sys.exit("error: preflight.py does not match the distribution manifest")
+        runpy.run_path(path, run_name="__main__")
+
+
+# The shell launcher checks before unpacking. Direct installs need the same
+# checks before importing optional modules such as fcntl.
+try:
+    import hashlib
+    import json
+
+    if __name__ == "__main__" and os.path.basename(__file__) != "uninstall.py" and not (
+        {"--uninstall", "--help", "-h"} & set(sys.argv[1:])
+    ):
+        check_direct_install()
+except ImportError as error:
+    sys.exit(f"error: {sys.executable} needs {error.name} for installation. Use a complete Python build.")
+except (KeyError, TypeError, ValueError, OSError) as error:
+    sys.exit(f"error: {error}")
+
 import argparse
 import errno
 import fcntl
-import hashlib
-import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -13,13 +50,11 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 
 
 DEPLOYMENT = "deployment.json"
-DISTRIBUTION = "distribution.json"
 PACKAGE_DIRS = {
     "xg-go": ("bin", "examples", "plugins", "share", "skills", "viewer", "wheelhouse"),
     "xg-server": ("bin", "share"),

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import build
 import install
 
 
@@ -53,7 +54,9 @@ esac
         shutil.copy2(Path(install.__file__).resolve().parents[1] / "examples/config.json",
                      bundle / "examples/config.json")
         shutil.copy2(install.__file__, bundle / "install.py")
-        shutil.copy2(Path(install.__file__).with_name("setup.py"), bundle / "plugins")
+        distribution = Path(install.__file__).parent
+        for name in ("setup.py", "preflight.py"):
+            shutil.copy2(distribution / name, bundle / "plugins")
         orchestration = Path(install.__file__).resolve().parents[2]
         for agent in ("opencode", "xiaoo", "dsh"):
             shutil.copytree(
@@ -94,12 +97,7 @@ esac
             wheel.writestr("fixture-1.dist-info/RECORD", "")
 
         launcher = release / "install.sh"
-        launcher.write_text(
-            Path(install.__file__)
-            .with_name("install.sh")
-            .read_text()
-            .replace("@XG_VERSION@", "0.1.0")
-        )
+        launcher.write_text(build.render_launcher(distribution, "0.1.0"))
         archive = release / f"xg-go-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
         config = home / ".config/xg-go/config.json"
         env = dict(
@@ -128,6 +126,77 @@ esac
 
         manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
         return publish, command, env, config, manifest
+
+    def test_preflight_reports_missing_dependencies_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, command, env, _, _ = self.release_fixture(root)
+            publish("a" * 40)
+            tools = root / "tools"
+            tools.mkdir()
+            for name in "sh uname cat sed awk tail rm readlink cp".split():
+                (tools / name).symlink_to(shutil.which(name))
+            mktemp = tools / "mktemp"
+            mktemp.write_text('#!/bin/sh\n: > "$TMPDIR/mktemp-called"\nexit 1\n')
+            mktemp.chmod(0o755)
+            env["PATH"] = str(tools)
+            # Simulate a stripped Python even when the installer uses isolated mode.
+            missing = "import sys; sys.modules.update(_sqlite3=None, venv=None, ensurepip=None, zlib=None)"
+            python = tools / "python3"
+            python.write_text(f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} -IBS -c "{missing}
+$3"
+""")
+            python.chmod(0o755)
+            before = set(root.rglob("*"))
+            result = subprocess.run([*command[:2], "--base-url", "https://example.invalid"],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            for name in ("curl", "grep", "sqlite3", "venv", "ensurepip", "zlib", sys.executable):
+                self.assertIn(name, result.stderr)
+            self.assertEqual(set(root.rglob("*")), before)
+
+    def test_preflight_rejects_ensurepip_without_pip_wheel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "ensurepip"
+            package.mkdir()
+            probe = Path(install.__file__).with_name("preflight.py")
+            code = ("import sys, runpy; sys.path.insert(0, sys.argv[1]); "
+                    "runpy.run_path(sys.argv[2], run_name='__main__')")
+            for packages in ("", "def _get_packages(): return {}"):
+                with self.subTest(packages=packages):
+                    (package / "__init__.py").write_text("def version(): return '23.0'\n" + packages)
+                    result = subprocess.run([sys.executable, "-IBS", "-c", code, directory, probe],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("ensurepip", result.stderr)
+
+    def test_direct_install_reports_missing_modules_before_imports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, _, env, _, _ = self.release_fixture(root)
+            publish("a" * 40)
+            code = ("import sys, runpy; sys.modules.update(fcntl=None, sqlite3=None); "
+                    "runpy.run_path(sys.argv[1], run_name='__main__')")
+            before = set(root.rglob("*"))
+            result = subprocess.run([sys.executable, "-I", "-c", code, root / "xg-go/install.py"],
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            for name in ("fcntl", "sqlite3", sys.executable):
+                self.assertIn(name, result.stderr)
+            self.assertEqual(set(root.rglob("*")), before)
+
+    def test_offline_install_without_curl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, command, env, _, manifest = self.release_fixture(root)
+            publish("a" * 40)
+            tools = root / "agents"
+            for name in "sh uname mktemp cat sed awk grep tail rm readlink cp dirname".split():
+                (tools / name).symlink_to(shutil.which(name))
+            env["PATH"] = str(tools)
+            subprocess.run(command, check=True, env=env, capture_output=True)
+            self.assertTrue(manifest.is_file())
 
     def test_installed_command_runs(self):
         with tempfile.TemporaryDirectory() as directory:
