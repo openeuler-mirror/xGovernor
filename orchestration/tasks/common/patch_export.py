@@ -32,7 +32,7 @@ _GIT_ESCAPE = re.compile(rb'\\([0-7]{3}|["\\])')
 
 def excluded_oracle(spec) -> str | None:
     if getattr(spec, "exclude_oracle_from_patch", False):
-        if getattr(spec, "id", None) in {"generic", "opencode-generic"}:
+        if getattr(spec, "id", None) == "generic":
             return f"{ORACLE_DIRECTORY}/"
         return spec.oracle_rel_path
     return None

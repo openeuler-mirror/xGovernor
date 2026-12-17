@@ -6,7 +6,6 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use platform_agent_opencode::{OpenCodeRuntime, MIN_OPENCODE_VERSION};
 use platform_agent_pi::PiRuntime;
 use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::*;
@@ -31,7 +30,7 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::{
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpSocket},
     task::JoinHandle,
 };
 
@@ -41,7 +40,6 @@ const NATIVE_PI: &str = "requires Node and the locked Pi CLI; see platform/tests
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Adapter {
-    OpenCode,
     Xiaoo,
     Pi,
 }
@@ -49,7 +47,6 @@ enum Adapter {
 impl Adapter {
     fn runtime(self, dir: &Path, incompatible: bool) -> Box<dyn AgentRuntime> {
         let (name, version) = match self {
-            Self::OpenCode => ("opencode", Some(MIN_OPENCODE_VERSION)),
             Self::Xiaoo => ("xiaoo", Some("5.0.0-fixture")),
             Self::Pi => ("pi", None), // fake_pi shares the installation pin with the adapter.
         };
@@ -74,8 +71,7 @@ impl Adapter {
         fs::write(&executable, include_bytes!("fixtures/native.py")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         match self {
-            Self::OpenCode => Box::new(OpenCodeRuntime::new(executable).with_run_directory(dir)),
-            Self::Xiaoo => Box::new(XiaooRuntime::with_caller_deadline(executable)),
+            Self::Xiaoo => Box::new(XiaooRuntime::with_executable(executable)),
             Self::Pi => Box::new(
                 PiRuntime::new_with_worker(
                     dir.join("pi-sessions"),
@@ -329,7 +325,7 @@ impl Fixture {
                 metadata: Value::Null,
             },
             state: None,
-            model: (self.runtime.runtime_kind() != "opencode").then(|| ResolvedModel {
+            model: Some(ResolvedModel {
                 profile: "fixture".into(),
                 revision: 1,
                 provider: "openai-compatible".into(),
@@ -434,47 +430,6 @@ async fn probe_keys_are_stable_and_credential_sensitive() {
         assert_ne!(first, rotated, "{adapter:?}");
         assert!(!format!("{first:?}").contains(original), "{adapter:?}");
         assert!(!format!("{rotated:?}").contains(replacement), "{adapter:?}");
-    }
-}
-
-#[tokio::test]
-async fn opencode_admission_checks_the_version_floor() {
-    for (version, accepted) in [
-        ("2.2.6", true),
-        ("2.4.0", true),
-        ("2.4.0-rc.1", false),
-        ("2.2.5", false),
-        ("invalid", false),
-    ] {
-        let fixture = Fixture::new(Adapter::OpenCode, false);
-        let path = fixture.root.path().join("settings.json");
-        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        settings["version"] = json!(version);
-        fs::write(path, settings.to_string()).unwrap();
-        let model = ModelServer::new(ModelCase::Stop).await;
-        let request = fixture.request("versions", &model);
-        let target = fixture.target(AdmissionPurpose::NewRoot, Duration::from_secs(10));
-        if accepted {
-            let result = start_instance(
-                fixture.runtime.as_ref(),
-                &fixture.manager,
-                "fixture".into(),
-                request,
-                target,
-                async || Err(()),
-            )
-            .await;
-            assert!(
-                result.is_err(),
-                "{version}: admission did not reach provider dispatch"
-            );
-            assert_eq!(model.count(), 0);
-        } else {
-            let error = fixture.rejects_before_provider(request, target).await;
-            assert!(
-                matches!(error, RuntimeError::InvalidRequest { message, .. } if message.contains(MIN_OPENCODE_VERSION))
-            );
-        }
     }
 }
 
@@ -628,13 +583,6 @@ impl FailedChild {
                     .unwrap()
                     .status();
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{adapter:?}");
-            } else {
-                // OpenCode owns a separate listener for this startup.
-                let address = url.strip_prefix("http://").unwrap();
-                assert!(
-                    TcpStream::connect(address).await.is_err(),
-                    "{adapter:?}: live bridge"
-                );
             }
         }
     }

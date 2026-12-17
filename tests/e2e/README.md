@@ -1,7 +1,7 @@
 # Installed OpenCode entry
 
 This opt-in test requires a production bundle installed into a private
-`XG_GO_E2E_HOME`, a configured E2B backend, OpenCode 2.2.6 or later, and model
+`XG_GO_E2E_HOME`, a configured E2B backend, OpenCode with ACP support, and model
 credentials. Missing explicit inputs skip the test with a reason.
 
 Use an offline generic request with a fresh `start_key` and a `local_repository`

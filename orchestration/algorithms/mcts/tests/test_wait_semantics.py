@@ -2,8 +2,7 @@ import io
 import unittest
 
 from xgovernor_mcts.bridge.server import LifecycleServer
-from xgovernor_mcts.bridge.stdio_transport import StdioTransport
-from xgovernor_sdk.stdio_transport import FRAME_BYTES
+from xgovernor_sdk.stdio_transport import FRAME_BYTES, StdioTransport
 
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 

@@ -346,11 +346,6 @@ def configure_go(source, prefix, config, journal):
     configuration = json.loads((source / "examples/config.json").read_bytes())
     configuration.update(runs_dir=str(runs), algorithms_dir=str(prefix / "algorithms"),
                          python_executable=str(prefix / "python/bin/python3"), package_directory=str(prefix))
-    opencode = shutil.which("opencode")
-    if opencode:
-        for backend in configuration["backends"]:
-            if "e2b" in backend:
-                backend["e2b"]["opencode_executable"] = str(Path(opencode).absolute())
     approval_key = credentials / "workspace-approval.key"
     configuration["workspace_approval_key_ref"] = f"file:{approval_key}"
     settings = (backend["e2b"] for backend in configuration["backends"] if "e2b" in backend)

@@ -1091,7 +1091,6 @@ impl OwnBackend {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use platform_agent_opencode::OpenCodeRuntime;
     use platform_sandbox::{
         e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
     };
@@ -1245,7 +1244,7 @@ pub(crate) mod tests {
         ));
         OwnBackend::open_for_environment(
             &path.join("own.sqlite"),
-            Arc::new(OpenCodeRuntime::new("unused")),
+            provider_fixture_runtime(true),
             manager,
             json!({}),
             "owner".into(),
@@ -1294,7 +1293,7 @@ pub(crate) mod tests {
                     revision: None,
                     metadata: Value::Null,
                 },
-                RuntimeStateSnapshot::try_new("opencode", 1, &json!({})).unwrap(),
+                RuntimeStateSnapshot::try_new("test", 1, &json!({})).unwrap(),
             )
             .unwrap();
             store
@@ -1350,7 +1349,7 @@ pub(crate) mod tests {
         ));
         let backend = OwnBackend::open(
             Path::new(":memory:"),
-            Arc::new(OpenCodeRuntime::new("unused")),
+            provider_fixture_runtime(true),
             manager,
             json!({"api_base": "https://trusted.invalid"}),
             "host".into(),

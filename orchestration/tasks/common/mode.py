@@ -66,10 +66,7 @@ class ModeSpec:
     require_git_binary_patch: bool = False
     # 产物文件（相对 repo 根）；"" 表示产物是整个 repo 的 git diff（SWE 风格）。
     artifact_rel_path: str = ""
-    # 根状态与分支由 e2b、docker 或 OpenCode 宿主提供。
-    runtime_backend: str = "e2b"
     configure_cli: Callable[[Any], None] | None = None
-    opencode_adapter: Callable[..., Any] | None = None
 
     snapshot_scoring_oracle: bool = False
     evaluation_checks: Callable[[str], list[dict]] | None = None

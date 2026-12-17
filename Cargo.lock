@@ -1241,7 +1241,7 @@ dependencies = [
  "orchestration-contract",
  "orchestration-run-manager",
  "orchestration-workspace-pack",
- "platform-agent-opencode",
+ "platform-agent-acp",
  "platform-agent-pi",
  "platform-contracts-agent",
  "platform-contracts-operation",
@@ -1257,6 +1257,7 @@ dependencies = [
  "similar",
  "tokio",
  "uuid",
+ "xg-opencode-acp",
 ]
 
 [[package]]
@@ -1326,7 +1327,6 @@ dependencies = [
  "orchestration-mcp",
  "orchestration-workspace-pack",
  "platform-agent-acp",
- "platform-agent-opencode",
  "platform-agent-xiaoo",
  "platform-contracts-agent",
  "platform-contracts-sandbox",
@@ -1342,6 +1342,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "xg-opencode-acp",
 ]
 
 [[package]]
@@ -1413,30 +1414,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
-name = "platform-agent-opencode"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "futures-util",
- "platform-agent-acp",
- "platform-agent-support",
- "platform-contracts-agent",
- "platform-contracts-operation",
- "platform-contracts-sandbox",
- "platform-deployment",
- "platform-execution",
- "platform-sandbox",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
  "tokio-util",
  "uuid",
@@ -1518,7 +1495,6 @@ dependencies = [
  "async-trait",
  "axum",
  "platform-agent-acp",
- "platform-agent-opencode",
  "platform-agent-pi",
  "platform-agent-xiaoo",
  "platform-contracts-agent",
@@ -3329,6 +3305,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "platform-agent-acp",
+ "platform-agent-support",
+ "platform-contracts-agent",
+ "platform-deployment",
+ "platform-execution",
+ "rustix 1.1.4",
  "serde_json",
  "tempfile",
  "tokio",

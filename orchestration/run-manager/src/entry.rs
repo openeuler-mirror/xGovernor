@@ -418,7 +418,8 @@ async fn open_run_backend(
         .ok_or("recorded backend is no longer configured")?;
     let identity = match manager.solver_identity(run_id)? {
         Some(identity) => identity,
-        None => solver::legacy(descriptor)?,
+        None if !execute => solver::cleanup_identity(),
+        None => return Err("run has no recorded solver".into()),
     };
     if execute {
         solver::verify(&identity).await?;
@@ -459,7 +460,7 @@ mod tests {
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    const ACP_PROBE: &str = r#"#!/usr/bin/python3
+    pub(super) const ACP_PROBE: &str = r#"#!/usr/bin/python3
 import json, os, sys
 assert sys.argv[1:3] == ['acp', '--config']
 assert 'XIAOO_PROBE_KEY' not in os.environ

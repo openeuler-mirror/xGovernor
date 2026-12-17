@@ -36,7 +36,6 @@ pub const EXT_NAMESPACE: &str = "xiaoo";
 pub const LOCAL_BACKEND_ID: &str = "local";
 pub const DOCKER_BACKEND_ID: &str = "docker";
 pub const E2B_BACKEND_ID: &str = "e2b";
-const WORKTREE_BACKEND_ID: &str = "worktree";
 const STATE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
@@ -197,11 +196,6 @@ impl XiaooRuntime {
         self
     }
 
-    /// The caller owns the enclosing job deadline and cancellation.
-    pub fn with_caller_deadline(executable: impl Into<PathBuf>) -> Self {
-        Self::with_executable(executable)
-    }
-
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
         self.sessions
             .read()
@@ -229,18 +223,15 @@ impl XiaooRuntime {
         } = prepared;
         if coding
             && (workspace.access != RuntimeWorkspaceAccess::ReadWrite
-                || !matches!(
-                    backend.backend_id(),
-                    E2B_BACKEND_ID | DOCKER_BACKEND_ID | WORKTREE_BACKEND_ID
-                )
+                || !matches!(backend.backend_id(), E2B_BACKEND_ID | DOCKER_BACKEND_ID)
                 || backend.execution_control().is_none())
         {
             return Err(unsupported("xiaoo_isolated_tool_delegation"));
         }
-        let logical_root = match (coding, backend.backend_id()) {
-            (true, WORKTREE_BACKEND_ID) => workspace.root.clone(),
-            (true, _) => backend.paths().workspace_root().0.clone(),
-            (false, _) => "/workspace".into(),
+        let logical_root = if coding {
+            backend.paths().workspace_root().0.clone()
+        } else {
+            "/workspace".into()
         };
         if !Path::new(&logical_root).is_absolute() || logical_root.contains('\0') {
             return Err(invalid("invalid xiaoO workspace root").into());
@@ -410,25 +401,10 @@ impl platform_agent_acp::AcpAgent for XiaooRuntime {
         _: &str,
         _: &str,
     ) -> Result<platform_agent_acp::AcpCommand, RuntimeError> {
-        let executable = self.executable.clone();
+        let launch = Wire::launcher(self).await?;
         let config = policy::launch_config(None, true, false, self.limits, "ask")?;
         let root = private_acp_config(&config).await?;
-        let path = std::env::var_os("XIAOO_CONFIG")
-            .map(std::path::absolute)
-            .transpose()
-            .map_err(|_| unavailable("cannot resolve XIAOO_CONFIG"))?;
-        Ok(Box::new(move || {
-            let mut command = tokio::process::Command::new(&executable);
-            if let Some(path) = &path {
-                command.env("XIAOO_CONFIG", path);
-            }
-            command
-                .current_dir(root.path())
-                .arg("acp")
-                .arg("--config")
-                .arg(root.path().join("acp.toml"));
-            command
-        }))
+        Ok(Box::new(move || launch(root.path())))
     }
 
     fn reported_usage(

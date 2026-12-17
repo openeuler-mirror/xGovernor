@@ -28,7 +28,8 @@ platform-contracts-operation = { path = "../../../platform/contracts/operation" 
 platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }
 
 [dev-dependencies]
+platform-agent-acp = { path = "../../../platform/agents/acp" }
 orchestration-run-manager = { path = "../../run-manager" }
-platform-agent-opencode = { path = "../../../platform/agents/opencode" }
+xg-opencode-acp = { path = "../../../platform/agents/opencode-acp" }
 orchestration-compat = { path = "../../tests" }
 platform-agent-pi = { path = "../../../platform/agents/pi" }

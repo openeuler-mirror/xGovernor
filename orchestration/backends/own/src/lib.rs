@@ -1542,7 +1542,6 @@ impl ExecutionBackend for OwnBackend {
                 };
                 publish(&tools);
                 let mut usage_incomplete = false;
-                let mut observed_usage = None;
                 let mut expired = false;
                 let deadline = execution::with_timeout(
                     request.context.call.timeout_ms.map(Duration::from_millis),
@@ -1566,20 +1565,13 @@ impl ExecutionBackend for OwnBackend {
                             }
 
                             Some(RuntimeEvent::Extension { namespace, payload })
-                                if matches!(namespace.as_str(), "opencode" | "acp") && payload["kind"] == "usage_observation"
+                                if namespace == "acp" && payload["kind"] == "usage_observation"
                                     && payload["status"] == "incomplete" =>
                             {
                                 usage_incomplete = true;
                             }
-                            Some(RuntimeEvent::Extension { namespace, payload })
-                                if namespace == "xiaoo" && payload["kind"] == "usage_observation" =>
-                            {
-                                observed_usage = Some(observed_usage_counts(&payload["observed_usage"]));
-                            }
                             Some(RuntimeEvent::Completed { outcome, usage, trace }) => {
-                                let usage = if let Some(observed) = observed_usage.take() {
-                                    observed
-                                } else if usage_incomplete {
+                                let usage = if usage_incomplete {
                                     usage_counts(usage).into_iter()
                                         .map(|(key, count)| (format!("observed_{key}"), count)).collect()
                                 } else {
@@ -1775,7 +1767,7 @@ mod tests {
             ));
             OwnBackend::open(
                 &path,
-                Arc::new(platform_agent_opencode::OpenCodeRuntime::new("unused")),
+                crate::runtime::tests::provider_fixture_runtime(true),
                 manager,
                 serde_json::json!({}),
                 "owner".into(),

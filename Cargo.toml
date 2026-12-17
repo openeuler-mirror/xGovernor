@@ -10,7 +10,6 @@ members = [
     "platform/deployment",
     "platform/execution",
     "platform/agents/pi",
-    "platform/agents/opencode",
     "platform/agents/opencode-acp",
     "platform/agents/xiaoo",
     "platform/tests/compat",

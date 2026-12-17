@@ -9,5 +9,5 @@ tools in the configured environment.
 | [Execution](execution/README.md) | Bind Agents to their environments, manage execution leases and cancel turns. |
 | [Agent runtime guide](docs/agent_runtime_guide.md) | Describe the Agent, sandbox and operation interfaces used by adapters. |
 
-Adapter setup is covered in [OpenCode](agents/opencode/README.md),
+Adapter setup is covered in [OpenCode](agents/opencode-acp/README.md),
 [Pi](docs/pi_walkthrough.md) and [xiaoO](agents/xiaoo/README.md).

@@ -7,7 +7,7 @@ from typing import Any
 
 def prompts_for(task):
     mode = getattr(getattr(task, "spec", None), "id", None)
-    if mode in {"generic", "opencode-generic"}:
+    if mode == "generic":
         return GenericPrompts(task)
     return task
 

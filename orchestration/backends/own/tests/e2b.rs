@@ -77,21 +77,13 @@ async fn e2b_fixture(case: &str) -> Option<E2bRun> {
         platform_contracts_sandbox::ProviderKind("e2b".into()),
         InstanceManagerConfig::new(6),
     ));
-    let opencode = std::env::var("OWN_AGENT").as_deref() == Ok("opencode");
-    let runtime: Arc<dyn AgentRuntime> = if opencode {
-        Arc::new(platform_agent_opencode::OpenCodeRuntime::new(
-            std::env::var("OPENCODE_EXECUTABLE")
-                .unwrap_or_else(|_| "/root/.opencode/bin/opencode".into()),
-        ))
-    } else {
-        Arc::new(
-            PiRuntime::new_with_worker(
-                root.join("pi"),
-                PathBuf::from(std::env::var_os("OWN_PI_WORKER").unwrap()),
-            )
-            .unwrap(),
+    let runtime: Arc<dyn AgentRuntime> = Arc::new(
+        PiRuntime::new_with_worker(
+            root.join("pi"),
+            PathBuf::from(std::env::var_os("OWN_PI_WORKER").unwrap()),
         )
-    };
+        .unwrap(),
+    );
     let llm = ResolvedModel {
         profile: "solver".into(),
         revision: 1,
@@ -114,11 +106,7 @@ async fn e2b_fixture(case: &str) -> Option<E2bRun> {
         run_id: case.into(),
         timeout_ms: Some(90_000),
     };
-    let mut llm = llm;
-    if opencode {
-        llm.capabilities = None;
-    }
-    let model = (case == "agent_turn" || opencode).then_some(llm);
+    let model = (case == "agent_turn").then_some(llm);
     let options = if case == "workspace_package" {
         json!({
             "api_base": std::env::var("E2B_API_URL").unwrap_or_else(|_| "https://api.e2b.app".into()),

@@ -7,12 +7,17 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "sync"] }
 uuid.workspace = true
+platform-agent-acp = { path = "../acp" }
+platform-agent-support = { path = "../support" }
+platform-contracts-agent = { path = "../../contracts/agent" }
+platform-deployment = { path = "../../deployment" }
+platform-execution = { path = "../../execution" }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-async-trait.workspace = true
-platform-agent-acp = { path = "../acp" }
 tokio-util.workspace = true

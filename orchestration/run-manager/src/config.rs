@@ -219,8 +219,6 @@ pub struct E2bDescriptor {
     pub envd_scheme: String,
     pub credential_ref: String,
     pub timeout_secs: u64,
-    #[serde(default = "default_opencode")]
-    pub opencode_executable: PathBuf,
     #[serde(default)]
     pub image_templates: BTreeMap<String, String>,
 }
@@ -232,8 +230,6 @@ pub struct DockerDescriptor {
     pub image: String,
     #[serde(default = "default_docker_socket")]
     pub socket: String,
-    #[serde(default = "default_opencode")]
-    pub opencode_executable: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,10 +279,6 @@ pub(crate) struct SolverIdentity {
 
 fn default_docker_socket() -> String {
     "/var/run/docker.sock".into()
-}
-
-fn default_opencode() -> PathBuf {
-    "/usr/local/bin/opencode".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

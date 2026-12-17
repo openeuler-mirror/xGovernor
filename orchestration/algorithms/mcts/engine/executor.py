@@ -961,18 +961,16 @@ class BenchmarkStrategy:
 
 
 class RunExecutor:
-    def __init__(self, params, transport, emit, *, strategy: SearchStrategy | None = None, should_fork=None, managed_parameters=None, legacy_host_timeouts: bool = False):
+    def __init__(self, params, transport, emit, *, strategy: SearchStrategy | None = None, should_fork=None, managed_parameters=None):
         self.params = params
         self.transport = transport
         self._emit = emit
         self.managed_parameters = managed_parameters
-        self.legacy_host_timeouts = managed_parameters is None and legacy_host_timeouts
         self.run_directory = Path.cwd()
         self.context = RunContext(params["plugin_id"], params["run_id"], params["root_state_id"], set(params["granted_capabilities"]))
         self.host = RpcHostCapabilities(
             transport, plugin_id=params["plugin_id"], run_id=params["run_id"],
             granted=self.context.granted_capabilities, external_dispatch=True,
-            default_timeout_ms=self.operation_timeout_ms if self.legacy_host_timeouts else None,
         )
         self.strategy = strategy
         mp = DEFAULTS | (self.managed_parameters or {})
@@ -1075,10 +1073,7 @@ class RunExecutor:
     def operation_timeout_ms(self) -> int | None:
         if self.managed_parameters is not None:
             return None
-        configured = limits.host_operation_ms()
-        if configured is None and self.legacy_host_timeouts:
-            return limits.LEGACY_HOST_TIMEOUT_MS
-        return configured
+        return limits.host_operation_ms()
 
     def _permission(self, request):
         if request["category"] == "write":

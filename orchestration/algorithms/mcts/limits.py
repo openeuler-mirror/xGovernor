@@ -4,7 +4,6 @@ import os
 
 from xgovernor_sdk.limits import transient_retries as transient_retries
 
-LEGACY_HOST_TIMEOUT_MS = 1_800_000
 RETRY_BACKOFF_SECS = 1.0
 
 

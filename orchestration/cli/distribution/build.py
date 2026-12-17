@@ -110,7 +110,7 @@ def python_wheels(source, wheelhouse, work, env, wheel_platform):
     pip = [str(venv / 'bin/python'), '-m', 'pip', '--disable-pip-version-check']
     subprocess.run([*pip, 'install', '--no-index', '--no-deps', *map(str, sorted(build_wheels.glob('*.whl')))],
                    check=True, env=env)
-    packages = ('sdk', 'tasks', 'algorithms/mcts', 'legacy/opencode-host', 'viewer')
+    packages = ('sdk', 'tasks', 'algorithms/mcts', 'viewer')
     subprocess.run([*pip, 'wheel', '--no-index', '--no-deps', '--no-build-isolation',
                     '--wheel-dir', str(wheelhouse), *[str(source / 'orchestration' / p) for p in packages]],
                    check=True, env=env)

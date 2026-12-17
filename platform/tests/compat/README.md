@@ -1,8 +1,6 @@
 # Platform agent compatibility tests
 
-The Linux matrix exercises the public execution startup functions with the
-OpenCode, xiaoO, and Pi adapters. The model service listens only on loopback.
-OpenCode uses an HTTP/SSE peer, xiaoO uses an ACP peer, and Pi model requests
+The Linux startup matrix uses an ACP peer for xiaoO. Pi model requests
 run through the locked native Pi extension. Pi installation and startup
 fault injection reuse the existing `fake_pi` binary.
 

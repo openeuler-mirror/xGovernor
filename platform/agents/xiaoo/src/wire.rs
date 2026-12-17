@@ -24,7 +24,10 @@ pub struct Wire {
 }
 
 impl Wire {
-    pub(super) async fn spawn(runtime: &XiaooRuntime, root: &Path) -> Result<Self, RuntimeError> {
+    pub(super) async fn launcher(
+        runtime: &XiaooRuntime,
+    ) -> Result<impl Fn(&Path) -> tokio::process::Command + Send + Sync + 'static, RuntimeError>
+    {
         let configured = &runtime.executable;
         let executable = if configured.components().count() == 1 && !configured.is_absolute() {
             platform_agent_support::process::launcher_executable(configured.as_os_str())
@@ -35,17 +38,25 @@ impl Wire {
         let executable = tokio::fs::canonicalize(executable)
             .await
             .map_err(|_| unavailable("cannot resolve xiaoo executable"))?;
-        let mut command = tokio::process::Command::new(executable);
-        if let Some(path) = std::env::var_os("XIAOO_CONFIG").map(PathBuf::from) {
-            let path = std::path::absolute(path)
-                .map_err(|_| unavailable("cannot resolve XIAOO_CONFIG"))?;
-            command.env("XIAOO_CONFIG", path);
-        }
-        command
-            .arg("acp")
-            .arg("--config")
-            .arg(root.join("acp.toml"))
-            .current_dir(root);
+        let config = std::env::var_os("XIAOO_CONFIG")
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|_| unavailable("cannot resolve XIAOO_CONFIG"))?;
+        Ok(move |root: &Path| {
+            let mut command = tokio::process::Command::new(&executable);
+            if let Some(path) = &config {
+                command.env("XIAOO_CONFIG", path);
+            }
+            command
+                .args(["acp", "--config"])
+                .arg(root.join("acp.toml"))
+                .current_dir(root);
+            command
+        })
+    }
+
+    pub(super) async fn spawn(runtime: &XiaooRuntime, root: &Path) -> Result<Self, RuntimeError> {
+        let mut command = Self::launcher(runtime).await?(root);
         let mut transport = Transport::spawn(&mut command, None)
             .map_err(|_| unavailable("could not start xiaoo acp"))?;
         transport.request_timeout = Some(RPC_DEADLINE);

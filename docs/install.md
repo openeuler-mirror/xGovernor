@@ -121,7 +121,7 @@ xg-go setup
 
 #### OpenCode
 
-已有 OpenCode 2.2.6 或更高版本就能直接用。通过 npm 安装需要 [Node.js 22.19 或更高版本](https://nodejs.org/)。
+请使用 OpenCode 2.3.0 或更高版本，并确保安装包中的 `xg-opencode-acp` 与 `xg-go` 位于同一目录且可执行。通过 npm 安装需要 [Node.js 22.19 或更高版本](https://nodejs.org/)。
 
 ```bash
 npm install --global --prefix "$HOME/.local" @opencode/cli@2.3.0
