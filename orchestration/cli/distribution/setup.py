@@ -16,7 +16,7 @@ from pathlib import Path
 
 # The bundle installs this entry alongside the plugin installers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_support import _replace, json_bytes
+from install_support import PluginRollbackError, _replace, json_bytes, plugin_changes, install_plugin
 
 AGENTS = {"opencode": "OpenCode", "xiaoo": "xiaoO"}
 COMMANDS = {"opencode": [], "xiaoo": ["--cli"]}
@@ -96,48 +96,27 @@ def choose_agent(agents, warn):
     return choice
 
 
-def register_plugin(config, agent, log):
-    label = f"Registering {AGENTS[agent]} plugin"
-    command = [
-        str(Path(__file__).resolve().parents[1] / "bin/xg-go"),
-        "--config",
-        str(config),
-        "install",
-        "--target",
-        agent,
-    ]
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    try:
-        result = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            env=env,
-            check=False,
-        )
-    except OSError:
-        print(f"  {label} ... failed", file=sys.stderr, flush=True)
-        raise
-    success = result.returncode == 0
-    if log:
-        with log.open("a") as output:
-            if result.stdout:
-                print(result.stdout.rstrip("\n"), file=output)
-            if success:
-                print(f"Registered agent plugin: {agent}", file=output)
-    print(
-        f"  {label} ... {'done' if success else 'failed'}",
-        file=sys.stdout if success else sys.stderr,
-        flush=True,
+class RegistrationError(ValueError):
+    pass
+
+
+def register_plugins(config, rollback):
+    command = Path(__file__).resolve().parents[1] / "bin/xg-go"
+    result = subprocess.run(
+        [command, "--config", config, "algorithms"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
     )
-    if not success:
-        detail = next((line for line in result.stdout.splitlines() if line.strip()), "")
-        detail = detail.removeprefix("error: ")
-        return f"Could not register the {AGENTS[agent]} plugin" + (f": {detail}" if detail else "")
-    return None
+    if result.returncode:
+        raise RegistrationError(result.stderr.strip() or "Could not list installed algorithms")
+    algorithms = tuple(json.loads(result.stdout))
+    for target, name in AGENTS.items():
+        label = f"Registering {name} plugin"
+        try:
+            install_plugin(target, config=config, algorithms=algorithms, rollback=rollback)
+        except (OSError, ValueError) as error:
+            print(f"  {label} ... failed", file=sys.stderr, flush=True)
+            raise RegistrationError(f"Could not register the {name} plugin: {error}") from error
+        print(f"  {label} ... done", flush=True)
 
 
 def run_probe(command, directory, env, timeout):
@@ -328,15 +307,12 @@ def agent_reply(agent, command):
     ] or "model name unavailable"
 
 
-def setup(config, requested, log, upgrade, warnings, errors):
+def setup(config, requested, upgrade, warnings, rollback):
     warn = warnings.append
     agents = detect_agents()
     selected = None
     if requested != "skip":
-        for agent in AGENTS:
-            if failure := register_plugin(config, agent, log):
-                errors.append(failure)
-                return 1
+        register_plugins(config, rollback)
         if requested:
             if requested in agents:
                 selected = requested
@@ -380,6 +356,14 @@ def setup(config, requested, log, upgrade, warnings, errors):
     return 0
 
 
+def log_messages(path, warnings, errors):
+    if path:
+        with path.open("a") as log:
+            for level, messages in (("warning", warnings), ("error", errors)):
+                for message in dict.fromkeys(messages):
+                    print(f"Setup {level}: {message}", file=log)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
@@ -391,7 +375,14 @@ def main():
     warnings = []
     errors = []
     try:
-        status = setup(args.config, args.agent, args.log, args.upgrade, warnings, errors)
+        with plugin_changes() as rollback:
+            status = setup(args.config, args.agent, args.upgrade, warnings, rollback)
+    except PluginRollbackError as error:
+        errors.append(str(error))
+        status = 3 if args.install_version else 2
+    except RegistrationError as error:
+        errors.append(str(error))
+        status = 1
     except KeyboardInterrupt:
         errors.append("Setup cancelled. Run: xg-go setup")
         status = 2
@@ -399,11 +390,10 @@ def main():
         errors.append(str(error))
         status = 2
     warnings = list(dict.fromkeys(warnings))
-    if args.log:
-        with args.log.open("a") as log:
-            for level, messages in (("warning", warnings), ("error", errors)):
-                for message in messages:
-                    print(f"Setup {level}: {message}", file=log)
+    try:
+        log_messages(args.log, warnings, errors)
+    except OSError as error:
+        print(error, file=sys.stderr)
     if not args.install_version:
         stream = sys.stderr if status else sys.stdout
         report_group("warning", warnings, 33, stream)
@@ -420,4 +410,6 @@ def main():
 
 
 if __name__ == "__main__":
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.default_int_handler)
     sys.exit(main())

@@ -2,15 +2,18 @@
 
 import argparse
 import base64
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import stat
 import tempfile
 
 STATE = ".xg-go-install.json"
+PLUGIN_TARGETS = ("opencode", "xiaoo", "dsh")
 APPENDED_COMMAND = "Command text is appended at the end of this message."
 
 
@@ -88,8 +91,40 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+class PluginRollbackError(ValueError):
+    pass
+
+
+@contextmanager
+def plugin_changes():
+    """Keep undo actions until the whole operation has succeeded."""
+    rollback = ExitStack()
+    try:
+        yield rollback
+    except BaseException as failure:
+        try:
+            rollback.close()
+        except BaseException as error:
+            raise PluginRollbackError(f"{failure}. Plugin rollback failed: {error}") from error
+        raise
+
+
+def install_plugin(target, **options):
+    if target not in PLUGIN_TARGETS:
+        raise ValueError(f"Unknown plugin: {target}")
+    path = Path(__file__).resolve().parent / target / "install.py"
+    runpy.run_path(str(path))["install"](**options)
+
+
+def uninstall_plugins(prefix):
+    with plugin_changes() as rollback:
+        for target in PLUGIN_TARGETS:
+            install_plugin(target, uninstall=True, executable=prefix / "bin/xg-go", rollback=rollback)
+
+
 class Installation:
-    def __init__(self, root: Path, platform: str, paths, *, uninstall: bool, dynamic=lambda _: False):
+    def __init__(self, root: Path, platform: str, paths, *, uninstall: bool, rollback=None, dynamic=lambda _: False):
+        self.rollback = rollback
         self.dynamic = dynamic
         self.uninstall = uninstall
         self.platform = platform
@@ -133,7 +168,7 @@ class Installation:
             manifest, paths = self._manifest(previous)
             if "pending" in manifest or not set(paths) <= set(self.owned_paths):
                 raise ValueError("Unrecognized previous xg-go installation manifest")
-        restore = {}
+        entries = {}
         for path in self.owned_paths:
             entry = pending[str(path)]
             if (not isinstance(entry, dict) or set(entry) != {"before", "after"}
@@ -142,9 +177,16 @@ class Installation:
                 raise ValueError("Unrecognized pending xg-go installation")
             encoded = entry["before"]
             before = base64.b64decode(encoded, validate=True) if encoded is not None else None
+            entries[path] = before, entry["after"]
+        self._restore(entries, previous)
+        return previous
+
+    def _restore(self, entries, previous):
+        restore = {}
+        for path, (before, after) in entries.items():
             current = read(path)
             if current != before:
-                if ("" if current is None else _digest(current)) != entry["after"]:
+                if ("" if current is None else _digest(current)) != after:
                     raise ValueError(f"Preserving changed file during xg-go recovery: {path}")
                 restore[path] = before
 
@@ -152,8 +194,14 @@ class Installation:
         # invocation accepts files that have already been rolled back.
         for path, before in reversed(restore.items()):
             _replace(path, before, durable=True)
-        _replace(self.state_path, previous, durable=True)
-        return previous
+        if read(self.state_path) != previous:
+            _replace(self.state_path, previous, durable=True)
+
+    def _undo(self, entries, state, journal):
+        current = read(self.state_path)
+        if current not in (state, self.original_state) and (journal is None or current != journal):
+            raise ValueError(f"Preserving changed plugin manifest: {self.state_path}")
+        self._restore(entries, self.original_state)
 
     @property
     def active(self) -> bool:
@@ -197,30 +245,37 @@ class Installation:
             if read(path) != originals[path]:
                 raise ValueError(f"Preserving concurrently changed file: {path}")
 
-        journal_install = state is not None and changes != originals
-        if journal_install:
+        if changes == originals:
+            return
+        entries = {
+            path: (originals[path], "" if data is None else _digest(data))
+            for path, data in changes.items() if path != self.state_path
+        }
+        journal = None
+        if state is not None:
             pending = {}
-            for path in changes.keys() - {self.state_path}:
-                before = originals[path]
+            for path, (before, after) in entries.items():
                 pending[str(path)] = {
                     "before": base64.b64encode(before).decode("ascii") if before is not None else None,
-                    "after": "" if changes[path] is None else _digest(changes[path]),
+                    "after": after,
                 }
             journal = {"platform": self.platform, "objects": {p: e["after"] for p, e in pending.items()}, "pending": pending}
             if self.original_state is not None:
                 journal["previous_manifest"] = self.original_state.decode("utf-8")
-            _replace(self.state_path, json_bytes(journal), durable=True)
+            journal = json_bytes(journal)
+        if self.rollback is not None:
+            changed = {path: entry for path, entry in entries.items() if changes[path] != originals[path]}
+            self.rollback.callback(self._undo, changed, state, journal)
+        if journal is not None:
+            _replace(self.state_path, journal, durable=True)
 
-        replaced = []
         try:
             for path, data in changes.items():
-                if data != originals[path] or (journal_install and path == self.state_path):
-                    _replace(path, data, durable=journal_install)
-                    replaced.append(path)
+                if data != originals[path] or (journal is not None and path == self.state_path):
+                    _replace(path, data, durable=journal is not None)
         except OSError:
-            if not journal_install:
-                for path in reversed(replaced):
-                    _replace(path, originals[path])
+            if self.rollback is None and self.uninstall:
+                self._undo(entries, state, journal)
             raise
 
 
@@ -262,7 +317,8 @@ def run_cli(install, description: str) -> None:
     parser.add_argument("--uninstall", action="store_true")
     args = parser.parse_args()
     try:
-        install(args.config_dir, config=args.config, uninstall=args.uninstall,
-                algorithms=tuple(args.algorithm))
+        with plugin_changes() as rollback:
+            install(args.config_dir, config=args.config, uninstall=args.uninstall,
+                    algorithms=tuple(args.algorithm), rollback=rollback)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")

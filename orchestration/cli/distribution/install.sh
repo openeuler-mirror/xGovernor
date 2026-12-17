@@ -12,6 +12,8 @@ no_viewer=
 work=
 log=
 rollback=
+keep_go=
+setting_up=
 failure=
 conclusion=
 existing_attempted=
@@ -46,6 +48,17 @@ create_log() {
     mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX"
 }
 
+run_installer() {
+    python3 -IB -c '
+import runpy
+import sys
+
+sys.argv[0] = sys.argv.pop(1)
+rollback = "--uninstall" in sys.argv
+runpy.run_path(sys.argv[0])["main"](upgrade_existing=not rollback, rollback=rollback)
+' "$@"
+}
+
 cleanup() {
     status=$?
     trap - 0 HUP INT TERM
@@ -60,22 +73,17 @@ cleanup() {
             log=$(create_log 2>/dev/null || TMPDIR=/tmp create_log 2>/dev/null) ||
                 log=
         fi
-        case " $rollback " in
-            *" xg-go "*)
-                for target in $(sed -n 's/^Registered agent plugin: \(opencode\|xiaoo\)$/\1/p' "$log"); do
-                    if ! PYTHONDONTWRITEBYTECODE=1 "$prefix/xg-go/bin/xg-go" --config "$config" install --target "$target" --uninstall >>"$log" 2>&1; then
-                        rollback_failed=yes
-                        errors="$errors
-Could not remove the $target plugin."
-                    fi
-                done
-                ;;
-        esac
         for name in $rollback; do
+            if [ "$name" = xg-go ] && [ -n "$keep_go" ]; then
+                rollback_failed=yes
+                errors="$errors
+Kept xg-go because plugin rollback was incomplete."
+                continue
+            fi
             if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
                 continue
             fi
-            if python3 "$work/$name/install.py" --uninstall >>"$log" 2>&1; then
+            if run_installer "$work/$name/install.py" --uninstall >>"$log" 2>&1; then
                 rolled_back=yes
             else
                 rollback_failed=yes
@@ -145,10 +153,17 @@ Could not remove $log."
     fi
     exit "$status"
 }
+
+interrupt() {
+    failure="Installer interrupted"
+    # A deferred trap can run before the shell processes setup's exit status.
+    [ -n "$setting_up" ] || exit "$1"
+    interrupted=$1
+}
 trap cleanup 0
-trap 'failure="Installer interrupted"; exit 129' HUP
-trap 'failure="Installer interrupted"; exit 130' INT
-trap 'failure="Installer interrupted"; exit 143' TERM
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -365,13 +380,7 @@ for name in $packages; do
     if [ "$name" = xg-go ] && [ -n "$no_viewer" ]; then
         set -- "$@" "$no_viewer"
     fi
-    step "$action $name" python3 -I -c '
-import runpy
-import sys
-
-sys.argv[0] = sys.argv.pop(1)
-runpy.run_path(sys.argv[0])["main"](upgrade_existing=True)
-' "$@"
+    step "$action $name" run_installer "$@"
     if [ "$name" = xg-go ]; then
         go_state=$state
     fi
@@ -384,11 +393,21 @@ fi
 if [ "$agent" != default ]; then
     set -- "$@" --agent "$agent"
 fi
-python3 -IB "$prefix/xg-go/plugins/setup.py" "$@" || {
+interrupted=
+setup_status=0
+setting_up=yes
+"$prefix/xg-go/python/bin/python3" -IB "$prefix/xg-go/plugins/setup.py" "$@" || setup_status=$?
+case "$setup_status" in
+    0) rollback= ;;
+    1|2|126|127) ;;
+    *) keep_go=yes ;;
+esac
+setting_up=
+[ -z "$interrupted" ] || exit "$interrupted"
+if [ "$setup_status" -ne 0 ]; then
     detail=$(sed -n 's/^Setup error: //p' "$log" | tail -n 1)
     fail "${detail:-Could not set up the agent}"
-}
-rollback=
+fi
 sed -n '/^Configuration: /p; /^To use xg-go, /p; /^Replay viewer: /p;
     /^Find the replay viewer address /p; /^Start the viewer with: /p;
     /^Installed xg-server /p; /^Upgraded xg-server /p; /^Add to your shell: /p' "$log"
