@@ -176,7 +176,7 @@ class Installation:
             return
         expected = self.state["objects"].get(str(path)) if self.state is not None else None
         if _digest(current) != expected:
-            raise ValueError(f"Preserving existing or modified xg-go object: {path}")
+            raise ValueError(f"Plugin file check failed. The existing or modified file at {path} was left unchanged.")
 
     def apply(self, changes, objects, *, original_registration: bytes | None = None) -> None:
         state = None
