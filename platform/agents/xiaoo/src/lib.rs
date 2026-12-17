@@ -410,17 +410,8 @@ impl platform_agent_acp::AcpAgent for XiaooRuntime {
     fn reported_usage(
         reply: &platform_agent_acp::schema::PromptResponse,
     ) -> Option<(RuntimeUsage, bool)> {
-        let report = reply.meta.as_ref()?.get(wire::USAGE)?;
-        let input_tokens = report["inputTokens"].as_u64()?;
-        let output_tokens = report["outputTokens"].as_u64()?;
-        (report["version"] == 1).then_some((
-            RuntimeUsage {
-                input_tokens,
-                output_tokens,
-                total_tokens: input_tokens.saturating_add(output_tokens),
-            },
-            report["status"] == "complete",
-        ))
+        let usage = platform_agent_acp::TurnUsage::from_prompt(reply, Some(wire::USAGE));
+        Some((usage.counts(), usage.complete))
     }
 }
 

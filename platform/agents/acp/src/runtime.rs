@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 mod operations;
 mod state;
 use operations::AcpOperations;
+pub use operations::TerminalLimits;
 pub use state::AcpStateTransfer;
 
 pub type AcpCommand = Box<dyn Fn() -> Command + Send + Sync>;
@@ -36,8 +37,9 @@ pub trait AcpAgent: Send + Sync {
         backend: &str,
     ) -> Result<AcpCommand, RuntimeError>;
     /// Returns the observed counts and whether they cover the entire turn.
-    fn reported_usage(_reply: &PromptResponse) -> Option<(RuntimeUsage, bool)> {
-        None
+    fn reported_usage(reply: &PromptResponse) -> Option<(RuntimeUsage, bool)> {
+        let usage = crate::TurnUsage::from_prompt(reply, None);
+        Some((usage.counts(), usage.complete))
     }
     fn probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
         Err(RuntimeError::UnsupportedCapability {
@@ -131,6 +133,8 @@ impl Permissions for AcpPermissions {
 pub struct AcpRuntime<A> {
     defaults: OnceLock<Value>,
     agent: A,
+    limits: Result<TerminalLimits, RuntimeError>,
+    redact: fn(String) -> String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -138,6 +142,7 @@ struct Session {
     id: SessionId,
     launch: AcpCommand,
     options: Mutex<Vec<SessionConfigOption>>,
+    redact: fn(String) -> String,
     reported_usage: fn(&PromptResponse) -> Option<(RuntimeUsage, bool)>,
     client: Arc<Mutex<Client>>,
     operations: Arc<AcpOperations>,
@@ -145,9 +150,21 @@ struct Session {
 
 impl<A> AcpRuntime<A> {
     pub fn new(agent: A) -> Self {
+        Self::for_solver(agent, Ok(TerminalLimits::default()), |_| {
+            "[redacted]".into()
+        })
+    }
+
+    pub fn for_solver(
+        agent: A,
+        limits: Result<TerminalLimits, RuntimeError>,
+        redact: fn(String) -> String,
+    ) -> Self {
         Self {
             agent,
             defaults: OnceLock::new(),
+            limits,
+            redact,
             sessions: Mutex::default(),
         }
     }
@@ -230,6 +247,7 @@ fn unavailable(error: impl std::fmt::Display) -> RuntimeError {
 #[async_trait]
 impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
     fn executable_probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        self.limits.as_ref().map_err(Clone::clone)?;
         self.agent.probe()
     }
 
@@ -266,6 +284,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         };
         let permissions = Arc::<AcpPermissions>::default();
         let operations = Arc::new(AcpOperations {
+            limits: self.limits.clone()?,
             backend: context.operation_backend,
             permissions: permissions.clone(),
             terminals: Mutex::default(),
@@ -332,6 +351,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 id,
                 launch,
                 options: Mutex::new(options),
+                redact: self.redact,
                 reported_usage: A::reported_usage,
                 client: Arc::new(Mutex::new(client)),
                 operations,
@@ -569,32 +589,17 @@ async fn run_turn(
             .rejected
             .load(Ordering::Acquire);
     drop(client);
-    let (mut usage, mut complete) = reply
-        .as_ref()
-        .ok()
-        .and_then(session.reported_usage)
-        .unwrap_or_default();
-    let outcome = reply.ok().and_then(|reply| {
-        if let Some(report) = reply.usage {
-            complete = true;
-            usage = RuntimeUsage {
-                input_tokens: report.input_tokens,
-                output_tokens: report.output_tokens,
-                total_tokens: report.total_tokens,
-            };
+    let ((usage, complete), mut outcome) = match &reply {
+        Ok(response) => (
+            (session.reported_usage)(response).unwrap_or_default(),
+            crate::prompt_outcome(response, cancelled, policy_rejected),
+        ),
+        Err(crate::Error::Rpc { error, .. }) => {
+            let usage = crate::TurnUsage::from_error(error);
+            ((usage.counts(), usage.complete), Err("acp_prompt_failed"))
         }
-        Some(match reply.stop_reason {
-            _ if cancelled => RuntimeTurnOutcome::Cancelled,
-            StopReason::EndTurn | StopReason::Cancelled if policy_rejected => {
-                RuntimeTurnOutcome::PolicyRejected
-            }
-            StopReason::EndTurn => RuntimeTurnOutcome::Complete,
-            StopReason::Cancelled => RuntimeTurnOutcome::Cancelled,
-            StopReason::MaxTokens => RuntimeTurnOutcome::ModelOutputLimit,
-            StopReason::MaxTurnRequests => RuntimeTurnOutcome::MaxTurns,
-            _ => return None,
-        })
-    });
+        Err(_) => (Default::default(), Err("acp_prompt_failed")),
+    };
     if !complete {
         let _ = events
             .send(RuntimeEvent::Extension {
@@ -603,22 +608,37 @@ async fn run_turn(
             })
             .await;
     }
-    let failure_code = if settled {
-        "acp_prompt_failed"
-    } else {
-        "operation_result_unknown"
-    };
-    let trace = Some(updates.trace.finish(settled && outcome.is_some()));
-    let event = match outcome.filter(|_| settled) {
-        Some(outcome) => RuntimeEvent::Completed {
+    if !settled {
+        outcome = Err("operation_result_unknown");
+    }
+    let trace = Some(updates.trace.finish(outcome.is_ok()));
+    let event = match outcome {
+        Ok(outcome) => RuntimeEvent::Completed {
             outcome,
             usage,
             trace,
         },
-        None => RuntimeEvent::Failed {
+        Err(code) => RuntimeEvent::Failed {
             error: RuntimeFailure {
-                code: failure_code.into(),
-                message: "ACP turn did not complete".into(),
+                code: code.into(),
+                message: match reply {
+                    Ok(reply) => format!("ACP stop reason: {:?}", reply.stop_reason),
+                    Err(crate::Error::Rpc { error, .. }) => {
+                        let code = i32::from(error.code);
+                        let mut message =
+                            format!("ACP error {code}: {}", (session.redact)(error.message));
+                        let data = error.data.unwrap_or_default();
+                        let model = &data["modelError"];
+                        if let Some(status) = model["httpStatus"].as_u64() {
+                            message.push_str(&format!(" (HTTP {status})"));
+                        }
+                        if model["timedOut"] == true {
+                            message.push_str(" (model request timed out)");
+                        }
+                        message
+                    }
+                    Err(error) => error.to_string(),
+                },
                 retryable: false,
                 details: serde_json::json!({"usage_complete":complete}),
             },

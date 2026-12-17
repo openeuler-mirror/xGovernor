@@ -7,9 +7,9 @@ use std::{
 };
 
 use orchestration_contract::run::{RunError, RunErrorCode};
-use platform_agent_acp::AcpRuntime;
+use platform_agent_acp::{AcpRuntime, TerminalLimits};
 use platform_agent_xiaoo::XiaooRuntime;
-use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind};
+use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeError};
 use platform_execution::{
     admit_executable, AdmittedExecutable, VersionRequirement, EXECUTABLE_PROBE_TIMEOUT,
 };
@@ -131,12 +131,37 @@ async fn admit_installation(identity: &SolverIdentity) -> Result<AdmittedExecuta
     Ok(admitted)
 }
 
+fn agent_error(input: String) -> String {
+    // A provider may echo a bare credential without its field name.
+    let secrets: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            ["key", "token", "secret", "auth", "pass", "credential"]
+                .iter()
+                .any(|part| name.contains(part))
+        })
+        .filter_map(|(_, value)| value.into_string().ok())
+        .collect();
+    crate::redaction::text(input, &secrets)
+}
+
 pub(super) fn runtime(
     identity: &SolverIdentity,
     run_directory: Option<&Path>,
     limits: &crate::limits::Limits,
     run: Option<&orchestration_contract::run::RunConfig>,
 ) -> Arc<dyn AgentRuntime> {
+    let limits = limits.agent();
+    let terminal = limits
+        .with_tool_environment(|name| std::env::var_os(name))
+        .map(|limits| TerminalLimits {
+            timeout_ms: limits.command_timeout_ms(None),
+            output: limits.terminal_output_limit(),
+        })
+        .map_err(|message| RuntimeError::InvalidRequest {
+            code: "invalid_tool_limits".into(),
+            message,
+        });
     match identity.kind {
         SolverAgentKind::Opencode => {
             let models = run
@@ -151,14 +176,16 @@ pub(super) fn runtime(
             if let Some(model) = run.and_then(|run| run.opencode_model.as_ref()) {
                 agent = agent.with_model(&model.provider_id, &model.id, model.variant.as_deref());
             }
-            Arc::new(AcpRuntime::new(match run_directory {
+            let agent = match run_directory {
                 Some(directory) => agent.with_run_directory(directory),
                 None => agent,
-            }))
+            };
+            Arc::new(AcpRuntime::for_solver(agent, terminal, agent_error))
         }
-        SolverAgentKind::Xiaoo => Arc::new(AcpRuntime::new(
-            XiaooRuntime::with_executable(&identity.executable).with_limits(limits.agent()),
-        )),
+        SolverAgentKind::Xiaoo => {
+            let agent = XiaooRuntime::with_executable(&identity.executable).with_limits(limits);
+            Arc::new(AcpRuntime::for_solver(agent, terminal, agent_error))
+        }
     }
 }
 

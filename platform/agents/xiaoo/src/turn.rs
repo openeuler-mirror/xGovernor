@@ -3,7 +3,7 @@ use crate::{
     wire::{transport_error, Wire, USAGE},
     *,
 };
-use platform_agent_acp::{schema, Message};
+use platform_agent_acp::{decode_prompt, prompt_outcome, schema, Message, TurnUsage as Usage};
 use platform_agent_support::trace::TurnTraceCapture;
 use std::collections::HashMap;
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
@@ -60,7 +60,14 @@ pub(crate) async fn run(
 
     let broken = response.is_err();
     let cancellation_started = operations.stopping.load(Ordering::Acquire);
-    let usage = Usage::from_response(response.as_ref().ok());
+    let (usage, outcome) = match &response {
+        Ok(Ok(reply)) => (
+            Usage::from_prompt(reply, Some(USAGE)),
+            prompt_outcome(reply, cancel.is_cancelled(), false),
+        ),
+        Ok(Err(error)) => (Usage::from_error(error), Err("acp_prompt_failed")),
+        Err(_) => (Usage::default(), Err("acp_connection_lost")),
+    };
     if broken || cancel.is_cancelled() {
         if !matches!(
             timeout(CLEANUP_TIMEOUT, operations.cancel()).await,
@@ -76,7 +83,7 @@ pub(crate) async fn run(
     }
     if backend.is_err() {
         let outcome = (!timed_out && !operations.terminal_interrupted.load(Ordering::Acquire))
-            .then(|| response.as_ref().ok().and_then(prompt_outcome))
+            .then_some(outcome.ok())
             .flatten();
         let mut event = failed("operation_result_unknown", usage);
         if let RuntimeEvent::Failed { error: failure, .. } = &mut event {
@@ -114,11 +121,9 @@ pub(crate) async fn run(
     if operations.terminal_interrupted.load(Ordering::Acquire) {
         return (failed("terminal_interrupted", usage), false);
     }
-    let Some(outcome) = prompt_outcome(&response) else {
-        if stop_reason(&response) == Some(schema::StopReason::Refusal) {
-            return (failed("model_refusal", usage), false);
-        }
-        return (failed("unexpected_acp_stop_reason", usage), true);
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(code) => return (failed(code, usage), code == "unexpected_acp_stop_reason"),
     };
     if !usage.complete {
         if outcome == RuntimeTurnOutcome::Cancelled {
@@ -126,7 +131,7 @@ pub(crate) async fn run(
         }
         let _ = events.send(RuntimeEvent::Extension {
             namespace: EXT_NAMESPACE.into(),
-            payload: json!({"kind":"usage_observation","status":usage.status,"observed_usage":usage.observed()}),
+            payload: json!({"kind":"usage_observation","status":usage.status(),"observed_usage":usage.observed()}),
         }).await;
     }
     (
@@ -147,21 +152,7 @@ async fn finish_cancelled_prompt(
         .map_err(|_| unavailable("ACP cancellation timed out"))?
 }
 
-type PromptReply = Result<Value, schema::Error>;
-
-fn stop_reason(response: &PromptReply) -> Option<schema::StopReason> {
-    serde_json::from_value(response.as_ref().ok()?["stopReason"].clone()).ok()
-}
-
-fn prompt_outcome(response: &PromptReply) -> Option<RuntimeTurnOutcome> {
-    Some(match stop_reason(response)? {
-        schema::StopReason::EndTurn => RuntimeTurnOutcome::Complete,
-        schema::StopReason::MaxTurnRequests => RuntimeTurnOutcome::MaxTurns,
-        schema::StopReason::MaxTokens => RuntimeTurnOutcome::ModelOutputLimit,
-        schema::StopReason::Cancelled => RuntimeTurnOutcome::Cancelled,
-        _ => return None,
-    })
-}
+type PromptReply = Result<schema::PromptResponse, schema::Error>;
 
 #[allow(clippy::too_many_arguments)]
 async fn drive(
@@ -233,7 +224,10 @@ async fn drive(
                     if !callbacks.replies.is_empty() {
                         return Err(unavailable("ACP prompt completed with pending callbacks"));
                     }
-                    return Ok(result);
+                    return Ok(match result {
+                        Ok(value) => Ok(decode_prompt(value).map_err(|_| unavailable("invalid ACP prompt response"))?),
+                        Err(error) => Err(error),
+                    });
                 }
                 Message::Notification { method, params } if method == "$/cancel_request" => {
                     if pending_form.as_ref().is_some_and(|(id, _)| params["requestId"] == *id) {
@@ -402,58 +396,6 @@ fn update(
     }))
 }
 
-#[derive(Clone, Copy)]
-struct Usage {
-    input: Option<u64>,
-    output: Option<u64>,
-    status: &'static str,
-    complete: bool,
-}
-
-impl Usage {
-    fn from_response(value: Option<&PromptReply>) -> Self {
-        let report = value
-            .and_then(|response| match response {
-                Ok(result) => Some(&result["_meta"][USAGE]),
-                Err(error) => error.data.as_ref().map(|data| &data["usage"]),
-            })
-            .filter(|report| report["version"] == 1);
-        let input = report.and_then(|report| report["inputTokens"].as_u64());
-        let output = report.and_then(|report| report["outputTokens"].as_u64());
-        let complete = report.is_some_and(|report| report["status"] == "complete")
-            && input.is_some()
-            && output.is_some();
-        let status = if complete {
-            "complete"
-        } else if input.is_some() || output.is_some() {
-            "partial"
-        } else {
-            "unavailable"
-        };
-        Self {
-            input,
-            output,
-            status,
-            complete,
-        }
-    }
-
-    fn counts(self) -> RuntimeUsage {
-        RuntimeUsage {
-            input_tokens: self.input.unwrap_or_default(),
-            output_tokens: self.output.unwrap_or_default(),
-            total_tokens: self
-                .input
-                .unwrap_or_default()
-                .saturating_add(self.output.unwrap_or_default()),
-        }
-    }
-
-    fn observed(self) -> Value {
-        json!({"input_tokens":self.input,"output_tokens":self.output})
-    }
-}
-
 fn failed(code: &str, usage: Usage) -> RuntimeEvent {
     RuntimeEvent::Failed {
         error: RuntimeFailure {
@@ -469,7 +411,7 @@ fn failed(code: &str, usage: Usage) -> RuntimeEvent {
             }
             .into(),
             retryable: false,
-            details: json!({"usage_complete":usage.complete,"usage_status":usage.status,"observed_usage":usage.observed()}),
+            details: json!({"usage_complete":usage.complete,"usage_status":usage.status(),"observed_usage":usage.observed()}),
         },
         usage: usage.counts(),
         trace: None,
