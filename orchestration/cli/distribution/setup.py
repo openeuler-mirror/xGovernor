@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -320,6 +321,25 @@ def log_messages(path, warnings, errors):
                     print(f"Setup {level}: {message}", file=log)
 
 
+class RegistrationLog:
+    """Keep the same undo records available to the installer after setup exits."""
+
+    def __init__(self, stack):
+        installer = runpy.run_path(str(XG_GO.parents[1] / "uninstall.py"))
+        self.path = installer["journal_paths"]()[0] / "plugins.json"
+        self.missing_dirs = installer["missing_dirs"]
+        self.stack = stack
+        self.records = []
+
+    def callback(self, undo, changed, state, journal):
+        root = undo.__self__.state_path.parent
+        modes = {str(path): path.stat().st_mode & 0o7777 for path in changed if path.exists()}
+        directories = self.missing_dirs([root, *(path.parent for path in changed)])
+        self.records.append((str(root), journal.decode(), state.decode(), modes, list(map(str, directories))))
+        _replace(self.path, json_bytes(self.records), durable=True)
+        self.stack.callback(undo, changed, state, journal)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
@@ -328,10 +348,15 @@ def main():
     parser.add_argument("--log", type=Path)
     parser.add_argument("--upgrade", action="store_true")
     args = parser.parse_args()
+    for sig in (signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN if args.install_version else signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     warnings = []
     errors = []
     try:
         with plugin_changes() as rollback:
+            if args.install_version and args.agent != "skip":
+                rollback = RegistrationLog(rollback)
             status = setup(args.config, args.agent, args.upgrade, warnings, rollback)
     except PluginRollbackError as error:
         errors.append(str(error))
@@ -352,7 +377,11 @@ def main():
             warnings.extend(line.removeprefix("Warning: ") for line in result.stderr.splitlines())
             if result.returncode and not result.stderr:
                 warnings.append("Environment check failed. Run xg-go check.")
-        except (OSError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            if args.install_version:
+                raise
+            warnings.append("Environment check incomplete. Run xg-go check.")
+        except OSError:
             warnings.append("Environment check incomplete. Run xg-go check.")
     warnings = list(dict.fromkeys(warnings))
     try:
@@ -375,6 +404,4 @@ def main():
 
 
 if __name__ == "__main__":
-    for sig in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, signal.default_int_handler)
     sys.exit(main())

@@ -11,12 +11,10 @@ no_viewer=
 
 work=
 log=
-rollback=
-keep_go=
-setting_up=
+installer_pid=
+installer_started=
 failure=
 conclusion=
-existing_attempted=
 operation=Installation
 prefix=${HOME:-}/.local/share
 manifest="$prefix/xg-go/deployment.json"
@@ -51,17 +49,6 @@ create_log() {
     mktemp "${TMPDIR:-/tmp}/xg-install.log.XXXXXXXX"
 }
 
-run_installer() {
-    python3 -IB -c '
-import runpy
-import sys
-
-sys.argv[0] = sys.argv.pop(1)
-rollback = "--uninstall" in sys.argv
-runpy.run_path(sys.argv[0])["main"](upgrade_existing=not rollback, rollback=rollback)
-' "$@"
-}
-
 cleanup() {
     status=$?
     trap - 0 HUP INT TERM
@@ -70,45 +57,18 @@ cleanup() {
     extra_warning=
     if [ "$status" -ne 0 ]; then
         errors=${failure:-Installer exited with status $status}
-        rolled_back=
-        rollback_failed=
-        if [ -z "$log" ]; then
-            log=$(create_log 2>/dev/null || TMPDIR=/tmp create_log 2>/dev/null) ||
-                log=
-        fi
-        for name in $rollback; do
-            if [ "$name" = xg-go ] && [ -n "$keep_go" ]; then
-                rollback_failed=yes
-                errors="$errors
-Kept xg-go because plugin rollback was incomplete."
-                continue
-            fi
-            if [ "$(deployment_state "$name" 2>>"$log")" = new ]; then
-                continue
-            fi
-            if run_installer "$work/$name/install.py" --uninstall >>"$log" 2>&1; then
-                rolled_back=yes
+        if [ -z "$installer_started" ] || grep -qx 'No installation changes\.' "$log"; then
+            if [ "$operation" = Upgrade ]; then
+                notes='The previous installation is unchanged.'
             else
-                rollback_failed=yes
-                errors="$errors
-Could not roll back $name. Rerun this command to resume."
+                notes='Nothing was installed.'
             fi
-        done
-        if [ -n "$rollback_failed" ]; then
-            notes='Rollback incomplete.'
-        elif [ -n "$existing_attempted" ]; then
-            # Only newly installed packages are removed by rollback.
-            if [ -n "$rolled_back" ]; then
-                notes='Rolled back new packages; changes to existing installations may remain.'
-            else
-                notes='Changes to the existing installation may remain.'
-            fi
-        elif [ "$operation" = Upgrade ]; then
-            notes='The previous installation is unchanged.'
-        elif [ -n "$rolled_back" ]; then
-            notes='Rolled back; nothing was installed.'
+        elif grep -q '^error: .*Rollback incomplete' "$log"; then
+            notes='Rollback incomplete. Keep the backup and rerun the installer.'
+        elif [ -n "$log" ] && grep -q '^Installation changes rolled back' "$log"; then
+            notes='Installation changes rolled back.'
         else
-            notes='Nothing was installed.'
+            notes='Rerun the installer to recover any unfinished changes.'
         fi
     fi
     if [ -n "$work" ] && ! rm -rf -- "$work" 2>/dev/null; then
@@ -159,9 +119,13 @@ Could not remove $log."
 
 interrupt() {
     failure="Installer interrupted"
-    # A deferred trap can run before the shell processes setup's exit status.
-    [ -n "$setting_up" ] || exit "$1"
-    interrupted=$1
+    if [ -n "$installer_pid" ]; then
+        trap '' HUP INT TERM
+        kill -TERM "$installer_pid" 2>/dev/null || :
+        wait "$installer_pid" || :
+        show_failure "$operation"
+    fi
+    exit "$1"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -285,10 +249,6 @@ fetch() {
 
 show_failure() {
     printf '  %s ... failed\n' "$1" >&2
-    # The installer reports the version pair after preflight, before changing the deployment.
-    if [ "$1" = "Upgrading xg-go" ] && ! grep -q '^xg-go upgrade versions: ' "$log"; then
-        existing_attempted=
-    fi
     detail=$(sed -n '/^error: /,$p' "$log" | sed 's/^error: //')
     [ -n "$detail" ] || detail=$(tail -n 1 "$log")
     failure=${detail:-$1 failed}
@@ -364,74 +324,21 @@ for name in $packages; do
     step "Verifying $name package" verify_package "$name"
 done
 
-deployment_state() {
-    python3 -I - "$work/$1/install.py" "$prefix/$1" <<'PY'
-import os
-from pathlib import Path
+# Keep the installation lock through both packages and setup. Forward signals
+# while waiting, and leave the terminal available for interactive setup.
+set -- "$work/xg-go/install.py" "$log" "$agent" "$packages" ${no_viewer:+"$no_viewer"}
+python3 -IB -c '
 import runpy
 import sys
 
-installer = runpy.run_path(sys.argv[1])
-prefix = Path(sys.argv[2]).absolute()
-paths = (prefix / installer["DEPLOYMENT"], *installer["journal_paths"](prefix))
-print("existing" if any(os.path.lexists(path) for path in paths) else "new")
-PY
-}
-
-read_configuration() {
-    python3 -I - "$work/xg-go/install.py" "$prefix/xg-go" 2>>"$log" <<'PYTHON'
-from pathlib import Path
-import runpy
-import sys
-
-installer = runpy.run_path(sys.argv[1])
-print(installer["read_deployment"](Path(sys.argv[2]))["paths"]["config"])
-PYTHON
-}
-
-for name in $packages; do
-    state=$(deployment_state "$name" 2>>"$log") || show_failure "Inspecting $name deployment"
-    action=Installing
-    if [ "$state" = new ]; then
-        rollback="$name $rollback"
-    else
-        existing_attempted=yes
-        if [ -e "$prefix/$name/deployment.json" ] || [ -L "$prefix/$name/deployment.json" ]; then
-            action=Upgrading
-        fi
-    fi
-    set -- "$work/$name/install.py"
-    if [ "$name" = xg-go ] && [ -n "$no_viewer" ]; then
-        set -- "$@" "$no_viewer"
-    fi
-    step "$action $name" run_installer "$@"
-    if [ "$name" = xg-go ]; then
-        go_state=$state
-    fi
-done
-config=$(read_configuration) || show_failure "Reading xg-go configuration"
-set -- "$config" --install-version "$version" --log "$log"
-if [ "$go_state" = existing ]; then
-    set -- "$@" --upgrade
-fi
-if [ "$agent" != default ]; then
-    set -- "$@" --agent "$agent"
-fi
-interrupted=
-setup_status=0
-setting_up=yes
-"$prefix/xg-go/python/bin/python3" -IB "$prefix/xg-go/plugins/setup.py" "$@" || setup_status=$?
-case "$setup_status" in
-    0) rollback= ;;
-    1|2|126|127) ;;
-    *) keep_go=yes ;;
-esac
-setting_up=
-[ -z "$interrupted" ] || exit "$interrupted"
-if [ "$setup_status" -ne 0 ]; then
-    detail=$(sed -n 's/^Setup error: //p' "$log" | tail -n 1)
-    fail "${detail:-Could not set up the agent}"
-fi
+script, log, agent, packages = sys.argv[1:5]
+sys.argv[:5] = [script]
+runpy.run_path(script)["main"](release=(log, agent, "xg-server" in packages.split()))
+' "$@" 3>&1 >>"$log" 2>&1 &
+installer_pid=$!
+installer_started=yes
+wait "$installer_pid" || show_failure "$operation"
+installer_pid=
 sed -n '/^Configuration: /p; /^To use xg-go, /p; /^Replay viewer: /p;
     /^Find the replay viewer address /p; /^Start the viewer with: /p;
     /^Installed xg-server /p; /^Upgraded xg-server /p; /^Add to your shell: /p' "$log"
