@@ -116,6 +116,12 @@ def python_wheels(source, wheelhouse, work, env, wheel_platform):
                    check=True, env=env)
 
 
+def render_launcher(distribution, version):
+    template = (distribution / 'install.sh').read_text(encoding='utf-8')
+    probe = (distribution / 'preflight.py').read_text(encoding='utf-8')
+    return template.replace('@XG_VERSION@', version).replace('@XG_PREFLIGHT@', shlex.quote(probe))
+
+
 def stage_package(package, source, target, work, env, wheel_platform, completion):
     package.mkdir()
     shutil.copy2(source / DISTRIBUTION / 'install.py', package)
@@ -147,7 +153,8 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
         shutil.copy2(source / 'orchestration' / replay, package / replay)
         for name in ('install_support.py', 'remote.py'):
             shutil.copy2(source / 'orchestration/plugins' / name, package / 'plugins')
-        shutil.copy2(source / DISTRIBUTION / 'setup.py', package / 'plugins')
+        for name in ('setup.py', 'preflight.py'):
+            shutil.copy2(source / DISTRIBUTION / name, package / 'plugins')
         python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
 
 
@@ -219,8 +226,7 @@ def main():
             env = dict(os.environ, SOURCE_DATE_EPOCH=git('show', '-s', '--format=%ct', commit),
                        CARGO_INCREMENTAL='0', PYTHONHASHSEED='0',
                        CARGO_TARGET_DIR=str(Path(os.environ.get('CARGO_TARGET_DIR', work / 'target')).resolve()))
-            template = (source / DISTRIBUTION / 'install.sh').read_text(encoding='utf-8')
-            launcher.write_text(template.replace('@XG_VERSION@', version), encoding='utf-8')
+            launcher.write_text(render_launcher(source / DISTRIBUTION, version), encoding='utf-8')
             launcher.chmod(0o755)
             if wheel_platform:
                 env.update(npm_config_cpu=npm_cpu, npm_config_os='linux')

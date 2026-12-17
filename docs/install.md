@@ -4,9 +4,21 @@
 
 ## 准备
 
-- Linux（x86_64 或 ARM64），已安装 Git 和 `curl`。
-- Python 3.11–3.14（含 `venv`）。
+- Linux（x86_64 或 ARM64），已安装 Git。在线安装还需要 `curl`，使用本地发布目录（`--from`）时无需 `curl`。
+- CPython 3.11–3.14，主次版本与安装包匹配。
 - 准备好 OpenCode 或 xiaoO，见[准备入口 Agent](#准备入口-agent)。
+
+### 安装前检查
+
+一键安装脚本在复制或下载软件包前检查系统工具和 Python。直接运行解包后的 `install.py` 也会检查 Python 和启动器所需的工具。预检失败时会列出缺失项和修复建议，不创建安装日志、临时目录或部署文件。修复后重新执行安装命令即可。
+
+按报错中的 Python 路径确认要修复的解释器。安装器用它创建独立环境并离线安装软件包，MCTS 还需要它提供 SQLite 支持。
+
+| 缺失项 | 修复方法 |
+| --- | --- |
+| `venv`、`ensurepip` | Debian/Ubuntu 可用 `apt install python3-venv`，或安装与解释器版本匹配的包，如 `python3.11-venv`。openEuler/Fedora 请检查 Python 及其配套的 pip 引导包。 |
+| `sqlite3`、`zlib` 等标准库模块 | 换用包含相应模块的完整 Python。自行编译 Python 时，先安装开发包（openEuler/Fedora 为 `sqlite-devel zlib-devel`，Debian/Ubuntu 为 `libsqlite3-dev zlib1g-dev`），再重新编译 Python。 |
+| `readlink -f --` 或其他系统工具 | 安装支持所需选项的工具（如 GNU coreutils），确认可从当前 `PATH` 找到。 |
 
 ## 安装
 
