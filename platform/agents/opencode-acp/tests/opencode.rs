@@ -115,6 +115,7 @@ impl Fixture {
         std::fs::write(source.join("alpha.txt"), "source marker\n").unwrap();
         let mut model = Command::new("python3")
             .args(["-c", include_str!("model.py")])
+            .arg(root.path())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -147,9 +148,12 @@ impl Fixture {
 
     fn command(&self, store: &str, cwd: &Path) -> Command {
         let root = self.root.path();
+        let tmp = root.join(format!("tmp-{store}"));
+        std::fs::create_dir_all(&tmp).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_xg-opencode-acp"));
         command
             .current_dir(cwd)
+            .env("TMPDIR", tmp)
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join(store))
@@ -161,8 +165,12 @@ impl Fixture {
     }
 
     async fn client(&self, store: &str, cwd: &Path, host: Arc<Host>) -> Client {
+        Self::connect(&mut self.command(store, cwd), host).await
+    }
+
+    async fn connect(command: &mut Command, host: Arc<Host>) -> Client {
         let mut client = Client::spawn(
-            &mut self.command(store, cwd),
+            command,
             Limits {
                 request_timeout: Some(Duration::from_secs(45)),
                 ..Limits::default()
@@ -349,6 +357,25 @@ async fn standalone_imports_resume_in_independent_worktrees() {
             std::fs::read_to_string(fixture.root.path().join(directory).join("alpha.txt")).unwrap(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn remote_sessions_keep_the_same_prefix_across_private_directories() {
+    let fixture = Fixture::new().await;
+    for store in ["first", "second"] {
+        let local = fixture.root.path().join(format!("private-{store}"));
+        std::fs::create_dir(&local).unwrap();
+        let mut command = fixture.command(store, &local);
+        command.env("XG_OPENCODE_REMOTE_ROOT", &fixture.source);
+        let host = Arc::new(Host::default());
+        let mut client = Fixture::connect(&mut command, host.clone()).await;
+        let session = new_session(&mut client, &fixture.source).await;
+        let (reason, output) = prompt(&mut client, &session, "remote").await;
+        assert_eq!(reason, StopReason::EndTurn);
+        assert!(output.contains("fixture-ok"), "{output}");
+        assert_eq!(*host.files.lock().unwrap(), ["read"]);
     }
 }
 

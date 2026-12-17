@@ -1,8 +1,35 @@
 import { createConnection } from "node:net";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 
 const tools = ["shell", "read", "write", "edit", "glob", "grep"];
 const actions = { write: "edit", edit: "edit", read: "read", glob: "glob", grep: "grep", shell: "shell" };
+
+// Only OpenCode's environment instruction describes the local session directory.
+function normalizeEnvironment(system, directory) {
+  const temp = join(tmpdir(), "opencode");
+  for (const block of system) {
+    if (block.type !== "text") continue;
+    const instructions = block.metadata?.experimental?.instructions;
+    const env = instructions?.find((item) => item.key === "core/environment");
+    if (!env?.text) continue;
+    const text = env.text.split("\n").map((line) => {
+      if (line === `  Working directory: ${directory}`) return "  Working directory: .";
+      if (line === `  Workspace root folder: ${directory}`) return "  Workspace root folder: .";
+      if (line.startsWith(`  Prefer ${temp} over generic system temporary directories`)) {
+        return '  For temporary files in shell commands, use "${TMPDIR:-/tmp}".';
+      }
+      return line;
+    }).join("\n");
+    block.text = block.text.replace(env.text, () => text);
+  }
+}
+
+function workspacePath(cwd, path) {
+  const name = relative(cwd, path);
+  if (name === ".." || name.startsWith("../")) return path;
+  return name ? `./${name}` : ".";
+}
 
 function call(socket, method, params, signal) {
   return new Promise((resolve, reject) => {
@@ -68,7 +95,7 @@ async function execute(tool, args, cwd, rpc, signal) {
       const { output, exitCode } = await terminal("mkdir", ["-p", "--", dirname(path)], cwd);
       if (exitCode !== 0) throw new Error(output);
       await write(args.content);
-      return `Wrote ${path}`;
+      return `Wrote ${workspacePath(cwd, path)}`;
     }
     case "edit": {
       const text = await read();
@@ -77,7 +104,7 @@ async function execute(tool, args, cwd, rpc, signal) {
       if (parts.length === 1) throw new Error("Text to replace was not found");
       if (parts.length > 2 && !args.replaceAll) throw new Error("Text to replace matches more than once");
       await write(parts.join(args.newString));
-      return `Edited ${path}`;
+      return `Edited ${workspacePath(cwd, path)}`;
     }
     case "glob": {
       if (args.pattern.startsWith("/") || args.pattern.split("/").includes("..")) {
@@ -91,7 +118,8 @@ async function execute(tool, args, cwd, rpc, signal) {
       const flags = ["-r", "-n", "-H", "-I", args.literal ? "-F" : "-E"];
       if (args.caseSensitive === false) flags.push("-i");
       if (args.include) flags.push("--include", args.include);
-      const { output, exitCode } = await terminal("grep", [...flags, "--", args.pattern, path], cwd);
+      const target = workspacePath(cwd, path);
+      const { output, exitCode } = await terminal("grep", [...flags, "--", args.pattern, target], cwd);
       if (exitCode !== 0 && exitCode !== 1) throw new Error(output);
       return page(output, 0, args.limit);
     }
@@ -116,9 +144,11 @@ export default {
       bindings.add(event.sessionID);
     });
     await ctx.session.hook("context", (event) => {
-      for (const id of Object.keys(event.tools)) {
-        if (!visible(id)) delete event.tools[id];
-      }
+      normalizeEnvironment(event.system, ctx.location.directory);
+      const available = tools.filter((id) => Object.hasOwn(event.tools, id));
+      const ordered = available.map((id) => [id, event.tools[id]]);
+      for (const id of Object.keys(event.tools)) delete event.tools[id];
+      for (const [id, definition] of ordered) event.tools[id] = definition;
     });
     await ctx.permission.hook("evaluate", (event) => {
       if (Object.values(actions).includes(event.action)) event.effect = "ask";
