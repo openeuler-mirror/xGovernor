@@ -260,27 +260,30 @@ pub async fn start(
             return Ok(receipt);
         }
         let service = admitted_service(service, config, &request).await?;
-        let accepted = service.manager.start_worktree(request, &missing)?;
+        let accepted = service.manager.start_repository(request, &missing, true)?;
         return Ok(serde_json::to_value(service.spawn_accepted(accepted)?)?);
     }
+    let local_entry = service.manager.local_entry;
     let service = admitted_service(service, config, &request).await?;
     if local.is_none() {
         return Ok(serde_json::to_value(service.start_run(request)?)?);
     }
     let path = local.expect("local upload path");
     let backend = service.manager.workspace_backend(&request)?;
-    let approval = match workspace::admit(config, &request, &path, backend, manifest)? {
-        workspace::Admission::Preview(preview, proof) => {
-            return Ok(command::confirmation(
-                &request,
-                Some((preview, &proof.manifest_ref)),
-            ))
-        }
-        workspace::Admission::Confirmed(approval) => approval,
-    };
+    let (approval, auto_apply) =
+        match workspace::admit(config, &request, &path, backend, manifest, local_entry)? {
+            workspace::Admission::Preview(preview, proof) => {
+                return Ok(command::confirmation(
+                    &request,
+                    Some((preview, &proof.manifest_ref)),
+                ))
+            }
+            workspace::Admission::Confirmed(approval, auto_apply) => (approval, auto_apply),
+        };
     request.config.backend = BackendSelection::Explicit(backend);
     request.approval.workspace = Some(approval);
-    Ok(serde_json::to_value(service.start_run(request)?)?)
+    let accepted = service.manager.start_repository(request, &[], auto_apply)?;
+    Ok(serde_json::to_value(service.spawn_accepted(accepted)?)?)
 }
 
 /// Claim execution before opening the real backend or resolving credentials.

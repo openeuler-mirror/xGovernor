@@ -50,7 +50,7 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
   - 批次模式在两批之间检查早停，异步模式在节点完成和 Author 空闲后检查。评分必须来自最新 Oracle，且 Author 没有待合并、待处理的反馈或进行中的更新。Challenge 和版本重测优先。异步早停会清空队列、请求取消其余 Solver 和评分任务，等任务结束和分支释放后，从全树已接纳的合格满分节点中选点。宿主无法取消时等待自然结束，丢弃迟到结果。Author 更新失败后，本次运行不再触发满分早停。
   - 组合示例：`xg-go run "<目标>" --param search_policy=versioned --param fork_policy=pre_write --param challenge=true --param challenge_mode=any_pass`
 
-本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端默认跟随 MCTS 运行，结束时显示结果和补丁位置。使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离后，可用下方状态命令接回任意算法的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，worktree 的改动应用到其工作区且不提交，未初始化时会列出路径供确认。
+本机 Git 仓库默认使用 worktree，受理后返回运行 ID。运行在后台进行，关闭终端不影响运行。终端默认跟随 MCTS 运行，结束时显示结果和补丁位置。使用 `--detach` 可只打印受理回执。按 Ctrl-C 脱离后，可用下方状态命令接回任意算法的运行。重复执行同一条命令会发起新的运行。已检出的 submodule 内容按普通文件参与运行，未初始化时会列出路径供确认。
 
 需要完整控制时，也可以用 JSON 请求发起：`xg-go run --request request.json`，格式见[示例请求](../orchestration/cli/examples/generic-request.json)。上传本机仓库时仍需确认上传文件。
 
@@ -85,7 +85,9 @@ Agent 达到模型输出额度时记录 `model_output_limit`。失败前收到�
 
 需要在 E2B 沙箱运行本机仓库时，用 JSON 请求显式选择 `config.backend: {"selection":"explicit","backend":"e2b"}`。上传前请核对文件清单、排除项和警告。
 
-确认只对当时的文件和上传目标有效。文件或目标有变化，或者更换了 E2B 密钥、批准密钥，需要重新确认。脚本可以用请求文件取得预览。
+预览会说明补丁的去向。从本机命令行或本机 stdio MCP 上传 Git 检出根目录时，一次确认就会授权上传文件，并在运行成功后把选中的补丁应用到该目录。
+
+确认只对当时的文件、上传目标和补丁处理方式有效。文件或目标有变化，或者更换了 E2B 密钥、批准密钥，需要重新确认。脚本可以用请求文件取得预览。
 
 ```sh
 xg-go run --request request.json --json </dev/null
@@ -127,9 +129,15 @@ OpenCode 在每次启动时读取这些变量；xiaoO 在安装插件时读取�
 - `xg-go export RUN_ID --output run.json`：导出事件、结果、选择依据和补丁，不含 `workspace.tar`。
 - `xg-go view`：打开回放查看器。端口、SSH 转发、共享和 JSON 导入方式见[回放查看器](viewer.md)。
 
-worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新文件作为起点。结束时先检查再应用选中补丁，原仓库的 HEAD 和暂存区保持不变。如果补丁有冲突，工作区保持原样，结果会显示 Git 原因和补丁位置。
+worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新文件作为起点。
 
-会话中的运行以会话工作区为补丁根，仓库在 `repo/` 下时用 `git apply -p2` 应用。
+在本机通过命令行、stdio MCP 或使用它们的插件运行 Git 仓库时，worktree 和 E2B 都会在运行成功后先检查再应用选中的补丁。停止跟随不影响这一步。原仓库的 HEAD 和暂存区保持不变。如果补丁有冲突，工作区保持原样，结果会显示 Git 原因和补丁位置。
+
+通过 HTTP 或会话服务启动的运行只交付补丁。会话工作区中的补丁副本表示文件已送达。以会话工作区为补丁根、仓库在 `repo/` 下时，可在仓库中手动应用补丁。
+
+```sh
+git apply -p2 ../.xg-go/runs/RUN_ID/selected.patch
+```
 
 ## 取消与清理
 

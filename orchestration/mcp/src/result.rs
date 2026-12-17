@@ -48,11 +48,9 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient, writeback: &Value) -
             };
             patch = format!("{recorded}. Patch unavailable.");
         }
-        (
-            Some(PatchApplication::NotAttempted),
-            PatchView::Delivered { bytes: 1.. } | PatchView::Omitted { .. },
-        ) if status != RunStatus::Failed => patch
-            .push_str(". Only local Git sources with the worktree backend apply automatically."),
+        (Some(PatchApplication::NotAttempted), PatchView::Unregistered) => {
+            patch = "Application not attempted.".into();
+        }
         _ => {}
     }
     let cursor = reply.next_sequence;
@@ -61,11 +59,10 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient, writeback: &Value) -
         RunStatus::Interrupted if run.patch_application.is_some() => {
             format!("Interrupted: {reason}\n{patch}")
         }
-        // Worktree admission requires a local Git checkout.
-        RunStatus::Interrupted if run.backend == Some(BackendKind::Worktree) => {
+        RunStatus::Interrupted => {
             format!("Interrupted: {reason}\nApplication unknown. Check the source workspace.")
         }
-        RunStatus::Failed | RunStatus::Cancelled | RunStatus::Interrupted => {
+        RunStatus::Failed | RunStatus::Cancelled => {
             format!("{status:?}: {reason}\nThis run applied no changes to the source repository.")
         }
         _ => return format!("{status:?} · Run {id} · next_sequence={cursor}"),

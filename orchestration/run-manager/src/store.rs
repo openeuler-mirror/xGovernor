@@ -115,6 +115,7 @@ impl ProcessIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
+    auto_apply: bool,
     request: StartRequest,
     summary: RunSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,12 +354,13 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn start_worktree(
+    pub(crate) fn start_repository(
         &self,
         request: StartRequest,
         missing: &[String],
+        auto_apply: bool,
     ) -> Result<StartResponse> {
-        self.start_checked(request, None, missing, &mut false)
+        self.start_checked(request, None, missing, auto_apply, &mut false)
     }
 
     pub(crate) fn accept(
@@ -367,7 +369,7 @@ impl RunManager {
         hosted_root: Option<crate::entry::hosted::HostedRoot>,
     ) -> std::result::Result<StartResponse, HostedStartError> {
         let mut commit_attempted = false;
-        self.start_checked(request, hosted_root, &[], &mut commit_attempted)
+        self.start_checked(request, hosted_root, &[], false, &mut commit_attempted)
             .map_err(|error| {
                 if commit_attempted {
                     HostedStartError::Uncertain(error)
@@ -401,6 +403,7 @@ impl RunManager {
         request: StartRequest,
         hosted_root: Option<crate::entry::hosted::HostedRoot>,
         missing: &[String],
+        auto_apply: bool,
         commit_attempted: &mut bool,
     ) -> Result<StartResponse> {
         crate::entry::validate_start_request(&request)?;
@@ -491,6 +494,7 @@ impl RunManager {
             summary = crate::redaction::text(summary, &self.secrets);
         }
         let record = Record {
+            auto_apply,
             summary: RunSummary {
                 patch_application: None,
                 run_id: Uuid::new_v4().to_string(),
@@ -746,11 +750,8 @@ impl RunManager {
                     .iter()
                     .any(|artifact| artifact.artifact_id == "selected.patch")
                 {
-                    if let (
-                        RunStatus::Completed,
-                        Some(BackendKind::Worktree),
-                        CodeSource::LocalRepository { path },
-                    ) = (status, record.summary.backend, &record.request.code_source)
+                    if let (RunStatus::Completed, true, CodeSource::LocalRepository { path }) =
+                        (status, record.auto_apply, &record.request.code_source)
                     {
                         let patch = self.root.join(run_id).join("selected.patch");
                         let applied = crate::application::apply(path, &patch, &self.secrets);
@@ -1455,6 +1456,9 @@ fn selected_verification(
 }
 
 fn mark_interrupted(record: &mut Record) {
+    if !record.auto_apply {
+        record.summary.patch_application = Some(PatchApplication::NotAttempted);
+    }
     record.summary.status = RunStatus::Interrupted;
     record.summary.cleanup = CleanupStatus::Unknown;
     record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
@@ -1710,6 +1714,7 @@ mod tests {
                 None,
             )?;
             let record = Record {
+                auto_apply: false,
                 summary: RunSummary {
                     patch_application: None,
                     run_id: id.into(),

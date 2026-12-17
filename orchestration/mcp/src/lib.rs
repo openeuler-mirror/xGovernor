@@ -176,7 +176,7 @@ impl<C: RunClient> McpServer<C> {
                         .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Local worktree runs can apply changes without committing. Check the outcome and ask before manual application. Summarize terminal results briefly. Host tools may truncate or compact long answers."
+                    "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Local Git checkouts can receive uncommitted changes from worktree or E2B runs. Check the outcome and ask before manual application. Summarize terminal results briefly. Host tools may truncate or compact long answers."
                 })
             }
             "ping" => json!({}),

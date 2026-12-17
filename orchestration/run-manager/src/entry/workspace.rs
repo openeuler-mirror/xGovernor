@@ -32,6 +32,7 @@ struct Preview {
     target: BackendTarget,
     archive: String,
     manifest: String,
+    auto_apply: bool,
 }
 
 struct ResolvedTarget {
@@ -50,7 +51,7 @@ pub(super) struct Upload {
 
 pub(super) enum Admission {
     Preview(Value, WorkspaceApproval),
-    Confirmed(WorkspaceApproval),
+    Confirmed(WorkspaceApproval, bool),
 }
 
 fn mismatch() -> RunError {
@@ -303,6 +304,7 @@ pub(super) fn admit(
     path: &Path,
     kind: BackendKind,
     manifest: Option<&str>,
+    local_entry: bool,
 ) -> Result<Admission> {
     let (allowed, git_roots) = allowed_roots(path)?;
     let key = signing_key(config)?;
@@ -312,6 +314,7 @@ pub(super) fn admit(
         &key,
     )?
     .target;
+    let auto_apply = || local_entry && crate::application::check_checkout_root(path).is_ok();
     if let Some(token) = manifest {
         let preview = load_preview(config, request, &key, token, &allowed, &target)?;
         let approval = WorkspaceApproval {
@@ -326,7 +329,10 @@ pub(super) fn admit(
             &git_roots,
             config.limits.workspace,
         )?;
-        return Ok(Admission::Confirmed(approval));
+        if preview.auto_apply != auto_apply() {
+            return Err(mismatch().into());
+        }
+        return Ok(Admission::Confirmed(approval, preview.auto_apply));
     }
 
     let package = orchestration_workspace_pack::prepare_with_limits(
@@ -344,6 +350,7 @@ pub(super) fn admit(
         target,
         archive: package.manifest().archive_sha256.clone(),
         manifest: package.binding_sha256()?,
+        auto_apply: auto_apply(),
     };
     let approval = WorkspaceApproval {
         digest: preview.archive.clone(),
@@ -356,6 +363,11 @@ pub(super) fn admit(
     )?;
     let mut response = json!({
         "backend": kind,
+        "patch": if preview.auto_apply {
+            format!("On success, apply the selected patch to {} without committing.", path.display())
+        } else {
+            "Save the selected patch for manual application.".into()
+        },
         "message": "The selected provider will receive all included files. Path exclusions do not scan file contents for secrets.",
         "manifest": package.manifest(),
     });
@@ -501,7 +513,7 @@ mod tests {
             }
         }
 
-        fn admit(&self) -> Result<Admission> {
+        fn admit(&self, local: bool) -> Result<Admission> {
             admit(
                 &self.config,
                 &self.request,
@@ -512,11 +524,12 @@ mod tests {
                     .workspace
                     .as_ref()
                     .map(|value| value.manifest_ref.as_str()),
+                local,
             )
         }
 
         fn preview(&self) -> WorkspaceApproval {
-            let Admission::Preview(_, approval) = self.admit().unwrap() else {
+            let Admission::Preview(_, approval) = self.admit(true).unwrap() else {
                 panic!("expected preview");
             };
             approval
@@ -558,16 +571,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn approval_binds_signing_key_credential_and_actual_upload_options() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut f = Fixture::new();
-        f.request.approval.workspace = Some(f.preview());
-        f.config.backends[0].e2b.as_mut().unwrap().api_url =
-            format!("http://{}", listener.local_addr().unwrap());
-
-        let manager = crate::RunManager::open(
+    fn manager(f: &Fixture) -> crate::RunManager {
+        crate::RunManager::open(
             &f.config.runs_dir,
             vec![crate::config::BackendRegistration {
                 kind: BackendKind::E2b,
@@ -589,7 +594,19 @@ mod tests {
                 },
             }],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn approval_binds_signing_key_credential_and_actual_upload_options() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut f = Fixture::new();
+        f.request.approval.workspace = Some(f.preview());
+        f.config.backends[0].e2b.as_mut().unwrap().api_url =
+            format!("http://{}", listener.local_addr().unwrap());
+
+        let manager = manager(&f);
         let id = manager.start_run(f.request.clone()).unwrap().run_id;
         super::super::run_worker(&manager, &f.config, &id)
             .await
@@ -607,6 +624,94 @@ mod tests {
         );
     }
 
+    fn confirmed_upload(local: bool) -> Result<(Fixture, String)> {
+        let mut f = Fixture::new();
+        assert!(Command::new("git")
+            .current_dir(&f.repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid"
+            ])
+            .args(["commit", "--allow-empty", "-qm", "base"])
+            .status()?
+            .success());
+        let Admission::Preview(_, proof) = f.admit(local)? else {
+            panic!("expected preview");
+        };
+        f.request.approval.workspace = Some(proof);
+        Fixture::assert_mismatch(f.admit(!local));
+        let Admission::Confirmed(approval, auto_apply) = f.admit(local)? else {
+            panic!("expected confirmation");
+        };
+        f.request.approval.workspace = Some(approval);
+        let id = manager(&f)
+            .start_repository(f.request.clone(), &[], auto_apply)?
+            .run_id;
+        Ok((f, id))
+    }
+
+    #[test]
+    fn only_local_uploads_apply_once_on_completion() -> Result<()> {
+        use PatchApplication::{Applied, NotAttempted};
+        for local in [true, false] {
+            let (f, id) = confirmed_upload(local)?;
+            let worker = manager(&f).with_run_configuration(&f.config, &id)?;
+            worker.claim(&id)?;
+            let path = f.repo.join("created");
+            fs::write(
+                worker.run_directory(&id)?.join("selected.patch"),
+                "--- /dev/null\n+++ b/created\n@@ -0,0 +1 @@\n+applied\n",
+            )?;
+            let finish = || {
+                let result = serde_json::from_value(json!({
+                    "summary":"done", "answer":"", "stop_reason":"completed", "limitations":[],
+                    "artifacts":[{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}]
+                }))?;
+                worker.finish(
+                    &id,
+                    RunStatus::Completed,
+                    CleanupStatus::Complete,
+                    Some(result),
+                )
+            };
+            finish()?;
+            assert_eq!(path.exists(), local);
+            if local {
+                fs::remove_file(&path)?;
+            }
+            finish()?;
+            let run = manager(&f).result_run(ResultRequest { run_id: id })?.run;
+            let expected = if local {
+                Applied {
+                    repository: f.repo.display().to_string(),
+                }
+            } else {
+                NotAttempted
+            };
+            assert_eq!(run.patch_application, Some(expected));
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interruption_leaves_application_unknown_only_for_eligible_uploads() -> Result<()> {
+        for local in [true, false] {
+            let (f, id) = confirmed_upload(local)?;
+            let worker = manager(&f);
+            worker.worker_exited(&id)?;
+            let run = worker.result_run(ResultRequest { run_id: id })?.run;
+            assert_eq!(run.status, RunStatus::Interrupted);
+            assert_eq!(
+                run.patch_application,
+                (!local).then_some(PatchApplication::NotAttempted)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn replaced_repository_is_rejected_before_the_replacement_is_read() {
         let mut f = Fixture::new();
@@ -618,13 +723,13 @@ mod tests {
         let original = f._dir.path().join("original");
         fs::rename(&f.repo, &original).unwrap();
         symlink(&outside, &f.repo).unwrap();
-        assert!(f.admit().is_err());
+        assert!(f.admit(true).is_err());
         assert_eq!(outside_opens.count(), 0);
 
         fs::remove_file(&f.repo).unwrap();
         fs::rename(&original, &f.repo).unwrap();
         f.request.approval.workspace = Some(f.preview());
-        assert!(matches!(f.admit().unwrap(), Admission::Confirmed(_)));
+        assert!(matches!(f.admit(true).unwrap(), Admission::Confirmed(..)));
         fs::rename(&f.repo, &original).unwrap();
         fs::rename(&outside, &f.repo).unwrap();
         assert!(Command::new("git")
@@ -633,7 +738,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        Fixture::assert_mismatch(f.admit());
+        Fixture::assert_mismatch(f.admit(true));
         Fixture::assert_mismatch(worker_upload(&f.config, &f.request));
         assert_eq!(outside_opens.count(), 0);
     }

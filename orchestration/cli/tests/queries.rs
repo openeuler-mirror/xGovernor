@@ -14,6 +14,7 @@ fn queries_read_committed_records_during_worker_write_without_backend_assembly()
                 "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
             "approval":{}},
         "summary":{"run_id":"run","status":"completed","summary":"done","backend":"e2b","cleanup":"complete"},
+        "auto_apply":false,
         "owner":null,"accepted_ms":0,"started_ms":null,"usage":{"tokens":0,"cost_microunits":0},"result":null
     });
     db.execute(
