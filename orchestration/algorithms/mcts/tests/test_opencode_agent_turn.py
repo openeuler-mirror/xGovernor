@@ -254,7 +254,7 @@ class AgentTurnExecTests(unittest.TestCase):
             _git(source, "add", ".")
             _git(source, "commit", "-m", "Add existing checks")
             sessions = FakeSessionApi(assistant_reply="solver: patch applied")
-            adapter = OpenCodeAdapter(session_api=sessions)
+            adapter = OpenCodeAdapter(session_api=sessions, profiles=load_agent_profiles("generic"))
             waiter = _WaitHost(adapter)
             state = adapter.create_root_snapshot(repo=str(source), output_dir=str(root / "out"))
 
@@ -328,7 +328,14 @@ class AgentTurnExecTests(unittest.TestCase):
 
             with patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False):
                 strategy.initialize(_Exec())
-            sessions.on_wait = None
+            solver_worktrees = []
+
+            def check_solver_workspace(session_id):
+                worktree = Path(sessions.sessions[session_id].directory)
+                solver_worktrees.append(worktree)
+                self.assertFalse((worktree / ORACLE_PATH).exists())
+
+            sessions.on_wait = check_solver_workspace
             self.assertIn(generated.splitlines()[1], strategy.oracle_bytes)
             self.assertEqual(strategy.oracle_version, 0)
 
@@ -374,6 +381,11 @@ class AgentTurnExecTests(unittest.TestCase):
             )
             self.assertTrue(all(not call.kwargs["inherit_history"] for call in fork.call_args_list))
             self.assertEqual(expansion2.score, 1.0)
+            self.assertEqual(len(solver_worktrees), 2)
+            for worktree, result in zip(solver_worktrees, (expansion, expansion2)):
+                self.assertFalse((worktree / ORACLE_PATH).exists())
+                self.assertFalse(_git(adapter.private_repo, "ls-tree", "--name-only",
+                                      adapter.states[result.state_id].commit, "--", ORACLE_PATH))
             diff = _git(
                 adapter.private_repo, "diff", "--binary",
                 adapter.states[state].commit, adapter.states[expansion2.state_id].commit,
@@ -388,10 +400,11 @@ class AgentTurnExecTests(unittest.TestCase):
             self.assertEqual((source / "verify.sh").read_bytes(), root_check)
             self.assertEqual(stale.read_text(), "echo 'FAIL previous goal'\n")
             prompt_calls = [c for c in sessions.calls if c[0] == "prompt"]
-            self.assertTrue(
-                any("Verification result" in c[1]["text"] for c in prompt_calls),
-                prompt_calls,
-            )
+            self.assertTrue(prompt_calls[-1][1]["text"].startswith(
+                "Continue the previous attempt based on the verification results below.\n\n"
+            ))
+            self.assertIn("PASS current goal", prompt_calls[-1][1]["text"])
+            self.assertNotIn(task.issue_text(), prompt_calls[-1][1]["text"])
 
     def test_spec_exposes_selector_and_search_trace_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,9 +432,17 @@ class AgentTurnExecTests(unittest.TestCase):
             self.assertTrue(initial.endswith(
                 "\n\nFix the issue\n\nWork inside the repository with the tools available to you."
             ))
-            followup = prompts_for(task).step_solver({"feedback": "FAIL example"})
-            self.assertIn("Repository: .", followup)
-            self.assertIn("FAIL example", followup)
+            followup = prompts_for(task).step_solver({
+                "feedback": "0.5",
+                "pytest_output": "PASS build\nFAIL example expected 42, got 0\n",
+            })
+            self.assertEqual(compose_profile_prompt(followup, profiles["solver-step"]), (
+                "Continue the previous attempt based on the verification results below.\n\n"
+                "score=0.5\n\nPASS build\nFAIL example expected 42, got 0\n\n"
+                "Fix the product code if necessary.\n"
+                "If you identify a checker defect, report it to the Author using <query>.\n\n"
+                "Keep the original task requirements."
+            ))
             author = compose_profile_prompt(prompts_for(task).init_author(), profiles["author-init"])
             self.assertIn(f"./{ORACLE_PATH}", author)
             self.assertTrue(author.endswith("\n\nTask: “Fix the issue”"))

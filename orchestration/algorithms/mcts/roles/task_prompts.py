@@ -24,26 +24,17 @@ class GenericPrompts:
 
     def step_solver(self, prior: dict[str, Any] | None = None) -> str:
         prior = prior or {}
-        feedback = str(prior.get("feedback", ""))
-        pytest_output = str(
-            prior.get("pytest_output")
-            or prior.get("feedback")
-            or "(no verification output)"
-        )
-        goal = self.task.issue_text()
-        return "\n\n".join(
-            [
-                f"Repository: {self.task.prompt_repo}",
-                "The latest verification finished with the result below. Analyze it and "
-                "continue fixing/implementing the product code.",
-                "Verification result:",
-                f"score={feedback}",
-                pytest_output,
-                "Original task:",
-                goal,
-                "Only change product code needed to satisfy the task; if the verification "
-                "itself looks wrong, report that concern to the Author instead of gaming it.",
-            ]
+        score = prior.get("feedback")
+        results = prior.get("pytest_output")
+        if results and score is not None:
+            results = f"score={score}\n\n{results}"
+        elif not results:
+            results = str(score) if score is not None else "(no verification output)"
+        return (
+            f"{results.rstrip()}\n\n"
+            "Fix the product code if necessary.\n"
+            "If you identify a checker defect, report it to the Author using <query>.\n\n"
+            "Keep the original task requirements."
         )
 
     def init_author(self, *, reference_example_paths: list[str] | None = None) -> str:

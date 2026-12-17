@@ -27,7 +27,15 @@ Read the repository as evidence. Create the script's parent directory if needed 
 - Once the script runs and reports meaningful PASS/FAIL results, finish.
 - For each check, print exactly one line:
   `PASS <name>` when it passes, or
-  `FAIL <name> <short reason>` when it fails.
+  `FAIL <name> <diagnostic>` when it fails.
+- Give the Solver enough evidence to diagnose each failure without access to
+  the checker. State the expected behavior and what actually happened. Include
+  the failing operation or product source location when available.
+- If a subprocess fails, inspect its exit status and captured output. Include
+  the relevant error or assertion in the diagnostic, even if a result file is
+  missing. Avoid generic messages like "no result" when a cause is available.
+- Keep each diagnostic on one line. Redact credentials and secrets. Do not
+  include checker source code or raw logs.
 - Exit 0 only when every check passes; otherwise exit 1.
 - Do NOT use `set -e`. Each check must run to completion and print its own
   PASS/FAIL line even when the product fails.
