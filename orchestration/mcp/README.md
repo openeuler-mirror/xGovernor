@@ -8,8 +8,30 @@ The CLI's `xg-go mcp` entry constructs `McpServer::new(client)` and calls
 Use `xg_go_command` to start a run. Send the goal and options in `command`.
 Starts also accept `start_key`, `content`, `code_source`, `config`,
 `algorithm_parameters` and `source_session`. Bound sessions supply the source.
-On `confirmation_required`, show the preview without the token. After consent,
-append `--confirm TOKEN` using `confirm_token` and repeat the same request.
+
+Generic MCTS builds the combined goal in order from the goal inside `command`,
+`config.algorithm.parameters.task.arguments.goal`, and `content`. It skips empty
+sections and keeps only the first copy of any exact duplicate. Remaining
+sections are joined with a blank line between them.
+
+Choosing an MCTS preset does not authorize an upload. A local Git worktree
+normally needs no workspace confirmation. On `confirmation_required`, show
+the preview and keep `confirm_token` private.
+
+- For uninitialized submodules, list the paths. The user can initialize them and
+  retry, or approve skipping them.
+- Before an upload, show the upload target (provider and non-sensitive
+  configuration fingerprint), included files, exclusions, and warnings from
+  `workspace.manifest`. Request a new preview if the workspace, target or
+  credentials change.
+  For uploads, show `workspace.patch` before requesting approval and explain
+  whether approval also authorizes attempting to apply the selected patch to the
+  local checkout on success or only saving it for manual application.
+
+Only after approval, append `--confirm TOKEN` to the end of `command` using the
+returned `confirm_token` for `TOKEN`. Repeat the request with all other fields
+unchanged.
+
 For `status`, `list`, `cancel` and `result`, send only `command`. Follow with `run_follow`.
 In a bound session, query `status` once to get the latest run ID and keep it for every page.
 
