@@ -6,9 +6,19 @@ import os
 import sys
 from pathlib import Path
 
-import jsonschema
+from xgovernor_tasks.common.imports import dependency_imports
 
-from xgovernor_sdk.stdio_transport import StdioTransport
+
+def parameter_error(detail):
+    # Consume the request before returning the validator's existing error string.
+    sys.stdin.buffer.read()
+    print(json.dumps(detail))
+    sys.exit(0)
+
+
+with dependency_imports(parameter_error if __name__ == "__main__" else None):
+    import jsonschema
+    from xgovernor_sdk.stdio_transport import StdioTransport
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "resources" / "run-config-v1.schema.json"
 SCHEMA = json.loads(SCHEMA_PATH.read_text())
@@ -42,10 +52,11 @@ def normalize_parameters(layers):
 
 
 def main():
-    from xgovernor_mcts.bridge.lifecycle import RunRegistry
-    from xgovernor_mcts.bridge.server import LifecycleServer
-    from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
-    from xgovernor_tasks.common.mode import MODES
+    with dependency_imports():
+        from xgovernor_mcts.bridge.lifecycle import RunRegistry
+        from xgovernor_mcts.bridge.server import LifecycleServer
+        from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+        from xgovernor_tasks.common.mode import MODES
 
     runtime = json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())
     request = runtime["request"]
@@ -58,7 +69,8 @@ def main():
     temporary.mkdir(exist_ok=True)
     os.environ["TMPDIR"] = str(temporary)
     task_config = parameters["task"]
-    spec = MODES.get(task_config["mode"])
+    with dependency_imports():
+        spec = MODES.get(task_config["mode"])
 
     def strategy_factory(params):
         arguments = dict(task_config.get("arguments", {}))

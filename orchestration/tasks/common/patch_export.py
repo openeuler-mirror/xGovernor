@@ -110,10 +110,12 @@ def task_patch(spec, patch: str) -> str:
 
 def main() -> None:
     """Filter the backend patch from stdin for the run manager."""
-    from .mode import MODES
+    from .imports import dependency_imports
 
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    spec = MODES.all().get(mode) if mode else None
+    with dependency_imports():
+        from .mode import MODES
+        mode = sys.argv[1] if len(sys.argv) > 1 else ""
+        spec = MODES.all().get(mode) if mode else None
     patch = sys.stdin.buffer.read().decode("utf-8")
     sys.stdout.buffer.write(task_patch(spec, patch).encode("utf-8"))
 

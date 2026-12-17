@@ -1,12 +1,22 @@
 """Verify patch delivery against the workspace diff formats."""
 
+import sys
 import unittest
+from unittest.mock import patch
 
 from xgovernor_tasks.common.mode import MODES
-from xgovernor_tasks.common.patch_export import task_patch
+from xgovernor_tasks.common.patch_export import main, task_patch
 
 
 class PatchExportTest(unittest.TestCase):
+    def test_missing_module_during_task_discovery(self):
+        with patch.object(sys, "argv", ["patch_export", "generic"]), patch(
+            "importlib.import_module", side_effect=ModuleNotFoundError(name="_ctypes")
+        ), self.assertRaises(SystemExit) as failure:
+            main()
+        for detail in ("ctypes", sys.executable, "xg-go check"):
+            self.assertIn(detail, str(failure.exception))
+
     def test_generic_patch_excludes_cache_and_private_directories(self):
         def added(path):
             return (
