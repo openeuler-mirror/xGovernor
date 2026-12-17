@@ -24,11 +24,12 @@ def _read(path, limit=-1):
     """Bytes of a regular file inside the run directory; symlinks count as missing."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except (FileNotFoundError, OSError):
+    except OSError:
+        return None
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
         return None
     with os.fdopen(descriptor, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            return None
         return handle.read(limit)
 
 
@@ -40,13 +41,17 @@ def _size(path):
     return status.st_size if stat.S_ISREG(status.st_mode) else None
 
 
+def _invalid_constant(value):
+    raise ValueError(value)
+
+
 def _json(path, *, strict=False):
-    raw = _read(path)
-    if raw is None:
-        return None
     try:
-        return json.loads(raw)
-    except ValueError:
+        raw = _read(path)
+        if raw is None:
+            return None
+        return json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
+    except (OSError, ValueError):
         if strict:
             raise UnsupportedRecord(path.parent.name) from None
         return None
@@ -78,11 +83,11 @@ def _events(path, after, last, offset):
             if not line.strip():
                 continue
             try:
-                event = json.loads(line)
+                event = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
             except ValueError:
                 return events, position
             sequence = event.get("sequence", 0) if isinstance(event, dict) else 0
-            if isinstance(last, int) and sequence > last:
+            if type(sequence) is not int or (isinstance(last, int) and sequence > last):
                 return events, position
             if sequence > after:
                 events.append(event)
@@ -104,6 +109,8 @@ def run_directory(runs_dir, run_id):
 
 def _task(request):
     source = (request or {}).get("code_source") or {}
+    if not isinstance(source, dict):
+        return None
     kind = source.get("kind")
     if kind == "task":
         return f"{source.get('task')}: {source.get('reference')}"
@@ -127,6 +134,8 @@ def list_runs(runs_dir):
         if not isinstance(state, dict) or "patch_view" not in state:
             continue
         request = _json(Path(entry.path) / "config.json")
+        if not isinstance(request, dict):
+            request = {}
         modified = max(
             os.lstat(Path(entry.path) / name).st_mtime
             for name in ("state.json", "events.jsonl")
@@ -137,7 +146,7 @@ def list_runs(runs_dir):
             "status": state.get("status"),
             "summary": state.get("summary"),
             "backend": state.get("backend"),
-            "goal": (request or {}).get("goal"),
+            "goal": request.get("goal"),
             "task": _task(request),
             "updated_at": datetime.fromtimestamp(modified, timezone.utc).isoformat(),
         })
@@ -148,23 +157,35 @@ def list_runs(runs_dir):
 def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
     """Return the run record; with ``after`` only events with a larger sequence."""
     directory = run_directory(runs_dir, run_id)
+    request = _json(directory / "config.json", strict=True)
+    if not isinstance(request, dict):
+        raise UnsupportedRecord(run_id)
     omitted = []
     patch = None
     state = _json(directory / "state.json")
-    projection = (state.pop("record", None) or {}) if isinstance(state, dict) else {}
-    patch_view = state.pop("patch_view", None) if isinstance(state, dict) else None
-    if not isinstance(patch_view, dict):
+    if not isinstance(state, dict):
+        raise UnsupportedRecord(run_id)
+    projection = state.pop("record", {})
+    patch_view = state.pop("patch_view", None)
+    if not isinstance(projection, dict) or not isinstance(patch_view, dict):
         raise UnsupportedRecord(run_id)
     status, size = patch_view.get("status"), patch_view.get("bytes")
-    if status == "delivered" and include_patch:
+    if status not in ("unregistered", "damaged", "omitted", "delivered"):
+        raise UnsupportedRecord(run_id)
+    if status in ("delivered", "omitted") and (type(size) is not int or size < 0):
+        raise UnsupportedRecord(run_id)
+    if status == "delivered":
+        path = directory / "selected.patch"
         try:
-            if isinstance(size, int) and 0 <= size:
-                raw = _read(directory / "selected.patch", size + 1)
+            valid = _size(path) == size
+            if valid and include_patch:
+                raw = _read(path, size + 1)
                 if raw is not None and len(raw) == size:
                     patch = raw.decode("utf-8-sig")
+                valid = patch is not None
         except (OSError, UnicodeDecodeError):
-            pass
-        if patch is None:
+            valid = False
+        if not valid:
             status = "damaged"
             patch_view = {"status": status}
     if status == "omitted":
@@ -174,23 +195,36 @@ def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
     archive = _size(directory / "workspace.tar")
     if archive is not None:
         omitted.append({"artifact_id": "workspace.tar", "bytes": archive, "reason": "binary"})
+
     def projected(field, name):
         return projection[field] if field in projection else _json(directory / name)
+
+    result = projected("result", "result.json")
+    selection = _json(directory / "selection.json", strict=True)
+    artifacts = result.get("artifacts") if isinstance(result, dict) else None
+    if isinstance(selection, dict) and isinstance(artifacts, list) and any(
+        isinstance(item, dict) and item.get("artifact_id") == "selection.json" for item in artifacts
+    ):
+        if not result.get("answer") and isinstance(selection.get("answer"), str):
+            result["answer"] = selection["answer"]
+        limits = selection.get("limitations")
+        if not result.get("limitations") and isinstance(limits, list) and all(isinstance(x, str) for x in limits):
+            result["limitations"] = limits
 
     events, event_offset = _events(directory / "events.jsonl", after, projection.get("last_sequence"), offset)
     return {
         "format": FORMAT,
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "run": state,
-        "request": _json(directory / "config.json", strict=True),
+        "request": request,
         "usage": projected("usage", "usage.json"),
-        "result": projected("result", "result.json"),
+        "result": result,
         "failure": projected("failure", "failure.json"),
         "events": events,
         "event_offset": event_offset,
-        "selection": _json(directory / "selection.json"),
+        "selection": selection,
         "patch": patch,
         "patch_view": patch_view,
-        "cleanup": _json(directory / "cleanup.json"),
+        "cleanup": _json(directory / "cleanup.json", strict=True),
         "omitted": omitted,
     }

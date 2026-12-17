@@ -22,7 +22,8 @@ const events = [
   ev("selection", { candidate_ids: ["m"], reason: "best" }),
   ev("lifecycle", { status: "completed", summary: "done", cleanup: "complete" }),
 ];
-const record = R.normalize({ format: R.FORMAT, events: events.slice().reverse(), extra_field: { kept: true } });
+const header = { format: R.FORMAT, request: {}, patch_view: { status: "unregistered" } };
+const record = R.normalize({ ...header, events: events.slice().reverse(), extra_field: { kept: true } });
 
 test("projecting successive pages preserves the same tree as replaying the complete record", () => {
   const state = R.project({ events: [] });
@@ -39,13 +40,43 @@ test("a retest without a separate score supplies the current best", () => {
 });
 
 const stateFile = (patch_view = { status: "unregistered" }) => JSON.stringify({ run_id: "r", status: "completed", patch_view });
+const files = { "state.json": stateFile(), "config.json": "{}" };
+
+test("missing configuration and broken record JSON prevent directory replay", () => {
+  assert.throws(() => R.fromFiles({ "state.json": stateFile() }));
+  for (const name of ["config.json", "selection.json", "cleanup.json"]) {
+    assert.throws(() => R.fromFiles({ ...files, [name]: "{broken" }));
+  }
+});
+
+test("directory replay lists omitted files without reading their bodies", async () => {
+  const view = { status: "omitted", bytes: 25 };
+  const rec = await R.readDirectory({
+    "state.json": new Blob([stateFile(view)]), "config.json": new Blob(["{}"]),
+    "selected.patch": { size: 25 }, "workspace.tar": { size: 10 },
+  });
+  assert.equal(rec.patch, null);
+  assert.deepEqual(rec.omitted, [
+    { artifact_id: "selected.patch", bytes: 25, reason: "size_limit" },
+    { artifact_id: "workspace.tar", bytes: 10, reason: "binary" },
+  ]);
+});
+
+test("only deferred requests may lack a delivered patch body", () => {
+  const update = { ...header, patch_view: { status: "delivered", bytes: 0 }, patch: null };
+  const pending = R.normalize(update, { deferPatch: true });
+  assert.equal(pending.patch_view.status, "delivered");
+  assert.equal(R.merge(pending, { ...update, patch: "" }).patch, "");
+  assert.equal(R.normalize(update).patch_view.status, "damaged");
+});
 
 test("checks projected patch byte length and UTF-8 before delivery", () => {
   const state = JSON.stringify({ patch_view: { status: "delivered", bytes: 2 } });
-  const read = (bytes) => R.fromFiles({ "state.json": state, "selected.patch": bytes });
+  const read = (bytes) => R.fromFiles({ ...files, "state.json": state, "selected.patch": bytes });
   assert.equal(read(Buffer.from("é")).patch, "é");
   const bomPatch = Buffer.from("\ufeff\ufeff+change\n");
   const withBOM = R.fromFiles({
+    ...files,
     "state.json": JSON.stringify({ patch_view: { status: "delivered", bytes: bomPatch.length } }),
     "selected.patch": bomPatch,
   });
@@ -60,13 +91,13 @@ test("checks projected patch byte length and UTF-8 before delivery", () => {
 });
 
 test("reads the standalone result from a run directory", () => {
-  const rec = R.fromFiles({ "state.json": stateFile(), "result.json": '{"answer":"a"}' });
+  const rec = R.fromFiles({ ...files, "result.json": '{"answer":"a"}' });
   assert.equal(rec.result.answer, "a");
 });
 
 test("a failed revision retains the published oracle and closes its challenge", () => {
   sequence = 0;
-  const run = R.normalize({ format: R.FORMAT, events: [
+  const run = R.normalize({ ...header, events: [
     mcts("author_round", { node_id: "author", round: 0, phase: "completed", revision: 0 }),
     mcts("challenge_started", { parent_id: "root", revision: 0 }),
     mcts("author_round", { node_id: "author", round: 1, phase: "started", base_revision: 0, reason: "Full-score challenge" }),

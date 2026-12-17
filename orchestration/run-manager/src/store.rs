@@ -921,6 +921,7 @@ impl RunManager {
         let unsupported = || format!("Unsupported run record ({})", record.summary.run_id);
         let mut request = export::read_optional_json(&directory.join("config.json"))
             .map_err(|_| unsupported())?
+            .filter(serde_json::Value::is_object)
             .ok_or_else(unsupported)?;
         crate::redaction::value(&mut request, &self.secrets);
         Ok(request)

@@ -24,27 +24,20 @@ pub(crate) fn selected_patch(
     limit: Option<u64>,
 ) -> (PatchView, Option<String>) {
     let (view, file) = patch_file(directory, result, limit);
-    let Some(file) = file else {
+    let (PatchView::Delivered { bytes }, Some(file)) = (&view, file) else {
         return (view, None);
     };
     let mut buffer = Vec::new();
-    let read = match limit {
-        Some(limit) => file.take(limit.saturating_add(1)).read_to_end(&mut buffer),
-        None => (&file).read_to_end(&mut buffer),
-    };
-    if read.is_err() {
+    let read = file.take(bytes.saturating_add(1)).read_to_end(&mut buffer);
+    if read.is_err() || buffer.len() as u64 != *bytes {
         return (PatchView::Damaged, None);
-    }
-    let bytes = buffer.len() as u64;
-    if limit.is_some_and(|limit| bytes > limit) {
-        return (PatchView::Omitted { bytes }, None);
     }
     match String::from_utf8(buffer) {
         Ok(mut text) => {
             if text.starts_with('\u{feff}') {
                 text.replace_range(..'\u{feff}'.len_utf8(), "");
             }
-            (PatchView::Delivered { bytes }, Some(text))
+            (view, Some(text))
         }
         Err(_) => (PatchView::Damaged, None),
     }
@@ -79,6 +72,20 @@ fn patch_file(
         return (PatchView::Damaged, None);
     };
     let bytes = metadata.len();
+    // A projection cannot register a patch, but it can reveal damage even
+    // when the remaining bytes still form valid UTF-8.
+    let published = read_optional_json(&directory.join("state.json"))
+        .ok()
+        .flatten()
+        .filter(|state| state["run_id"].as_str() == directory.file_name().and_then(|s| s.to_str()))
+        .and_then(|state| serde_json::from_value(state.get("patch_view")?.clone()).ok());
+    match published {
+        Some(PatchView::Damaged) => return (PatchView::Damaged, None),
+        Some(PatchView::Delivered { bytes: expected }) if expected != bytes => {
+            return (PatchView::Damaged, None);
+        }
+        _ => {}
+    }
     if limit.is_some_and(|limit| bytes > limit) {
         (PatchView::Omitted { bytes }, None)
     } else {

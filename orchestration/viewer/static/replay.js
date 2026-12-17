@@ -4,8 +4,8 @@
   "use strict";
 
   const FORMAT = "urn:xgovernor:run-record:1";
-  const UNSUPPORTED_RECORD = "不支持的运行记录：请用原版本打开，或打开 xg-go export 导出的记录";
-  const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch"];
+  const UNSUPPORTED_RECORD = "无法打开运行记录，请检查文件是否完整、格式是否正确。";
+  const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch", "workspace.tar"];
   const TERMINAL = new Set(["completed", "cancelled", "failed", "interrupted"]);
   const STATUS_TEXT = {
     accepted: "已接受", running: "运行中", cancelling: "取消中", completed: "已完成",
@@ -24,94 +24,127 @@
   const NODE_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
   const label = (table, key) => (key == null ? "—" : table[key] || String(key));
 
-  function parseLines(text) {
+  function parseLines(text, last) {
     const events = [];
-    for (const line of String(text).split("\n")) {
+    const lines = text.split("\n");
+    lines.pop(); // The writer may still be appending the final line.
+    for (const line of lines) {
       if (!line.trim()) continue;
-      try { events.push(JSON.parse(line)); } catch (_) { break; }
+      let event;
+      try { event = JSON.parse(line); } catch (_) { break; }
+      const sequence = event?.sequence ?? 0;
+      if (!Number.isInteger(sequence) || (Number.isInteger(last) && sequence > last)) break;
+      if (sequence > 0) events.push(event);
     }
     return events;
   }
 
-  function parseJson(text) {
-    if (text === undefined || text === null) return null;
-    try { return JSON.parse(text); } catch (_) { return null; }
+  function parseJson(text, strict = false) {
+    if (text === undefined) return null;
+    try { return JSON.parse(text); } catch (_) {
+      if (strict) throw new Error(UNSUPPORTED_RECORD);
+      return null;
+    }
   }
 
-  // Build a record from the text of run-directory files keyed by file name.
-  function fromFiles(files) {
-    const run = parseJson(files["state.json"]);
-    const projection = run?.record || {};
-    let patchView = run?.patch_view;
-    if (!patchView) throw new Error(UNSUPPORTED_RECORD);
-    let patch = null;
-    if (patchView.status === "delivered") {
-      const bytes = files["selected.patch"];
-      const isBuffer = bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes);
-      if (isBuffer && bytes.byteLength === patchView.bytes) {
-        try {
-          patch = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        } catch (_) {
-          // Invalid UTF-8 leaves the registered patch damaged.
-        }
+  function isObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  // File objects expose the archive size without loading its contents.
+  async function readDirectory(entry) {
+    const files = {};
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    for (const name of RECORD_FILES) {
+      const file = entry[name];
+      if (!file || name === "selected.patch") continue;
+      if (name === "workspace.tar") files[name] = file;
+      else if (name === "events.jsonl") files[name] = await file.text();
+      else {
+        try { files[name] = decoder.decode(await file.arrayBuffer()); }
+        catch (_) { files[name] = ""; }
       }
-      if (patch === null) patchView = { status: "damaged" };
     }
-    if (run && typeof run === "object") {
-      delete run.record;
-      delete run.patch_view;
+    const run = parseJson(files["state.json"]);
+    const file = entry["selected.patch"];
+    if (run?.patch_view?.status === "delivered" && file && file.size === run.patch_view.bytes) {
+      try { files["selected.patch"] = await file.arrayBuffer(); }
+      catch (_) { /* An unreadable registered patch is damaged. */ }
     }
+    return fromFiles(files, run);
+  }
+
+  function fromFiles(files, run = parseJson(files["state.json"])) {
+    const projection = run?.record === undefined ? {} : run.record;
+    const patchView = run?.patch_view;
+    if (!isObject(patchView) || !isObject(projection)) throw new Error(UNSUPPORTED_RECORD);
+    let patch = null;
+    const bytes = files["selected.patch"];
+    if (patchView.status === "delivered" && bytes?.byteLength === patchView.bytes) {
+      try { patch = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch (_) { /* Invalid UTF-8 leaves the registered patch damaged. */ }
+    }
+    delete run.record;
+    delete run.patch_view;
     const projected = (key, filename) => Object.hasOwn(projection, key) ? projection[key] : parseJson(files[filename]);
-    const events = files["events.jsonl"] !== undefined ? parseLines(files["events.jsonl"]) : [];
-    const omitted = [];
-    if (patchView.status === "omitted" || patchView.status === "damaged") {
-      omitted.push({
-        artifact_id: "selected.patch", bytes: patchView.bytes || 0,
-        reason: patchView.status === "omitted" ? "size_limit" : "damaged",
-      });
-    }
+    const archive = files["workspace.tar"];
+    const omitted = archive ? [{ artifact_id: "workspace.tar", bytes: archive.size, reason: "binary" }] : [];
     const record = {
       format: FORMAT,
       exported_at: null,
       run,
-      request: parseJson(files["config.json"]),
+      request: parseJson(files["config.json"], true),
       usage: projected("usage", "usage.json"),
       result: projected("result", "result.json"),
       failure: projected("failure", "failure.json"),
-      events: Number.isInteger(projection.last_sequence)
-        ? events.filter((event) => event.sequence <= projection.last_sequence) : events,
-      selection: parseJson(files["selection.json"]),
+      events: parseLines(files["events.jsonl"] ?? "", projection.last_sequence),
+      selection: parseJson(files["selection.json"], true),
       patch,
       patch_view: patchView,
-      cleanup: parseJson(files["cleanup.json"]),
+      cleanup: parseJson(files["cleanup.json"], true),
       omitted,
     };
+    const { result, selection } = record;
+    if (selection && Array.isArray(result?.artifacts) && result.artifacts.some((item) => item?.artifact_id === "selection.json")) {
+      if (!result.answer && typeof selection.answer === "string") result.answer = selection.answer;
+      const limits = selection.limitations;
+      if (!result.limitations?.length && Array.isArray(limits) && limits.every((item) => typeof item === "string")) {
+        result.limitations = limits;
+      }
+    }
     return normalize(record);
   }
 
   // Accept an exported record; unknown top-level fields are kept untouched.
-  function normalize(input) {
-    if (input?.format !== FORMAT) throw new Error(UNSUPPORTED_RECORD);
+  function normalize(input, { deferPatch = false } = {}) {
+    if (input?.format !== FORMAT || !isObject(input.request)) throw new Error(UNSUPPORTED_RECORD);
+    const { status, bytes } = input.patch_view ?? {};
+    if (!["delivered", "omitted", "damaged", "unregistered"].includes(status) ||
+        (["delivered", "omitted"].includes(status) && (!Number.isInteger(bytes) || bytes < 0))) {
+      throw new Error(UNSUPPORTED_RECORD);
+    }
     const record = Object.assign({}, input);
     record.events = Array.isArray(input.events) ? input.events.filter((e) => e && typeof e === "object") : [];
     record.events.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
-    if (record.result && record.selection) {
-      record.result = Object.assign({}, record.result, {
-        answer: record.result.answer || record.selection.answer,
-        limitations: record.result.limitations?.length ? record.result.limitations : record.selection.limitations,
-      });
-    }
     for (const key of ["run", "request", "usage", "result", "failure", "selection", "patch", "cleanup"]) {
       if (record[key] === undefined) record[key] = null;
     }
-    if (!Array.isArray(record.omitted)) record.omitted = [];
+    if (status !== "delivered") record.patch = null;
+    else if (!deferPatch && typeof record.patch !== "string") record.patch_view = { status: "damaged" };
+    record.omitted = (input.omitted || []).filter((item) => item.artifact_id !== "selected.patch");
+    if (record.patch_view.status === "damaged" || status === "omitted") {
+      record.omitted.unshift({
+        artifact_id: "selected.patch", bytes: status === "omitted" ? bytes : 0,
+        reason: status === "omitted" ? "size_limit" : "damaged",
+      });
+    }
     if (!record.run && record.events.length) record.run = { run_id: record.events[0].run_id || null };
     return record;
   }
 
   // Append events delivered after a cursor (follow mode); keeps sequences unique.
-  function merge(record, update) {
-    const next = normalize(Object.assign({}, record, update, { events: [] }));
+  function merge(record, update, options) {
+    const next = normalize(Object.assign({}, record, update, { events: [] }), options);
     const seen = new Set();
     const events = [];
     for (const event of record.events.concat(update.events || [])) {
@@ -669,7 +702,7 @@
 
   const api = {
     FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
-    fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
+    UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
     failedAuthorRound,
     failureMessage,
