@@ -128,6 +128,36 @@ async fn call(name: &str, arguments: impl Serialize, reply: Reply) -> Value {
 }
 
 #[tokio::test]
+async fn stdio_advertises_local_and_task_sources_with_optional_provenance() {
+    let client = LocalClient {
+        polls: AtomicUsize::new(0),
+        response: Err("unexpected query".into()),
+    };
+    let reply = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}))
+        .await
+        .unwrap();
+    let command = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "xg_go_command")
+        .unwrap();
+    let schema = &command["inputSchema"];
+    assert_eq!(schema["required"], json!(["command"]));
+    let fields = &schema["properties"];
+    assert!(fields.get("source_session").is_some());
+    let mut kinds: Vec<_> = fields["code_source"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| variant["properties"]["kind"]["enum"][0].as_str().unwrap())
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["local_repository", "task"]);
+}
+
+#[tokio::test]
 async fn command_forwards_opencode_model_in_run_config() {
     let model = json!({"providerID":"one","id":"family/alpha","variant":"high"});
     let client = LocalClient {

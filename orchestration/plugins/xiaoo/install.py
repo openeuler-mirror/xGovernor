@@ -10,8 +10,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from install_support import APPENDED_COMMAND, Installation, STATE, command_file, json_bytes, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
 
-from remote import TOKEN_ENV, remote_connection  # noqa: E402
-
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 
 
@@ -29,7 +27,6 @@ def _entry_bytes(entry) -> bytes:
 def install(config_dir: Path | None = None, *, config: Path | None = None,
             uninstall=False, algorithms: tuple[str, ...] = (),
             rollback=None, executable: Path | None = None) -> None:
-    remote = None if uninstall else remote_connection()
     root = (config_dir or Path.home() / ".config/xiaoo").expanduser().absolute()
     registration = root / "mcp.json"
     if executable is not None:
@@ -68,12 +65,9 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
         entries = tomllib.loads(toml.decode("utf-8")).get("mcp", {}).get("servers", [])
         if any(server.get("name") == "xg-go" for server in entries):
             raise ValueError("Registration stopped. Kept the existing xg-go MCP server in config.toml.")
-    if remote is None:
-        entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
-        entry["command"] = launch_command()
-        entry["args"] = [*launch_args(config), "--agent", "xiaoo"]
-    else:
-        entry = {"transport": "streamable_http", "bearer_token_env": TOKEN_ENV, **remote}
+    entry = json.loads((HERE / "mcp.json").read_text())["mcpServers"]["xg-go"]
+    entry["command"] = launch_command()
+    entry["args"] = [*launch_args(config), "--agent", "xiaoo"]
     servers["xg-go"] = entry
     data = render_skill(SKILL, algorithms)
     prompts = {commands / f"{name}.md": prompt.encode() for name, prompt in

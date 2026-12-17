@@ -1,4 +1,4 @@
-//! Shared application-layer messages for CLI, MCP and optional session callers.
+//! Shared application-layer messages for CLI and MCP callers.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -325,8 +325,8 @@ pub struct ListResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Shared application rejection, serialized identically by CLI, MCP and session
-/// callers. A rejected start has no run_id and never creates execution resources.
+/// Shared application rejection, serialized identically by CLI and MCP.
+/// A rejected start has no run_id and never creates execution resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunErrorCode {

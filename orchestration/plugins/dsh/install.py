@@ -10,8 +10,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from install_support import APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
 
-from remote import TOKEN_ENV, remote_connection  # noqa: E402
-
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 BEGIN = "# BEGIN xg-go\n"
 END = "# END xg-go\n"
@@ -42,7 +40,6 @@ def _appendable(patch: str) -> str:
 def install(config_dir: Path | None = None, *, config: Path | None = None,
             uninstall=False, algorithms: tuple[str, ...] = (),
             rollback=None, executable: Path | None = None) -> None:
-    remote = None if uninstall else remote_connection()
     default = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
     root = (config_dir or default).expanduser().absolute()
     registration = root / "cordis.patch.yml"
@@ -73,18 +70,9 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
         return
 
     template = (HERE / "cordis.patch.yml").read_text()
-    if remote is None:
-        arguments = json.dumps(launch_args(config), ensure_ascii=False)
-        template = template.replace("args: [mcp]", f"args: {arguments}", 1)
-        template = template.replace("command: xg-go\n", f"command: {json.dumps(launch_command())}\n", 1)
-    else:
-        local = "        transport: stdio\n        command: xg-go\n        args: [mcp]\n"
-        binding = [f"          {key}: {json.dumps(value)}\n" for key, value in remote["headers"].items()]
-        template = template.replace(local, (
-            f"        transport: streamable-http\n        url: {json.dumps(remote['url'])}\n"
-            f"        headers:\n          Authorization: !!js '`Bearer ${{process.env.{TOKEN_ENV}}}`'\n"
-            + "".join(binding)
-        ), 1)
+    arguments = json.dumps(launch_args(config), ensure_ascii=False)
+    template = template.replace("args: [mcp]", f"args: {arguments}", 1)
+    template = template.replace("command: xg-go\n", f"command: {json.dumps(launch_command())}\n", 1)
     supported = (name for name in algorithms if not name[:1].isdigit())
     if "xg-go-commands" in base:
         raise ValueError("Preserving existing xg-go-commands entry")

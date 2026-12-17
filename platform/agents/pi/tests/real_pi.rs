@@ -54,10 +54,6 @@ fn model(base: &str) -> ResolvedModel {
         ),
     }
 }
-fn ext() -> session_contract::SessionExtensions {
-    support::pi_runtime_ext()
-}
-
 fn real_pi_runtime() -> platform_agent_pi::PiRuntime {
     let executable = std::env::var_os("PI_TEST_EXECUTABLE").unwrap_or_else(|| "pi".into());
     let extension_dir = std::env::var_os("PI_TEST_EXTENSION_DIR")
@@ -126,7 +122,7 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
         None,
         &json!({}),
     );
-    let mut settings = ext();
+    let mut settings = support::pi_runtime_ext();
     settings.get_mut(platform_agent_pi::EXT_NAMESPACE).unwrap()["max_turns"] = json!(1);
     let start = RuntimeStartRequest {
         runtime_id: "real-model".into(),
@@ -228,7 +224,7 @@ async fn real_model_probe_start_switch_checkpoint_and_failed_switch() {
                     state: Some(checkpoint.clone()),
                     model: Some(model(&base)),
                     binding: binding.clone(),
-                    ext: ext(),
+                    ext: support::pi_runtime_ext(),
                 },
                 support::runtime_context(root).await,
             )
@@ -271,7 +267,7 @@ async fn rejected_probe_allocates_no_sandbox_and_redacts_provider_errors() {
         state: None,
         model: Some(model(&base)),
         binding: Default::default(),
-        ext: ext(),
+        ext: support::pi_runtime_ext(),
     };
     let error = probe(&real_pi_runtime(), &request).await;
     let message = format!("{error:?}");

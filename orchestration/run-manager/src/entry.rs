@@ -1,16 +1,11 @@
 //! Shared host-side admission and worker assembly.
 mod assembly;
 pub mod command;
-pub(crate) mod hosted;
 mod request;
 mod solver;
 mod workspace;
 
 pub use assembly::reap;
-pub use hosted::{
-    resume_hosted, start_hosted, E2bSnapshotOrigin, HostedRootStatus, HostedSnapshot,
-    HostedStartError,
-};
 pub use request::normalize_start_request;
 pub(crate) use request::validate_start_request;
 pub use workspace::upload_errors;
@@ -113,7 +108,6 @@ async fn admitted_service_on_path(
         },
         &request.config,
         false,
-        None,
         None,
         worktree_path(request),
     )
@@ -225,13 +219,6 @@ pub async fn start(
         .map(|token| command::verify(&request, token, worktree))
         .transpose()?
         .flatten();
-    if request.start_key.starts_with("hosted-") {
-        return Err(RunError::new(
-            RunErrorCode::InvalidRequest,
-            "start key uses a reserved namespace",
-        )
-        .into());
-    }
     if let Some(existing) = service.manager.find_start(&request.start_key)? {
         let previous = service.manager.request(&existing.run_id)?;
         let mut retry = request.clone();
@@ -447,15 +434,6 @@ async fn open_run_backend(
         solver::verify(&identity).await?;
     }
     let directory = manager.run_directory(run_id)?;
-    let seed = if execute {
-        manager
-            .hosted_root(run_id)?
-            .as_ref()
-            .map(|handoff| handoff.borrow_seed(request, descriptor))
-            .transpose()?
-    } else {
-        None
-    };
     assembly::assemble(
         descriptor,
         &identity,
@@ -468,7 +446,6 @@ async fn open_run_backend(
         },
         &request.config,
         execute,
-        seed,
         workspace_upload,
         worktree_path(request),
     )

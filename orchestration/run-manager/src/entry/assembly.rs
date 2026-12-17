@@ -28,7 +28,6 @@ pub(super) async fn assemble(
     context: CallContext,
     run_config: &orchestration_contract::run::RunConfig,
     resolve_files: bool,
-    borrowed: Option<orchestration_backend_own::BorrowedRoot>,
     upload: Option<&super::workspace::Upload>,
     local: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
@@ -200,9 +199,6 @@ pub(super) async fn assemble(
     }
     if resolve_files {
         manager.spawn_retry_loop();
-    }
-    if let Some(seed) = borrowed {
-        own.accept_borrowed_root(seed)?;
     }
     Ok(Arc::new(own))
 }

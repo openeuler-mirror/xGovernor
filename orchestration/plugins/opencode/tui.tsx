@@ -353,10 +353,9 @@ function treeSummary(status, nodes) {
 export default {
   id: "xg-go-view",
   setup(context) {
-    const local = process.env.XG_GO_MCP_URL === undefined
     const [sidebarSession, setSidebarSession] = createSignal()
     const [inspector, setInspector] = createSignal()
-    if (local) context.ui.slot({
+    context.ui.slot({
       append: "sidebar.content",
       render(input) {
         createEffect(() => {
@@ -370,7 +369,7 @@ export default {
         </Show>
       },
     })
-    if (local) context.keymap.layer(() => ({
+    context.keymap.layer(() => ({
       mode: "global",
       commands: [{
         id: "xg-go.tree", title: "查看 MCTS 树", group: "xGovernor", palette: true,
@@ -406,14 +405,14 @@ export default {
           const part = view()?.tool
           return part?.name === "xg_go_live_follow" && part.state.status === "running" && part.state.metadata?.output && part
         }
-        return <Show when={local ? view()?.id : active()?.id} keyed>{run =>
-          <Tree fg={context.theme.text.base} id={local && run} live={view()?.live} active={active()} collapsible
+        return <Show when={view()?.id} keyed>{run =>
+          <Tree fg={context.theme.text.base} id={run} live={view()?.live} active={active()} collapsible
             sidebarVisible={sidebarSession() === input.sessionID}
-            registerInspector={local ? source => {
+            registerInspector={source => {
               const entry = { ...source, session: input.sessionID }
               setInspector(entry)
               onCleanup(() => setInspector(current => current === entry ? undefined : current))
-            } : undefined}
+            }}
             height={Math.min(21, Math.max(5, Math.floor((context.renderer?.height || 32) * 0.4)))} />
         }</Show>
       },

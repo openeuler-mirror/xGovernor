@@ -12,35 +12,6 @@ from xiaoo.install import install as install_xiaoo
 
 
 class PluginOwnershipTest(unittest.TestCase):
-    def test_remote_registration_references_environment_credentials(self):
-        endpoint = "https://example.test/api/v1/sessions/runtime-1/mcp"
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-            "HOME": directory,
-            "XG_GO_MCP_URL": endpoint,
-            "XG_GO_CLIENT_ID": "lease-holder",
-            "XGOVERNOR_BEARER_TOKEN": "synthetic-credential",
-        }, clear=True):
-            root = Path(directory) / "config"
-            install_xiaoo(root)
-            config = (root / "mcp.json").read_text()
-            server = json.loads(config)["mcpServers"]["xg-go"]
-            self.assertEqual(server["url"], endpoint)
-            self.assertEqual(server["bearer_token_env"], "XGOVERNOR_BEARER_TOKEN")
-            self.assertNotIn("synthetic-credential", config)
-
-    def test_rejecting_a_remote_address_preserves_registration(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"HOME": directory}, clear=True,
-        ):
-            root = Path(directory) / "config"
-            install_xiaoo(root)
-            registration = root / "mcp.json"
-            original = registration.read_bytes()
-            os.environ["XG_GO_MCP_URL"] = "http://example.test/api/v1/mcp"
-            with self.assertRaises(ValueError):
-                install_xiaoo(root)
-            self.assertEqual(registration.read_bytes(), original)
-
     def test_package_uninstall_preserves_other_deployments_and_rolls_back_on_conflict(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"HOME": directory}, clear=True,
