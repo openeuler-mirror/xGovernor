@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -238,6 +239,7 @@ class BenchmarkStrategy:
     search_root_state_id: str | None = None
     inherit_scoring_history: bool = True
     _oracle_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _parent_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     oracle_ready: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     author_error: BaseException | None = field(default=None, init=False, repr=False)
     _memory: MemoryPool | None = field(default=None, init=False, repr=False)
@@ -528,12 +530,12 @@ class BenchmarkStrategy:
                         next_state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
                                                    idempotency_key=f"{scope}:snapshot")["state_id"]
                         staged.replace(path)
-                    self._published_oracle = (revision, published, next_state)
-                    executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
-                    executor.extension("oracle", node_id="author", revision=revision)
                     coordinator = getattr(executor, "coordinator", None)
                     if coordinator is not None:
                         coordinator.note_revision(revision)
+                    self._published_oracle = (revision, published, next_state)
+                    executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
+                    executor.extension("oracle", node_id="author", revision=revision)
 
     def start_author_worker(self, executor: "RunExecutor") -> None:
         """Start asynchronous MemoryPool consumption, falling back to sync Author."""
@@ -622,7 +624,7 @@ class BenchmarkStrategy:
         return json.dumps(delta, ensure_ascii=False)
 
     def settled_oracle_version(self) -> int | None:
-        """Called between Solver batches. Never wait for an active Author."""
+        """Check at scheduling boundaries without waiting for an active Author."""
         if not self._oracle_lock.acquire(blocking=False):
             return None
         try:
@@ -680,7 +682,9 @@ class BenchmarkStrategy:
             **options,
         )
 
-    def _score_candidate(self, executor, host, state_id, scope, oracle):
+    def _score_candidate(self, executor, host, state_id, scope, oracle, *, solver=None):
+        if solver is not None:
+            executor.coordinator.check_solver_stop()
         with candidate_rpc("host.fork"):
             branch_id = self._fork_for_scoring(executor, host, state_id, f"{scope}-fork")["branch_id"]
         with candidate_rpc("host.exec", "host.file_write"), release_branch(
@@ -688,9 +692,12 @@ class BenchmarkStrategy:
             idempotency_key=f"{scope}-release", emit=executor.emit, check=executor.check,
             discard_on_busy=True,
         ):
-            return task_ops.evaluate(
-                self.task, host, branch_id, oracle, wait_job=executor.wait_job, scorer=self.scorer,
-            )
+            wait_job = executor.wait_job
+            if solver is not None:
+                executor.coordinator.check_solver_stop()
+                wait_job = partial(wait_job, solver=solver)
+            return task_ops.evaluate(self.task, host, branch_id, oracle,
+                                     wait_job=wait_job, scorer=self.scorer)
 
     def rescore_node(self, executor: "RunExecutor", node: Node, revision: int, *, purpose="epoch_retest"):
         """Re-evaluate a completed node and return the version actually scored."""
@@ -703,7 +710,7 @@ class BenchmarkStrategy:
                 scoring_oracle = self.oracle
             result = self._score_candidate(
                 executor, executor.host, node.state_id,
-                f"{executor.context.run_id}:{node.node_id}:epoch-rescore", scoring_oracle,
+                f"{executor.context.run_id}:{node.node_id}:v{revision}:epoch-rescore", scoring_oracle,
             )
         score, feedback = float(result[0]), str(result[1])
         _evaluation(executor, self.task, node.node_id, purpose, revision, score, feedback)
@@ -801,6 +808,7 @@ class BenchmarkStrategy:
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
         executor.check()
         coordinator = getattr(executor, "coordinator", None)
+        solver = child if coordinator is not None and coordinator.pipelined else None
         pre_write_root = (
             coordinator is not None
             and coordinator.fork_policy == "pre_write"
@@ -813,7 +821,11 @@ class BenchmarkStrategy:
         replay = child.solver_input
         if replay is None:
             current_version, oracle_bytes, _ = self._published_oracle
-            if parent.parent is not None and parent.state_id and parent.oracle_version != current_version:
+            with self._parent_lock:
+                needs_retest = parent.parent is not None and parent.state_id and parent.oracle_version != current_version
+                if not needs_retest:
+                    prompt = self._prompt(parent)
+            if needs_retest:
                 child.stage = "parent_retest"
 
                 def retest_parent():
@@ -821,6 +833,7 @@ class BenchmarkStrategy:
                         executor, host, parent.state_id,
                         f"{executor.context.run_id}:{child.node_id}:parent-retest",
                         oracle_bytes if snapshot_oracle else self.task.oracle_host_path,
+                        solver=solver,
                     )
                     _evaluation(executor, self.task, parent.node_id, "parent_retest", current_version,
                                 float(result[0]), str(result[1]))
@@ -830,10 +843,13 @@ class BenchmarkStrategy:
                 try:
                     result = gate.run(parent.state_id, current_version, retest_parent) if gate is not None else retest_parent()
                 except ExpansionFailed as exc:
-                    parent.record_retest_failure(current_version, exc, "parent_retest", executor.extension)
+                    with self._parent_lock:
+                        parent.record_retest_failure(current_version, exc, "parent_retest", executor.extension)
                     raise
                 score, evidence = result[:2]
-                parent.record_evaluation(current_version, float(score), str(evidence), getattr(result, "passed", None))
+                with self._parent_lock:
+                    parent.record_evaluation(current_version, float(score), str(evidence), getattr(result, "passed", None))
+                    prompt = self._prompt(parent)
             if parent.parent is not None and oracle_bytes:
                 child.stage = "preparing"
                 with candidate_rpc("host.file_write"):
@@ -847,7 +863,6 @@ class BenchmarkStrategy:
                 if parent.parent is None and not parent.solution
                 else self.solver_profile
             )
-            prompt = self._prompt(parent)
             if event_driven:
                 child.stage = "snapshotting"
                 with candidate_rpc("host.snapshot"):
@@ -857,6 +872,8 @@ class BenchmarkStrategy:
         else:
             prompt, solver_profile, current_version = replay.text, replay.profile, replay.oracle_version
         executor.check()
+        if solver is not None:
+            coordinator.check_solver_stop()
         child.stage = "solving"
         executor.extension("node_stage", node_id=child.node_id, stage="solving")
         remaining = executor.operation_timeout_ms()
@@ -874,6 +891,8 @@ class BenchmarkStrategy:
                 job = executor.wait_job(receipt, on_progress=lambda event: coordinator.on_progress(child, event))
             finally:
                 child.solver_running = False
+        elif solver is not None:
+            job = executor.wait_job(receipt, solver=solver)
         else:
             job = executor.wait_job(receipt)
         harvested = harvest_triplet(job)
@@ -911,7 +930,7 @@ class BenchmarkStrategy:
             current_version, scoring_oracle, _ = self._published_oracle
         evaluation = self._score_candidate(
             executor, host, solution_snapshot["state_id"],
-            f"{executor.context.run_id}:{child.node_id}:score", scoring_oracle,
+            f"{executor.context.run_id}:{child.node_id}:score", scoring_oracle, solver=solver,
         )
         score, evidence = evaluation[:2]
         if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
@@ -921,7 +940,7 @@ class BenchmarkStrategy:
         _evaluation(executor, self.task, child.node_id, "solver", current_version, float(score), str(evidence))
         if child.stop_reason and passed is not True:
             raise ExpansionFailed(f"Solver stopped with {child.stop_reason} and its deliverable did not pass evaluation")
-        if not child.stop_reason:
+        if not child.stop_reason and solver is None:
             child.stage = "author_revision"
             self.ingest_memory(executor, harvested.get("query", ""), child.node_id)
         visible = _job_field(job, "output", "") if not child.stop_reason else ""
@@ -949,6 +968,7 @@ class RunExecutor:
         self.strategy = strategy
         mp = self.managed_parameters or {}
         self.search_policy = str(mp.get("search_policy", "default"))
+        self.scheduling_policy = str(mp.get("scheduling_policy", "auto"))
         self.fork_policy = resolve_fork_policy(self.managed_parameters)
         self.challenge = bool(mp.get("challenge", False))
         self.challenge_mode = str(mp.get("challenge_mode", "any_pass"))
@@ -971,6 +991,8 @@ class RunExecutor:
             else:
                 self._fork_disabled_reason = "fork_policy=dynamic but host did not grant job_progress"
                 self.fork_policy = "fixed"
+                self.scheduling_policy = "batch"
+                self._fork_disabled_reason += "; using batch scheduling"
         self.coordinator = None
         self.thread = threading.Thread(target=self.run, name=f"mcts-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
@@ -1045,9 +1067,10 @@ class RunExecutor:
             return limits.LEGACY_HOST_TIMEOUT_MS
         return configured
 
-    def wait_job(self, receipt, *, on_progress=None):
+    def wait_job(self, receipt, *, on_progress=None, solver=None):
         job_id = receipt["job_id"]
         progress_sequence = 0
+        cancelling = False
         while True:
             try:
                 self.check()
@@ -1064,6 +1087,19 @@ class RunExecutor:
                     on_progress(event)
                     progress_sequence = event["sequence"]
             job = self.host.jobs.get(self.context.run_id, job_id)
+            if solver is not None and self.coordinator.solver_stop.is_set():
+                # A cancel receipt only acknowledges the request. The terminal
+                # notification permits release, even if cancellation was rejected.
+                if job.status in {"completed", "failed"}:
+                    self._record_job_usage(job_id, job)
+                    self.extension("node_stage", node_id=solver.node_id, stage="discarded",
+                                   reason="early_stop", job_id=job_id)
+                    raise ExpansionStopped("early_stop")
+                if not cancelling:
+                    cancelling = True
+                    self._cancel_interrupted_job(job_id, "MCTS early stop", "early-stop")
+                time.sleep(.01)
+                continue
             if job.status == "failed":
                 self._record_job_usage(job_id, job)
                 raise HostJobFailed(job)
@@ -1279,7 +1315,15 @@ class RunExecutor:
             raise
         return expansion
 
+    def record_discarded(self, parent, child):
+        self.extension("node_stage", node_id=child.node_id, stage="discarded", reason="early_stop")
+        self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="stopped")
+
     def record_completed(self, parent, child, expansion):
+        # In the pipeline only committed results may contribute Author findings.
+        if (self.coordinator.pipelined and not child.stop_reason and expansion.query
+                and isinstance(self.strategy, BenchmarkStrategy)):
+            self.strategy.ingest_memory(self, expansion.query, child.node_id)
         self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="completed")
         self.event("score", node_id=child.node_id, metrics={"score": expansion.score},
                    evaluation_version=f"{getattr(self.strategy, 'evaluation_version', 'benchmark-v1')}:oracle-v{expansion.oracle_version}")
@@ -1405,6 +1449,7 @@ class RunExecutor:
                 timeout_ms=self.operation_timeout_ms(),
                 should_fork=self.should_fork,
                 search_policy=self.search_policy,
+                scheduling_policy=self.scheduling_policy,
                 fork_policy=self.fork_policy,
                 challenge=self.challenge,
                 challenge_mode=self.challenge_mode,
@@ -1414,6 +1459,7 @@ class RunExecutor:
                 abort_requested=lambda: (self._initial_author_failure is not None
                                          or self._background_author_error() is not None),
                 emit=self.emit, check=self.check, on_completed=self.record_completed,
+                on_discarded=self.record_discarded,
             )
             if self.search_policy == "versioned":
                 self.coordinator.set_rescore_fn(

@@ -46,12 +46,34 @@ unknown fields. Beyond the `task` object, the search-related parameters are:
 | `max_iters` | int, required | `>= 1` | Search iteration limit. Expansion stops when `expansion_count` reaches `max_iters + 1`. |
 | `branching` | int, required | `>= 1` | Number of children frozen per expansion batch. |
 | `max_concurrent` | int, default `3` | `>= 1` | Maximum concurrently running solver jobs. |
+| `scheduling_policy` | string, default `auto` | `auto`, `async`, `batch` | Pipeline fixed-width expansions when compatible, or force the original batch scheduler with `batch`. |
 | `search_policy` | string, default `default` | `default`, `versioned` | `versioned` rescores the whole tree with the newest oracle after each Author/oracle revision and rebuilds UCT; `default` keeps the legacy per-node evaluation without a global rebuild. |
 | `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` starts one solver at the root and schedules siblings on a recognized write-tool event. |
 | `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
 | `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
-| `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop between batches when the full-score threshold is met and the Author is idle. |
+| `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop when the full-score threshold is met and the Author is idle. |
 | `early_stop_patience` | integer, default `3` | `>= 1` | A threshold of N requires one full-score Solver and at least N − 1 of its direct children scoring 1.0. |
+
+### Scheduling and early stopping
+
+`auto` and `async` pipeline fixed branching with multiple solver slots across
+Low, Medium, High and Custom runs. Single concurrency, Challenge, dynamic and
+pre-write forks keep their previous schedulers. Explicit `async` reports the
+reason for falling back. Use `--param scheduling_policy=batch` to wait for
+all siblings before expanding another parent.
+
+Each reservation spends one expansion and queues all siblings in FIFO order.
+When a slot opens, completed nodes can expand while siblings are still running.
+The scheduler prefers shallower candidates, then UCT path order with node ID
+as the tie breaker. It protects one expansion per shallower in-flight node
+before going deeper. A new `versioned` Oracle pauses dispatch, drains running
+work and rescores the tree before resuming the reserved queue.
+
+In a pipeline, `batch_id` and `round` denote logical expansion groups that
+can overlap. The `scheduler` extension records reservations, dispatches,
+wait reasons, queue and slot counts, early stopping and cleanup. Compare
+`parent_choice`, `scheduler` and `node_stage` (forking) timestamps for dispatch
+latency.
 
 New xg-go installations enable early stopping for Agent and CLI runs across
 all presets. Upgrades preserve the existing configuration. Pass
@@ -65,13 +87,17 @@ coordinator checks the tree after rescoring. In `default` mode it uses existing
 evaluations for the latest revision only.
 
 While memory merges, unread findings or an Author turn are pending, search
-continues to the next batch. A failed Author update disables early stopping for
+continues. A failed Author update disables early stopping for
 the rest of the run. On early stop, the usual selector considers eligible full
 scores across the entire tree at that revision. The `search_stopped` event
 records `early_stop_satisfied`, the triggering nodes (parent first, then its
 direct children in `consecutive_nodes`), patience, Oracle version, and used
-and remaining expansion counts. If no budget remains, the normal
-`node_budget` reason applies.
+and remaining expansion counts. Pipeline checks also run during active work.
+Once confirmed, early stopping discards queued work and requests cancellation
+of outstanding Solver turns and evaluations. It waits for terminal notifications
+before releasing branches, even when cancellation is unavailable. Late results
+are excluded. Remaining expansions may be zero if the last group was reserved
+but still running. Exhausting both work and budget yields `node_budget`.
 
 Combination rules:
 

@@ -181,12 +181,13 @@ class Coordinator:
                  branching: int = 1, clock: Clock | None = None, timeout_ms: int | None = None,
                  max_concurrent: int = 1, run: RunContext | None = None,
                  should_fork: ForkDecision | None = None, search_policy: str = "default",
+                 scheduling_policy: str = "auto",
                  fork_policy: str = "fixed", challenge: bool = False,
                  challenge_mode: str = "any_pass", observe=None,
                  early_stop_revision: Callable[[], int | None] | None = None,
                  early_stop_patience: int = 3,
                  abort_requested: Callable[[], bool] | None = None, emit=None, check=None,
-                 on_completed=None):
+                 on_completed=None, on_discarded=None):
         run_context = run_context or run
         if run_context is None: raise ValueError("run_context is required")
         self.root, self.host, self.run_context, self.step = root, host, run_context, step
@@ -205,10 +206,26 @@ class Coordinator:
         self.emit = emit
         self.check = check
         self.on_completed = on_completed
+        self.on_discarded = on_discarded
         self.should_fork = should_fork
         self.search_policy = search_policy
         self.fork_policy = fork_policy
         self.challenge = challenge
+        if scheduling_policy not in ("auto", "async", "batch"):
+            raise ValueError(f"unknown scheduling_policy: {scheduling_policy}")
+        incompatible = (
+            "challenge" if challenge else
+            "dynamic" if should_fork is not None else
+            fork_policy if fork_policy != "fixed" else
+            "max_concurrent=1" if max_concurrent == 1 else None
+        )
+        self.pipelined = scheduling_policy != "batch" and incompatible is None
+        if scheduling_policy == "async" and incompatible and emit:
+            emit("plugin.progress", {"summary": f"Async scheduling disabled: {incompatible}"})
+        self.solver_stop = threading.Event()
+        self._expanded: set[str] = set()
+        self._last_wait = None
+        self._poll_author = False
         self.challenge_mode = challenge_mode
         self.dynamic_fork_count = 0
         self._progress = SimpleQueue()
@@ -259,23 +276,32 @@ class Coordinator:
                 return [parent.node_id, *children[:needed]]
         return []
 
-    def _choose_parent(self):
-        # Both schedulers choose a parent only between batches, after Challenge
-        # and any queued epoch retests, while there is still budget to save.
-        # Patience counts nodes, and one batch can supply multiple siblings.
+    def _early_stop_ready(self) -> bool:
         if self.early_stop_revision and self.expansion_count:
             revision = self.early_stop_revision()
+            self._poll_author = revision is None and self.root.visits >= self.early_stop_patience
             if revision is not None and self._pending_epoch_revision is None:
                 self.early_stop_nodes = self._full_score_group(revision)
                 if self.early_stop_nodes:
                     self.required_revision = revision
-                    return None
+                    return True
+        return False
+
+    def check_solver_stop(self):
+        if self.solver_stop.is_set():
+            raise ExpansionStopped("early_stop")
+
+    def _choose_parent(self):
+        if self._early_stop_ready():
+            return None
         leaves = self._eligible_leaves(self.root)
         if not self.observe:
             return next(leaves, None)
-        candidates = list(leaves)
+        return self._select(list(leaves))
+
+    def _select(self, candidates):
         parent = next(iter(candidates), None)
-        if parent is not None:
+        if parent is not None and self.observe:
             self.observe("parent_choice", node_id=parent.node_id, round=self.expansion_count + 1,
                          visits=parent.visits, uct=parent.uct() if parent.visits else None,
                          candidates=[{"node_id": n.node_id, "visits": n.visits,
@@ -283,12 +309,100 @@ class Coordinator:
                                      for n in candidates])
         return parent
 
+    def _frontier(self):
+        # Traverse through partially expanded ancestors. The DFS order preserves
+        # path UCT; the stable depth sort then gives shallower leaves priority.
+        def walk(node):
+            if node.failed:
+                return
+            if node.node_id not in self._expanded and not node.pending_children and not node.children:
+                if node is self.root or (node.state_id and candidate_eligible(node, self.required_revision)):
+                    yield node
+            for child in sorted(node.children, key=lambda n: (-n.uct(), n.node_id)):
+                yield from walk(child)
+        return sorted(walk(self.root), key=lambda n: n.depth)
+
+    def _schedule_event(self, action, queue, futures, **details):
+        if not self.observe or not self.pipelined:
+            return
+        # A busy Author can be polled repeatedly without changing the queue.
+        state = (details.get("reason"), len(queue), len(futures), self.expansion_count)
+        if action == "waiting" and self._last_wait == state:
+            return
+        self._last_wait = state if action == "waiting" else None
+        self.observe("scheduler", action=action, running=len(futures), queued=len(queue),
+                     free_slots=self.max_concurrent - len(futures),
+                     remaining_expansions=self.max_expansions - self.expansion_count, **details)
+
+    def _discard_queue(self, queue):
+        while queue:
+            queue.popleft().parent.pending_children -= 1
+
+    def _fill_pipeline(self, pool, queue, futures):
+        while not self._stop_requested():
+            if any(future.done() for future in futures):
+                # Commit results before spending another reservation.
+                return
+            # A pending epoch blocks dispatch, not already-running workers. The
+            # reserved FIFO survives the barrier, including the last expansion.
+            if self._pending_epoch_revision is not None:
+                self._schedule_event("waiting", queue, futures, reason="epoch")
+                if futures:
+                    return
+                self._drain_epoch_if_ready((), ())
+                continue
+            if not (queue or futures or self.expansion_count < self.max_expansions):
+                return
+            if self._early_stop_ready():
+                self.solver_stop.set()
+                self._schedule_event("early_stop", queue, futures, cancel_requested=len(futures),
+                                     discarded=len(queue), revision=self.required_revision)
+                self._discard_queue(queue)
+                return
+            if len(futures) >= self.max_concurrent:
+                return
+            if not queue:
+                remaining = self.max_expansions - self.expansion_count
+                if not remaining:
+                    self._schedule_event("waiting", queue, futures, reason="budget")
+                    return
+                candidates = self._frontier()
+                if not candidates:
+                    self._schedule_event("waiting", queue, futures, reason="no_candidate")
+                    return
+                protected = sum(job.child.depth < candidates[0].depth for job in futures.values())
+                if remaining <= protected:
+                    self._schedule_event("waiting", queue, futures, reason="shallower_pending")
+                    return
+                parent = self._select(candidates)
+                if not self._reserve(queue, parent):
+                    return
+                self._expanded.add(parent.node_id)
+                self._schedule_event("reserved", queue, futures, node_id=parent.node_id,
+                                     batch_id=queue[0].child.batch_id, round=self.expansion_count)
+            # Serialize admission with note_revision. Do not wait on RPCs while
+            # holding the epoch lock.
+            with self._epoch_lock:
+                if self._pending_epoch_revision is not None:
+                    continue
+                job = queue[0]
+                if (job.parent is not self.root and self.search_policy == "versioned"
+                        and not candidate_eligible(job.parent, self.required_revision)):
+                    queue.popleft().parent.pending_children -= 1
+                    continue
+                future = pool.submit(self._execute_job, job)
+                futures[future] = queue.popleft()
+            self._schedule_event("dispatched", queue, futures, node_id=job.child.node_id,
+                                 batch_id=job.child.batch_id, round=job.child.search_round)
+
     def _fork_child(self, child, state_id):
-        if self._stop_requested():
+        if self._stop_requested() or self.solver_stop.is_set():
             raise ExpansionStopped("search stopped before forking")
         edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
         if child.search_round is not None:
             edge["round"] = child.search_round
+        if self.pipelined and child.batch_id is not None:
+            edge["batch_id"] = child.batch_id
         if child.fork_source:
             edge["fork_source"] = child.fork_source
         if self.observe:
@@ -337,22 +451,28 @@ class Coordinator:
         try:
             while True:
                 if self._stop_requested():
-                    queue.clear()
+                    self._discard_queue(queue)
+                elif self.pipelined:
+                    if not self.solver_stop.is_set():
+                        self._fill_pipeline(pool, queue, futures)
                 else:
                     # The final epoch runs after background revisions settle.
                     if self.expansion_count < self.max_expansions:
                         self._drain_epoch_if_ready(queue, futures)
                     self._append_requested_sibling(queue, futures)
-                self._pump(pool, queue, futures)
+                    self._pump(pool, queue, futures)
                 if not futures and not queue:
-                    if self._reserve(queue):
+                    if not self.pipelined and self._reserve(queue):
                         continue
                     break
                 if not futures:
                     continue
 
-                done, _ = wait(tuple(futures), timeout=.02 if self._event_driven else None, return_when=FIRST_COMPLETED)
-                for future in done:
+                # Recheck a settled Author even while every solver is busy.
+                poll = self.pipelined and self._poll_author and not self.solver_stop.is_set()
+                timeout = .02 if self._event_driven else .05 if poll else None
+                wait(tuple(futures), timeout=timeout, return_when=FIRST_COMPLETED)
+                for future in [f for f in futures if f.done()]:
                     job = futures.pop(future)
                     job.parent.pending_children -= 1
                     try:
@@ -360,10 +480,17 @@ class Coordinator:
                     except ExpansionStopped:
                         continue
                     except ExpansionFailed:
-                        job.parent.children.append(job.child)
+                        if not self.solver_stop.is_set():
+                            job.parent.children.append(job.child)
                         continue
                     except BaseException as exc:
                         self.record_error(exc)
+                        continue
+                    if self.solver_stop.is_set():
+                        # The turn may have finished just before the stop, while
+                        # the worker was still releasing its private branch.
+                        if self.on_discarded:
+                            self.on_discarded(job.parent, job.child)
                         continue
                     if self.first_error is not None:
                         continue
@@ -380,20 +507,26 @@ class Coordinator:
                             sibling.batch_id = job.child.batch_id
                             queue.append(_Job(job.parent, sibling))
                             job.parent.pending_children += 1
+            if self.solver_stop.is_set():
+                self._schedule_event("drained", queue, futures)
         except BaseException as exc:
             self.record_error(exc)
         finally:
+            self._discard_queue(queue)
             pool.shutdown(wait=True, cancel_futures=True)
+            for job in futures.values():
+                job.parent.pending_children -= 1
         if self.first_error is not None:
             raise self.first_error
         return best_node(self.root)
 
-    def _reserve(self, queue: deque[_Job]) -> bool:
+    def _reserve(self, queue: deque[_Job], parent: Node | None = None) -> bool:
         if self._stop_requested():
             return False
         if self.expansion_count >= self.max_expansions:
             return False
-        parent = self._choose_parent()
+        if parent is None:
+            parent = self._choose_parent()
         if parent is None or not parent.state_id:
             return False
         # Dynamic mode replaces pre-expansion: start one path, then append on events.
@@ -475,6 +608,10 @@ class Coordinator:
         started = time.monotonic()
         scored = 0
         for node in nodes:
+            if self.pipelined and self._pending_epoch_revision is not None:
+                # The next pass covers the entire tree. Avoid scoring remaining
+                # nodes twice with the newly published Oracle.
+                break
             try:
                 score, feedback, passed, scored_revision = self.rescore_fn(node, revision)
             except ExpansionFailed as exc:
@@ -583,7 +720,10 @@ class Coordinator:
                 emit=self.emit, check=self.check, clock=self.clock, discard_on_busy=True,
             ):
                 try:
+                    self.check_solver_stop()
                     exp = self.step(parent, child, self.host)
+                    if self.solver_stop.is_set():
+                        return job, exp, None
                     snap = {'state_id': exp.state_id} if exp.state_id else self._snapshot_child(child)
                 except (ExpansionFailed, ExpansionStopped):
                     raise

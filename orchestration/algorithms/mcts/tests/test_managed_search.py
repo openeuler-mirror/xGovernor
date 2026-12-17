@@ -14,8 +14,9 @@ from unittest.mock import patch
 import jsonschema
 
 from xgovernor_mcts.bridge import managed
+from xgovernor_mcts.bridge.event_validator import load_validator
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, HostJobFailed, RunExecutor
-from xgovernor_mcts.engine.mcts_coordinator import Expansion
+from xgovernor_mcts.engine.mcts_coordinator import Expansion, ExpansionStopped
 from test_memory_integration import _dedup_complete, _query
 from test_plugin_safety_gates import _params
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
@@ -77,6 +78,7 @@ class ManagedSearchTests(unittest.TestCase):
             with self.subTest(max_concurrent=concurrency):
                 completion, turns, stopped = self._run_managed_search(
                     early_stop=True, branching=2, max_iters=2, max_concurrent=concurrency,
+                    scheduling_policy="batch",
                 )
                 self.assertEqual((completion["stop_reason"], turns), ("early_stop_satisfied", 4))
                 self.assertEqual(stopped["reason"], "early_stop_satisfied")
@@ -92,6 +94,124 @@ class ManagedSearchTests(unittest.TestCase):
         completion, turns, stopped = self._run_managed_search(early_stop=True)
         self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))
         self.assertNotIn("consecutive_nodes", stopped)
+
+    def test_pipeline_cancels_only_uncommitted_solver_and_score_jobs(self):
+        # Delay the winning pair until both jobs on the other branch are live.
+        jobs, branches, events = {}, {}, []
+        active = threading.Event()
+        cancelled = threading.Event()
+        requests = set()
+
+        class Host(_RunMockHost):
+            def hold(self, kind, receipt):
+                job = self.jobs[receipt["job_id"]]
+                job.update(status="running", output="<query>discard me</query>")
+                jobs[kind] = receipt["job_id"]
+                if len(jobs) == 2:
+                    active.set()
+
+            def fork(self, state, **kwargs):
+                branch = super().fork(state, **kwargs)
+                branches[branch["branch_id"]] = kwargs["idempotency_key"].split(":")[1]
+                return branch
+
+            def agent_turn(self, branch, text, **kwargs):
+                receipt = super().agent_turn(branch, text, **kwargs)
+                self.stub.wait_job(receipt)
+                if branches[branch] == "root/c1/c0":
+                    self.hold("solver", receipt)
+                return receipt
+
+            def cancel_job(self, job_id, **kwargs):
+                requests.add(job_id)
+                if len(requests) == 2:
+                    cancelled.set()
+                return {"status": "cancelling", "job_id": job_id}
+
+        def score(host, branch, task, oracle, *, wait_job):
+            if branches[branch].startswith("root/c0/"):
+                self.assertTrue(active.wait(4))
+            if branches[branch] == "root/c1/c1":
+                receipt = host.exec(branch, ["verify"], cwd=".", timeout_ms=None, idempotency_key="score")
+                host.hold("score", receipt)
+                wait_job(receipt)
+            return 1.0, "pass"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            params = _params()
+            params["search"].update(max_iters=2, branching=2)
+            params["granted_capabilities"].append("cancel_job")
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), score)
+            run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
+                              managed_parameters={"max_concurrent": 4, "early_stop": True})
+            host = run.host = Host()
+            with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda r, t, f, **kw: f) as selector, \
+                 patch.object(strategy, "ingest_memory", wraps=strategy.ingest_memory) as ingest:
+                run.thread.start()
+                try:
+                    self.assertTrue(cancelled.wait(6), events[-3:])
+                    self.assertEqual(requests, set(jobs.values()))
+                    self.assertFalse(selector.called)
+                    for job_id in requests:
+                        self.assertIn(host.jobs[job_id]["branch_id"], host.branches)
+                    host.jobs[jobs["solver"]].update(status="failed", failure={"message": "cancelled"})
+                    host.jobs[jobs["score"]].update(status="completed")
+                    run.thread.join(5)
+                    self.assertFalse(run.thread.is_alive())
+                finally:
+                    if run.thread.is_alive():
+                        run.cancel("cleanup")
+                        run.thread.join(5)
+                self.assertFalse(ingest.called)
+                self.assertEqual(selector.call_count, 1)
+                self.assertEqual(host.branches, {"branch-root"})
+                self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+                self.assertEqual(run.coordinator.root.visits, 4)
+                self.assertEqual(run.coordinator.early_stop_nodes[0], "root/c0")
+                validator = load_validator()
+                extensions = []
+                for method, data in events:
+                    summary = data.get("summary", "")
+                    if summary.startswith("mcts.event.v1 "):
+                        event = json.loads(summary.removeprefix("mcts.event.v1 "))
+                        validator.validate(event)
+                        extensions.append(event["payload"])
+                stopped, = [p["data"] for p in extensions if p.get("name") == "search_stopped"]
+                self.assertEqual(stopped["reason"], "early_stop_satisfied")
+                self.assertEqual(stopped["remaining_expansions"], 0)
+                self.assertEqual(stopped["expansion_count"], 3)
+                self.assertEqual([p["data"]["action"] for p in extensions
+                                  if p.get("name") == "scheduler"][-2:], ["early_stop", "drained"])
+
+    def test_stop_waits_for_natural_completion_if_cancel_is_unavailable(self):
+        for granted in (True, False):
+            with self.subTest(granted=granted):
+                params = _params()
+                if granted:
+                    params["granted_capabilities"].append("cancel_job")
+                run = RunExecutor(params, None, lambda *_: None, managed_parameters={})
+                stop = threading.Event()
+                stop.set()
+                run.coordinator = SimpleNamespace(solver_stop=stop, first_error=None)
+                host = run.host = _RunMockHost()
+                host.jobs["slow"] = {"status": "running", "usage": {"total_tokens": 17}}
+                original = host.jobs.get
+                polls = 0
+
+                def get(*args):
+                    nonlocal polls
+                    polls += 1
+                    if polls == 4:
+                        host.jobs["slow"]["status"] = "completed"
+                    return original(*args)
+
+                with patch.object(host.jobs, "get", side_effect=get), \
+                     patch.object(host, "cancel_job", side_effect=RuntimeError("rejected")) as cancel, \
+                     self.assertRaisesRegex(ExpansionStopped, "early_stop"):
+                    run.wait_job({"job_id": "slow"}, solver=SimpleNamespace(node_id="slow"))
+                self.assertEqual(cancel.call_count, int(granted))
+                self.assertEqual(polls, 4)
+                self.assertEqual(run.tokens, 17)
 
     def _run_managed_search(self, *, max_iters=5, branching=1, **options):
         class BlockingTransport(MockTransport):
@@ -411,7 +531,13 @@ class ManagedSearchTests(unittest.TestCase):
                               managed_parameters={})
             host = run.host = Host()
             # Keep the final batch open until the background job is running.
-            run.record_completed = lambda *_: started.wait(5)
+            record = run.record_completed
+
+            def wait_for_background(*args):
+                record(*args)
+                self.assertTrue(started.wait(5))
+
+            run.record_completed = wait_for_background
 
             def select(root, task, fallback, **kwargs):
                 author = next(data["branch_id"] for _, data in host.calls if data.get("profile") == "author-init")
