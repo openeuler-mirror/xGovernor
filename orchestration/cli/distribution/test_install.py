@@ -209,6 +209,18 @@ $3"
             subprocess.run(["xg-go", "--config", str(config), "algorithms"],
                            check=True, env=env, capture_output=True)
 
+    def test_post_install_check_warns_without_rolling_back_plugins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, command, env, config, manifest = self.release_fixture(root)
+            binary = root / "xg-go/bin/xg-go"
+            binary.write_text(binary.read_text() + 'if [ "$3" = check ]; then echo missing-dependency >&2; exit 1; fi\n')
+            publish("a" * 40)
+            result = subprocess.run([*command[:-1], "--agent", "opencode"], env=env,
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.count("missing-dependency"), 1)
+            self.assertTrue(manifest.exists() and (config.parents[1] / "opencode/plugins/xg-go.js").exists())
+
     def test_setup_saves_the_selected_agent(self):
         with tempfile.TemporaryDirectory() as directory:
             publish, command, env, config, manifest = self.release_fixture(Path(directory))

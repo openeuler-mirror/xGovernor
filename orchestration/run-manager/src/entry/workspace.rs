@@ -68,6 +68,21 @@ fn invalid_root() -> RunError {
     )
 }
 
+/// Validate local upload inputs without creating a manifest or exposing credentials.
+pub fn upload_errors(config: &Configuration, e2b: &E2bDescriptor) -> Vec<String> {
+    [
+        endpoint(e2b).err(),
+        signing_key(config).err(),
+        resolve_credential_ref(&e2b.credential_ref, CredentialPurpose::E2b)
+            .map_err(Into::into)
+            .err(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|error| error.to_string())
+    .collect()
+}
+
 fn signing_key(config: &Configuration) -> Result<Vec<u8>> {
     let unavailable = || {
         RunError::new(

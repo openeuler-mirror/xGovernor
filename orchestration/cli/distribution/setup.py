@@ -11,13 +11,14 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # The bundle installs this entry alongside the plugin installers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from install_support import PluginRollbackError, _replace, json_bytes, plugin_changes, install_plugin
 
+XG_GO = Path(__file__).resolve().parents[1] / "bin/xg-go"
 AGENTS = {"opencode": "OpenCode", "xiaoo": "xiaoO"}
 COMMANDS = {"opencode": [], "xiaoo": ["--cli"]}
 INSTALL_HELP = (
@@ -36,53 +37,10 @@ def report_group(level, messages, color, stream):
             print(f"    {message}", file=stream)
 
 
-def detect_agents():
-    detected = {}
-    for agent, name in AGENTS.items():
-        if executable := shutil.which(agent):
-            command = [str(Path(executable).absolute()), *COMMANDS[agent]]
-            try:
-                location = (
-                    tempfile.TemporaryDirectory(prefix="xg-opencode-version-")
-                    if agent == "opencode"
-                    else nullcontext()
-                )
-                with location as directory:
-                    env = None
-                    if directory is not None:
-                        env = dict(
-                            os.environ,
-                            HOME=directory,
-                            XDG_CONFIG_HOME=str(Path(directory, "config")),
-                            XDG_DATA_HOME=str(Path(directory, "data")),
-                            XDG_CACHE_HOME=str(Path(directory, "cache")),
-                            XDG_STATE_HOME=str(Path(directory, "state")),
-                            TMPDIR=directory,
-                        )
-                    result = subprocess.run(
-                        [*command, "--version"],
-                        cwd=directory,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
-                        timeout=5,
-                        check=True,
-                    )
-                version = re.search(
-                    r"\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b", result.stdout
-                )
-            except (OSError, subprocess.SubprocessError):
-                version = None
-            detected[agent] = (command, f"{name} {version[1]}" if version else name)
-    return detected
-
-
 def choose_agent(agents, warn):
     try:
         with open("/dev/tty", encoding="utf-8") as tty:
-            print("Found agents: " + ", ".join(name for _, name in agents.values()))
+            print("Found agents: " + ", ".join(AGENTS[agent] for agent in agents))
             print(
                 f"Which agent should xg-go use by default? [{'/'.join(agents)}, Enter to skip]",
                 flush=True,
@@ -101,9 +59,8 @@ class RegistrationError(ValueError):
 
 
 def register_plugins(config, rollback):
-    command = Path(__file__).resolve().parents[1] / "bin/xg-go"
     result = subprocess.run(
-        [command, "--config", config, "algorithms"],
+        [XG_GO, "--config", config, "algorithms"],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
     )
     if result.returncode:
@@ -309,7 +266,7 @@ def agent_reply(agent, command):
 
 def setup(config, requested, upgrade, warnings, rollback):
     warn = warnings.append
-    agents = detect_agents()
+    agents = {key: path for key in AGENTS if (path := shutil.which(key))}
     selected = None
     if requested != "skip":
         register_plugins(config, rollback)
@@ -325,15 +282,15 @@ def setup(config, requested, upgrade, warnings, rollback):
         settings = json.loads(config.read_bytes())
         settings["agent"] = selected
         _replace(config, json_bytes(settings), durable=True)
-        command, name = agents[selected]
-        print(f"  Checking {AGENTS[selected]} model ... ", end="", flush=True)
+        command = [str(Path(agents[selected]).absolute()), *COMMANDS[selected]]
+        print(f"  Checking {AGENTS[selected]} default model connectivity ... ", end="", flush=True)
         try:
             ok, detail = agent_reply(selected, command)
         except subprocess.TimeoutExpired as error:
             print("timed out", flush=True)
             warn(
                 f"{AGENTS[selected]} did not answer within {error.timeout} s. "
-                "Installation is complete. Run xg-go setup to check again."
+                "Check the default model service."
             )
             return 0
         except KeyboardInterrupt:
@@ -341,10 +298,9 @@ def setup(config, requested, upgrade, warnings, rollback):
             raise
         print(f"ok ({detail})" if ok else "failed", flush=True)
         if ok:
-            print(f"Agent: {name} ({detail})")
-            print(f'Try /xg-go <task> in {AGENTS[selected]} or xg-go run "<task>".')
+            print("This result does not verify role-specific credentials.", flush=True)
         else:
-            warn(f"{AGENTS[selected]} model check failed: {detail}. Run: xg-go setup")
+            warn(f"{AGENTS[selected]} default model: {detail}. Check the provider settings.")
     if not agents:
         text = "No supported agent found. Install OpenCode or xiaoO, then run: xg-go setup"
         if requested is None:
@@ -389,6 +345,15 @@ def main():
     except (OSError, ValueError, AttributeError) as error:
         errors.append(str(error))
         status = 2
+    if not status:
+        try:
+            result = subprocess.run([XG_GO, "--config", args.config, "check"],
+                                    stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+            warnings.extend(line.removeprefix("Warning: ") for line in result.stderr.splitlines())
+            if result.returncode and not result.stderr:
+                warnings.append("Environment check failed. Run xg-go check.")
+        except (OSError, KeyboardInterrupt):
+            warnings.append("Environment check incomplete. Run xg-go check.")
     warnings = list(dict.fromkeys(warnings))
     try:
         log_messages(args.log, warnings, errors)

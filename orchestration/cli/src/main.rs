@@ -1,3 +1,4 @@
+mod check;
 mod follow;
 mod output;
 mod start;
@@ -93,6 +94,9 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             PathBuf::from(home).join(".config/xg-go/config.json")
         }
     };
+    if matches!(args.action, Action::Check) {
+        return check::run(&path).await;
+    }
     let config_path = std::fs::canonicalize(&path)?;
     let config = Configuration::load(&config_path);
     if matches!(args.action, Action::Algorithms) {
@@ -337,6 +341,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .await?,
         )?,
         Action::Algorithms
+        | Action::Check
         | Action::Setup
         | Action::Install { .. }
         | Action::Reap

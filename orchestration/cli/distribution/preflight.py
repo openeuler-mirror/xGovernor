@@ -1,4 +1,4 @@
-"""Read-only checks for the Python used to install xg-go."""
+"""Local Python checks shared by the installer and xg-go check."""
 import sys
 
 
@@ -52,8 +52,19 @@ def check_ensurepip(module):
     raise ValueError("missing readable pip wheel")
 
 
+def runtime_version():
+    return sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] <= (3, 14)
+
+
+RUNTIME = {
+    "hashlib": ("verifying files", check_hashlib),
+    "sqlite3": ("MCTS search memory", check_sqlite),
+    "uuid": ("MCTS identifiers", lambda m: m.uuid4()),
+}
+
+
 def installation_errors():
-    if sys.implementation.name != "cpython" or not (3, 11) <= sys.version_info[:2] <= (3, 14):
+    if not runtime_version():
         yield "Use CPython 3.11–3.14 matching the bundle."
         return
 
@@ -62,20 +73,25 @@ def installation_errors():
         "venv": ("creating the runtime", lambda m: m.EnvBuilder(with_pip=True)),
         "ensurepip": ("bootstrapping pip", check_ensurepip),
         "zlib": ("unpacking the bundle and wheels", lambda m: m.decompress(m.compress(b"xg"))),
-        "hashlib": ("verifying files", check_hashlib),
-        "sqlite3": ("MCTS search memory", check_sqlite),
-        "uuid": ("MCTS identifiers", lambda m: m.uuid4()),
+        **RUNTIME,
     }
-    missing = set()
     modules = ("gzip tarfile zipfile argparse json os pathlib re runpy secrets shlex shutil "
                "signal subprocess tempfile tomllib").split()
+    yield from module_errors(checks, modules, "installation and setup")
+
+    yield from launcher_errors()
+
+
+def module_errors(checks, modules, purpose_default):
+    from importlib import import_module
+    missing = set()
     for name in [*checks, *modules]:
-        purpose, probe = checks.get(name, ("installation and setup", None))
+        purpose, probe = checks.get(name, (purpose_default, None))
         try:
-            module = __import__(name)
+            module = import_module(name)
             if probe:
                 probe(module)
-        except Exception as error:
+        except (Exception, SystemExit) as error:
             cause = error.name if isinstance(error, ImportError) and error.name else name
             if cause in missing:
                 continue
@@ -83,9 +99,13 @@ def installation_errors():
             hint = "Use a complete Python build with this module."
             if cause in ("venv", "ensurepip"):
                 hint = "Install the matching venv and pip bootstrap packages (Debian/Ubuntu: python3-venv)."
+            if name.startswith("xgovernor") or name == "jsonschema":
+                hint = "Reinstall the matching xg-go bundle."
             detail = f" ({cause})" if cause != name else ""
             yield f"{name}{detail} is unavailable for {purpose}. {hint}"
 
+
+def launcher_errors():
     import os
     if not os.access("/bin/sh", os.X_OK):
         yield "Restore /bin/sh to run the xg-go launcher."
@@ -102,7 +122,71 @@ def installation_errors():
     yield "The xg-go launcher needs readlink -f --. Install compatible coreutils on PATH."
 
 
+def worktree_platform(ctypes):
+    import os
+    if sys.platform == "darwin":
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        lib.proc_pidinfo, lib.proc_listallpids, lib.proc_signal_with_audittoken
+    else:
+        ctypes.CDLL(None).prctl
+        os.waitstatus_to_exitcode, os.waitid, os.WNOWAIT
+        os.stat("/proc/self/fd")
+
+
+def runtime_errors(worktree):
+    import os
+    import shutil
+    bash = ["bash", "--noprofile", "--norc", "-n", "-c", ":"]
+    if worktree:
+        tools = ["/bin/bash", "rm"]
+        if sys.platform == "darwin":
+            tools.append("/bin/launchctl")
+        for tool in tools:
+            if not shutil.which(tool):
+                yield f"Install {tool} for worktree tasks."
+        bash = ["env", "-u", "BASH_ENV", *bash]
+        modules = "array fcntl json signal base64 tarfile selectors socket select uuid".split()
+        if sys.platform == "linux":
+            modules.append("termios")
+        checks = {
+            "ctypes": ("worktree process supervision", worktree_platform),
+            "os": ("workspace diff", lambda m: m.fwalk),
+            "hashlib": ("workspace diff", lambda m: m.sha256()),
+        }
+        yield from module_errors(checks, modules, "worktree")
+    else:
+        if not runtime_version():
+            yield "Use the CPython 3.11–3.14 interpreter from the installed bundle."
+        checks = {
+            **RUNTIME,
+            "jsonschema": ("schema validation", None),
+            "xgovernor_mcts.bridge.event_validator": ("MCTS events", lambda m: m.load_validator()),
+            "xgovernor_mcts.engine.executor": ("MCTS", None),
+            "xgovernor_tasks.common.mode": ("task discovery", lambda m: m.MODES.get("generic")),
+        }
+        yield from module_errors(checks, [], "MCTS")
+        try:
+            import xgovernor_viewer.server
+        except Exception:
+            print("Warning: reinstall xg-go to restore the replay viewer.")
+    try:
+        import subprocess
+    except ImportError:
+        yield "Restore Python subprocess support for verification."
+        return
+    try:
+        subprocess.run(bash, env={"PATH": os.environ.get("PATH", "")}, capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        yield f"Install {'env with -u and ' if worktree else ''}Bash for task verification."
+
+
 if __name__ == "__main__":
+    if sys.argv[0] == "-c" and sys.argv[1:] in (["runtime"], ["worktree"]):
+        errors = list(runtime_errors(sys.argv[1] == "worktree"))
+        print(f"{sys.argv[1]} Python: {sys.executable}")
+        for error in errors:
+            print(error)
+        sys.exit(bool(errors))
     errors = list(installation_errors())
     if errors:
         print(f"Cannot install xg-go with {sys.executable}:", file=sys.stderr)

@@ -232,6 +232,8 @@ def deployment_dirs(prefix, deployment):
 
 
 def viewer_address(unit):
+    if not shutil.which("journalctl"):
+        return "warning: Install journalctl to find the viewer address."
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         show = subprocess.run(
@@ -792,6 +794,11 @@ def main(*, upgrade_existing=False, rollback=False):
         print('Add to your shell: export PATH=' + shlex.quote(str(prefix / "bin")) + ':"$PATH"')
     if viewer:
         print(viewer)
+    if name == "xg-go" and not upgrade_existing:
+        try:
+            subprocess.run([prefix / "bin/xg-go", "--config", config, "check"], check=True)
+        except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+            print("warning: Installation complete. Review the environment with xg-go check.", file=sys.stderr)
 
 
 if __name__ == "__main__":
