@@ -101,10 +101,20 @@ async fn serve() -> Result<()> {
     tokio::fs::write(&plugin, BRIDGE).await?;
     let socket = root.path().join("acp.sock");
     let listener = UnixListener::bind(&socket)?;
+    let mut settings = config(&plugin);
+    // Carry only the selected model into the controlled configuration.
+    if let Some(model) = env::var("OPENCODE_CONFIG_CONTENT")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| value["model"].as_str().map(str::to_owned))
+    {
+        settings["model"] = json!(model);
+        settings["agents"]["build"]["model"] = json!(model);
+    }
     let mut child = Command::new(executable())
         .arg("acp")
         .env("OPENCODE_CONFIG_DIR", root.path())
-        .env("OPENCODE_CONFIG_CONTENT", config(&plugin).to_string())
+        .env("OPENCODE_CONFIG_CONTENT", settings.to_string())
         .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
         .env("OPENCODE_FILEWATCHER_DISABLE", "1")
         .env("XG_OPENCODE_ACP_SOCKET", socket)
@@ -132,12 +142,17 @@ async fn serve() -> Result<()> {
     let mut ready = HashSet::new();
     let mut setups = HashMap::new();
     let mut sessions = HashMap::new();
+    // A remote workspace only exists on the client. Keep native session data local.
+    let remote = env::var_os("XG_OPENCODE_REMOTE_ROOT").is_some();
     let mut capabilities = Value::Null;
     loop {
         tokio::select! {
             line = host_in.recv() => {
                 let Some(line) = line else { break };
-                let frame: Value = serde_json::from_str(&line?)?;
+                let mut frame: Value = serde_json::from_str(&line?)?;
+                if remote && matches!(frame["method"].as_str(), Some("session/new" | "session/load")) {
+                    frame["params"]["cwd"] = json!(env::current_dir()?);
+                }
                 let method = frame["method"].as_str();
                 let params = &frame["params"];
                 if method.is_none() {
@@ -222,7 +237,12 @@ async fn main() -> Result<()> {
         [] => serve().await,
         [cmd, session] if *cmd == "export" => Err(standalone(&[cmd, session]).exec().into()),
         [cmd, file, cwd] if *cmd == "import" => {
-            let output = standalone(&[cmd, file, OsStr::new("--directory"), cwd])
+            let directory = if env::var_os("XG_OPENCODE_REMOTE_ROOT").is_some() {
+                env::current_dir()?
+            } else {
+                Path::new(cwd).to_owned()
+            };
+            let output = standalone(&[cmd, file, OsStr::new("--directory"), directory.as_os_str()])
                 .stderr(Stdio::inherit())
                 .output()?;
             if !output.status.success() {

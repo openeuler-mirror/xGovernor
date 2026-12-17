@@ -255,15 +255,20 @@ mod tests {
 
     #[test]
     fn invalid_parameters_reject_start() {
-        let request = json!({
+        let mut request = json!({
             "start_key":"key", "goal":"fix", "content":"",
             "code_source":{"kind":"local_repository","path":"."},
             "config":{}, "approval":{},
-            "algorithm_parameters":{"branching":0}
         });
-        let error = normalize_start_request(request, None, None, None).unwrap_err();
-        assert_eq!(error.code, RunErrorCode::InvalidRequest);
-        assert!(error.message.contains("branching"), "{error}");
+        for (parameters, key) in [
+            (json!({"roles":{"solver-init":{"model":" "}}}), "model"),
+            (json!({"branching":0}), "branching"),
+        ] {
+            request["algorithm_parameters"] = parameters;
+            let error = normalize_start_request(request.clone(), None, None, None).unwrap_err();
+            assert_eq!(error.code, RunErrorCode::InvalidRequest);
+            assert!(error.message.contains(key), "{error}");
+        }
     }
 
     #[test]

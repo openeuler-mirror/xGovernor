@@ -124,6 +124,7 @@ pub(crate) fn launch_config(
     coding: bool,
     interactive: bool,
     limits: AgentLimits,
+    permission: &'static str,
 ) -> Result<String, RuntimeHostError> {
     #[derive(Serialize)]
     struct Delegation {
@@ -147,7 +148,7 @@ pub(crate) fn launch_config(
         default_role: role.map(|_| "session"),
         roles: role.map(|role| ("session", role)).into_iter().collect(),
         delegation: Delegation {
-            permission: if coding { "preauthorized" } else { "deny" },
+            permission: if coding { permission } else { "deny" },
             exclusive_writer: coding,
             allow_interaction: interactive,
         },

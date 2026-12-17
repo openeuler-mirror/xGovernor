@@ -104,6 +104,7 @@ pub struct OpenCodeRuntime {
     limits: AgentLimits,
     run_directory: Option<PathBuf>,
     model: Option<ModelSelection>,
+    providers: BTreeSet<String>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
 }
 #[derive(Clone, serde::Serialize)]
@@ -454,6 +455,7 @@ async fn import_credentials(
     data_dir: &Path,
     allow_web: bool,
     selected_provider: Option<&str>,
+    providers: &BTreeSet<String>,
 ) -> Result<(Option<PathBuf>, String, Option<&'static str>), RuntimeError> {
     let user_command = || {
         // OpenCode expands configuration references with the caller's HOME and environment.
@@ -502,19 +504,27 @@ async fn import_credentials(
         (Some(path), provider)
     };
 
-    let mut credentials = export_login(user_command(), &provider).await?;
-    if credentials.is_empty() {
+    let mut credentials = Vec::new();
+    for provider in std::iter::once(&provider).chain(providers.iter().filter(|p| *p != &provider)) {
+        if provider.is_empty() || provider.starts_with('-') {
+            return Err(invalid("Invalid OpenCode provider"));
+        }
+        let login = export_login(user_command(), provider).await?;
+        if !login.is_empty() {
+            credentials.extend(login);
+            continue;
+        }
         let key = sources
             .iter()
             .rev()
-            .find_map(|source| source["info"]["providers"][&provider]["settings"]["apiKey"].as_str())
+            .find_map(|source| source["info"]["providers"][provider]["settings"]["apiKey"].as_str())
             .filter(|key| !key.is_empty())
             .ok_or_else(|| {
                 invalid(&format!(
                     "OpenCode has no credentials for provider {provider}. Sign in with /connect or set its apiKey in the OpenCode global configuration."
                 ))
             })?;
-        credentials.push(key_credential(&provider, key));
+        credentials.push(key_credential(provider, key));
     }
     let mut search_provider = None;
     if allow_web {
@@ -807,6 +817,7 @@ impl OpenCodeRuntime {
             limits: AgentLimits::default(),
             run_directory: None,
             model: None,
+            providers: BTreeSet::new(),
             sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -831,6 +842,14 @@ impl OpenCodeRuntime {
             payload["model"] = json!(model);
         }
         payload
+    }
+
+    pub fn with_role_models<'a>(mut self, models: impl Iterator<Item = &'a str>) -> Self {
+        self.providers = models
+            .filter_map(|m| m.split_once('/'))
+            .map(|(provider, _)| provider.to_owned())
+            .collect();
+        self
     }
 
     pub fn with_run_directory(mut self, directory: &Path) -> Self {
@@ -898,6 +917,7 @@ impl OpenCodeRuntime {
             &data_dir,
             allow_web,
             self.model.as_ref().map(|model| model.provider.as_str()),
+            &self.providers,
         )
         .await?;
         let config_dir = root.path().join("config");
@@ -1440,6 +1460,74 @@ fn cleanup_failure_message(
     }
     message
 }
+
+#[async_trait]
+impl platform_agent_acp::AcpAgent for OpenCodeRuntime {
+    fn kind(&self) -> &str {
+        "opencode"
+    }
+
+    fn probe(&self) -> Result<&dyn ExecutableProbe, RuntimeError> {
+        Ok(self)
+    }
+
+    fn state_transfer(&self) -> Option<platform_agent_acp::AcpStateTransfer> {
+        Some(platform_agent_acp::AcpStateTransfer::Standalone)
+    }
+
+    async fn prepare(
+        &self,
+        cwd: &Path,
+        _: &str,
+        backend: &str,
+    ) -> Result<platform_agent_acp::AcpCommand, RuntimeError> {
+        let wrapper = std::env::current_exe()
+            .map_err(|_| failure("Cannot locate xg-go"))?
+            .with_file_name("xg-opencode-acp");
+        let executable = self.executable.clone();
+        let root = private_runtime_directory(self.run_directory.as_deref()).await?;
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+        let data_dir = xg_go_data_dir(
+            xdg_data_home.as_deref().map(Path::new),
+            std::env::home_dir().as_deref(),
+        )
+        .ok_or_else(|| failure("Cannot locate user data directory for the OpenCode lock"))?;
+        let (config, _, _) = import_credentials(
+            &executable,
+            root.path(),
+            &data_dir,
+            false,
+            self.model.as_ref().map(|model| model.provider.as_str()),
+            &self.providers,
+        )
+        .await?;
+        let model = self.model.as_ref().map(ModelSelection::config_name);
+        let remote = matches!(backend, "e2b" | "docker").then(|| cwd.to_owned());
+        // The wrapper binds a Unix socket, even when the run directory has a long path.
+        let tmp = private_tempdir("xg-oc-", Some(Path::new("/tmp")))
+            .map_err(|_| failure("Cannot prepare OpenCode temporary directory"))?;
+        Ok(Box::new(move || {
+            let mut command = private_opencode_command(&wrapper, root.path());
+            if let Some(cwd) = &remote {
+                command.env("XG_OPENCODE_REMOTE_ROOT", cwd);
+            }
+            if let Some(path) = &config {
+                command.env("OPENCODE_CONFIG", path);
+            }
+            if let Some(model) = &model {
+                command.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    json!({"model": model}).to_string(),
+                );
+            }
+            command
+                .env("TMPDIR", tmp.path())
+                .env("OPENCODE_EXECUTABLE", &executable);
+            command
+        }))
+    }
+}
+
 #[async_trait]
 impl ExecutableProbe for OpenCodeRuntime {
     fn executable_path(&self) -> &Path {

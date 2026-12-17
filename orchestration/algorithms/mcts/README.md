@@ -48,7 +48,7 @@ unknown fields. Beyond the `task` object, the search-related parameters are:
 | `max_concurrent` | int, default `3` | `>= 1` | Maximum concurrently running solver jobs. |
 | `scheduling_policy` | string, default `auto` | `auto`, `async`, `batch` | Pipeline fixed-width expansions when compatible, or force the original batch scheduler with `batch`. |
 | `search_policy` | string, default `default` | `default`, `versioned` | `versioned` rescores the whole tree with the newest oracle after each Author/oracle revision and rebuilds UCT; `default` keeps the legacy per-node evaluation without a global rebuild. |
-| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` starts one solver at the root and schedules siblings on a recognized write-tool event. |
+| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` lets the first batch share the solver’s reading history. |
 | `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
 | `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
 | `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop when the full-score threshold is met and the Author is idle. |
@@ -106,12 +106,10 @@ Combination rules:
 - `fork_policy=dynamic` downgrades to `fixed` when the host does not grant
   `job_progress`.
 
-**Known read-prefix limitation.** A live `pre_write` fork requires solver tool events
-from the host. The worktree backend did not grant `job_progress` in run
-`6229a867-bbe6-45b2-8569-19ee1cb4712a`. Shell writes also escape detection because
-the coordinator matches tool names such as `edit`, `write`, and `apply_patch`.
-Without a matching event, it schedules the remaining siblings from the root once
-the first solver finishes successfully, provided the search is still active.
+With `pre_write`, the host rejects the first file write. When the turn ends,
+each sibling resumes from the same snapshot and can write independently.
+Commands can still modify files if the role can run them. If the solver finishes
+without requesting a write, the remaining siblings start from the root.
 
 The first stdio version transports structured events in the existing progress
 summary with the prefix

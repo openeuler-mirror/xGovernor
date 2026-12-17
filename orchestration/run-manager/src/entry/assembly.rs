@@ -72,7 +72,7 @@ pub(super) async fn assemble(
         (resolve_files && matches!(descriptor.kind, BackendKind::E2b | BackendKind::Worktree))
             .then_some(directory),
         &config.limits,
-        run_config.opencode_model.as_ref(),
+        Some(run_config),
     );
     let bootstrap = solver::bootstrap(identity.kind);
     let owner = OWN_BACKEND_OWNER.into();

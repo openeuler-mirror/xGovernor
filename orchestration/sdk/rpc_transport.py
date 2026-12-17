@@ -12,7 +12,7 @@ import itertools
 import threading
 from typing import Any, Callable, Mapping, Protocol
 
-from xgovernor_sdk.protocol import ProtocolError, decode, error, validate_message
+from xgovernor_sdk.protocol import ProtocolError, decode, error, result, validate_message
 
 
 class MessageTransport(Protocol):
@@ -95,6 +95,7 @@ class RpcPeer:
         self.transport = transport
         self.external_dispatch = external_dispatch
         self.on_notification = on_notification
+        self.permission: Callable[[dict[str, Any]], str] | None = None
         self._ids = _REQUEST_IDS
         self._pending: dict[str | int, PendingCall] = {}
         self._pending_lock = threading.Lock()
@@ -118,7 +119,7 @@ class RpcPeer:
                 while True:
                     message = self.transport.recv(timeout)
                     if message is not None and "method" in message:
-                        if self.on_notification: self.on_notification(message)
+                        self.dispatch(message)
                         continue
                     break
             if message is None:
@@ -131,7 +132,20 @@ class RpcPeer:
                 self._pending.pop(request_id, None)
 
     def dispatch(self, message: dict[str, Any]) -> None:
-        """Deliver a response received by an outer transport dispatcher."""
+        """Route an incoming request, notification, or response."""
+        if "method" in message and "id" in message:
+            if message["method"] != "plugin.permission":
+                self.transport.send(error(message["id"], -32601, "Unsupported request"))
+                return
+            decision = "reject"
+            if self.permission is not None:
+                try:
+                    if self.permission(message["params"]) == "allow":
+                        decision = "allow"
+                except Exception:
+                    pass  # A failed decision must still settle the permission request.
+            self.transport.send(result(message["id"], {"decision": decision}, method=message["method"]))
+            return
         if "method" in message:
             if self.on_notification: self.on_notification(message)
             return
@@ -147,9 +161,8 @@ class RpcPeer:
         message = self.transport.recv(timeout)
         if message is None:
             return None
-        if "method" not in message or "id" not in message:
-            if self.on_notification:
-                self.on_notification(message)
+        if "method" not in message or "id" not in message or message["method"] == "plugin.permission":
+            self.dispatch(message)
             return message
         response = handler(message)
         if response is not None:

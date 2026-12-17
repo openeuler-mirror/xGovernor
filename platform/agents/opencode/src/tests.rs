@@ -101,6 +101,7 @@ else:
 "#,
     )?;
     std::fs::write(account.path().join("secret"), "file-key")?;
+    let roles = BTreeSet::new();
     for (source, expected, expected_search) in [
         ("login", "login-key".to_owned(), None),
         ("file", "file-key".to_owned(), None),
@@ -110,8 +111,9 @@ else:
     ] {
         std::fs::write(account.path().join("source"), source)?;
         let root = checked(private_runtime_directory(None).await)?;
-        let (config, provider, search) =
-            checked(import_credentials(&executable, root.path(), &data_dir, true, None).await)?;
+        let (config, provider, search) = checked(
+            import_credentials(&executable, root.path(), &data_dir, true, None, &roles).await,
+        )?;
         assert_eq!(config, Some(account.path().join("opencode.json")));
         assert_eq!(provider, "test");
         let data: Value =
@@ -128,7 +130,15 @@ else:
     }
     let root = checked(private_runtime_directory(None).await)?;
     let (_, selected, _) = checked(
-        import_credentials(&executable, root.path(), &data_dir, false, Some("other")).await,
+        import_credentials(
+            &executable,
+            root.path(),
+            &data_dir,
+            false,
+            Some("other"),
+            &roles,
+        )
+        .await,
     )?;
     assert_eq!(selected, "other");
     let imported: Value =
@@ -139,7 +149,7 @@ else:
     std::fs::write(account.path().join("source"), "missing")?;
     let root = checked(private_runtime_directory(None).await)?;
     let RuntimeError::InvalidRequest { message, .. } =
-        import_credentials(&executable, root.path(), &data_dir, false, None)
+        import_credentials(&executable, root.path(), &data_dir, false, None, &roles)
             .await
             .unwrap_err()
     else {
@@ -156,7 +166,7 @@ else:
         ("credential-in-stderr", "[redacted]"),
     ] {
         std::fs::write(account.path().join("source"), source)?;
-        let error = import_credentials(&executable, root.path(), &data_dir, false, None)
+        let error = import_credentials(&executable, root.path(), &data_dir, false, None, &roles)
             .await
             .unwrap_err();
         let RuntimeError::WorkerUnavailable { message, .. } = error else {
@@ -216,9 +226,17 @@ esac
     )?;
     let first = checked(private_runtime_directory(None).await)?;
     let second = checked(private_runtime_directory(None).await)?;
+    let roles = BTreeSet::new();
     let (first, second) = tokio::join!(
-        import_credentials(&executable, first.path(), &first_data, false, None),
-        import_credentials(&executable, second.path(), &second_data, false, None),
+        import_credentials(&executable, first.path(), &first_data, false, None, &roles),
+        import_credentials(
+            &executable,
+            second.path(),
+            &second_data,
+            false,
+            None,
+            &roles
+        ),
     );
     checked(first)?;
     checked(second)?;

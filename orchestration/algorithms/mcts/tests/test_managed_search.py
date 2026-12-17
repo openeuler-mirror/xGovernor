@@ -68,6 +68,15 @@ class ManagedSearchTests(unittest.TestCase):
                 self.assertEqual((root / str(index) / "artifact.txt").read_text(), str(index))
                 self.assertEqual((root / str(index) / "search.log").read_text(), task_id)
 
+    def test_unknown_role_fails_at_start(self):
+        events = {}
+        roles = {"solver-init": {"model": "a"}, "typo": {"model": "b"}}
+        RunExecutor(_params(), MockTransport(), events.__setitem__, strategy=SimpleNamespace(),
+                    managed_parameters={"task": {"mode": "generic"}, "roles": roles}).run()
+        failure = events["plugin.failed"]["failure"]
+        self.assertEqual(failure["code"], "LaunchSpecError")
+        self.assertIn("typo", failure["message"])
+
     def test_managed_search_continues_after_partial_usage(self):
         completion, turns, stopped = self._run_managed_search()
         self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))

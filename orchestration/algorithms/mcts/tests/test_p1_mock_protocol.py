@@ -10,6 +10,35 @@ def init_params():
 
 
 class P1MockTests(unittest.TestCase):
+    def permission_reply(self, handler=None):
+        wire = MockTransport()
+        peer = RpcPeer(wire)
+        peer.permission = handler
+        peer.dispatch({"jsonrpc": "2.0", "id": "decision-7", "method": "plugin.permission",
+                       "params": {"run_id": "run", "branch_id": "b", "job_id": "j",
+                                  "category": "read", "title": "query", "paths": []}})
+        reply = wire.take_sent()
+        return reply["id"], reply["result"]["decision"]
+
+    def test_permission_reply_uses_request_id(self):
+        self.assertEqual(self.permission_reply(lambda p: "allow" if p["category"] == "read" else "reject"),
+                         ("decision-7", "allow"))
+
+    def test_permission_without_handler_rejects_request(self):
+        self.assertEqual(self.permission_reply(), ("decision-7", "reject"))
+
+    def test_managed_merge_turn_keeps_role_and_policy(self):
+        from xgovernor_mcts.bridge.launch_spec import configure_profiles
+        from xgovernor_sdk.host_client import RpcHostCapabilities
+        wire = MockTransport()
+        host = RpcHostCapabilities(wire, plugin_id="mcts", run_id="run", granted={"agent_turn"})
+        configure_profiles(host, "generic")
+        wire.recv = lambda timeout: {"id": wire.sent[-1]["id"], "result": {"job_id": "j", "status": "accepted"}}
+        host.agent_turn("b", "merge", timeout_ms=None, idempotency_key="key", profile="memory-merge")
+        params = wire.sent[0]["params"]
+        self.assertEqual(params["profile"], "memory-merge")
+        self.assertEqual(params["tool_policy"], dict.fromkeys(("read", "write", "exec"), "deny"))
+
     def test_rpc_peer_concurrent_calls_route_reversed_responses(self):
         transport = MockTransport()
         peer = RpcPeer(transport, external_dispatch=True)

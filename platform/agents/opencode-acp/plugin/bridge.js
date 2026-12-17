@@ -109,7 +109,7 @@ export default {
   id: "xgovernor.opencode-acp",
   async setup(ctx) {
     const socket = process.env.XG_OPENCODE_ACP_SOCKET;
-    const cwd = ctx.location.directory;
+    const cwd = process.env.XG_OPENCODE_REMOTE_ROOT ?? ctx.location.directory;
     const bindings = new Set();
     const visible = (id) => tools.includes(id);
     await ctx.session.hook("prompt", (event) => {
@@ -143,11 +143,18 @@ export default {
             });
             const rpc = (method, params, signal) =>
               call(socket, method, { sessionId: context.sessionID, ...params }, signal);
-            return { content: await execute(tool.id, args, cwd, rpc, context.signal) };
+            const input = { ...args };
+            for (const key of ["path", "workdir"]) {
+              const local = ctx.location.directory;
+              if (input[key] === local || input[key]?.startsWith(local + "/")) {
+                input[key] = cwd + input[key].slice(local.length);
+              }
+            }
+            return { content: await execute(tool.id, input, cwd, rpc, context.signal) };
           };
         });
       }
     });
-    await call(socket, "ready", { cwd });
+    await call(socket, "ready", { cwd: ctx.location.directory });
   },
 };

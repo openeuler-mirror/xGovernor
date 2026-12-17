@@ -75,8 +75,8 @@ def snapshot(root, commit, source):
 
 def cargo_build(source, profile, env, target):
     cargo = ['cargo', 'build', '--locked', '--message-format=json-render-diagnostics', '--profile', profile,
-             '-p', 'orchestration-cli', '-p', 'session-server', '-p', 'platform-agent-pi',
-             '--bin', 'xg-go', '--bin', 'xg-server', '--bin', 'pi-worker']
+             '-p', 'orchestration-cli', '-p', 'xg-opencode-acp', '-p', 'session-server', '-p', 'platform-agent-pi',
+             '--bin', 'xg-go', '--bin', 'xg-opencode-acp', '--bin', 'xg-server', '--bin', 'pi-worker']
     flags = env.get('CARGO_ENCODED_RUSTFLAGS')
     if flags is None:
         flags = '\x1f'.join(shlex.split(env.pop('RUSTFLAGS', '')))
@@ -135,6 +135,7 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
         shutil.copy2(source / DISTRIBUTION / 'xg-server.service', package / 'share')
         shutil.copy2(source / DISTRIBUTION / 'server.env.example', package / 'share')
     else:
+        shutil.copy2(target / "xg-opencode-acp", bin_dir)
         bash_completion = package / 'share/bash-completion/xg-go'
         bash_completion.parent.mkdir()
         shutil.copy2(completion, bash_completion)

@@ -44,6 +44,7 @@ from xgovernor_mcts.memory.merger import SemanticMerger
 from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version, strip_testcases_version
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.paths import paths_for
+from xgovernor_mcts.bridge.launch_spec import configure_profiles
 from xgovernor_mcts.bridge.managed import DEFAULTS
 from xgovernor_mcts.bridge.memory_host import AuthorWorker, HostMergeClient
 from xgovernor_sdk.host_client import RpcHostCapabilities
@@ -806,18 +807,16 @@ class BenchmarkStrategy:
         coordinator.finish_challenge(success)
         return success, passed_nodes
 
-    def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion:
+    def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion | SolverInput:
         executor.check()
         coordinator = getattr(executor, "coordinator", None)
         solver = child if coordinator is not None and coordinator.pipelined else None
         pre_write_root = (
             coordinator is not None
             and coordinator.fork_policy == "pre_write"
-            and parent.parent is None
+            and parent.parent is None and child.fork_source is None
         )
-        event_driven = coordinator is not None and (
-            coordinator.should_fork is not None or pre_write_root
-        )
+        event_driven = coordinator is not None and coordinator.should_fork is not None
         snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
         replay = child.solver_input
         if replay is None:
@@ -883,6 +882,7 @@ class BenchmarkStrategy:
                 child.branch_id, prompt, timeout_ms=remaining,
                 idempotency_key=f"{executor.context.run_id}:{child.node_id}:solve",
                 profile=solver_profile,
+                **({"tool_policy": {"write": "ask"}} if pre_write_root else {}),
             )
         child.job_id = receipt["job_id"]
         _turn_binding(executor, receipt, child.node_id)
@@ -896,6 +896,20 @@ class BenchmarkStrategy:
             job = executor.wait_job(receipt, solver=solver)
         else:
             job = executor.wait_job(receipt)
+        if (pre_write_root and _job_field(job, "outcome") == "policy_rejected"
+                and child.job_id in executor.rejected_writes):
+            executor.check()
+            child.stage = "snapshotting"
+            with candidate_rpc("host.snapshot"):
+                head = host.snapshot(child.branch_id, timeout_ms=executor.operation_timeout_ms(),
+                                     idempotency_key=f"{executor.context.run_id}:{child.node_id}:pre-write")
+            child.stage = "stopped"
+            executor.extension("node_stage", node_id=child.node_id, stage=child.stage,
+                               reason="policy_rejected", state_ref=head["state_id"])
+            executor.event("node", node_id=child.node_id, parents=[parent.node_id],
+                           role="solver", status=child.stage)
+            return SolverInput(head["state_id"], "Continue from the previous reads. Writes are now allowed.",
+                               solver_profile, current_version)
         harvested = harvest_triplet(job)
         child.stop_reason = _turn_stop(job)
         _branch_message(executor, job, child.node_id, query=harvested["query"])
@@ -995,6 +1009,9 @@ class RunExecutor:
                 self.fork_policy = "fixed"
                 self.scheduling_policy = "batch"
                 self._fork_disabled_reason += "; using batch scheduling"
+        self.rejected_writes = set()
+        if self.fork_policy == "pre_write":
+            self.host.peer.permission = self._permission
         self.coordinator = None
         self.thread = threading.Thread(target=self.run, name=f"mcts-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
@@ -1068,6 +1085,11 @@ class RunExecutor:
         if configured is None and self.legacy_host_timeouts:
             return limits.LEGACY_HOST_TIMEOUT_MS
         return configured
+
+    def _permission(self, request):
+        if request["category"] == "write":
+            self.rejected_writes.add(request["job_id"])
+        return "reject"
 
     def wait_job(self, receipt, *, on_progress=None, solver=None):
         job_id = receipt["job_id"]
@@ -1410,6 +1432,8 @@ class RunExecutor:
             if self.strategy is None:
                 raise RuntimeError("no benchmark strategy configured; plugin.start has no task mode")
             self.emit("plugin.started", {"summary": "MCTS search started"})
+            if task := (self.managed_parameters or {}).get("task"):
+                configure_profiles(self.host, task["mode"], self.managed_parameters.get("roles", {}))
             if self.should_fork is not None and "job_progress" not in self.context.granted_capabilities:
                 raise RuntimeError("dynamic siblings require host job_progress")
             if self._fork_disabled_reason:

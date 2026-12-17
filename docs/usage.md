@@ -44,7 +44,9 @@ xg-go run "<目标>" [--agent opencode|xiaoo] [--repo PATH] [--algorithm NAME] [
   - `scheduling_policy` 默认为 `auto`。Low、Medium、High 以及使用固定分叉的 Custom 在多并发且未开启 Challenge 时采用异步调度。用 `--param scheduling_policy=batch` 恢复整批等待。显式指定 `--param scheduling_policy=async` 时，遇到单并发、Challenge、`dynamic` 或 `pre_write` 仍沿用原调度，并提示原因。
   - 异步调度每次预留一组子节点，消耗一次展开预算。空闲槽优先执行排队任务，再选择最浅的可展开节点，同层按 UCT 路径排序。向更深层展开前，给仍在运行的浅层节点各留一次展开机会。High 收到新验证版本后暂停派发，等在途任务结束并完成最新版全树重测，再继续执行原队列。
   - `--param search_policy=versioned`：Author 更新 verify 后，用最新 verify 重测整棵树并重建 UCT；默认 `default` 不全局重测。
-  - `fixed` 在每批开始时创建 `branching` 个求解分支。可用 `--param fork_policy=pre_write` 尝试复用第一层的读取前缀。它依赖宿主上报求解者的写工具事件，无法识别 shell 命令中的写入。缺少事件时，调度器会在首个求解分支正常完成且搜索仍在继续时从根补建其余分支。`dynamic` 由 fork judge 决定是否继续分叉，缺少宿主的 `job_progress` 能力时回退到 `fixed`。
+  - `fixed` 在每批开始时创建 `branching` 个求解分支。
+  - 用 `--param fork_policy=pre_write` 让第一层分支共用已读的内容。求解者首次请求写文件时，宿主拒绝写入。回合结束后，各分支从同一份快照继续。允许执行命令时，命令仍可写文件。
+  - `dynamic` 由 fork judge 决定是否继续分叉，缺少宿主的 `job_progress` 能力时回退到 `fixed`。
   - `--param challenge=true --param challenge_mode=any_pass`：整批 `branching` 个叶子全 1.0 时强制 Author 演进并重测；`any_pass` 任一节点 1.0 即成功，`all_pass` 要求全部 1.0。`challenge` 仅在 `fork_policy=fixed|pre_write` 下生效。
   - 新安装的 xg-go 默认开启满分早停，Agent 和 CLI 共用该设置。默认阈值为 3，要求一个 Solver 父节点和它的至少两个直接子节点都得 1.0。初始根节点不计入，父、子、孙各得 1.0 也不满足该条件。用 `--param early_stop_patience=2` 可改为父节点和一个直接子节点满分，设为 1 时单个 Solver 满分即可。用 `--param early_stop=false` 可单次关闭。升级保留原有配置，旧配置可按[算法默认参数](configuration.md#算法默认参数)开启。
   - 批次模式在两批之间检查早停，异步模式在节点完成和 Author 空闲后检查。评分必须来自最新 Oracle，且 Author 没有待合并、待处理的反馈或进行中的更新。Challenge 和版本重测优先。异步早停会清空队列、请求取消其余 Solver 和评分任务，等任务结束和分支释放后，从全树已接纳的合格满分节点中选点。宿主无法取消时等待自然结束，丢弃迟到结果。Author 更新失败后，本次运行不再触发满分早停。
