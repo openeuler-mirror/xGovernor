@@ -94,6 +94,8 @@ enum Action {
     ReconcileUsage {
         run_id: String,
     },
+    /// Check local dependencies for the default solver and backend.
+    Check,
     /// Register plugins and optionally set the default solver Agent.
     Setup,
     Install {

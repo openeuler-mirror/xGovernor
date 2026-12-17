@@ -14,6 +14,7 @@ xg-go view                          # 在浏览器中回放运行
 xg-go export RUN_ID --output r.json # 导出运行记录
 xg-go reap                          # 回收已结束运行的沙箱
 xg-go algorithms                    # 列出已安装的算法
+xg-go check                         # 检查默认解题环境，不请求模型
 ```
 
 使用非默认配置时，在子命令前加 `--config PATH`。每个命令的参数用 `xg-go help <命令>` 查看。

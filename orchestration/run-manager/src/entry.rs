@@ -13,6 +13,7 @@ pub use hosted::{
 };
 pub use request::normalize_start_request;
 pub(crate) use request::validate_start_request;
+pub use workspace::upload_errors;
 
 use crate::{
     config::{configured_backend, BackendRegistration, Configuration},
@@ -136,6 +137,30 @@ async fn admitted_service_on_path(
 const SUBMODULE_HINT: &str =
     "Run git submodule update --init to check out the listed paths, or confirm to continue without them.";
 
+/// Probe the default solver without opening a run, backend or model session.
+pub async fn check_solver(config: &Configuration) -> Result<crate::config::SolverAgentKind> {
+    let path = std::env::var_os("PATH");
+    Ok(solver::admit(None, config.agent, path.as_deref())
+        .await?
+        .kind)
+}
+
+fn has_worktree(config: &Configuration) -> bool {
+    config
+        .backends
+        .iter()
+        .any(|b| b.kind == BackendKind::Worktree)
+}
+
+pub fn default_local_backend(config: &Configuration) -> Result<&crate::config::BackendDescriptor> {
+    let selection = if has_worktree(config) {
+        BackendSelection::Explicit(BackendKind::Worktree)
+    } else {
+        BackendSelection::Auto
+    };
+    configured_backend(config, &selection)
+}
+
 fn select_local_worktree(
     service: &Service,
     config: &Configuration,
@@ -144,10 +169,7 @@ fn select_local_worktree(
     service.manager.local_entry
         && matches!(request.code_source, CodeSource::LocalRepository { .. })
         && match request.config.backend {
-            BackendSelection::Auto => config
-                .backends
-                .iter()
-                .any(|b| b.kind == BackendKind::Worktree),
+            BackendSelection::Auto => has_worktree(config),
             BackendSelection::Explicit(kind) => kind == BackendKind::Worktree,
         }
 }
