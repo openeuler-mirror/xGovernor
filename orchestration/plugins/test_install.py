@@ -10,6 +10,7 @@ from unittest.mock import patch
 import install_support
 from xiaoo.install import install as install_xiaoo
 
+
 class PluginOwnershipTest(unittest.TestCase):
     def test_remote_registration_references_environment_credentials(self):
         endpoint = "https://example.test/api/v1/sessions/runtime-1/mcp"
@@ -39,6 +40,50 @@ class PluginOwnershipTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install_xiaoo(root)
             self.assertEqual(registration.read_bytes(), original)
+
+    def test_package_uninstall_preserves_other_deployments_and_rolls_back_on_conflict(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"HOME": directory}, clear=True,
+        ):
+            home = Path(directory)
+            prefix = home / "package"
+            with patch.object(install_support, "launch_command", return_value=str(prefix / "bin/xg-go")):
+                for target in ("opencode", "xiaoo"):
+                    install_support.install_plugin(target)
+            plugin = home / ".config/opencode/plugins/xg-go.js"
+            saved = plugin.read_bytes()
+            skill = home / ".xiaoo/skills/xg-go/SKILL.md"
+            skill.write_text("user changes")
+            install_support.uninstall_plugins(home / "other")
+            self.assertEqual(plugin.read_bytes(), saved)
+            self.assertEqual(skill.read_bytes(), b"user changes")
+
+            with self.assertRaises(ValueError):
+                install_support.uninstall_plugins(prefix)
+            self.assertEqual(plugin.read_bytes(), saved)
+            self.assertEqual(skill.read_text(), "user changes")
+
+    def test_package_uninstall_leaves_foreign_pending_registration_untouched(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}, clear=True):
+            home = Path(directory)
+            journal = home / ".dsh" / install_support.STATE
+            replace = install_support._replace
+
+            def interrupt(path, data, **options):
+                if path == journal and journal.exists():
+                    raise OSError("interrupted")
+                replace(path, data, **options)
+
+            with (
+                patch.object(install_support, "launch_command", return_value=str(home / "package/bin/xg-go")),
+                patch.object(install_support, "_replace", side_effect=interrupt),
+                self.assertRaises(OSError),
+            ):
+                install_support.install_plugin("dsh")
+            before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+            self.assertIn(journal, before)
+            install_support.uninstall_plugins(home / "other")
+            self.assertEqual({p: p.read_bytes() for p in home.rglob("*") if p.is_file()}, before)
 
     def test_install_recovers_at_write_boundaries(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(

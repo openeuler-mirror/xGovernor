@@ -27,13 +27,22 @@ def _entry_bytes(entry) -> bytes:
 
 
 def install(config_dir: Path | None = None, *, config: Path | None = None,
-            uninstall=False, algorithms: tuple[str, ...] = ()) -> None:
+            uninstall=False, algorithms: tuple[str, ...] = (),
+            rollback=None, executable: Path | None = None) -> None:
     remote = None if uninstall else remote_connection()
     root = (config_dir or Path.home() / ".config/xiaoo").expanduser().absolute()
     registration = root / "mcp.json"
+    if executable is not None:
+        data = read(registration)
+        try:
+            entry = _config(data)["mcpServers"].get("xg-go")
+        except ValueError:
+            return
+        if not isinstance(entry, dict) or entry.get("command") != str(executable):
+            return
     skill = Path.home() / ".xiaoo/skills/xg-go/SKILL.md"
     commands = skill.parents[2] / "commands"
-    installation = Installation(root, "xiaoo", (registration, skill), uninstall=uninstall,
+    installation = Installation(root, "xiaoo", (registration, skill), uninstall=uninstall, rollback=rollback,
                                 dynamic=lambda p: command_file(commands, p))
     if not installation.active:
         return
@@ -46,6 +55,8 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     original = installation.original_registration if installation.state is not None else current
 
     if uninstall:
+        if executable is not None and servers.get("xg-go", {}).get("command") != str(executable):
+            return
         if installed is not None:
             del servers["xg-go"]
             current = original if value == _config(original) else json_bytes(value)

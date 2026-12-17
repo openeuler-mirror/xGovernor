@@ -8,7 +8,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from install_support import APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, render_commands, render_skill, run_cli  # noqa: E402,F401
+from install_support import APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
 
 from remote import TOKEN_ENV, remote_connection  # noqa: E402
 
@@ -40,14 +40,20 @@ def _appendable(patch: str) -> str:
 
 
 def install(config_dir: Path | None = None, *, config: Path | None = None,
-            uninstall=False, algorithms: tuple[str, ...] = ()) -> None:
+            uninstall=False, algorithms: tuple[str, ...] = (),
+            rollback=None, executable: Path | None = None) -> None:
     remote = None if uninstall else remote_connection()
     default = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
     root = (config_dir or default).expanduser().absolute()
     registration = root / "cordis.patch.yml"
+    if executable is not None:
+        binding = f"        command: {json.dumps(str(executable))}".encode()
+        block = (read(registration) or b"").partition(BEGIN.encode())[2].partition(END.encode())[0]
+        if binding not in block.splitlines():
+            return
     skill = root / "skills/xg-go/SKILL.md"
     module = root / "xg-go-commands.mjs"
-    installation = Installation(root, "dsh", (registration, skill), uninstall=uninstall,
+    installation = Installation(root, "dsh", (registration, skill), uninstall=uninstall, rollback=rollback,
                                 dynamic=lambda path: path == module)
     if not installation.active:
         return
@@ -58,6 +64,8 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     original = installation.original_registration if installation.state is not None else current
 
     if uninstall:
+        if executable is not None and (not installed or binding not in installed.splitlines()):
+            return
         if installed is not None:
             original_base = _appendable(original.decode("utf-8") if original is not None else "")
             current = original if base == original_base else base.encode("utf-8")

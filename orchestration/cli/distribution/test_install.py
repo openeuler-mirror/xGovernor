@@ -55,7 +55,7 @@ esac
         shutil.copy2(install.__file__, bundle / "install.py")
         shutil.copy2(Path(install.__file__).with_name("setup.py"), bundle / "plugins")
         orchestration = Path(install.__file__).resolve().parents[2]
-        for agent in ("opencode", "xiaoo"):
+        for agent in ("opencode", "xiaoo", "dsh"):
             shutil.copytree(
                 orchestration / "plugins" / agent, bundle / "plugins" / agent,
                 ignore=shutil.ignore_patterns("__pycache__"),
@@ -105,6 +105,7 @@ esac
         env = dict(
             os.environ,
             HOME=str(home),
+            DSH_HOME=str(home / ".dsh"),
             XDG_DATA_HOME=str(home / ".local/share"),
             XDG_CONFIG_HOME=str(home / ".config"),
             TMPDIR=str(root),
@@ -156,6 +157,95 @@ esac
             settings = json.loads(config.read_bytes())
             self.assertEqual(settings["agent"], "xiaoo")
             self.assertIs(settings["algorithm_parameters"]["mcts"]["early_stop"], True)
+
+    def test_setup_rolls_back_new_plugin_on_registration_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            publish, command, env, config, manifest = self.release_fixture(Path(directory))
+            publish("a" * 40)
+            subprocess.run(command, check=True, env=env, capture_output=True)
+            root = Path(env["XDG_CONFIG_HOME"])
+            servers = root / "xiaoo/mcp.json"
+            servers.parent.mkdir()
+            original = b'{"mcpServers":{"xg-go":{"command":"user"}}}'
+            servers.write_bytes(original)
+
+            result = subprocess.run(["xg-go", "--config", config, "setup"], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(manifest.is_file())
+            self.assertEqual(servers.read_bytes(), original)
+            for entry in ("plugins/xg-go.js", "commands/xg-go.md", ".xg-go-install.json"):
+                self.assertFalse((root / "opencode" / entry).exists())
+
+    def test_failed_fresh_install_restores_existing_plugin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, command, env, config, manifest = self.release_fixture(root)
+            publish("a" * 40)
+            subprocess.run([sys.executable, root / "xg-go/plugins/opencode/install.py",
+                            "--config", root / "other.json"], check=True, env=env)
+            plugins = Path(env["XDG_CONFIG_HOME"])
+            plugin = plugins / "opencode/plugins/xg-go.js"
+            before = plugin.read_bytes()
+            conflict = plugins / "xiaoo/mcp.json"
+            conflict.parent.mkdir()
+            conflict.write_text('{"mcpServers":{"xg-go":{}}}')
+
+            result = subprocess.run(command[:-1], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists())
+            self.assertFalse(config.exists())
+            self.assertEqual(plugin.read_bytes(), before)
+
+    def test_interrupted_plugin_rollback_keeps_new_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            publish, command, env, config, manifest = self.release_fixture(root)
+            plugins = root / "xg-go/plugins"
+            setup = plugins / "setup.py"
+            setup.rename(plugins / "register.py")
+            setup.write_text("""import runpy
+from pathlib import Path
+try:
+    runpy.run_path(str(Path(__file__).with_name("register.py")), run_name="__main__")
+except SystemExit as exit_status:
+    (Path.home() / "setup-status").write_text(str(exit_status.code))
+    raise
+""")
+            (plugins / "xiaoo/install.py").write_text("""import install_support
+def interrupt(*args, **kwargs):
+    raise KeyboardInterrupt
+def install(**options):
+    install_support._replace = interrupt
+    raise ValueError("registration failed")
+""")
+            publish("a" * 40)
+            result = subprocess.run(command[:-1], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((Path(env["HOME"]) / "setup-status").read_text(), "3")
+            self.assertTrue((manifest.parent / "bin/xg-go").is_file())
+            self.assertTrue(config.is_file())
+
+    def test_package_uninstall_removes_its_plugins_and_restores_user_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            publish, command, env, config, manifest = self.release_fixture(Path(directory))
+            publish("a" * 40)
+            servers = Path(env["XDG_CONFIG_HOME"]) / "xiaoo/mcp.json"
+            servers.parent.mkdir(parents=True)
+            original = b'{"mcpServers":{"other":{"command":"other"}}}'
+            servers.write_bytes(original)
+            subprocess.run([*command[:-1], "--agent", "opencode"], check=True, env=env, capture_output=True)
+            subprocess.run(["xg-go", "--config", config, "install", "--target", "dsh"],
+                           check=True, env=env, capture_output=True)
+            plugin = servers.parents[1] / "opencode/plugins/xg-go.js"
+            patch_file = Path(env["DSH_HOME"]) / "cordis.patch.yml"
+            self.assertTrue(plugin.exists() and patch_file.exists())
+            self.assertIn("xg-go", json.loads(servers.read_bytes())["mcpServers"])
+
+            subprocess.run([sys.executable, manifest.parent / "uninstall.py", "--uninstall"],
+                           check=True, env=env, capture_output=True)
+            self.assertEqual(servers.read_bytes(), original)
+            for path in (plugin, patch_file, manifest):
+                self.assertFalse(path.exists(), path)
 
     def test_upgrade_preserves_configuration_and_permissions(self):
         with tempfile.TemporaryDirectory() as directory:

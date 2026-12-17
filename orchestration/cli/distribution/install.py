@@ -267,7 +267,7 @@ def viewer_service(prefix, config, *, remove=False):
     return viewer_address(unit.name)
 
 
-def uninstall(prefix):
+def uninstall(prefix, *, rollback=False):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
@@ -277,6 +277,12 @@ def uninstall(prefix):
     for path in files:
         validate_file(path)
     if deployment["name"] == "xg-go":
+        if not rollback:
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "plugins"))
+            from install_support import uninstall_plugins
+
+            uninstall_plugins(prefix)
         viewer_service(prefix, deployment["paths"]["config"], remove=True)
     for path in files:
         path.unlink(missing_ok=True)
@@ -607,7 +613,7 @@ def configuration_path(config, prefix):
     return config
 
 
-def main(*, upgrade_existing=False):
+def main(*, upgrade_existing=False, rollback=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
@@ -662,7 +668,7 @@ def main(*, upgrade_existing=False):
             recovering = recover(journal, retired)
             if args.uninstall:
                 if not recovering or (prefix / DEPLOYMENT).is_file():
-                    uninstall(prefix)
+                    uninstall(prefix, rollback=rollback)
                 return
             upgrade = args.upgrade
             deployment = (
