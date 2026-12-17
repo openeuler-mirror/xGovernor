@@ -338,9 +338,9 @@ class ManagedSearchTests(unittest.TestCase):
                                 self.assertIn("Do not implement or simulate the expected product solution", prompt)
                                 self.assertIn("FAIL <name> <diagnostic>", prompt)
                                 self.assertIn("Redact credentials and secrets", prompt)
-                                self.assertTrue(prompt.endswith(
-                                    "\n\nTask: “repair the answer\n\nmatch token=old\n\npreserve trailing spaces”"
-                                ))
+                                spec, = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+                                self.assertEqual(spec["acceptance_requirements"],
+                                                 "repair the answer\n\nmatch token=old\n\npreserve trailing spaces")
                             if payload["idempotency_key"].endswith(":solve"):
                                 solver_branches.add(payload["branch_id"])
                                 self.assertNotIn(payload["branch_id"], checker_branches)
