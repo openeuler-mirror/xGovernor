@@ -1,12 +1,13 @@
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BRIDGE = [
     ("read", {"path": "alpha.txt"}, "source marker"),
-    ("write", {"path": "created.txt", "content": "created"}, None),
-    ("edit", {"path": "created.txt", "oldString": "created", "newString": "edited"}, None),
+    ("write", {"path": "created.txt", "content": "created"}, "./created.txt"),
+    ("edit", {"path": "created.txt", "oldString": "created", "newString": "edited"}, "./created.txt"),
     ("glob", {"pattern": "*.txt"}, "created.txt"),
-    ("grep", {"pattern": "edited"}, "created.txt"),
+    ("grep", {"pattern": "edited"}, "./created.txt:1:edited"),
     ("shell", {"command": "printf bridge-shell"}, "bridge-shell"),
 ]
 
@@ -21,7 +22,7 @@ class Model(BaseHTTPRequestHandler):
             prompt = " ".join(part.get("text", "") for part in prompt)
         results = [json.dumps(m["content"]) for m in messages[user:] if m["role"] == "tool"]
         history = json.dumps(messages[:user])
-        tools = {t["function"]["name"] for t in request.get("tools", [])}
+        tools = [t["function"]["name"] for t in request.get("tools", [])]
         steps = []
         required = True
         if prompt == "bridge":
@@ -36,10 +37,25 @@ class Model(BaseHTTPRequestHandler):
             name = prompt.split()[-1]
             sibling = "branch B" if name == "A" else "branch A"
             required = "source marker" in history and sibling not in history
-            steps = [("write", {"path": "alpha.txt", "content": name}, None)]
+            steps = [
+                ("write", {"path": "alpha.txt", "content": name}, "./alpha.txt"),
+                ("read", {"path": "alpha.txt"}, name),
+            ]
+        elif prompt == "remote":
+            steps = [BRIDGE[0]]
         elif prompt == "list tools":
             required = "question" not in tools and "read" in tools
 
+        if prompt in ("reject write", "branch A", "branch B", "remote") and not results:
+            system = [m for m in messages if m["role"] == "system"]
+            text = json.dumps(system)
+            prefix = (system, request.get("tools"))
+            if not hasattr(self.server, "prefix"):
+                self.server.prefix = prefix
+            required = (
+                required and self.server.prefix == prefix and sys.argv[1] not in text
+                and "TMPDIR" in text and tools == ["shell", "read", "write", "edit", "glob", "grep"]
+            )
         for output, (_, _, marker) in zip(results, steps):
             required = required and (marker is None or marker in output)
         attempt = len(results)

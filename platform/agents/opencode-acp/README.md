@@ -35,6 +35,12 @@ Directory listings, searches and commands need Bash and standard Linux
 utilities in the client's terminal. Commands run until they finish unless
 the call specifies a timeout in milliseconds.
 
+OpenCode sees the workspace as `.` across worktree and remote sessions.
+Writes, edits and searches report workspace files with relative paths.
+The client still receives absolute file paths and terminal working directories.
+Use `"${TMPDIR:-/tmp}"` for temporary files in shell commands. Shell output
+and file contents retain any absolute paths they contain.
+
 ## Continue in another worktree
 
 1. Wait for the turn to finish. Export the conversation using the original
