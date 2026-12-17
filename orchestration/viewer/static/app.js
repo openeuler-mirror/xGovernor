@@ -157,18 +157,8 @@
   }
 
   async function openGroup(directory) {
-    const entry = ui.groups.get(directory);
-    const texts = {};
-    for (const [name, file] of Object.entries(entry)) {
-      if (name === "selected.patch") {
-        texts[name] = await file.arrayBuffer();
-      } else {
-        texts[name] = await file.text();
-      }
-    }
     try {
-      const record = R.fromFiles(texts);
-      setRecord(record);
+      setRecord(await R.readDirectory(ui.groups.get(directory)));
     } catch (error) {
       showError(error.message || String(error));
     }
@@ -176,7 +166,7 @@
 
   async function fetchJson(url) {
     const response = await fetch(url, { cache: "no-store" });
-    if (response.status === 400) throw new Error("不支持的运行记录：请用原版本打开，或打开 xg-go export 导出的记录");
+    if (response.status === 400) throw new Error(R.UNSUPPORTED_RECORD);
     if (!response.ok) throw new Error(`请求失败（${response.status}）`);
     return response.json();
   }
@@ -229,7 +219,7 @@
     params.set("run", runId);
     history.replaceState(null, "", "#" + params.toString());
     try {
-      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId) + "?patch=0")));
+      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId) + "?patch=0"), { deferPatch: true }));
       applyHash();
     } catch (error) {
       showError(error.message || String(error));
@@ -252,7 +242,7 @@
     try {
       const update = await fetchJson(`api/runs/${encodeURIComponent(runId)}?after=${R.lastSequence(ui.record)}&offset=${ui.record.event_offset || 0}&patch=0`);
       if (runId !== ui.serverRun) return;
-      setRecord(R.merge(ui.record, update), true);
+      setRecord(R.merge(ui.record, update, { deferPatch: true }), true);
     } catch (_) { /* retry on the next tick */ }
     if (runId === ui.serverRun) schedulePoll();
   }
@@ -869,8 +859,10 @@
       for (const item of evidence) parts.push(collapsible(`${item.kind || "—"} · ${item.evidence_id || "—"}`, String(item.content ?? "")));
     }
     parts.push(el("h2", { text: "补丁" }));
-    if (record.patch) parts.push(diffBlock(record.patch));
-    else if (ui.serverRun && record.patch_view?.status === "delivered") {
+    const status = record.patch_view.status;
+    if (status === "delivered" && record.patch !== null) {
+      parts.push(record.patch === "" ? none("无改动") : diffBlock(record.patch));
+    } else if (status === "delivered" && ui.serverRun) {
       parts.push(el("button", { type: "button", onclick: async () => {
         const id = ui.serverRun;
         try {
@@ -878,7 +870,9 @@
           if (ui.serverRun === id) setRecord(R.merge(ui.record, update), true);
         } catch (error) { showError(error.message || String(error)); }
       } }, "读取完整补丁"));
-    } else parts.push(none(record.omitted.some((item) => item.artifact_id === "selected.patch") ? "补丁过大，未放入记录" : "无补丁"));
+    } else {
+      parts.push(none({ damaged: "已登记的补丁缺失或损坏", omitted: "补丁超过导出大小限制", unregistered: "无补丁" }[status]));
+    }
     const artifacts = result && Array.isArray(result.artifacts) ? result.artifacts : [];
     if (artifacts.length || record.omitted.length) {
       parts.push(el("h2", { text: "产物" }), el("table", { class: "list" },
@@ -919,7 +913,7 @@
       if (config.requirements) parts.push(collapsible("执行要求", jsonText(config.requirements), false));
     }
     if (record.usage) parts.push(el("h2", { text: "用量" }), block(jsonText(record.usage)));
-    const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "events", "selection", "patch", "cleanup", "omitted"]);
+    const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "events", "selection", "patch", "patch_view", "cleanup", "omitted"]);
     const extra = Object.keys(record).filter((key) => !known.has(key));
     if (extra.length) {
       parts.push(el("h2", { text: "其他字段" }));

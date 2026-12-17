@@ -105,6 +105,42 @@ class ServerTest(unittest.TestCase):
         status, body = self.get(f"/api/runs/{RUN}")
         self.assertEqual(status, 400)
 
+    def test_rejects_unreadable_run_json(self):
+        self.start_server()
+        directory = self.runs / RUN
+        (directory / "selection.json").unlink()
+        for name in ("config.json", "selection.json", "cleanup.json"):
+            with self.subTest(name=name):
+                (directory / name).write_text("{broken")
+                self.assertEqual(self.get(f"/api/runs/{RUN}")[0], 400)
+                (directory / name).write_text("{}")
+        (directory / "config.json").unlink()
+        self.assertEqual(self.get(f"/api/runs/{RUN}")[0], 400)
+
+    def test_patch_validation_defers_content_but_not_missing_files(self):
+        directory = self.runs / RUN
+        patch = directory / "selected.patch"
+        patch.unlink()
+        view = {"status": "delivered", "bytes": 1}
+        (directory / "state.json").write_text(json.dumps({"run_id": RUN, "patch_view": view}))
+        self.start_server()
+        path = f"/api/runs/{RUN}"
+        self.assertEqual(json.loads(self.get(path + "?patch=0")[1])["patch_view"]["status"], "damaged")
+        patch.write_bytes(b"\xff")
+        deferred = json.loads(self.get(path + "?patch=0")[1])
+        self.assertEqual(deferred["patch_view"], view)
+        self.assertIsNone(deferred["patch"])
+        loaded = json.loads(self.get(path)[1])
+        self.assertEqual(loaded["patch_view"]["status"], "damaged")
+        self.assertEqual(loaded["omitted"][0], {"artifact_id": "selected.patch", "bytes": 0, "reason": "damaged"})
+
+    def test_omitted_patch_keeps_size_and_reason(self):
+        view = {"status": "omitted", "bytes": 25}
+        (self.runs / RUN / "state.json").write_text(json.dumps({"run_id": RUN, "patch_view": view}))
+        value = record.read_record(self.runs, RUN)
+        self.assertIsNone(value["patch"])
+        self.assertEqual(value["omitted"][0], {"artifact_id": "selected.patch", "bytes": 25, "reason": "size_limit"})
+
     def test_record_follows_a_cursor(self):
         self.start_server()
         status, body = self.get(f"/api/runs/{RUN}?after=2")

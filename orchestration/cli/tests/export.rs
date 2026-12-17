@@ -10,15 +10,9 @@ use orchestration_contract::run::{
 use orchestration_run_manager::{config::BackendRegistration, RunManager, Usage};
 use serde_json::{json, Value};
 
-#[test]
-fn exports_committed_records_without_mutating_projections() -> orchestration_run_manager::Result<()>
-{
-    let patch = "\u{feff}\u{feff}+change\n";
-    let patch_bytes = patch.len() as u64;
-    let root = tempfile::tempdir()?;
-    let runs = root.path().join("runs");
+fn start(runs: &std::path::Path) -> orchestration_run_manager::Result<(RunManager, String)> {
     let manager = RunManager::open(
-        &runs,
+        runs,
         vec![BackendRegistration {
             kind: BackendKind::Worktree,
             capabilities: serde_json::from_value(json!({
@@ -42,6 +36,43 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
     });
     let run_id = manager.start_run(serde_json::from_value(request)?)?.run_id;
     manager.claim(&run_id)?;
+    Ok((manager, run_id))
+}
+
+#[test]
+fn truncated_patch_is_damaged() -> orchestration_run_manager::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (manager, id) = start(root.path())?;
+    let patch = manager.run_directory(&id)?.join("selected.patch");
+    fs::write(&patch, "+a\n")?;
+    manager.finish(
+        &id,
+        RunStatus::Completed,
+        CleanupStatus::Complete,
+        Some(serde_json::from_value(json!({
+            "summary": "done", "answer": "", "stop_reason": "completed",
+            "artifacts": [{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}],
+            "limitations": [],
+        }))?),
+    )?;
+    fs::write(patch, "+a")?;
+    let output = root.path().join("record.json");
+    manager.export_run(&id, &output, 2)?;
+    let record: Value = serde_json::from_slice(&fs::read(output)?)?;
+    assert_eq!(record["patch_view"], json!(PatchView::Damaged));
+    assert_eq!(record["omitted"][0]["reason"], "damaged");
+    assert!(record["patch"].is_null());
+    Ok(())
+}
+
+#[test]
+fn exports_committed_records_without_mutating_projections() -> orchestration_run_manager::Result<()>
+{
+    let patch = "\u{feff}\u{feff}+change\n";
+    let patch_bytes = patch.len() as u64;
+    let root = tempfile::tempdir()?;
+    let runs = root.path().join("runs");
+    let (manager, run_id) = start(&runs)?;
     manager.account_usage(
         &run_id,
         Usage {
