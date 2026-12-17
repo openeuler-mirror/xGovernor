@@ -851,14 +851,8 @@ class BenchmarkStrategy:
                 with self._parent_lock:
                     parent.record_evaluation(current_version, float(score), str(evidence), getattr(result, "passed", None))
                     prompt = self._prompt(parent)
-            if parent.parent is not None and oracle_bytes:
-                child.stage = "preparing"
-                with candidate_rpc("host.file_write"):
-                    host.file_write(
-                        child.branch_id, paths_for(self.task).repo_file(self.task.spec.oracle_rel_path),
-                        oracle_bytes, timeout_ms=executor.operation_timeout_ms(),
-                        idempotency_key=f"{executor.context.run_id}:{child.node_id}:oracle-v{current_version}",
-                    )
+            # Keep the checker out of Solver worktrees and replay snapshots.
+            # The scorer installs it on a separate fork of the solution.
             solver_profile = (
                 self.solver_init_profile
                 if parent.parent is None and not parent.solution

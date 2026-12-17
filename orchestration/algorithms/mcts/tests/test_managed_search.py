@@ -251,6 +251,8 @@ class ManagedSearchTests(unittest.TestCase):
                 serial = 0
                 author_branch = None
                 released = []
+                checker_branches = set()
+                solver_branches = set()
                 while time.monotonic() < deadline:
                     message = transport.take_sent(.02)
                     if message is None:
@@ -310,6 +312,9 @@ class ManagedSearchTests(unittest.TestCase):
                         data = product if payload["path"] == answer_file else "#!/bin/sh\necho PASS\n"
                         response = {"content_base64": base64.b64encode(data.encode()).decode()}
                     elif method == "host.file_write":
+                        if payload["path"].endswith(".xgovernor/verify.sh"):
+                            checker_branches.add(payload["branch_id"])
+                            self.assertNotIn(payload["branch_id"], solver_branches)
                         response = {"written_bytes": len(base64.b64decode(payload["content_base64"]))}
                     elif method in {"host.agent_turn", "host.exec"}:
                         output, usage = "", {}
@@ -322,12 +327,16 @@ class ManagedSearchTests(unittest.TestCase):
                                 self.assertEqual(prompt.count("Repository: ."), 1)
                                 self.assertIn("Run the verification script once to validate its mechanism.", prompt)
                                 self.assertIn("Do not implement or simulate the expected product solution", prompt)
+                                self.assertIn("FAIL <name> <diagnostic>", prompt)
+                                self.assertIn("Redact credentials and secrets", prompt)
                                 self.assertTrue(prompt.endswith(
                                     "\n\nTask: “repair the answer\n\nmatch token=old\n\npreserve trailing spaces”"
                                 ))
                             if payload["idempotency_key"].endswith(":solve"):
+                                solver_branches.add(payload["branch_id"])
+                                self.assertNotIn(payload["branch_id"], checker_branches)
                                 solver_turns += 1
-                                if solver_turns == 1:
+                                if payload["idempotency_key"].count("/c") == 1:
                                     self.assertEqual(payload["input"], (
                                         "Repository: .\n\n"
                                         "Task: finish requirement below. Keep debug logs, scratch tests, "
@@ -338,12 +347,23 @@ class ManagedSearchTests(unittest.TestCase):
                                         "repair the answer\n\nmatch token=old\n\npreserve trailing spaces\n\n"
                                         "Work inside the repository with the tools available to you."
                                     ))
+                                else:
+                                    self.assertEqual(payload["input"], (
+                                        "Continue the previous attempt based on the verification results below.\n\n"
+                                        "score=1.0\n\nPASS checked\n\n"
+                                        "Fix the product code if necessary.\n"
+                                        "If you identify a checker defect, report it to the Author using <query>.\n\n"
+                                        "Keep the original task requirements."
+                                    ))
                             usage = (
                                 {"observed_total_tokens": 1}
                                 if payload["idempotency_key"].endswith(":solve") and solver_turns == 2
                                 else {"total_tokens": 3}
                             )
                         else:
+                            if payload["idempotency_key"].startswith("generic-test:"):
+                                self.assertIn(payload["branch_id"], checker_branches)
+                                self.assertNotEqual(payload["branch_id"], author_branch)
                             listing = payload["idempotency_key"].startswith(
                                 ("artifact:list:", "artifact-files:list:")
                             )
