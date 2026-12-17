@@ -166,6 +166,17 @@ async fn handle(
         ).into_response();
     };
     let server = McpServer::with_scope(app.client(ctx, binding), scope);
+    if orchestration_mcp::Progress::requested(&message) {
+        use axum::response::sse::{Event, Sse};
+        use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move { server.stream(message, tx).await });
+        let stream = ReceiverStream::new(rx).map(|value| {
+            Ok::<_, std::convert::Infallible>(Event::default().data(value.to_string()))
+        });
+        return Sse::new(stream).into_response();
+    }
     match server.handle(message).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -329,11 +340,14 @@ mod tests {
             )
             .unwrap();
         manager.claim(&started.run_id).unwrap();
+        let call = |name: &str, arguments: Value| {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            post("/api/v1/mcp", body.to_string())
+        };
         let read = |name, after_sequence| {
-            post("/api/v1/mcp", json!({
-            "jsonrpc":"2.0", "id":1, "method":"tools/call",
-            "params":{"name":name,"arguments":{"run_id":started.run_id,"after_sequence":after_sequence,"limit":1}}
-        }).to_string())
+            let args = json!({"run_id":started.run_id,"after_sequence":after_sequence,"limit":1});
+            call(name, args)
         };
         let follow = read("run_follow", 0).await;
         let follow = &follow["result"]["structuredContent"]["result"];
@@ -356,6 +370,24 @@ mod tests {
             assert_eq!(event["type"], "lifecycle");
             assert_eq!(event["payload"]["status"], status);
         }
+
+        let follow = format!("follow {}", started.run_id);
+        for reply in [
+            call("run_status", json!({"run_id":started.run_id,"limit":-1})).await,
+            call("xg_go_command", json!({"command":"status r --limit -1"})).await,
+            call("xg_go_command", json!({"command":follow})).await,
+        ] {
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let error: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(error["code"], "invalid_request");
+        }
+        let list = call("run_list", json!({})).await;
+        let runs = &list["result"]["structuredContent"]["result"]["runs"];
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        let cancel = call("run_cancel", json!({"run_id":started.run_id})).await;
+        let receipt = &cancel["result"]["structuredContent"]["result"];
+        assert_eq!(receipt["status"], "cancelling");
 
         for (goal, unknown) in [("x".repeat(16 * 1024 + 1), false), ("repair".into(), true)] {
             let mut raw = json!({

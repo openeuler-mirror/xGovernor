@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
-use orchestration_contract::execution::{Capability, ForkRequest};
+use orchestration_contract::execution::{Capability, ForkRequest, ReclaimStatus, RunReclaimed};
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
 use orchestration_mcp::{display::Settings, follow::Follow};
@@ -24,6 +24,10 @@ use crate::Result;
 
 const CHECKPOINT_INTERVAL: u64 = 1000;
 const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
+
+fn read_follow(path: &Path) -> Result<Option<Follow>> {
+    Ok(export::read_optional_json(path)?.and_then(|value| serde_json::from_value(value).ok()))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -577,8 +581,8 @@ impl RunManager {
             };
             let boundary = head - head % CHECKPOINT_INTERVAL;
             let path = self.root.join(&record.summary.run_id).join(format!("follow-{boundary}.json"));
-            let (mut state, offset) = match export::read_optional_json(&path)? {
-                Some(value) => (serde_json::from_value::<Follow>(value)?, boundary),
+            let (mut state, offset) = match read_follow(&path)? {
+                Some(state) => (state, boundary),
                 None if latest => (Follow::default(), 0),
                 None => return Ok(None),
             };
@@ -606,14 +610,14 @@ impl RunManager {
     }
 
     pub fn status_run(&self, request: StatusRequest) -> Result<StatusResponse> {
-        self.status_with_patch_limit(request, None)
+        Ok(self.status_with_patch_limit(request, None)?.page)
     }
 
     pub fn status_with_patch_limit(
         &self,
         request: StatusRequest,
         patch_limit: impl Into<Option<u64>>,
-    ) -> Result<StatusResponse> {
+    ) -> Result<orchestration_mcp::query::StatusPage> {
         orchestration_mcp::validate_page_size(request.limit)?;
         self.read(&request.run_id, |tx, record| {
             let mut query = tx.prepare(
@@ -627,7 +631,12 @@ impl RunManager {
             let events: Vec<_> = events.into_iter().take(request.limit as usize).collect();
             let next_sequence = events.last().map_or(request.after_sequence, |event| event.sequence);
             let patch_view = self.patch_metadata(record, patch_limit.into());
-            Ok(StatusResponse { run: record.summary.clone(), patch_view, events, next_sequence, has_more })
+            let run = orchestration_mcp::query::summary(&record.summary, record.failure.as_ref());
+            Ok(orchestration_mcp::query::StatusPage {
+                page: StatusResponse { run, patch_view, events, next_sequence, has_more },
+                algorithm: record.request.config.algorithm.namespace.clone(),
+                agent: record.solver_agent.as_ref().map(|a| a.kind.command().into()),
+            })
         })
     }
 
@@ -725,18 +734,13 @@ impl RunManager {
             } else {
                 status
             };
-            let result = if status == RunStatus::Cancelled {
-                result.map(|mut value| {
-                    value.stop_reason = "user_cancelled".into();
-                    if stdio_exit {
-                        value.summary = STDIO_OWNER_EXIT_REASON.into();
-                    }
-                    value
-                })
-            } else {
-                result
-            };
+            let cancelled =
+                status == RunStatus::Cancelled && record.summary.status == RunStatus::Cancelling;
             let result = result.map(|mut result| {
+                if cancelled {
+                    result.stop_reason = "user_cancelled".into();
+                    result.summary.clone_from(&record.summary.summary);
+                }
                 if result
                     .artifacts
                     .iter()
@@ -771,13 +775,13 @@ impl RunManager {
                 }
                 result
             });
-            record.summary.status = status;
             record.summary.cleanup = cleanup;
-            if !stdio_exit {
+            if !cancelled && !stdio_exit {
                 record.summary.summary = result
                     .as_ref()
                     .map_or_else(|| format!("{status:?}"), |r| r.summary.clone());
             }
+            record.summary.status = status;
             record.result = result;
             append_lifecycle(tx, record)
         })
@@ -799,11 +803,11 @@ impl RunManager {
         )
     }
 
-    fn result_payload(&self, record: &Record) -> Result<Option<RunResult>> {
-        let result = record.result.clone();
-        let Some(mut result) = result else {
-            return Ok(None);
+    fn result_payload(&self, record: &Record) -> Result<(Option<RunResult>, Option<Verification>)> {
+        let Some(mut result) = record.result.clone() else {
+            return Ok((None, None));
         };
+        let mut verification = None;
         if result
             .artifacts
             .iter()
@@ -814,6 +818,9 @@ impl RunManager {
                 .join(&record.summary.run_id)
                 .join("selection.json");
             if let Some(selection) = export::read_optional_json(&path)? {
+                if let Some(id) = &result.selected_candidate_id {
+                    verification = selected_verification(&selection, id, &self.secrets);
+                }
                 if result.answer.is_empty() {
                     result.answer = selection["answer"].as_str().unwrap_or_default().into();
                 }
@@ -824,17 +831,34 @@ impl RunManager {
                 crate::redaction::result_fields(&mut result, &self.secrets);
             }
         }
-        Ok(Some(result))
+        Ok((Some(result), verification))
+    }
+
+    fn response(
+        &self,
+        tx: &Transaction<'_>,
+        record: &Record,
+        patch_view: PatchView,
+    ) -> Result<ResultResponse> {
+        let (result, verification) = self.result_payload(record)?;
+        Ok(ResultResponse {
+            goal: crate::redaction::text(record.request.goal.clone(), &self.secrets),
+            next_sequence: tx.query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
+                [&record.summary.run_id],
+                |row| row.get(0),
+            )?,
+            run: record.summary.clone(),
+            patch_view,
+            result,
+            verification,
+            failure: record.failure.clone(),
+        })
     }
 
     pub fn result_run(&self, request: ResultRequest) -> Result<ResultResponse> {
-        self.read(&request.run_id, |_, record| {
-            Ok(ResultResponse {
-                run: record.summary.clone(),
-                patch_view: self.patch_metadata(record, None),
-                result: self.result_payload(record)?,
-                failure: record.failure.clone(),
-            })
+        self.read(&request.run_id, |tx, record| {
+            self.response(tx, record, self.patch_metadata(record, None))
         })
     }
 
@@ -843,17 +867,9 @@ impl RunManager {
         request: ResultRequest,
         limit: impl Into<Option<u64>>,
     ) -> Result<(ResultResponse, Option<String>)> {
-        self.read(&request.run_id, |_, record| {
+        self.read(&request.run_id, |tx, record| {
             let (patch_view, patch) = self.patch(record, limit.into());
-            Ok((
-                ResultResponse {
-                    run: record.summary.clone(),
-                    patch_view,
-                    result: self.result_payload(record)?,
-                    failure: record.failure.clone(),
-                },
-                patch,
-            ))
+            Ok((self.response(tx, record, patch_view)?, patch))
         })
     }
 
@@ -868,6 +884,22 @@ impl RunManager {
             self.project(run_id)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn record_reap(
+        &self,
+        id: &str,
+        backend: BackendKind,
+        receipt: &RunReclaimed,
+    ) -> Result<()> {
+        self.update(id, |_, record| {
+            if record.summary.backend == Some(backend) && terminal(record.summary.status) {
+                let path = self.root.join(id).join("cleanup.json");
+                redacted_json(&path, receipt, &self.secrets)?;
+                record.summary.cleanup = cleanup_status(receipt);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn worker_exited(&self, run_id: &str) -> Result<()> {
@@ -916,7 +948,7 @@ impl RunManager {
                 "run": record.summary,
                 "request": self.public_request(record)?,
                 "usage": record.usage.clone(),
-                "result": self.result_payload(record)?,
+                "result": self.result_payload(record)?.0,
                 "failure": record.failure,
                 "events": events,
                 "selection": export::read_optional_json(&directory.join("selection.json"))?,
@@ -989,7 +1021,12 @@ impl RunManager {
         let mut runs = Vec::new();
         let mut cursor = None;
         for id in ids {
-            let run = self.read(&id?, |_, record| Ok(record.summary.clone()))?;
+            let run = self.read(&id?, |_, record| {
+                Ok(orchestration_mcp::query::summary(
+                    &record.summary,
+                    record.failure.as_ref(),
+                ))
+            })?;
             if request.source_session_id.as_ref().is_some_and(|filter| {
                 run.source_session.as_ref().map(|s| &s.session_id) != Some(filter)
             }) {
@@ -1329,10 +1366,9 @@ impl RunManager {
             let path = directory.join(format!("follow-{boundary}.json"));
             if !path.exists() {
                 let previous = boundary - interval;
-                let checkpoint =
-                    export::read_optional_json(&directory.join(format!("follow-{previous}.json")))?;
+                let checkpoint = read_follow(&directory.join(format!("follow-{previous}.json")))?;
                 let (mut state, offset) = match checkpoint {
-                    Some(value) => (serde_json::from_value::<Follow>(value)?, previous),
+                    Some(state) => (state, previous),
                     None => (Follow::default(), 0),
                 };
                 let mut recent = tx.prepare(
@@ -1396,6 +1432,28 @@ fn observe_interruption(record: &mut Record) -> bool {
     }
 }
 
+fn selected_verification(
+    selection: &serde_json::Value,
+    id: &str,
+    secrets: &[String],
+) -> Option<Verification> {
+    let candidate = selection["candidates"]
+        .as_array()?
+        .iter()
+        .find(|c| c["candidate_id"] == id)?;
+    let refs = candidate["evidence_refs"].as_array()?;
+    let report = selection["evidence"]
+        .as_array()?
+        .iter()
+        .find(|e| e["kind"] == "test_report" && refs.contains(&e["evidence_id"]));
+    let redact = |s: &str| crate::redaction::text(s.into(), secrets);
+    Some(Verification {
+        score: candidate["score"].as_number()?.clone(),
+        evaluation_version: redact(candidate["evaluation_version"].as_str()?),
+        test_report: report.and_then(|e| e["content"].as_str()).map(redact),
+    })
+}
+
 fn mark_interrupted(record: &mut Record) {
     record.summary.status = RunStatus::Interrupted;
     record.summary.cleanup = CleanupStatus::Unknown;
@@ -1414,6 +1472,14 @@ fn require_accountant(record: &Record) -> Result<()> {
         Ok(())
     } else {
         require_owner(record)
+    }
+}
+
+pub(crate) fn cleanup_status(receipt: &RunReclaimed) -> CleanupStatus {
+    match receipt.status {
+        ReclaimStatus::Complete if receipt.remaining.is_empty() => CleanupStatus::Complete,
+        ReclaimStatus::Failed => CleanupStatus::Failed,
+        _ => CleanupStatus::Unknown,
     }
 }
 
@@ -1591,6 +1657,12 @@ fn preceding_newline(file: &mut File, mut end: u64, block: &mut [u8]) -> std::io
         end = start;
     }
     Ok(0)
+}
+
+pub(crate) fn redacted_json(path: &Path, value: impl Serialize, secrets: &[String]) -> Result<()> {
+    let mut value = serde_json::to_value(value)?;
+    crate::redaction::value(&mut value, secrets);
+    atomic_json(path, &value)
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {

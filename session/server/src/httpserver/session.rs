@@ -388,12 +388,17 @@ async fn handle_xg_go_turn(
     };
     let binding = (request.runtime_id.clone(), request.lease.clone());
     match hosted.slash(ctx, request, goal, algorithm, options).await {
-        Ok(receipt) => {
+        Ok(mut receipt) => {
+            use orchestration_mcp::query::{auto_follow, DEFAULT_LIMIT};
+            let limit = receipt
+                .as_object_mut()
+                .and_then(|r| r.remove("limit"))
+                .and_then(|v| v.as_u64())
+                .map_or(DEFAULT_LIMIT, |v| v as u32);
             let explicit = receipt.get("after_sequence").is_some();
-            if let Some(run) = receipt["run_id"]
-                .as_str()
-                .filter(|_| stream && (explicit || receipt["algorithm"] == "mcts"))
-            {
+            if let Some(run) = receipt["run_id"].as_str().filter(|_| {
+                stream && (explicit || receipt["algorithm"].as_str().is_some_and(auto_follow))
+            }) {
                 let client = hosted.client(ctx.clone(), Some(binding));
                 let first = if explicit {
                     serde_json::json!({"run_id":run})
@@ -416,36 +421,25 @@ async fn handle_xg_go_turn(
                 } else {
                     Some(0)
                 };
-                let delay = if explicit && receipt["has_more"] == false {
-                    orchestration_mcp::follow::REFRESH
-                } else {
-                    Duration::ZERO
-                };
                 let state = (receipt["terminal"] != true).then(|| {
                     (
                         client,
                         run.to_owned(),
                         orchestration_mcp::follow::Follow::default(),
                         after,
-                        delay,
+                        limit,
                     )
                 });
                 let updates = futures_util::stream::unfold(state, |state| async move {
-                    let (client, run, mut follow, after, delay) = state?;
-                    tokio::time::sleep(delay).await;
-                    let (event, next) = match follow.read(&client, &run, after).await {
+                    let (client, run, mut follow, after, limit) = state?;
+                    let (event, next) = match follow.next_page(&client, &run, after, limit).await {
                         Ok(page) => {
-                            let delay = if page.has_more {
-                                Duration::ZERO
-                            } else {
-                                orchestration_mcp::follow::REFRESH
-                            };
                             let next = (!page.terminal).then_some((
                                 client,
                                 run,
                                 follow,
                                 Some(page.next_sequence),
-                                delay,
+                                limit,
                             ));
                             (
                                 Event::default()

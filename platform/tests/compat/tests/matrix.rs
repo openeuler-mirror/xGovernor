@@ -351,7 +351,10 @@ impl Fixture {
                 deployment_digest: "a".repeat(64),
             },
             ext: [
-                ("xiaoo".into(), json!({"tools_enabled": false})),
+                (
+                    "xiaoo".into(),
+                    json!({"tool_policy":{"read":"deny","write":"deny","exec":"deny"}}),
+                ),
                 (
                     platform_agent_pi::EXT_NAMESPACE.into(),
                     json!({"backend_id": "local"}),

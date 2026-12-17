@@ -19,7 +19,7 @@ from typing import Any, Callable, Protocol
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_mcts.engine.branch_release import BranchReleaseFailed, original_error, release_branch
 from xgovernor_mcts.engine.fork_judge import LLMForkPolicy
-from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, resolve_fork_policy, token_hesitation_policy
+from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, token_hesitation_policy
 from xgovernor_mcts import limits
 from xgovernor_mcts.engine.mcts_coordinator import (
     Coordinator,
@@ -44,6 +44,7 @@ from xgovernor_mcts.memory.merger import SemanticMerger
 from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version, strip_testcases_version
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.paths import paths_for
+from xgovernor_mcts.bridge.managed import DEFAULTS
 from xgovernor_mcts.bridge.memory_host import AuthorWorker, HostMergeClient
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
@@ -966,14 +967,15 @@ class RunExecutor:
             default_timeout_ms=self.operation_timeout_ms if self.legacy_host_timeouts else None,
         )
         self.strategy = strategy
-        mp = self.managed_parameters or {}
-        self.search_policy = str(mp.get("search_policy", "default"))
+        mp = DEFAULTS | (self.managed_parameters or {})
+        self.max_concurrent = mp["max_concurrent"]
+        self.search_policy = mp["search_policy"]
         self.scheduling_policy = str(mp.get("scheduling_policy", "auto"))
-        self.fork_policy = resolve_fork_policy(self.managed_parameters)
-        self.challenge = bool(mp.get("challenge", False))
-        self.challenge_mode = str(mp.get("challenge_mode", "any_pass"))
-        self.early_stop = bool(mp.get("early_stop", False))
-        self.early_stop_patience = int(mp.get("early_stop_patience", 3))
+        self.fork_policy = mp["fork_policy"]
+        self.challenge = mp["challenge"]
+        self.challenge_mode = mp["challenge_mode"]
+        self.early_stop = mp["early_stop"]
+        self.early_stop_patience = mp["early_stop_patience"]
 
         self.should_fork = should_fork
         self._fork_disabled_reason = None
@@ -1444,7 +1446,7 @@ class RunExecutor:
                 root, host=self.host, run_context=self.context, step=self.step,
                 max_expansions=self.params["search"]["max_iters"] + 1,
                 branching=self.params["search"]["branching"],
-                max_concurrent=(self.managed_parameters.get("max_concurrent", 3)
+                max_concurrent=(self.max_concurrent
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.operation_timeout_ms(),
                 should_fork=self.should_fork,

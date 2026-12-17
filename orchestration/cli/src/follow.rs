@@ -11,11 +11,11 @@ use crossterm::{
     execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use orchestration_contract::run::ResultRequest;
 use orchestration_mcp::{
     display::Settings,
     follow::{Follow, REFRESH},
-    RunClient, MAX_PAGE_SIZE,
+    query::DEFAULT_LIMIT,
+    RunClient,
 };
 use orchestration_run_manager::Result;
 
@@ -48,14 +48,16 @@ pub async fn run(
         .map(|agent| format!("Agent  {}", agent.label()));
     let screen = io::stdin().is_terminal().then(Screen::open).transpose()?;
     let mut history = Vec::new();
+    let mut cursor = after.unwrap_or(0);
     let observation = observe(
         client,
         run,
         after,
-        limit.unwrap_or(MAX_PAGE_SIZE),
+        limit.unwrap_or(DEFAULT_LIMIT),
         screen.is_some(),
         agent.as_deref(),
         &mut history,
+        &mut cursor,
     );
     let result = tokio::select! {
         biased;
@@ -70,11 +72,13 @@ pub async fn run(
         println!("{}", history.join("\n"));
     }
     match result? {
-        Some(elapsed) => {
-            let result = client.result(ResultRequest { run_id: run.into() }).await?;
-            output::result(client, result, Some(elapsed)).await?;
+        Some((body, elapsed)) => {
+            println!("{body}");
+            output::usage(client, run, &elapsed);
         }
-        None => println!("Detached. Resume with: xg-go status {run}"),
+        None => println!(
+            "Detached · Run {run} · next_sequence={cursor}\nResume with: xg-go status {run}"
+        ),
     }
     Ok(())
 }
@@ -87,7 +91,8 @@ async fn observe(
     interactive: bool,
     agent: Option<&str>,
     history: &mut Vec<String>,
-) -> Result<Option<String>> {
+    cursor: &mut u64,
+) -> Result<Option<(String, String)>> {
     let mut physical = VecDeque::new();
     let mut wrapped = 0;
     let mut last_width = None;
@@ -108,6 +113,7 @@ async fn observe(
         let page = follow
             .read_page_with_settings(client, run, after, limit, history_settings)
             .await?;
+        *cursor = page.next_sequence;
         after = Some(page.next_sequence);
         let delay = if page.has_more {
             Duration::ZERO
@@ -118,8 +124,8 @@ async fn observe(
             if !page.text.is_empty() {
                 println!("{}", page.text);
             }
-            if page.terminal {
-                return Ok(Some(follow.elapsed(true)));
+            if let Some(body) = page.finished {
+                return Ok(Some((body, follow.elapsed(true))));
             }
             tokio::time::sleep(delay).await;
             continue;
@@ -177,8 +183,8 @@ async fn observe(
             write!(output, "↑↓ / PgUp PgDn · End latest · q quit")?;
             output.flush()?;
             drop(output);
-            if page.terminal {
-                return Ok(Some(follow.elapsed(true)));
+            if let Some(body) = page.finished {
+                return Ok(Some((body, follow.elapsed(true))));
             }
             if !event::poll(until.saturating_duration_since(Instant::now()))? {
                 break;

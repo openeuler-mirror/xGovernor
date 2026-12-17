@@ -258,9 +258,26 @@ pub struct Continuation {
     pub reference: ArtifactRef,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStat {
+    pub path: String,
+    /// Git reports no line counts for binary changes.
+    pub added: Option<u64>,
+    pub deleted: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    pub score: serde_json::Number,
+    pub evaluation_version: String,
+    pub test_report: Option<String>,
+}
+
 /// Summary and controlled references, not unbounded logs or automatic patch apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<Vec<FileStat>>,
     pub summary: String,
     pub answer: String,
     pub stop_reason: String,
@@ -286,6 +303,9 @@ pub enum PatchView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
+    pub goal: String,
+    pub next_sequence: u64,
+    pub verification: Option<Verification>,
     pub run: RunSummary,
     pub patch_view: PatchView,
     pub result: Option<RunResult>,

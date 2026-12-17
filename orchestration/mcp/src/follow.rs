@@ -10,7 +10,7 @@ use orchestration_contract::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Default, serde::Deserialize, Serialize)]
 pub struct Follow {
@@ -28,6 +28,24 @@ pub struct Follow {
     scores: BTreeMap<String, (String, f64)>,
     revision: Option<i64>,
     selected: Vec<String>,
+    nodes: BTreeMap<String, TreeNode>,
+    author_round: Option<(u64, String)>,
+}
+
+#[derive(Default, serde::Deserialize, Serialize)]
+struct TreeNode {
+    first: u64,
+    role: String,
+    status: String,
+    parents: Vec<String>,
+}
+
+impl TreeNode {
+    fn add_parent(&mut self, id: String) {
+        if !self.parents.contains(&id) {
+            self.parents.push(id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -53,8 +71,9 @@ enum EventPrefix {
 }
 
 impl EventLine {
-    fn render(&self, reason: Option<&str>, compact: bool, prefix: EventPrefix) -> Option<String> {
-        let text = match (&self.terminal_text, compact) {
+    fn render(&self, compact: bool, prefix: EventPrefix) -> Option<String> {
+        let text: &str = match (&self.terminal_text, compact) {
+            _ if self.failed => "Failed",
             (TerminalText::Short(text), true) => text,
             (TerminalText::InResult, true) => return None,
             _ => &self.text,
@@ -67,10 +86,7 @@ impl EventLine {
                 .map(|(event, start)| elapsed_clock(event.saturating_sub(start).max(0) / 1000))
                 .unwrap_or_else(|| "—".into()),
         };
-        match reason.filter(|_| self.failed) {
-            Some(reason) => Some(format!("{prefix} Failed: {reason}")),
-            None => Some(format!("{prefix} {text}")),
-        }
+        Some(format!("{prefix} {text}"))
     }
 }
 
@@ -84,24 +100,12 @@ fn elapsed_clock(seconds: i64) -> String {
     }
 }
 
-pub async fn failure_reason(client: &impl RunClient, run: &RunSummary) -> Option<String> {
-    if run.status != RunStatus::Failed {
-        return None;
-    }
-    let result = client
-        .result(ResultRequest {
-            run_id: run.run_id.clone(),
-        })
-        .await;
-    let reason = result.ok().and_then(|result| result.failure).map_or_else(
-        || failure_summary(&run.summary),
-        |failure| failure_summary(&failure.message),
-    );
-    (!reason.is_empty() && !reason.eq_ignore_ascii_case("failed")).then_some(reason)
-}
-
 #[derive(Serialize)]
 pub struct Update {
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub writeback: Value,
+    #[serde(skip)]
+    pub status: RunStatus,
     pub text: String,
     pub state: String,
     pub frame: String,
@@ -137,19 +141,6 @@ pub fn first_line(text: &str) -> String {
         line.push('…');
     }
     line
-}
-
-pub fn failure_summary(detail: &str) -> String {
-    let failure = detail
-        .strip_prefix("algorithm failed: ")
-        .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
-        .filter(|failure| failure["code"] == "NoCandidates");
-    first_line(
-        failure
-            .as_ref()
-            .and_then(|failure| failure["message"].as_str())
-            .unwrap_or(detail),
-    )
 }
 
 fn extension(name: &str, data: &Value) -> Option<String> {
@@ -281,7 +272,58 @@ impl Follow {
 
     pub fn consume(&mut self, row: RunEvent) -> Option<String> {
         let line = self.event_line(row)?;
-        line.render(None, false, EventPrefix::ElapsedSince(self.first))
+        line.render(false, EventPrefix::ElapsedSince(self.first))
+    }
+
+    fn node(&mut self, id: &str) -> &mut TreeNode {
+        let first = self.cursor;
+        self.nodes.entry(id.into()).or_insert_with(|| TreeNode {
+            first,
+            ..Default::default()
+        })
+    }
+
+    fn tree_event(&mut self, name: &str, id: &str, data: &Value) {
+        match name {
+            "challenge_started" | "challenge_result" => {
+                if let Some(parent) = data["parent_id"].as_str().filter(|id| !id.is_empty()) {
+                    self.node(parent);
+                }
+            }
+            _ if id.is_empty() => {}
+            "expansion" | "node_stage" => {
+                let node = self.node(id);
+                if let Some(parent) = data["parent_id"].as_str() {
+                    node.add_parent(parent.into());
+                }
+                if name == "node_stage" {
+                    if let Some(stage) = data["stage"].as_str() {
+                        node.status = stage.into();
+                    }
+                    if node.role.is_empty() {
+                        node.role = "solver".into();
+                    }
+                }
+            }
+            "author_round" => {
+                self.node(id).role = "author".into();
+                if let (Some(round), Some(phase)) = (data["round"].as_u64(), data["phase"].as_str())
+                {
+                    self.author_round = Some((round.saturating_add(1), phase.into()));
+                }
+            }
+            "evaluation"
+            | "oracle"
+            | "parent_choice"
+            | "branch_message"
+            | "retry"
+            | "turn_failed"
+            | "evaluation_failed"
+            | "official_evaluation" => {
+                self.node(id);
+            }
+            _ => {}
+        }
     }
 
     fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
@@ -333,8 +375,17 @@ impl Follow {
                 format!("{label}: {summary}")
             }
             EventPayload::Node {
-                node_id, status, ..
+                node_id,
+                status,
+                role,
+                parents,
             } => {
+                let node = self.node(&node_id);
+                node.role = role;
+                node.status.clone_from(&status);
+                for parent in parents {
+                    node.add_parent(parent);
+                }
                 if matches!(status.as_str(), "running" | "pending" | "retrying") {
                     self.active.insert(node_id.clone(), status.clone());
                 } else {
@@ -347,6 +398,7 @@ impl Follow {
                 metrics,
                 evaluation_version,
             } => {
+                self.node(&node_id);
                 let display =
                     if let Some(score) = metrics.get("score").or_else(|| metrics.values().next()) {
                         self.scores
@@ -356,11 +408,7 @@ impl Follow {
                         self.scores.remove(&node_id);
                         "—".into()
                     };
-                let version = evaluation_version
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(&evaluation_version);
-                let version = version.strip_prefix("oracle-").unwrap_or(version);
+                let version = score_version(&evaluation_version);
                 format!("{node_id} scored {display} ({version})")
             }
             EventPayload::Selection { candidate_ids, .. } => {
@@ -381,6 +429,7 @@ impl Follow {
                     self.round = data["round"].as_i64();
                 }
                 let node = data["node_id"].as_str().unwrap_or("");
+                self.tree_event(&name, node, &data);
                 if name == "oracle" && node == "author" {
                     self.revision = data["revision"].as_i64();
                 } else if name == "author_round" {
@@ -436,6 +485,90 @@ impl Follow {
             failed,
             terminal_text,
         })
+    }
+
+    fn tree(&self, run: &str, page: &Update) -> String {
+        let phase = match self.phase.unwrap_or(page.status) {
+            RunStatus::Accepted => "已接受",
+            RunStatus::Running => "运行中",
+            RunStatus::Cancelling => "取消中",
+            RunStatus::Completed => "已完成",
+            RunStatus::Cancelled => "已取消",
+            RunStatus::Failed => "失败",
+            RunStatus::Interrupted => "中断",
+        };
+        let mut header = format!("{run} · {phase}");
+        if let Some((round, state)) = &self.author_round {
+            header.push_str(&format!(" · 出题第 {round} 轮 {}", label(state)));
+        }
+        header.push_str(&format!(
+            " · {}",
+            self.elapsed(page.has_more || page.terminal)
+        ));
+        let mut lines = vec![header];
+
+        let mut path = BTreeSet::new();
+        let mut pending: Vec<_> = self.selected.iter().collect();
+        while let Some(id) = pending.pop() {
+            if let Some(node) = self.nodes.get(id) {
+                if path.insert(id) {
+                    pending.extend(&node.parents);
+                }
+            }
+        }
+
+        let visible = |id: &String| self.nodes.get(id).is_some_and(|n| n.role != "author");
+        let mut order: Vec<_> = self.nodes.keys().filter(|id| visible(id)).collect();
+        order.sort_by_key(|id| self.nodes[*id].first);
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for &id in &order {
+            let parent = self.nodes[id]
+                .parents
+                .iter()
+                .find(|&p| p != id && visible(p));
+            children.entry(parent).or_default().push(id);
+        }
+        // Walk roots first. If a parent cycle has no root, show its back edge as a reference.
+        let mut seen = BTreeSet::new();
+        for &root in children.get(&None).into_iter().flatten().chain(&order) {
+            let mut stack = vec![(root, None, String::new(), "")];
+            while let Some((id, parent, prefix, branch)) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let node = &self.nodes[id];
+                let mut line = format!("{prefix}{branch}{id}  {}", label(&node.status));
+                if let Some((version, score)) = self.scores.get(id) {
+                    line.push_str(&format!("  {score} {}", score_version(version)));
+                }
+                for other in &node.parents {
+                    if other != id && Some(other) != parent && visible(other) {
+                        line.push_str(&format!("  ↖ {other}"));
+                    }
+                }
+                if self.selected.contains(id) {
+                    line.push_str("  ◆ 选中");
+                } else if path.contains(id) {
+                    line.push_str("  ◇");
+                }
+                lines.push(line);
+                if let Some(kids) = children.get(&Some(id)) {
+                    let indent = match branch {
+                        "├─ " => "│  ",
+                        "└─ " => "   ",
+                        _ => "",
+                    };
+                    for (i, &kid) in kids.iter().rev().enumerate() {
+                        let edge = if i == 0 { "└─ " } else { "├─ " };
+                        stack.push((kid, Some(id), format!("{prefix}{indent}"), edge));
+                    }
+                }
+            }
+        }
+        lines
+            .iter_mut()
+            .for_each(|line| line.retain(|c| !c.is_control()));
+        lines.join("\n")
     }
 
     fn best_score(&self) -> Option<(&str, f64)> {
@@ -523,9 +656,8 @@ impl Follow {
         lines
     }
 
-    async fn render(
+    fn render(
         &self,
-        client: &impl RunClient,
         page: &StatusResponse,
         after: Option<u64>,
         details: Vec<EventLine>,
@@ -540,26 +672,20 @@ impl Follow {
                     | RunStatus::Interrupted
                     | RunStatus::Failed
             );
-        let reason = if terminal || details.iter().any(|line| line.failed) {
-            failure_reason(client, &page.run).await
-        } else {
-            None
-        };
-        let reason = reason.as_deref();
         let details: Vec<_> = details
             .iter()
-            .filter_map(|line| line.render(reason, self.compact, prefix))
+            .filter_map(|line| line.render(self.compact, prefix))
             .collect();
         let mut tail: VecDeque<_> = self
             .tail
             .iter()
-            .filter_map(|line| line.render(reason, self.compact, prefix))
+            .filter_map(|line| line.render(self.compact, prefix))
             .flat_map(|line| settings.rows(&line))
             .collect();
         tail.drain(..tail.len().saturating_sub(settings.height));
         let state = printable(&self.current(page, terminal)).replace('\n', " ");
-        let finished =
-            (terminal && !self.compact).then(|| printable(&finish(page, &self.selected, reason)));
+        let finished = (terminal && matches!(prefix, EventPrefix::Sequence))
+            .then(|| printable(&finish(page, &self.selected)));
         let frame = settings.frame(&state, &tail);
         let mut lines = Vec::new();
         if after.is_none() || !details.is_empty() || terminal {
@@ -572,6 +698,8 @@ impl Follow {
         }
         lines.extend(finished.iter().cloned());
         Update {
+            writeback: Value::Null,
+            status: page.run.status,
             text: lines.join("\n"),
             frame,
             state,
@@ -618,13 +746,36 @@ impl Follow {
         Ok(())
     }
 
-    pub async fn read(
+    pub async fn next_page(
         &mut self,
         client: &impl RunClient,
         run: &str,
         after: Option<u64>,
+        limit: u32,
     ) -> Result<Update, String> {
-        self.read_page(client, run, after, MAX_PAGE_SIZE).await
+        let page = self.next_update(client, run, after, limit, None).await?;
+        Ok(self.with_report(page))
+    }
+
+    pub(crate) async fn next_update(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        mut after: Option<u64>,
+        limit: u32,
+        mut progress: Option<crate::Progress>,
+    ) -> Result<Update, String> {
+        loop {
+            let page = self.read_update(client, run, after, limit, None).await?;
+            if let Some(progress) = &mut progress {
+                progress.send(self.tree(run, &page)).await?;
+            }
+            if page.terminal || page.has_more || !page.text.is_empty() {
+                return Ok(page);
+            }
+            after = Some(page.next_sequence);
+            tokio::time::sleep(REFRESH).await;
+        }
     }
 
     pub async fn read_page(
@@ -639,6 +790,51 @@ impl Follow {
     }
 
     pub async fn read_page_with_settings(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        after: Option<u64>,
+        limit: u32,
+        settings: Option<Settings>,
+    ) -> Result<Update, String> {
+        let page = self
+            .read_update(client, run, after, limit, settings)
+            .await?;
+        Ok(self.with_report(page))
+    }
+
+    fn with_report(&self, mut page: Update) -> Update {
+        if let (false, Some(body)) = (self.compact, &page.finished) {
+            page.text.push('\n');
+            page.text.push_str(body);
+        }
+        page
+    }
+
+    async fn read_update(
+        &mut self,
+        client: &impl RunClient,
+        run: &str,
+        after: Option<u64>,
+        limit: u32,
+        settings: Option<Settings>,
+    ) -> Result<Update, String> {
+        let mut page = self.progress(client, run, after, limit, settings).await?;
+        if page.terminal {
+            let request = ResultRequest { run_id: run.into() };
+            let body = match crate::result::query(client, request).await {
+                Ok(mut entry) => {
+                    page.writeback = entry["writeback"].take();
+                    entry["display"].as_str().unwrap().to_owned()
+                }
+                Err(error) => crate::result::unavailable(client, run, page.status, &error),
+            };
+            page.finished = Some(body);
+        }
+        Ok(page)
+    }
+
+    pub async fn progress(
         &mut self,
         client: &impl RunClient,
         run: &str,
@@ -667,19 +863,20 @@ impl Follow {
                     after_sequence: self.cursor,
                     limit,
                 })
-                .await?;
+                .await?
+                .page;
             let details = self.project(&page, after, &settings);
             if (after.is_none() && attached)
                 || !page.has_more
                 || after.is_some_and(|cursor| self.cursor > cursor)
             {
                 if after.is_some_and(|cursor| cursor > self.cursor) {
-                    return Err("follow cursor is beyond the recorded run".into());
+                    return Err(
+                        crate::query::invalid("follow cursor is beyond the recorded run").json(),
+                    );
                 }
                 let prefix = EventPrefix::ElapsedSince(self.first);
-                return Ok(self
-                    .render(client, &page, after, details, &settings, prefix)
-                    .await);
+                return Ok(self.render(&page, after, details, &settings, prefix));
             }
         }
     }
@@ -698,21 +895,13 @@ pub async fn snapshot(
     request.after_sequence = follow.cursor;
     let attached = follow.cursor != 0;
     loop {
-        let page = client.status(request.clone()).await?;
-        follow.project(&page, None, &settings);
+        let entry = client.status(request.clone()).await?;
+        let page = &entry.page;
+        follow.project(page, None, &settings);
         if attached || !page.has_more {
-            let update = follow
-                .render(
-                    client,
-                    &page,
-                    None,
-                    Vec::new(),
-                    &settings,
-                    EventPrefix::Sequence,
-                )
-                .await;
-            let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
-            value["display"] = update.text.into();
+            let update = follow.render(page, None, Vec::new(), &settings, EventPrefix::Sequence);
+            let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+            value["display"] = format!("run_id={}\n{}", page.run.run_id, update.text).into();
             return Ok(value);
         }
         request.after_sequence = page.next_sequence;
@@ -721,7 +910,8 @@ pub async fn snapshot(
 
 pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<Value, String> {
     let after = request.after_sequence;
-    let page = client.status(request.clone()).await?;
+    let entry = client.status(request.clone()).await?;
+    let page = &entry.page;
     let mut follow = Follow::default();
     let settings = Settings::from_env()?;
     follow
@@ -735,35 +925,49 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
                 after_sequence: follow.cursor,
                 limit,
             })
-            .await?;
+            .await?
+            .page;
         follow.project(&history, None, &settings);
         if !history.has_more || history.events.is_empty() {
             break;
         }
     }
-    let details = follow.project(&page, Some(after), &settings);
-    let update = follow
-        .render(
-            client,
-            &page,
-            Some(after),
-            details,
-            &settings,
-            EventPrefix::Sequence,
-        )
-        .await;
-    let mut value = serde_json::to_value(&page).map_err(|e| e.to_string())?;
+    let details = follow.project(page, Some(after), &settings);
+    let update = follow.render(page, Some(after), details, &settings, EventPrefix::Sequence);
+    let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
     let text = if update.text.is_empty() {
         &update.state
     } else {
         &update.text
     };
     value["display"] = format!(
-        "{text}\nnext_sequence={} has_more={}",
-        page.next_sequence, page.has_more
+        "run_id={}\n{text}\nnext_sequence={} has_more={}",
+        page.run.run_id, page.next_sequence, page.has_more
     )
     .into();
     Ok(value)
+}
+
+fn score_version(version: &str) -> &str {
+    let tail = version.rsplit(':').next().unwrap_or(version);
+    tail.strip_prefix("oracle-").unwrap_or(tail)
+}
+
+fn label(status: &str) -> &str {
+    match status {
+        "prepared" => "就绪",
+        "started" | "running" => "进行中",
+        "forking" => "分叉中",
+        "solving" => "解题中",
+        "pending_score" => "待评分",
+        "scoring" => "评分中",
+        "completed" => "完成",
+        "cancelled" => "已取消",
+        "failed" => "失败",
+        "unchanged" => "未改动",
+        "" => "—",
+        other => other,
+    }
 }
 
 fn printable(text: &str) -> String {
@@ -801,10 +1005,11 @@ pub fn patch_line(run: &RunSummary, view: &PatchView, dir: Option<&std::path::Pa
     }
 }
 
-fn finish(page: &StatusResponse, selected: &[String], reason: Option<&str>) -> String {
-    if let Some(reason) = reason {
+fn finish(page: &StatusResponse, selected: &[String]) -> String {
+    if page.run.status == RunStatus::Failed {
         return format!(
-            "Finished · Failed · {reason} · Cleanup {:?}",
+            "Finished · Failed · {} · Cleanup {:?}",
+            first_line(&page.run.summary),
             page.run.cleanup
         );
     }

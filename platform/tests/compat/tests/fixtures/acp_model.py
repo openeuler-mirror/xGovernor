@@ -7,6 +7,9 @@ class Model(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         user = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        prompt = messages[user]["content"]
+        if not isinstance(prompt, str):
+            prompt = " ".join(item.get("text", "") for item in prompt)
         results = [message["content"] for message in messages[user:] if message["role"] == "tool"]
         tools = {item["function"]["name"] for item in request.get("tools", [])}
         path_key = "file_path" if "file_read" in tools else "path"
@@ -16,7 +19,18 @@ class Model(BaseHTTPRequestHandler):
             ("file_write" if "file_write" in tools else "write", {**path, "content": "written"}, None),
             ("bash" if "bash" in tools else "shell", {"command": "cat alpha.txt > shell.txt"}, None),
         ]
-        valid = all(marker is None or marker in json.dumps(value)
+        valid = True
+        if prompt in {"read", "write", "exec"}:
+            steps = [steps[{"read": 0, "write": 1, "exec": 2}[prompt]]]
+        elif prompt == "probe":
+            steps = steps[:2]
+        elif prompt.startswith("branch "):
+            name = prompt.split()[-1]
+            history = json.dumps(messages[:user])
+            valid = "source marker" in history
+            tool, args, _ = steps[1]
+            steps = [(tool, {**args, "content": name}, None)]
+        valid = valid and all(marker is None or marker in json.dumps(value)
                     for (_, _, marker), value in zip(steps, results))
         content = "operations completed" if valid and len(results) == len(steps) else "operation failed"
         message = {"role": "assistant", "content": content}

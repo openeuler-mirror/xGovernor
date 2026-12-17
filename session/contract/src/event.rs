@@ -35,6 +35,7 @@ pub enum SessionTurnOutcome {
     Complete,
     MaxTurns,
     ModelOutputLimit,
+    PolicyRejected,
     Cancelled,
 }
 

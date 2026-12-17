@@ -2,7 +2,7 @@
 description: Run or query xg-go
 ---
 
-For `status`, `result`, `list`, and `cancel`, pass the query text directly to `xg_go_command`. For a request to follow an existing run, use its run ID directly in the follow workflow below. Apply the following check only to new goals.
+For `status`, `result`, `list`, and `cancel`, pass the query text directly to `xg_go_command`. To follow an existing run, use the follow workflow below. In a bound session without an ID, query `status` once and keep the returned run ID for all pages. Apply the following check only to new goals.
 
 Before starting a new run, decide whether the goal needs code changes. For a goal that clearly needs no code changes, such as a question, explanation, translation, casual chat, or read-only analysis, say "Search is unnecessary for this request because it needs no code changes." on one line, then answer directly. Do not call any xg-go tool on that turn, even for an explicit slash command.
 
@@ -19,9 +19,12 @@ Wait for the user's approval, then append
 `--confirm <confirm_token>` to the same command and retry.
 Repeat pending receipts according to the Skill. On acceptance, show the run ID and
 immediately follow an accepted MCTS run unless the user requested detach. For another algorithm, follow only on explicit request.
-For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
+Set `after_sequence` to zero on acceptance. Omit it to reconnect at the current snapshot.
 In OpenCode, call `xg_go_live_follow` once. If exposed through `execute`, await
 `tools.xg_go_live_follow({ run_id, after_sequence })` there. The call displays progress until
 the run ends or the user detaches. If the tool is unavailable or fails, report the error with the run ID.
 On other hosts, follow the progress instructions in the xg-go Skill.
-Present the terminal summary, including the patch location and application outcome from xg-go. Ask before applying a delivered patch manually.
+
+When the run ends, use the final report to briefly explain what changed, why, and whether the patch was applied.
+Report any failure and the saved patch location. Ask before applying a patch manually. Never reapply an applied patch.
+If you need the full answer, use the retrieval command in the report.

@@ -138,6 +138,9 @@ pub(crate) fn project_runtime_event(
                 outcome: match outcome {
                     agent::RuntimeTurnOutcome::Complete => wire::SessionTurnOutcome::Complete,
                     agent::RuntimeTurnOutcome::MaxTurns => wire::SessionTurnOutcome::MaxTurns,
+                    agent::RuntimeTurnOutcome::PolicyRejected => {
+                        wire::SessionTurnOutcome::PolicyRejected
+                    }
                     agent::RuntimeTurnOutcome::Cancelled => wire::SessionTurnOutcome::Cancelled,
                     agent::RuntimeTurnOutcome::ModelOutputLimit => {
                         wire::SessionTurnOutcome::ModelOutputLimit

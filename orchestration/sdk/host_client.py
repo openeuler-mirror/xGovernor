@@ -62,12 +62,14 @@ class RpcHostCapabilities:
             params["inherit_history"] = False
         return self._call("fork", "host.fork", params)
 
-    def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int | None, idempotency_key: str, profile: str | None = None) -> dict[str, Any]:
+    def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int | None, idempotency_key: str, profile: str | None = None, tool_policy: dict[str, str] | None = None) -> dict[str, Any]:
         if profile is not None and getattr(self, "profile_prompt", None) is not None:
             text = self.profile_prompt(profile) + "\n\n" + text
             profile = None
         params: dict[str, Any] = {"timeout_ms": timeout_ms, "branch_id": branch_id, "input": text, "idempotency_key": idempotency_key}
         if profile is not None: params["profile"] = profile
+        if tool_policy is not None:
+            params["tool_policy"] = tool_policy
         receipt = self._call("agent_turn", "host.agent_turn", params)
         self.jobs.accept(self.run_id, receipt["job_id"])
         return receipt

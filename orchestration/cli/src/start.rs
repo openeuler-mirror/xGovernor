@@ -20,12 +20,13 @@ pub async fn command(
     hint: Option<&str>,
     prompt: bool,
     concise: bool,
-) -> Result<Value> {
-    if !command.verb.is_empty() {
-        return command.query(entry, None).await;
+) -> Result<(Value, bool)> {
+    if command.action.is_some() {
+        return Ok((command.query(entry, None).await?, false));
     }
     let (request, token) = command.request(&entry.config, CommandSource::Local, hint)?;
-    let response = start(
+    let auto = orchestration_mcp::query::auto_follow(&request.config.algorithm.namespace);
+    let mut response = start(
         &entry.service,
         &entry.config,
         request.clone(),
@@ -39,15 +40,15 @@ pub async fn command(
         } else {
             confirm(&serde_json::to_string_pretty(&preview)?)?;
         }
-        return start(
+        response = start(
             &entry.service,
             &entry.config,
             request,
             response["confirm_token"].as_str(),
         )
-        .await;
+        .await?;
     }
-    Ok(response)
+    Ok((response, auto))
 }
 
 fn confirm(text: &str) -> Result<()> {
@@ -138,6 +139,9 @@ pub struct McpEntry {
 
 #[async_trait]
 impl RunClient for McpEntry {
+    fn local_runs_dir(&self) -> Option<&std::path::Path> {
+        Some(&self.config.runs_dir)
+    }
     async fn command(
         &self,
         text: &str,
@@ -153,13 +157,17 @@ impl RunClient for McpEntry {
             false,
         )
         .await
+        .map(|(response, _)| response)
         .map_err(public_error)
     }
 
-    async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
+    async fn status(
+        &self,
+        request: StatusRequest,
+    ) -> std::result::Result<orchestration_mcp::query::StatusPage, String> {
         self.service
             .manager
-            .status_run(request)
+            .status_with_patch_limit(request, None)
             .map_err(public_error)
     }
 

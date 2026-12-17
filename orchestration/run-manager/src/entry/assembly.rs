@@ -271,7 +271,8 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
         .join("runs.sqlite")
         .is_file()
         .then(|| RunManager::open_read_only(&config.runs_dir))
-        .transpose()?;
+        .transpose()?
+        .map(|manager| manager.with_configuration(config));
     let mut results = Vec::new();
     if config.runs_dir.exists() {
         for directory in std::fs::read_dir(&config.runs_dir)? {
@@ -296,12 +297,21 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     continue;
                 }
             };
-            if recorded.is_some() {
-                if let Err(error) = manager.as_ref().unwrap().reconcile_interruption(id) {
+            let run = manager.as_ref().filter(|_| recorded.is_some());
+            if let Some(manager) = run {
+                if let Err(error) = manager.reconcile_interruption(id) {
                     results.push(json!({"run_id": id, "error": error.to_string()}));
                     continue;
                 }
             }
+            let report = |backend, receipt: RunReclaimed| {
+                if let Some(manager) = run {
+                    if let Err(error) = manager.record_reap(id, backend, &receipt) {
+                        return json!({"run_id": id, "error": format!("record cleanup: {error}")});
+                    }
+                }
+                json!({"run_id": id, "cleanup": receipt})
+            };
             let local_solver = recorded
                 .as_ref()
                 .and_then(|(_, identity)| identity.as_ref())
@@ -315,7 +325,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
             )
             .await
             {
-                Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                Ok(Some(result)) => results.push(report(BackendKind::Worktree, result)),
                 Ok(None) => {}
                 Err(error) => results.push(json!({"run_id": id, "error": error.to_string()})),
             }
@@ -354,7 +364,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 )
                 .await
                 {
-                    Ok(Some(result)) => results.push(json!({"run_id": id, "cleanup": result})),
+                    Ok(Some(result)) => results.push(report(BackendKind::E2b, result)),
                     Ok(None) => {}
                     Err(error) => results.push(json!({"run_id": id, "error": error})),
                 }

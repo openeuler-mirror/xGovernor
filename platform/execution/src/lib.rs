@@ -4,6 +4,10 @@ mod environment;
 mod instance;
 pub mod lease;
 pub mod maintenance;
+mod tool_permission;
+pub use tool_permission::{
+    PermissionBroker, PermissionQuery, ToolPolicyContext, PERMISSION_BROKER,
+};
 mod turn;
 mod turn_backlog;
 pub mod turn_cancellation;

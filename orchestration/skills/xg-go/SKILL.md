@@ -17,17 +17,24 @@ For ordinary HTTP specify a server-side `--repo PATH`. Bound sessions supply the
 On `confirmation_required`, show the goal, algorithm, parameters and workspace details. Keep the token private.
 Wait for approval, then append `--confirm TOKEN` using `confirm_token`. Keep all other fields unchanged.
 If confirmation lists uninitialized submodules, tell the user they can initialize them first or confirm to continue.
-Query with `status [RUN_ID] [--after N] [--limit N]`, `result [RUN_ID]`,
-`cancel [RUN_ID] [--reason TEXT]`, or `list [--limit N] [--cursor C]`. Only bound sessions can omit the run ID.
+Use these queries in `command`. Only bound sessions can omit the run ID.
+
+```text
+status [RUN_ID] [--after N] [--limit N]
+result [RUN_ID]
+cancel [RUN_ID] [--reason TEXT]
+list [--limit N] [--cursor C]
+```
 
 To pass structured values, add `start_key`, `content`, `code_source`, `config`, `algorithm_parameters` or `source_session` alongside `command`. Reuse the same key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
-For a newly accepted run start at `after_sequence: 0`; omit the cursor for a current snapshot when reattaching.
+To follow without an ID in a bound session, query `status` once and keep the returned run ID. Set `after_sequence` to zero on acceptance or omit it for a reconnect snapshot.
 In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
 It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
-On other hosts, use the live follow tool if available. For hosts with only MCP tools, call `run_follow` with
-`{"run_id":"RUN_ID","after_sequence":0}` on acceptance or `{"run_id":"RUN_ID"}` for a reconnect snapshot. Show its text now, and repeat with the returned
+On other hosts, use the live follow tool if available. With MCP alone, call `run_follow` with that
+`run_id` and cursor. Show progress on nonterminal pages and repeat with the returned
 `next_sequence` as `after_sequence` until terminal. The first text line reports `next_sequence` and `terminal`. If it
 is the only line, continue from that sequence without showing the user an empty update.
+When the host displays the live tree, keep following without repeating each page in chat.
 Stopping follow only detaches observation. Stop the tool or stop requesting updates.
 Reattach using the same run ID.
 When the Agent that started a run through local stdio exits and closes its MCP connection, xg-go cancels that run.
@@ -53,17 +60,15 @@ For a local Git checkout, supply the repository path with `--repo` or a
 included files, exclusions and warnings from `workspace.manifest`. Obtain a new
 preview if the checkout, upload target or credentials change.
 
-Use these arguments for the first queries and for cancellation.
+For a snapshot, pass the run ID to `run_status`. For events, set `after_sequence` to zero and continue from `next_sequence`.
+Call `run_list` with no arguments for the first page and pass `next_cursor` as `cursor` to continue.
+For `run_cancel`, pass the run ID and an optional `reason`. Report `effective` and check status until terminal when needed.
 
-- `run_status` with `{"run_id":"RUN_ID","after_sequence":0,"limit":100}`. Continue
-  with the returned `next_sequence` as `after_sequence`.
-- `run_list` with `{"limit":100}`. Continue with `next_cursor` as `cursor`.
-- `run_cancel` with `{"run_id":"RUN_ID","reason":"user requested cancellation"}`.
-  Report whether it took effect and check status until terminal when needed.
-
-Page lengths are 1–1000. Use `run_result` with `{"run_id":"RUN_ID"}` for the
-summary, selected candidate and artifact references. Score and selection
-details are in the events or CLI export. For cumulative usage, use the
-exported record or local run viewer. Report cleanup status, unresolved
-failures and patch or workspace locations. Show `patch_message` from the result.
-Never reapply an applied patch. Ask before applying a patch manually.
+Status, list and follow default to 100 items per page (1–1000). The final follow page and `run_result` return the same report.
+Start with a brief summary of what changed, why, and whether the patch was applied.
+A local worktree run can apply changes without committing. Check the reported outcome
+before making further edits. Never reapply an applied patch. If manual application
+is needed, give the saved patch location and ask for permission first.
+Report any failure or pending cleanup. If you need the full answer after the host
+shortens it, use the retrieval command in the report. For cumulative usage, use
+the exported record or local run viewer.

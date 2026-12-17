@@ -154,7 +154,11 @@ fn start(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
         state,
         model: None,
         binding: test_binding(),
-        ext: [("xiaoo".into(), json!({"tools_enabled":false}))].into(),
+        ext: [(
+            "xiaoo".into(),
+            json!({"tool_policy":{"read":"deny","write":"deny","exec":"deny"}}),
+        )]
+        .into(),
     }
 }
 
@@ -519,8 +523,7 @@ async fn large_callback_survives_backpressure_and_subscription_closure() {
     fs::write(dir.path().join("large.txt"), "z".repeat(1_000_000)).unwrap();
     let runtime = XiaooRuntime::with_executable(binary);
     let mut spec = start("backpressure", None);
-    spec.ext
-        .insert("xiaoo".into(), json!({"tools_enabled":true}));
+    spec.ext.insert("xiaoo".into(), json!({}));
     runtime
         .start(spec, coding_fixture(dir.path()))
         .await
@@ -669,7 +672,13 @@ async fn a_turn_can_disable_tools_without_mutating_the_role() {
         .await
         .unwrap();
     let mut turn = request("role", "tools");
-    for (policy, expected) in [(json!({"tools_enabled":false}), "[]"), (json!({}), "null")] {
+    for (policy, expected) in [
+        (
+            json!({"tool_policy":{"read":"deny","write":"deny","exec":"deny"}}),
+            "[]",
+        ),
+        (json!({}), "null"),
+    ] {
         turn.ext.insert("xiaoo".into(), policy);
         let (output, terminal) =
             terminal_output(runtime.submit_turn(turn.clone()).await.unwrap()).await;

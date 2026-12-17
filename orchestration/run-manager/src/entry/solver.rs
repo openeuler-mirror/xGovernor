@@ -179,7 +179,6 @@ pub(super) fn bootstrap(kind: SolverAgentKind) -> RuntimeExtensions {
     if kind == SolverAgentKind::Xiaoo {
         let options = json!({
                 "system_prompt": "Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available.",
-                "tools_enabled": true,
                 "allow_interaction": false,
         });
         extensions.insert("xiaoo".into(), options);

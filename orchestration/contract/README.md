@@ -135,3 +135,34 @@ An explicit value is a positive number of milliseconds. Timeout and uncertain
 mutation handling do not replace explicit cancellation confirmation.
 `ExportWorkspaceRequest.max_bytes` is optional. A configured limit rejects
 oversized archives without publishing partial output.
+
+## Control workspace tools for one turn
+
+Add `tool_policy` to the parameters of `host.agent_turn`. This example
+allows reads, asks before writing and blocks shell commands.
+
+```json
+{"tool_policy": {"read": "allow", "write": "ask", "exec": "deny"}}
+```
+
+Each omitted category defaults to `allow`. Set `exec` to `deny` if you need
+to prevent writes through shell commands.
+
+With `ask`, the host sends your algorithm a `plugin.permission` request.
+It includes the run, branch and job IDs, the tool category, a title and
+the affected paths. Reply with the same JSON-RPC ID and either `allow`
+or `reject`. For example, to reject request `manager-permission-0`, send
+
+```json
+{"jsonrpc":"2.0","id":"manager-permission-0","result":{"decision":"reject"}}
+```
+
+The host waits indefinitely by default. Set `limits.permission_timeout_ms`
+to reject unanswered requests after that many milliseconds.
+
+A rejected tool does not run. The turn ends with `policy_rejected`
+in `host.job.completed`.
+
+ACP searches count as reads. Edits, moves and deletions count as writes.
+The policy leaves `think`, `switch_mode` and `fetch` available.
+The host rejects requests with a missing or unknown kind, including `other`.

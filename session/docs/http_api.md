@@ -248,10 +248,14 @@
 | `output_delta`          | `stream_id`、`sequence`、`delta`                                                                  | 增量文本输出                                                   |
 | `tool_activity`         | `activity_id`、`phase`（begin/end）、`name`、`status`（running/succeeded/failed/cancelled）、`summary?` | 归一化工具活动                                                  |
 | `interaction_requested` | `interaction_id`、`interaction_kind`、`prompt`、`options[]`、`ext`                                  | runtime 请求用户交互；用 §4 的 interactions 路由应答                  |
-| `turn_completed`        | `outcome`（complete/max_turns/model_output_limit/cancelled）、`usage`                                | 软终态                                                      |
+| `turn_completed`        | `outcome`、`usage` | 本轮对话已结束，查看 `outcome` 了解原因。 |
 | `turn_failed`           | `error{code,message,retryable,details}`、`usage`                                                 | 硬终态。含服务端合成的 `event_stream_closed`（runtime 事件流未发终态即关闭时兜底） |
 | `extension`             | `namespace`、`payload`                                                                           | runtime 专有事件的命名空间透传，客户端按 `runtime_kind` 决定是否解释           |
 
+
+收到 `turn_completed` 时，`outcome` 为 `policy_rejected` 表示工具请求被拒绝。该工具没有执行，本轮对话就此结束。
+
+其他结束原因包括正常完成（`complete`）、达到轮数上限（`max_turns`）、达到模型输出上限（`model_output_limit`）和取消（`cancelled`）。
 
 每个被接受的 turn 的完整事件流以 `turn_completed` 或 `turn_failed` 收尾。服务在发送终态前保存会话状态。
 
@@ -430,13 +434,19 @@ ORDER BY stored.source, stored.row_id, field_name;
 
 - `POST /api/v1/mcp` 使用普通运行入口，支持任务和部署方通过 `XG_GO_WORKSPACE_ROOTS` 允许的本机 Git 工作区。向服务传入原始绝对路径，运行管理从允许根逐级打开目录。Git worktree 的管理目录可以位于另一个允许根内。若位于所有允许根外，需将主仓库根加入 `XG_GO_WORKSPACE_ROOTS`。可选来源标签使用 `plugin:<name>:<id>`。
 - `POST /api/v1/sessions/{runtime_id}/mcp` 绑定一个托管会话，发送当前会话客户端的 `X-XGovernor-Client-Id`。启动、取消和写回校验会话写者租约；按 ID 查询和列表限于绑定会话及其当前代际。服务自动填入会话来源，确认后准备当前工作区的快照。
-- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求返回 JSON，通知返回空 202，GET 返回 405。工具为 `xg_go_command`（接收与 `/xg-go` 相同的命令原文）、`run_status`、`run_follow`、`run_cancel`、`run_result` 和 `run_list`。
+- 两个端点都使用带 bearer 的 MCP Streamable HTTP。带 Origin 的浏览器请求须匹配 `XG_GO_ALLOWED_ORIGIN`。POST 请求使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，初始化后可发送协商的 `MCP-Protocol-Version`。请求默认返回 JSON。在这两个端点上调用 `run_follow` 时，若 `params._meta.progressToken` 为字符串或数字，进度通知和最终响应通过同一 POST 请求的 SSE 流返回，未提供令牌时仍返回 JSON。通知返回空 202，GET 返回 405。工具为 `xg_go_command`（启动或查询 `status`、`list`、`cancel`、`result`）、`run_status`、`run_follow`、`run_cancel`、`run_result` 和 `run_list`。
 - 调用 `xg_go_command` 时把目标和选项写在 `command`，启动键用 `start_key`。收到 `confirmation_required` 时，向用户展示目标、算法、参数和工作区信息。上传前还要核对 `workspace.manifest` 中的接收方、文件、排除项和警告。用户同意后，把 `confirm_token` 的值填在原命令末尾的 `--confirm TOKEN` 中，其他参数保持不变。
 - `POST /api/v1/sessions/turns` 中直接输入的会话命令会结合历史梳理目标。传入 `ext.xg_go.config` 时使用原目标，可同时提供 `algorithm` 和 `algorithm_parameters`。目标中有以 `-` 开头的词时，在目标前加 `--`，避免把这些词当成命令选项。预览返回 HTTP 200。确认时在原命令末尾同样加上 `--confirm TOKEN`。结构化请求确认时须传 `client_request_id` 作为启动键，预览时未指定就用返回的 `start_key`。确认后返回 HTTP 202 和准备或运行回执。普通回合仍使用原回合回执和 SSE。
 - 绑定会话的两种调用收到 `preparing` 时，带同一启动键、令牌和参数重试，直到取得 `run_id` 和当前状态或收到错误。用运行 ID 查询进度、结果和回写。不同请求不能复用同一启动键。
-- 在 `POST /api/v1/sessions/turns` 中单独指定 `Accept: text/event-stream`，已取得运行 ID 的启动回执以 SSE 事件 `receipt` 返回，随后每个 `progress` 事件携带 `state`、`frame`、`next_sequence` 与 `terminal`。确认和待准备阶段仍返回 JSON。断开观察后，向同一端点发送 `/xg-go follow RUN_ID --after N`，用相同的 Accept 头从已显示的序号继续接收进度直至终态。普通 JSON 请求返回当前查询的画面。也可用绑定 MCP 的 `run_follow` 沿游标续读。
-- `/xg-go` 和绑定 MCP 启动固定使用会话工作区，写者租约控制启动、取消和回写，当前代际限定查询范围。`/xg-go status`、`/xg-go result`、`/xg-go cancel` 与 `/xg-go list` 在会话内查询或取消，省略运行 ID 时指本会话当前代际最近一次已受理的运行；也可用绑定 MCP 查询或取消。会话关闭、代际变化或失去租约后，普通入口仍可查询运行记录。
-- MCP 的 `run_status` 仅传 `run_id` 即可返回状态快照。`run_list` 显式要求 `limit`。`run_follow` 返回渲染后的进度，`text` 和 `rows` 携带渲染后的进度明细，`frame` 为当前画面。`details` 是 CLI 渲染器的内部字段。继续跟随时将 `next_sequence` 传为下一次调用的 `after_sequence`。需要完整公开事件时，调用 `run_status` 并传入 `after_sequence`（从 0 开始）和 `limit`。从响应的 `events` 读取本页事件，并在 `has_more` 为真时将 `next_sequence` 传为下一页的 `after_sequence`。完成、失败、取消或中断后可用 `run_result` 查询回写状态，`delivered` 表示已写入源会话工作区，`undelivered` 表示交付未完成并附原因。回写使用已登记的完整补丁正文，结果给出源会话工作区中的补丁路径。远程读取通过受控制品接口取回。`run_cancel` 显式要求 `reason`，以记录取消意图。CLI 可以使用默认分页和取消原因。
+- 在 `POST /api/v1/sessions/turns` 中单独指定 `Accept: text/event-stream`，MCTS 受理后或显式跟随时先返回 SSE 事件 `receipt`，随后每个 `progress` 事件携带 `state`、`frame`、`next_sequence` 与 `terminal`。确认和待准备阶段仍返回 JSON。普通 JSON 跟随请求立即返回一页。断开后可用相同的 Accept 头和下方命令从序号 N 之后继续跟随。
+- 绑定会话的文本查询省略运行 ID 时使用当前代际最近受理的运行。会话关闭、代际变化或失去租约后，普通入口仍可查询运行记录。使用 MCP 跟随最近运行时，先查一次 `status` 取得 ID，再固定这个 ID 调用 `run_follow`，将每页的 `next_sequence` 作为下一页的 `after_sequence`。`frame` 是当前画面，`text` 和 `rows` 是进度明细。
+- `run_status` 只传运行 ID 返回快照。传 `after_sequence` 或 `limit` 可读事件，按 `next_sequence` 续读。状态事件、跟随和列表默认每页 100 条，可设为 1–1000 条。`run_list` 首次可不传参数，续查把 `next_cursor` 传给 `cursor`。`run_cancel` 的 `reason` 可选，以 `effective` 判断是否生效。
+- 运行结束后用 `run_result` 查询回写状态。`delivered` 表示已写入源会话工作区，`undelivered` 表示交付未完成并附原因。回写使用已登记的完整补丁正文，结果给出源会话工作区中的补丁路径。远程读取通过受控制品接口取回。
+
+```text
+/xg-go follow RUN_ID --after N
+```
+
 - `export`、`view`、`reap`、`reconcile-usage` 仅由宿主 CLI 提供。这些操作分别写宿主文件、启动本地回放服务、清理部署资源以及在运行锁下核对中断用量，权限留在部署账户。
 - MCP 的运行查询读取最后一次已提交的状态。进程消失时反复轮询可能仍看到活跃状态。宿主可通过 `xg-go reap` 或 `xg-go reconcile-usage RUN_ID` 触发中断核对，随后查询已落账的 `interrupted` 状态。[运行管理](../../orchestration/run-manager/README.md)
 

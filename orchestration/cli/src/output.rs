@@ -1,5 +1,5 @@
-use orchestration_contract::run::{ListResponse, ResultResponse, RunSummary};
-use orchestration_mcp::follow::{failure_reason, failure_summary, patch_line, solution, Follow};
+use orchestration_contract::run::{ListResponse, RunSummary};
+use orchestration_mcp::follow::Follow;
 use orchestration_run_manager::{Result, Usage};
 use serde_json::Value;
 
@@ -92,53 +92,10 @@ fn summary(run: &RunSummary, detail: &str) -> String {
     }
 }
 
-fn solution_summary(answer: &str) -> String {
-    const MAX_LINES: usize = 3;
-    let mut lines = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut truncated = false;
-    for line in solution(answer).lines().map(str::trim) {
-        if let Some((marker, length)) = fence {
-            let count = line.bytes().take_while(|&b| b == marker).count();
-            if count >= length && line[count..].is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if line.starts_with("```") || line.starts_with("~~~") {
-            let marker = line.as_bytes()[0];
-            let length = line.bytes().take_while(|&b| b == marker).count();
-            fence = Some((marker, length));
-            truncated = true;
-        } else if !line.is_empty() {
-            if lines.len() == MAX_LINES {
-                truncated = true;
-                break;
-            }
-            lines.push(line.replace('`', ""));
-        }
-    }
-    let mut summary = first_line(&lines.join(" "));
-    if truncated && !summary.ends_with('…') {
-        if !summary.is_empty() {
-            summary.push(' ');
-        }
-        summary.push('…');
-    }
-    if summary.is_empty() {
-        summary.push('—');
-    }
-    summary
-}
-
-pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> Result<()> {
+pub fn list(value: Value) -> Result<()> {
     let page: ListResponse = serde_json::from_value(value)?;
     for run in page.runs {
-        let reason = failure_reason(client, &run).await;
-        println!(
-            "{}",
-            summary(&run, reason.as_deref().unwrap_or(&run.summary))
-        );
+        println!("{}", summary(&run, &run.summary));
     }
     if let Some(cursor) = page.next_cursor {
         println!("Next page: --cursor {cursor}");
@@ -146,36 +103,24 @@ pub async fn list(client: &impl orchestration_mcp::RunClient, value: Value) -> R
     Ok(())
 }
 
-pub async fn result(
-    client: &crate::start::McpEntry,
-    response: ResultResponse,
-    elapsed: Option<String>,
-) -> Result<()> {
-    let run = &response.run;
-    let Some(result) = response.result.filter(|_| response.failure.is_none()) else {
-        let detail = response
-            .failure
-            .as_ref()
-            .map_or(&run.summary, |failure| &failure.message);
-        println!("{}", summary(run, &failure_summary(detail)));
-        return Ok(());
-    };
-    println!("{}", summary(run, &result.summary));
-    println!(
-        "Selected: {}",
-        result.selected_candidate_id.as_deref().unwrap_or("none")
-    );
-    println!("Solution: {}", solution_summary(&result.answer));
-    let elapsed = match elapsed {
-        Some(elapsed) => elapsed,
-        None => {
-            let mut follow = Follow::default();
-            let page = follow.read(client, &run.run_id, None).await?;
-            follow.elapsed(page.terminal)
-        }
-    };
+pub async fn result(client: &crate::start::McpEntry, value: Value) -> Result<()> {
+    println!("{}", value["display"].as_str().unwrap());
+    if let Some(run) = value["run"]["run_id"]
+        .as_str()
+        .filter(|_| !value["result"].is_null())
+    {
+        let mut follow = Follow::default();
+        let page = follow
+            .progress(client, run, None, orchestration_mcp::MAX_PAGE_SIZE, None)
+            .await?;
+        usage(client, run, &follow.elapsed(page.terminal));
+    }
+    Ok(())
+}
+
+pub fn usage(client: &crate::start::McpEntry, run: &str, elapsed: &str) {
     println!("Elapsed: {elapsed}");
-    let directory = client.config.runs_dir.join(&run.run_id);
+    let directory = client.config.runs_dir.join(run);
     let tokens = std::fs::read(directory.join("usage.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Usage>(&bytes).ok());
@@ -186,7 +131,4 @@ pub async fn result(
         Some(usage) => println!("Tokens: {}", usage.tokens),
         None => println!("Tokens: —"),
     }
-    let patch = patch_line(run, &response.patch_view, Some(&directory));
-    println!("{patch}");
-    Ok(())
 }

@@ -201,7 +201,7 @@ impl SessionRunApplication {
     ) -> std::result::Result<Value, EntryError> {
         let mut fields = options.map(|value| value.0).unwrap_or_default();
         let structured = !fields.is_empty();
-        let command = Command::parse(goal, algorithm_hint.is_some()).map_err(command_error)?;
+        let command = Command::turn(goal, algorithm_hint.is_some()).map_err(command_error)?;
         if structured
             && (!fields.contains_key("config")
                 || (command.has_confirmation() && turn.client_request_id.is_none()))
@@ -212,18 +212,24 @@ impl SessionRunApplication {
             )
             .into());
         }
-        if command.verb.is_empty() {
+        if command.action.is_none() {
             if let Some(key) = turn.client_request_id {
                 fields.insert("start_key".into(), json!(key));
             }
         }
-        self.client(ctx.clone(), Some((turn.runtime_id, turn.lease)))
+        let status = command.action == Some(orchestration_mcp::RunAction::Status);
+        let mut response = self
+            .client(ctx.clone(), Some((turn.runtime_id, turn.lease)))
             .dispatch(
                 command.with_fields(fields).map_err(command_error)?,
                 algorithm_hint,
                 !structured,
             )
-            .await
+            .await?;
+        if status {
+            response.as_object_mut().unwrap().remove("display");
+        }
+        Ok(response)
     }
 
     async fn prepare(
@@ -597,7 +603,7 @@ impl SessionRunClient {
         hint: Option<&str>,
         summarize_goal: bool,
     ) -> std::result::Result<Value, EntryError> {
-        if !command.verb.is_empty() {
+        if command.action.is_some() {
             return self
                 .query_command(command)
                 .await
@@ -661,13 +667,16 @@ impl RunClient for SessionRunClient {
         .map_err(EntryError::public)
     }
 
-    async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
+    async fn status(
+        &self,
+        request: StatusRequest,
+    ) -> std::result::Result<orchestration_mcp::query::StatusPage, String> {
         self.authorize_read(&request.run_id).await?;
         self.app
             .entry
             .service
             .manager
-            .status_run(request)
+            .status_with_patch_limit(request, None)
             .map_err(public_error)
     }
 

@@ -376,6 +376,20 @@ pub struct ShutdownParams {
     pub grace_period_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionParams {
+    pub run_id: String,
+    pub branch_id: String,
+    pub job_id: String,
+    #[serde(flatten)]
+    pub permission: platform_contracts_agent::ToolPermission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionResult {
+    pub decision: platform_contracts_agent::PermissionDecision,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum AlgorithmCall {
@@ -387,6 +401,8 @@ pub enum AlgorithmCall {
     Wait(WaitParams),
     #[serde(rename = "plugin.cancel")]
     Cancel(CancelParams),
+    #[serde(rename = "plugin.permission")]
+    Permission(PermissionParams),
     #[serde(rename = "plugin.shutdown")]
     Shutdown(ShutdownParams),
 }
