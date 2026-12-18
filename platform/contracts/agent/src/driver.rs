@@ -17,7 +17,6 @@ use tokio::sync::mpsc;
 pub enum AdmissionPurpose {
     NewRoot,
     SessionOpen,
-    BorrowedRootStart,
     Restore,
     ReplaceWorker,
 }

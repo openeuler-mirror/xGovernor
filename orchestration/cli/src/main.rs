@@ -216,11 +216,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if matches!(args.action, Action::Mcp { .. })
-        && std::env::var_os("XG_GO_MCP_URL").is_some_and(|value| !value.is_empty())
-    {
-        return Err("stdio MCP plugins do not support remote MCP mode".into());
-    }
     let manager = if matches!(
         args.action,
         Action::Status(_) | Action::Result(_) | Action::List { .. }
@@ -291,7 +286,7 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .chain(query.words)
                 .collect();
             let client = start::McpEntry { service, config };
-            let query = Command::words(words, false)?.into_query(None)?;
+            let query = Command::words(words, false)?.into_query()?;
             if let Query::Status(req, snapshot) = &query {
                 if human {
                     let after = (!snapshot).then_some(req.after_sequence);
@@ -366,7 +361,6 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestration_run_manager::entry::command::CommandSource;
     use serde_json::json;
 
     #[test]
@@ -397,12 +391,12 @@ mod tests {
         .unwrap();
         let direct = Command::words(direct, true)
             .unwrap()
-            .request(&config, CommandSource::Local, algorithm.as_deref())
+            .request(&config, algorithm.as_deref())
             .unwrap()
             .0;
         let mut parsed = Command::parse(text, true)
             .unwrap()
-            .request(&config, CommandSource::Local, None)
+            .request(&config, None)
             .unwrap()
             .0;
         parsed.start_key = direct.start_key.clone();
@@ -422,7 +416,7 @@ mod tests {
             direct,
             Command::file(wire)
                 .unwrap()
-                .request(&config, CommandSource::Local, None)
+                .request(&config, None)
                 .unwrap()
                 .0
         );

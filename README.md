@@ -22,14 +22,12 @@ ok
 
 - [Run a task in your own repository](docs/usage.md) or [replay a run](docs/viewer.md)
 - [Change your settings](docs/configuration.md)
-- [Deploy `xg-server`](docs/deploy.md)
 - [Build from source](docs/build.md)
 
 ## Project structure
 
 - [Execution platform](platform/README.md) provides the environments where agents and their tools run.
 - [Orchestration](orchestration/README.md) schedules work using search algorithms and records each run.
-- [Session service](session/server/README.md) uses `xg-server` to manage sessions and host tasks.
 
 ## License
 
