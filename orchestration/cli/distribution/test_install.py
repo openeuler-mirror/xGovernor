@@ -29,7 +29,7 @@ class InstallTest(unittest.TestCase):
         systemctl = root / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 1\n")
         systemctl.chmod(0o755)
-        for directory in install.PACKAGE_DIRS["xg-go"]:
+        for directory in install.PACKAGE_DIRS:
             (bundle / directory).mkdir(parents=True)
         completion = bundle / "share/bash-completion/xg-go"
         completion.parent.mkdir()
@@ -63,8 +63,7 @@ esac
                 orchestration / "plugins" / agent, bundle / "plugins" / agent,
                 ignore=shutil.ignore_patterns("__pycache__"),
             )
-        for name in ("install_support.py", "remote.py"):
-            shutil.copy2(orchestration / "plugins" / name, bundle / "plugins")
+        shutil.copy2(orchestration / "plugins/install_support.py", bundle / "plugins")
         shutil.copytree(orchestration / "skills/xg-go", bundle / "skills/xg-go")
         replay = Path("viewer/static/replay.js")
         (bundle / replay).parent.mkdir(parents=True)
@@ -112,7 +111,7 @@ esac
 
         command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
 
-        def publish(commit, bundle=bundle):
+        def publish(commit):
             archive = release / f"{bundle.name}-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
             (bundle / install.DISTRIBUTION).write_text(json.dumps({
                 "name": bundle.name, "version": "0.1.0", "commit": commit,
@@ -376,35 +375,22 @@ fi
                     self.assertEqual(executable.read_bytes(), original_program)
             subprocess.run(["xg-go"], check=True, env=env, capture_output=True)
 
-    def upgrade_fixture(self, *, server=False):
+    def upgrade_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()
         publish, command, env, config, manifest = self.release_fixture(root)
         bundle = root / "xg-go"
-        other = root / "xg-server"
-        other.mkdir()
-        for name in install.PACKAGE_DIRS["xg-server"]:
-            (other / name).mkdir()
-        shutil.copy2(bundle / "install.py", other)
-        (other / "bin/xg-server").write_text("original")
         (bundle / "share/obsolete").write_text("original")
-        publish("a", other)
         publish("a")
-        if server:
-            command.append("--with-server")
         subprocess.run(command, check=True, env=env, capture_output=True)
-        if server:
-            (manifest.parent.parent / "xg-server/sessions.db").write_text("session")
         config.chmod(0o640)
         (config.parent / "credentials/workspace-approval.key").write_bytes(b"saved key")
         (manifest.parent / "runs/history").write_text("completed")
-        (other / "bin/xg-server").write_text("replacement")
         (bundle / "share/obsolete").unlink()
         (bundle / "share/bash-completion/xg-go").write_text("new")
         with (bundle / "bin/xg-go").open("a") as program:
             program.write("exit 42\n")
-        publish("b", other)
         return root, publish, command, env, config, manifest
 
     def snapshot(self, env):
@@ -416,16 +402,16 @@ fi
         self.assertFalse(list(Path(env["HOME"]).glob(".xg-install-*")))
         subprocess.run(["xg-go"], check=True, env=env, capture_output=True)
 
-    def test_second_package_publication_failure_restores_both_packages(self):
-        root, publish, command, env, _, _ = self.upgrade_fixture(server=True)
+    def test_manifest_publication_failure_restores_previous_payload(self):
+        root, publish, command, env, _, _ = self.upgrade_fixture()
         before = self.snapshot(env)
         with (root / "xg-go/install.py").open("a") as script:
             script.write("""
 replace = os.replace
 def fail_publish(src, dst):
-    if Path(dst).parts[-2:] == ("xg-server", DEPLOYMENT):
+    if Path(dst) == Path.home() / ".local/share/xg-go" / DEPLOYMENT:
         (Path(os.environ["TMPDIR"]) / "observed").write_bytes(
-            (Path(dst).parents[1] / "xg-go" / DEPLOYMENT).read_bytes())
+            (Path(dst).parent / "bin/xg-go-native").read_bytes())
         raise OSError("manifest write failed")
     replace(src, dst)
 os.replace = fail_publish
@@ -433,17 +419,17 @@ os.replace = fail_publish
         publish("b")
         result = subprocess.run(command, env=env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads((root / "observed").read_bytes())["commit"], "b")
+        self.assertEqual((root / "observed").read_bytes(), (root / "xg-go/bin/xg-go").read_bytes())
         self.check_restored(before, env)
 
-    def test_second_plugin_failure_removes_only_the_new_server(self):
+    def test_second_plugin_failure_restores_previous_installation(self):
         root, publish, command, env, config, _ = self.upgrade_fixture()
         conflict = config.parents[1] / "xiaoo/mcp.json"
         conflict.parent.mkdir()
         conflict.write_text('{"mcpServers":{"xg-go":{}}}')
         before = self.snapshot(env)
         publish("b")
-        result = subprocess.run([*command[:-1], "--with-server"], env=env, capture_output=True)
+        result = subprocess.run(command[:-1], env=env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"mcp.json", result.stderr)
         self.check_restored(before, env)
@@ -527,10 +513,11 @@ cp "$TMPDIR/release/${2##*/}" "$2"
         self.assertEqual(stat.S_IMODE(link.parent.stat().st_mode), 0o750)
         self.check_restored(before, env)
 
-    def test_direct_server_upgrade_stops_on_backup_failure(self):
-        root, _, _, env, _, manifest = self.upgrade_fixture(server=True)
+    def test_direct_upgrade_stops_on_backup_failure(self):
+        root, publish, _, env, _, manifest = self.upgrade_fixture()
         before = self.snapshot(env)
-        server = manifest.parent.parent / "xg-server/bin/xg-server"
+        publish("b")
+        native = manifest.parent / "bin/xg-go-native"
         program = """
 import runpy, shutil, sys
 from pathlib import Path
@@ -544,10 +531,10 @@ shutil.copy2 = copy
 sys.argv.pop(0)
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
-        result = subprocess.run([sys.executable, "-IB", "-c", program, server, root / "xg-server/install.py",
+        result = subprocess.run([sys.executable, "-IB", "-c", program, native, root / "xg-go/install.py",
                                  "--upgrade"], env=env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(os.fsencode(server), result.stderr)
+        self.assertIn(os.fsencode(native), result.stderr)
         self.check_restored(before, env)
 
     def test_viewer_recovery_failure_keeps_private_backup_for_retry(self):

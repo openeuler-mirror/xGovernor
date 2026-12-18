@@ -1,10 +1,10 @@
 //! Run-owned execution over the shared execution platform.
-mod borrowed_root;
 mod diff;
 #[cfg(test)]
 mod e2b_test_fixture;
 mod host;
 mod package;
+mod root_verify;
 pub use package::WorkspaceUpload;
 mod reap;
 pub use reap::{lock_run, RunLock};

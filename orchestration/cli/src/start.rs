@@ -5,10 +5,7 @@ use orchestration_contract::run::*;
 use orchestration_mcp::RunClient;
 use orchestration_run_manager::{
     config::Configuration,
-    entry::{
-        command::{Command, CommandSource},
-        confirmation_view, public_error, start,
-    },
+    entry::{command::Command, confirmation_view, public_error, start},
     service::Service,
     Result,
 };
@@ -22,9 +19,9 @@ pub async fn command(
     concise: bool,
 ) -> Result<(Value, bool)> {
     if command.action.is_some() {
-        return Ok((command.query(entry, None).await?, false));
+        return Ok((command.query(entry).await?, false));
     }
-    let (request, token) = command.request(&entry.config, CommandSource::Local, hint)?;
+    let (request, token) = command.request(&entry.config, hint)?;
     let auto = orchestration_mcp::query::auto_follow(&request.config.algorithm.namespace);
     let mut response = start(
         &entry.service,
@@ -66,7 +63,7 @@ fn confirm(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestration_run_manager::entry::command::{confirmation, CommandSource};
+    use orchestration_run_manager::entry::command::confirmation;
     use serde_json::json;
 
     #[test]
@@ -86,7 +83,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap()
-                .request(&config, CommandSource::Local, None)
+                .request(&config, None)
         };
         let (run, _) = request(model.clone()).unwrap();
         let wire = json!(run);
@@ -117,7 +114,7 @@ mod tests {
         .unwrap();
         let (request, _) = Command::parse("repair --task generic --ref fixture", false)
             .unwrap()
-            .request(&config, CommandSource::Local, None)
+            .request(&config, None)
             .unwrap();
         let mut preview = confirmation(&request, None);
         preview["goal"] = json!("repair db_password=fictional-preview");

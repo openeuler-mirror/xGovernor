@@ -21,14 +21,12 @@ ok
 
 - [在自己的仓库里运行任务](docs/usage.md)或[查看运行回放](docs/viewer.md)
 - [调整配置](docs/configuration.md)
-- [部署 `xg-server`](docs/deploy.md)
 - [从源码构建](docs/build.md)
 
 ## 项目结构
 
 - [执行平台](platform/README.md) 为 Agent 和工具提供运行环境。
 - [编排](orchestration/README.md) 用搜索算法安排任务，记录运行过程。
-- [会话服务](session/server/README.md) 用 `xg-server` 管理会话，托管用户发起的任务。
 
 ## 许可证
 

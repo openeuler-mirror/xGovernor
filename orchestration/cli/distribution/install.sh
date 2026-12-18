@@ -1,11 +1,10 @@
 #!/bin/sh
-# Install the xGovernor bundles beside this release script.
+# Install the xg-go bundle beside this release script.
 set -eu
 
 version='@XG_VERSION@'
 mode=
 location=
-packages=xg-go
 agent=default
 no_viewer=
 
@@ -154,10 +153,9 @@ while [ "$#" -gt 0 ]; do
             esac
             shift
             ;;
-        --with-server) packages='xg-go xg-server' ;;
         --no-viewer) no_viewer=--no-viewer ;;
         -h|--help)
-            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--agent opencode|xiaoo] [--no-plugin] [--with-server] [--no-viewer]'
+            printf '%s\n' 'Usage: sh install.sh (--from DIR | --base-url URL) [--agent opencode|xiaoo] [--no-plugin] [--no-viewer]'
             exit 0
             ;;
         *) fail "unknown option: $1" ;;
@@ -266,28 +264,27 @@ step() {
 }
 
 verify_package() {
-    name=$1
-    archive="$name-$version-$platform-$arch.tar.gz"
+    archive="xg-go-$version-$platform-$arch.tar.gz"
     fetch "$archive" || { printf '%s\n' "could not obtain $archive" >&2; return 1; }
     fetch "$archive.sha256" || { printf '%s\n' "could not obtain $archive.sha256" >&2; return 1; }
     checksum=$(cat "$work/$archive.sha256") || { printf '%s\n' "could not read $archive.sha256" >&2; return 1; }
     digest=${checksum%% *}
     [ "$checksum" = "$digest  $archive" ] || { printf '%s\n' "invalid checksum file for $archive" >&2; return 1; }
-    python3 -I - "$work" "$archive" "$name" "$version" "$arch" "$platform" "$digest" <<'PY'
+    python3 -I - "$work" "$archive" "$version" "$arch" "$platform" "$digest" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
 import tarfile
 
-root, filename, name, version, arch, platform, digest = sys.argv[1:]
+root, filename, version, arch, platform, digest = sys.argv[1:]
 root = Path(root)
 with (root / filename).open("rb") as stream:
     if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
         sys.exit("Checksum verification failed")
 with tarfile.open(root / filename, "r:gz") as archive:
     members = archive.getmembers()
-    if any(Path(member.name).parts[:1] != (name,) for member in members):
+    if any(Path(member.name).parts[:1] != ("xg-go",) for member in members):
         sys.exit("Unexpected top-level archive member")
     if hasattr(tarfile, "data_filter"):
         archive.extractall(root, members=members, filter="data")
@@ -306,10 +303,10 @@ with tarfile.open(root / filename, "r:gz") as archive:
             member.uname = member.gname = ""
             member.mode &= 0o755
         archive.extractall(root, members=members)
-info = json.loads((root / name / "distribution.json").read_bytes())
+info = json.loads((root / "xg-go" / "distribution.json").read_bytes())
 if "platform" not in info:
     sys.exit("Unsupported release manifest (platform); use a bundle from the current release.")
-if (info["name"], info["version"], info["machine"], info["platform"]) != (name, version, arch, platform):
+if (info["name"], info["version"], info["machine"], info["platform"]) != ("xg-go", version, arch, platform):
     sys.exit("Archive identity does not match the release")
 PY
 }
@@ -319,29 +316,24 @@ if [ "$operation" = Upgrade ]; then
 else
     printf 'Installing xg-go %s (%s-%s)\n' "$version" "$platform" "$arch"
 fi
-# Verify and extract every selected package before making any installation changes.
-for name in $packages; do
-    step "Verifying $name package" verify_package "$name"
-done
+step "Verifying xg-go package" verify_package
 
-# Keep the installation lock through both packages and setup. Forward signals
-# while waiting, and leave the terminal available for interactive setup.
-set -- "$work/xg-go/install.py" "$log" "$agent" "$packages" ${no_viewer:+"$no_viewer"}
+# Keep the installation lock through setup and forward signals while waiting.
+set -- "$work/xg-go/install.py" "$log" "$agent" ${no_viewer:+"$no_viewer"}
 python3 -IB -c '
 import runpy
 import sys
 
-script, log, agent, packages = sys.argv[1:5]
-sys.argv[:5] = [script]
-runpy.run_path(script)["main"](release=(log, agent, "xg-server" in packages.split()))
+script, log, agent = sys.argv[1:4]
+sys.argv[:4] = [script]
+runpy.run_path(script)["main"](release=(log, agent))
 ' "$@" 3>&1 >>"$log" 2>&1 &
 installer_pid=$!
 installer_started=yes
 wait "$installer_pid" || show_failure "$operation"
 installer_pid=
 sed -n '/^Configuration: /p; /^To use xg-go, /p; /^Replay viewer: /p;
-    /^Find the replay viewer address /p; /^Start the viewer with: /p;
-    /^Installed xg-server /p; /^Upgraded xg-server /p; /^Add to your shell: /p' "$log"
+    /^Find the replay viewer address /p; /^Start the viewer with: /p' "$log"
 
 upgrade_versions=$(sed -n 's/^xg-go upgrade versions: //p' "$log")
 if [ "$operation" = Upgrade ]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build both xGovernor installation tarballs from a Git commit."""
+"""Build the xg-go installation tarball from a Git commit."""
 import argparse
 from contextlib import contextmanager
 import gzip
@@ -18,10 +18,9 @@ import tomllib
 
 DISTRIBUTION = Path('orchestration/cli/distribution')
 BOOTSTRAP = Path('platform/sandbox/src/docker/image')
-PI_EXTENSION = Path('platform/agents/pi/extension')
 TARGETS = {
-    'aarch64-unknown-linux-gnu': ('aarch64', 'arm64'),
-    'x86_64-unknown-linux-gnu': ('x86_64', 'x64'),
+    'aarch64-unknown-linux-gnu': 'aarch64',
+    'x86_64-unknown-linux-gnu': 'x86_64',
 }
 
 
@@ -75,8 +74,8 @@ def snapshot(root, commit, source):
 
 def cargo_build(source, profile, env, target):
     cargo = ['cargo', 'build', '--locked', '--message-format=json-render-diagnostics', '--profile', profile,
-             '-p', 'orchestration-cli', '-p', 'xg-opencode-acp', '-p', 'session-server', '-p', 'platform-agent-pi',
-             '--bin', 'xg-go', '--bin', 'xg-opencode-acp', '--bin', 'xg-server', '--bin', 'pi-worker']
+             '-p', 'orchestration-cli', '-p', 'xg-opencode-acp',
+             '--bin', 'xg-go', '--bin', 'xg-opencode-acp']
     flags = env.get('CARGO_ENCODED_RUSTFLAGS')
     if flags is None:
         flags = '\x1f'.join(shlex.split(env.pop('RUSTFLAGS', '')))
@@ -132,30 +131,20 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
     bootstrap.mkdir(parents=True)
     for name in ('bootstrap.py', 'helper.py', 'command_tree.py'):
         shutil.copy2(source / BOOTSTRAP / name, bootstrap)
-    if package.name == 'xg-server':
-        shutil.copy2(target / 'pi-worker', bin_dir)
-        extension = package / 'share/xgovernor/pi-extension'
-        shutil.copytree(source / PI_EXTENSION, extension)
-        subprocess.run(['npm', 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
-                       cwd=extension, env=env, check=True)
-        shutil.copy2(source / DISTRIBUTION / 'xg-server.service', package / 'share')
-        shutil.copy2(source / DISTRIBUTION / 'server.env.example', package / 'share')
-    else:
-        shutil.copy2(target / "xg-opencode-acp", bin_dir)
-        bash_completion = package / 'share/bash-completion/xg-go'
-        bash_completion.parent.mkdir()
-        shutil.copy2(completion, bash_completion)
-        shutil.copytree(source / 'orchestration/cli/examples', package / 'examples')
-        for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
-            shutil.copytree(source / 'orchestration' / directory, package / directory)
-        replay = Path('viewer/static/replay.js')
-        (package / replay).parent.mkdir(parents=True)
-        shutil.copy2(source / 'orchestration' / replay, package / replay)
-        for name in ('install_support.py', 'remote.py'):
-            shutil.copy2(source / 'orchestration/plugins' / name, package / 'plugins')
-        for name in ('setup.py', 'preflight.py'):
-            shutil.copy2(source / DISTRIBUTION / name, package / 'plugins')
-        python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
+    shutil.copy2(target / "xg-opencode-acp", bin_dir)
+    bash_completion = package / 'share/bash-completion/xg-go'
+    bash_completion.parent.mkdir()
+    shutil.copy2(completion, bash_completion)
+    shutil.copytree(source / 'orchestration/cli/examples', package / 'examples')
+    for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/xg-go']:
+        shutil.copytree(source / 'orchestration' / directory, package / directory)
+    replay = Path('viewer/static/replay.js')
+    (package / replay).parent.mkdir(parents=True)
+    shutil.copy2(source / 'orchestration' / replay, package / replay)
+    shutil.copy2(source / 'orchestration/plugins/install_support.py', package / 'plugins')
+    for name in ('setup.py', 'preflight.py'):
+        shutil.copy2(source / DISTRIBUTION / name, package / 'plugins')
+    python_wheels(source, package / 'wheelhouse', work, env, wheel_platform)
 
 
 def package_inventory(source, package):
@@ -207,7 +196,7 @@ def main():
     commit = git('rev-parse', '--verify', '--end-of-options', f'{args.commit}^{{commit}}')
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    machine, npm_cpu = TARGETS[args.target] if args.target else (host_machine, None)
+    machine = TARGETS.get(args.target, host_machine)
     wheel_platform = f'manylinux2014_{machine}' if machine != host_machine else None
     metadata = {'commit': commit, 'platform': sys.platform, 'machine': machine, 'python': list(sys.version_info[:2])}
     with tempfile.TemporaryDirectory(prefix='.xgovernor-build-', dir=output) as temporary:
@@ -216,11 +205,10 @@ def main():
         with snapshot(root, commit, source):
             workspace = tomllib.loads((source / 'Cargo.toml').read_text(encoding='utf-8'))
             version = workspace['workspace']['package']['version']
-            names = ('xg-go', 'xg-server')
-            archives = [work / f'{name}-{version}-{sys.platform}-{metadata["machine"]}.tar.gz' for name in names]
+            package = work / 'xg-go'
+            archive = work / f'xg-go-{version}-{sys.platform}-{machine}.tar.gz'
             launcher = work / 'install.sh'
-            outputs = [p for archive in archives for p in (archive, archive.with_name(archive.name + '.sha256'))]
-            outputs.append(launcher)
+            outputs = (archive, archive.with_name(archive.name + '.sha256'), launcher)
             if any(os.path.lexists(output / p.name) for p in outputs):
                 parser.error('output release file already exists')
             env = dict(os.environ, SOURCE_DATE_EPOCH=git('show', '-s', '--format=%ct', commit),
@@ -228,16 +216,12 @@ def main():
                        CARGO_TARGET_DIR=str(Path(os.environ.get('CARGO_TARGET_DIR', work / 'target')).resolve()))
             launcher.write_text(render_launcher(source / DISTRIBUTION, version), encoding='utf-8')
             launcher.chmod(0o755)
-            if wheel_platform:
-                env.update(npm_config_cpu=npm_cpu, npm_config_os='linux')
             target, completion = cargo_build(source, args.profile, env, args.target)
-            for name, archive in zip(names, archives):
-                package = work / name
-                stage_package(package, source, target, work, env, wheel_platform, completion)
-                distribution = dict(metadata, name=name, version=version, files=package_inventory(source, package))
-                (package / 'distribution.json').write_text(
-                    json.dumps(distribution, sort_keys=True, indent=2) + '\n', encoding='utf-8')
-                archive_package(package, archive)
+            stage_package(package, source, target, work, env, wheel_platform, completion)
+            distribution = dict(metadata, name=package.name, version=version, files=package_inventory(source, package))
+            (package / 'distribution.json').write_text(
+                json.dumps(distribution, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+            archive_package(package, archive)
 
         published = []
         try:

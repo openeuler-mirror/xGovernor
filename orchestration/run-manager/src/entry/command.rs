@@ -13,10 +13,6 @@ use orchestration_mcp::{
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-pub enum CommandSource {
-    Local,
-}
-
 pub struct Command {
     pub action: Option<RunAction>,
     text: String,
@@ -196,11 +192,9 @@ impl Command {
         Ok(())
     }
 
-    pub fn into_query(mut self, latest: Option<String>) -> Result<Query> {
+    pub fn into_query(mut self) -> Result<Query> {
         if !self.text.is_empty() {
             self.options.insert("run_id".into(), self.text.into());
-        } else if let Some(id) = latest {
-            self.options.insert("run_id".into(), id.into());
         }
         Ok(Query::parse(
             self.action.ok_or_else(|| invalid("expected query"))?,
@@ -208,14 +202,13 @@ impl Command {
         )?)
     }
 
-    pub async fn query(self, client: &impl RunClient, latest: Option<String>) -> Result<Value> {
-        Ok(self.into_query(latest)?.execute(client, false).await?)
+    pub async fn query(self, client: &impl RunClient) -> Result<Value> {
+        Ok(self.into_query()?.execute(client, false).await?)
     }
 
     pub fn request(
         self,
         config: &Configuration,
-        source: CommandSource,
         hint: Option<&str>,
     ) -> Result<(StartRequest, Option<String>)> {
         let options = Value::Object(self.options);
@@ -226,7 +219,7 @@ impl Command {
         let repo = options["repo"].as_str();
         let task = options["task"].as_str();
         let reference = options["ref"].as_str();
-        let code_source = match (source, repo, task, reference) {
+        let code_source = match (repo, task, reference) {
             _ if fields.contains_key("code_source") => {
                 let code = fields.remove("code_source").unwrap();
                 if repo.or(task).or(reference).is_some()
@@ -236,10 +229,10 @@ impl Command {
                 }
                 code
             }
-            (_, None, Some(task), Some(reference)) => {
+            (None, Some(task), Some(reference)) => {
                 json!({"kind":"task","task":task,"reference":reference})
             }
-            (CommandSource::Local, repo, None, None) => json!(CodeSource::LocalRepository {
+            (repo, None, None) => json!(CodeSource::LocalRepository {
                 path: std::path::absolute(repo.unwrap_or("."))?
             }),
             _ => return Err(invalid("use --repo or --task NAME --ref REF")),
