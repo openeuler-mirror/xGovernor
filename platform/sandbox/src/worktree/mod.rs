@@ -177,6 +177,7 @@ impl WorktreeProvider {
             let Some(ledger) = Ledger::open_existing(&root)? else {
                 return Ok(false);
             };
+            validate_layout(&root)?;
             cleanup(&root, &ledger, &owner)
         })
         .await
@@ -190,6 +191,7 @@ impl WorktreeProvider {
         let provider = self.clone();
         tokio::task::spawn_blocking(move || {
             let ledger = Ledger::open(&provider.config.state_dir)?;
+            validate_layout(&provider.config.state_dir)?;
             operation(&provider, &ledger)
         })
         .await
@@ -289,9 +291,10 @@ impl WorktreeProvider {
         self.repository().verify(&record.git_ref(), commit)?;
         if is_instance(record)
             && (!is_directory(&self.workspace(record.id))?
-                || !self
+                || self
                     .repository()
-                    .owns_worktree(&self.workspace(record.id))?)
+                    .worktree_registration(&self.workspace(record.id))?
+                    .is_none())
         {
             return Err(conflict("Git worktree does not match its ledger record"));
         }
@@ -418,18 +421,29 @@ fn retire(root: &Path, ledger: &Ledger, mut record: Record) -> Result<()> {
         None
     };
     let workspace = root.join("worktrees").join(record.id.to_string());
-    if is_instance(&record) && is_directory(&workspace)? && !repository.owns_worktree(&workspace)? {
-        return Err(conflict(
-            "worktree directory has no matching private Git registration",
-        ));
-    }
+    let registration = if is_instance(&record) {
+        let registration = repository.worktree_registration(&workspace)?;
+        if is_directory(&workspace)? && registration.is_none() {
+            return Err(conflict(
+                "worktree directory has no matching private Git registration",
+            ));
+        }
+        registration
+    } else {
+        None
+    };
     record.phase = Phase::Deleting;
     ledger.put(&record)?;
     if let Some(commit) = record.commit.as_deref() {
         repository.retire(&record.git_ref(), commit)?;
     }
+    if let Some(registration) = registration {
+        // The branch may have created its own .git. Keep the private registration
+        // until the checkout is gone so an interrupted removal can be retried.
+        remove_directory(&workspace)?;
+        remove_directory(&registration)?;
+    }
     if is_instance(&record) {
-        repository.remove_worktree(&workspace)?;
         remove_directory(&scratch)?;
     }
     git::remove_index(&root.join("scratch"), &record.id)?;
@@ -728,6 +742,15 @@ fn validate_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_layout(root: &Path) -> Result<()> {
+    // Reject redirected parents before resolving any ledger-derived child.
+    validate_private_directory(root)?;
+    for part in ["repository", "worktrees", "scratch"] {
+        is_directory(&root.join(part))?;
+    }
+    Ok(())
+}
+
 fn is_directory(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),
@@ -745,10 +768,30 @@ fn ensure_directory(path: &Path) -> Result<()> {
 }
 
 fn remove_directory(path: &Path) -> Result<()> {
-    if is_directory(path)? {
-        std::fs::remove_dir_all(path).map_err(io)?;
+    if !is_directory(path)? {
+        return Ok(());
     }
-    Ok(())
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Git object directories and build caches can be read-only. Change
+            // only open directories, never symlinks or hard-linked files.
+            let repair = r#"
+import os, sys
+for _, _, _, fd in os.fwalk(sys.argv[1], follow_symlinks=False):
+    os.fchmod(fd, 0o700)
+"#;
+            let status = std::process::Command::new("python3")
+                .args(["-I", "-S", "-c", repair])
+                .arg(path)
+                .status()
+                .map_err(io)?;
+            if !status.success() {
+                return Err(io(error));
+            }
+            std::fs::remove_dir_all(path).map_err(io)
+        }
+        result => result.map_err(io),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> ProviderControlError {

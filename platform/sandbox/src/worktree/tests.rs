@@ -258,6 +258,97 @@ async fn worktree_expands_checked_out_and_new_nested_repositories() {
 }
 
 #[tokio::test]
+async fn branch_git_metadata_is_local_to_the_checkout() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    for kind in ["repository", "gitfile", "symlink"] {
+        let fixture = Fixture::new();
+        let source = &fixture.config.source_repository;
+        let provider = fixture.provider();
+        let root = provider.create(fixture.create_request()).await.unwrap();
+        let branch = workspace(&root);
+        let marker = branch.join(".git");
+        let external = source.join(".git");
+        let head = fs::read(external.join("HEAD")).unwrap();
+        match kind {
+            "repository" => {
+                git_at(&branch, &["init", "-q"]);
+                let objects = marker.join("objects");
+                symlink(&external, objects.join("link")).unwrap();
+                fs::set_permissions(objects, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            "gitfile" => fs::write(&marker, format!("gitdir: {}\n", external.display())).unwrap(),
+            _ => symlink(&external, &marker).unwrap(),
+        }
+        fs::write(branch.join("tracked.txt"), "candidate").unwrap();
+        let snapshot = make_snapshot(&provider, &root).await;
+        let restored = provider
+            .load(load_request(&snapshot, "copy"))
+            .await
+            .unwrap();
+        let copy = workspace(&restored);
+        assert_eq!(fs::read(copy.join("tracked.txt")).unwrap(), b"candidate");
+        assert_eq!(
+            copy.join(".git").symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(marker.symlink_metadata().is_ok());
+
+        let request = ProviderDeleteRequest {
+            backend_id: root.backend_id.clone(),
+            instance_id: Some(root.instance_id.clone()),
+            snapshot_id: None,
+            reason: ProviderLifecycleReason::Release,
+            correlation: Value::Null,
+        };
+        assert!(provider.delete(request.clone()).await.unwrap().deleted);
+        assert!(!provider.delete(request).await.unwrap().deleted);
+        assert!(!branch.exists());
+        assert!(provider
+            .repository()
+            .worktree_registration(&branch)
+            .unwrap()
+            .is_none());
+        symlink(&external, copy.join(".git")).unwrap();
+        assert!(
+            WorktreeProvider::cleanup_run(&fixture.config.state_dir, "run-owner")
+                .await
+                .unwrap()
+        );
+        assert!(!copy.exists());
+        assert_eq!(fs::read(external.join("HEAD")).unwrap(), head);
+        assert!(git_at(source, &["status", "--porcelain"]).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cleanup_requires_the_private_registration_even_with_a_local_repository() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let root = provider.create(fixture.create_request()).await.unwrap();
+    let branch = workspace(&root);
+    git_at(&branch, &["init", "-q"]);
+    let registration = provider
+        .repository()
+        .worktree_registration(&branch)
+        .unwrap()
+        .unwrap();
+    let gitdir = registration.join("gitdir");
+    let original = fs::read(&gitdir).unwrap();
+    fs::write(&gitdir, b"/other/.git\n").unwrap();
+    let run = &fixture.config.state_dir;
+    assert!(matches!(
+        WorktreeProvider::cleanup_run(run, "run-owner").await,
+        Err(ProviderControlError::Conflict { .. })
+    ));
+    assert!(branch.join("tracked.txt").exists());
+    fs::write(gitdir, original).unwrap();
+    assert!(WorktreeProvider::cleanup_run(run, "run-owner")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn run_cleanup_retires_branches_and_snapshots_without_the_source() {
     let fixture = Fixture::new();
     let provider = fixture.provider();

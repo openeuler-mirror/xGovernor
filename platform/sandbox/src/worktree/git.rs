@@ -198,79 +198,33 @@ impl Repository {
         Ok(())
     }
 
-    pub fn owns_worktree(&self, workspace: &Path) -> Result<bool> {
-        Ok(self.worktree_registration(workspace)?.is_some())
-    }
-
-    pub fn remove_worktree(&self, workspace: &Path) -> Result<()> {
-        if let Some(registration) = self.worktree_registration(workspace)? {
-            if super::is_directory(workspace)? {
-                Self::restore_git_link(workspace, &registration)?;
-            }
-            checked(
-                command(&self.directory),
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    "--force",
-                    "--",
-                    path_string(workspace)?,
-                ],
-            )?;
+    pub fn worktree_registration(&self, workspace: &Path) -> Result<Option<PathBuf>> {
+        let registrations = self.directory.join("worktrees");
+        if !super::is_directory(&registrations)? {
+            return Ok(None);
         }
-        super::remove_directory(workspace)
-    }
-
-    fn worktree_registration(&self, workspace: &Path) -> Result<Option<PathBuf>> {
         let link = workspace.join(".git");
         let expected = path_string(&link)?.as_bytes();
-        let entries = match std::fs::read_dir(self.directory.join("worktrees")) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io(error)),
-        };
+        let entries = std::fs::read_dir(registrations).map_err(io)?;
         for entry in entries {
             let entry = entry.map_err(io)?;
             if !entry.file_type().map_err(io)?.is_dir() {
                 continue;
             }
             let directory = entry.path();
-            match std::fs::read(directory.join("gitdir")) {
-                Ok(file) if file.strip_suffix(b"\n").unwrap_or(&file) == expected => {
-                    return Ok(Some(directory));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            let gitdir = directory.join("gitdir");
+            match std::fs::symlink_metadata(&gitdir) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(io(error)),
+            }
+            let file = std::fs::read(gitdir).map_err(io)?;
+            if file.strip_suffix(b"\n").unwrap_or(&file) == expected {
+                return Ok(Some(directory));
             }
         }
         Ok(None)
-    }
-
-    fn restore_git_link(workspace: &Path, registration: &Path) -> Result<()> {
-        let link = workspace.join(".git");
-        let contents = format!("gitdir: {}\n", path_string(registration)?);
-        match std::fs::symlink_metadata(&link) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && std::fs::read(&link).map_err(io)? == contents.as_bytes() =>
-            {
-                Ok(())
-            }
-            Ok(_) => Err(conflict(
-                "worktree Git link differs from the private repository",
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut file = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&link)
-                    .map_err(io)?;
-                file.write_all(contents.as_bytes()).map_err(io)
-            }
-            Err(error) => Err(io(error)),
-        }
     }
 
     pub fn commit(
