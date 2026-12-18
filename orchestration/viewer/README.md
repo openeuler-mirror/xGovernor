@@ -1,41 +1,37 @@
 # Replay viewer
 
-A read-only page that replays a run from its run record: the branch graph,
-scores, selection and result, event by event. It needs no platform access.
-The page uses built-in browser APIs and bundled assets.
-
-For MCTS runs the author has its own lane, with one card per draft or
-revision of the scoring script; the graph shows the root and solver branches.
-The import buttons read exported records or run directories from the computer
-that runs the browser; runs on the viewer host are listed in the run picker.
-
-The address fragment `#run=<id>&tab=<events|node|result|run>&node=<id>`
-selects a run, side panel and node.
+The viewer shows how a run progressed, which branches were scored and which
+patch was selected. It reads saved records without running the task again.
 
 ## Open the viewer
 
-See the [replay guide](../../docs/viewer.md) for loopback access, SSH forwarding
-and authenticated listeners. `python -m xgovernor_viewer serve --runs-dir DIR`
-uses the same listener and token options as `xg-go view`.
+See the [replay and sharing guide](../../docs/viewer.md).
+
+For a run on the viewer host, append `#run=<id>&tab=result` to the page URL
+to open the result panel. Other tabs are `events`, `node` and `run`.
+Use `&node=<id>` to select a node.
 
 ## Run record
 
-The record format is `urn:xgovernor:run-record:1`: one JSON document with
-`run` (`state.json`), `request` (`config.json`), `usage`, `result`,
-`failure` (`failure.json`), `events` (all run events in sequence order),
-`selection`, `patch` (the selected patch text), `cleanup` and `omitted`
-(artifacts left out, such as the workspace archive). A run directory supplies
-the same content as separate files. When reading one, the viewer shows a
-selected patch of up to 8 MiB and lists a larger one as omitted; only regular
-files are read, so symbolic links count as missing. Unknown top-level fields
-are kept and shown under “其他字段”.
+An exported record is a single JSON document with the format identifier
+`urn:xgovernor:run-record:1`. The viewer can also read a run directory.
+An [unscored patch export](../../docs/usage.md#取回未评分的候选) is a separate JSON file for manual review.
 
-The service builds the record from the run directory. Relative to the signed-in
-page, `GET api/runs` lists runs and `GET api/runs/<run_id>?after=N` returns the
-record with only events after sequence `N`. The page polls this every two
-seconds while a run is unfinished and, with 跟随 on, moves to each new event.
+| Field | Source in a run directory |
+| --- | --- |
+| `run`, `patch_view` | Run summary and patch status in `state.json` |
+| `request` | `config.json` |
+| `usage`, `result`, `failure` | `state.json` under `record`, falling back to `usage.json`, `result.json` and `failure.json` respectively |
+| `events` | `events.jsonl` in sequence order, up to the recorded last sequence |
+| `selection`, `cleanup` | `selection.json` and `cleanup.json` |
+| `patch` | UTF-8 text from `selected.patch` when its status is `delivered` and the byte count matches |
+| `omitted` | Artifacts left out of the record and the reason for each omission |
 
-## What is shown
+A run directory must include `state.json` with `patch_view`. The viewer reads
+regular files only. For a missing or invalid patch marked as delivered,
+the viewer reports `damaged`. Check `omitted` for export limits or damage.
+
+## Scores and selection
 
 The summary bar, graph, events and result are built from the common event
 payloads: lifecycle, node, score, selection, artifact and execution. Nodes are
@@ -64,18 +60,18 @@ to draw a complete text tree in `Follow`.
 | Latest score and version per the rules above | Node score | Score and version beside the stage |
 | Last `selection` and all ancestors across every parent | Highlighted path | ◆ for a candidate and ◇ for its ancestors |
 
-Extensions in the `mcts` namespace mark node expansion, test oracle revisions,
-failed turns and the reason the search stopped. New runs also record author round
-triggers, solver replies, checkpoints, parent visits and UCT, repair turns and
-versioned feedback. The caption follows the latest business event at the cursor. Other namespaces and unknown
-event types are listed with their namespace and name and shown as raw JSON.
-Missing fields read “无数据” and unknown scores “—”; nothing is inferred from
-Agent text. The result panel lists per-test harness outcomes when recorded. Older runs
-retain the overall verdict from `official_report` evidence in `selection`.
+## Read a live run
+
+Use paths relative to the viewer page. `GET api/runs` lists available runs.
+`GET api/runs/<run_id>?after=N` returns the record with events whose sequence
+is greater than `N`. Add `&patch=0` to skip the patch text.
+
+The page checks unfinished runs every two seconds. It requests patch text
+when the reader opens the full patch from the result panel.
 
 ## Tests
 
-```sh
+```bash
 node --test orchestration/viewer/tests/test_replay.js
 pip install orchestration/viewer
 python -m unittest discover -s orchestration/viewer/tests

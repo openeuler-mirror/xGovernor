@@ -26,37 +26,31 @@ Only the owner may confirm `cancelled` after stopping execution. The first
 recorded terminal is immutable. Cleanup status describes actual knowledge and
 is separate from execution status.
 
-Backend registrations contain actual capabilities supplied by each configured
-backend. Auto selection uses worktree for local Git repositories when running
-xg-go locally with worktree configured. For other runs it chooses the
-first configured backend in ThinkProcess, E2B, Docker, worktree order
-and then checks admission. Failed admission never
-falls through to another backend. Local workspace uploads require the selected
-backend to declare `PrepareWorkspacePackage`.
+For a local Git repository, automatic selection prefers worktree when configured.
+Use [E2B](../../docs/configuration.md#在-e2b-上运行) for workspace uploads.
+The selected backend must declare `PrepareWorkspacePackage` for uploads.
+Failed admission never falls through to another backend.
 
 ### Local workspace approval
 
-The installer creates a private signing key and adds
-`workspace_approval_key_ref` to the configuration. For a manual deployment,
-generate 32 random bytes in a service-owned `0600` file and configure
-`"workspace_approval_key_ref": "file:/absolute/path/to/workspace-approval.key"`.
-The entry and worker need access to the same key. Keep the run directory
-private so the worker can retrieve its signed preview records after restart.
+See [upload setup and confirmation](../../docs/configuration.md#本机工作区上传).
 
+The entry and worker need access to the same signing key. Keep the run directory
+private so the worker can retrieve its signed preview records after restart.
 The preview binds the manifest and the identities of the allowed root and
-repository to the selected E2B destination, credential and start key.
-Review `workspace.manifest` with the user. Once they approve, append
+repository to the selected E2B destination, credential, patch handling and
+start key.
+Review `workspace.manifest` and the patch destination in `workspace.patch`
+with the user. Once they approve, append
 `--confirm TOKEN` to the original command using the returned `confirm_token`.
 Keep the same start key and arguments. Request a new preview if the workspace,
-destination, E2B credential or signing key changes.
+destination, patch handling, E2B credential or signing key changes.
 
+Forks inherit the recorded run policy.
 
-Runs default to internet access. An explicit network
-policy overrides the default. Forks inherit the recorded run policy.
-
-Configuration is loaded by `Configuration::load`. See the
-[configuration reference](../../docs/configuration.md). Backend configuration
-and model credentials are resolved on the host.
+Configuration is loaded by `Configuration::load`. Backend configuration
+and model credentials are resolved on the host. See the
+[configuration reference](../../docs/configuration.md#xg-go-配置).
 
 ## Execution
 
@@ -88,8 +82,8 @@ Selection payloads are preserved in `selection.json`. A selected branch or
 snapshot must be owned by this run; snapshots are forked using the recorded
 network policy for diff/export. `workspace.tar`, `workspace-summary.json`,
 `selected.patch` and event records remain in the run directory after backend
-reclamation. Files are never applied to a caller workspace. Artifact IDs are
-relative names scoped to the returned run ID, not arbitrary host paths.
+reclamation. Artifact IDs are relative names scoped to the returned run ID,
+not arbitrary host paths. See [how to check local changes](../../docs/usage.md#结果导出与回放).
 
 Lease renewal continues during selected-result diff, snapshot restoration and
 workspace export. If delivery fails, the
@@ -98,10 +92,9 @@ candidate, algorithm stop reason, already published artifacts and `selection.jso
 reference. That file preserves the original algorithm result, including official
 evaluation evidence; delivery failure does not change the evaluation verdict.
 
-For a `local_repository` source, the worker rebuilds the package from the host
+For an E2B upload, the worker rebuilds the package from the host
 checkout and checks its contents and target against the approval before root
-preparation. Snapshot sources retain the backend's snapshot identity.
-See the [upload flow](../../docs/usage.md#本机工作区上传).
+preparation.
 
 The worker runs the algorithm in its
 private run directory, which contains the persisted startup configuration.
@@ -114,14 +107,13 @@ Invalid envelopes fail execution before event persistence; they do not fall back
 to public events. Ordinary MCTS notifications are validated as extensions too.
 A dedicated event transport requires a future RPC protocol version.
 
-For prepared E2B roots, `backends[].e2b.image_templates` maps task image names to E2B template IDs.
+See [E2B settings](../../docs/configuration.md#e2b-配置) for image mappings.
 
 CLI queries (`status`, `result`, `list`) open the run database read-only with a
 10-second busy timeout. Writers use WAL and the same timeout. CLI and MCP
 queries report the last committed status. Polling a run with a vanished worker
 can continue to show it as active. Updates such as cancellation reconcile the
-worker state before updating the run. On the host, `xg-go reap` reconciles
-worker state for the configured E2B deployment and attempts resource cleanup.
+worker state before updating the run. See [scheduled cleanup](../../docs/configuration.md#定期回收).
 `xg-go reconcile-usage RUN_ID` also checks for interruption, then reconciles
 usage for an interrupted run under its run lock. Subsequent queries reflect the
 committed interruption.
@@ -134,7 +126,8 @@ monitoring units: a cgroup-wide stop also kills detached processes in that cgrou
 
 `RunManager::export_run` exports a committed snapshot using
 `urn:xgovernor:run-record:1`. It writes to a new path with mode `0600`.
-The `omitted` array records artifacts excluded by format or size limits.
+The `omitted` array records artifacts excluded by format or size limits
+and missing or damaged patches.
 See the [viewer format](../viewer/README.md#run-record).
 
 ## Unscored candidates
@@ -153,9 +146,10 @@ automatic application and portable run records.
 
 ## Execution recordings
 
-Set `"record_execution": true` in the configuration to record execution
-backend activity for newly started runs. The worker creates a private
-`execution-recording.raw.jsonl` file in each run directory. The file uses
+See [recording settings](../../docs/configuration.md#xg-go-配置) and [size limits](../../docs/configuration.md#限制与上限).
+
+When enabled, the worker creates a private `execution-recording.raw.jsonl`
+file in each run directory. The file uses
 version 1 of the `urn:xgovernor:execution-recording:1` event extension. It
 contains the backend capabilities, ordered calls with typed requests and
 responses, elapsed microseconds and reported usage, and a terminal marker.
@@ -164,5 +158,5 @@ are omitted, with their digest and manifest retained.
 
 Recordings may contain private workspace data or execution output. Keep the
 raw file in the run directory and use the [replay cleaner](../tests/replay/README.md)
-to prepare a shareable fixture. The recording is capped at 16 MiB. A missing
-terminal marker indicates an incomplete recording.
+to prepare a shareable fixture. A missing terminal marker indicates an
+incomplete recording.

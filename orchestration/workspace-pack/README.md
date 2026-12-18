@@ -31,9 +31,7 @@ and its Git administration directories.
 | File larger than 5 MiB | Include and warn |
 | Configured file, content, archive, or file-count limit exceeded | Reject the package and report the parameter, limit, and actual size or count |
 
-Workspace quotas are optional and default to unlimited. Configure
-`workspace.file_max_bytes`, `workspace.content_max_bytes`,
-`workspace.archive_max_bytes` or `workspace.max_files` to set a packaging quota.
+See [workspace limits](../../docs/configuration.md#工作区限制) for upload and diff quotas.
 
 Sensitive rules match `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `credentials`, `credentials.json`, `application_default_credentials.json` at any depth; any `.ssh`, `.aws`, `.azure`, `.gcloud` directory and root `.config/gcloud`; extensions `.pem`, `.key`, `.p12`, `.pfx` without case sensitivity. These rules also block benign examples such as `.env.example`. Prepare a safe replacement rather than bypassing the rule. Missing required files make the resulting snapshot unsuitable for the task, even when the user accepts the displayed exclusions.
 

@@ -30,11 +30,11 @@ pub trait AgentRuntime: Send + Sync {
 }
 ```
 
-`RuntimeExecutionContext` 只有 `operation_backend`。provider 的创建、恢复、停止、checkpoint 和删除由 `SessionApplication` 通过 `InstanceManager` 完成。runtime 可以保存自身 `ext` 中的 backend 标识，但不持有 manager，也不自行创建、恢复或删除 provider。
+`RuntimeExecutionContext` 提供 `operation_backend` 和 `network_policy`。provider 的创建、恢复、停止、checkpoint 和删除由宿主通过 `InstanceManager` 完成。runtime 可以保存自身 `ext` 中的 backend 标识，但不持有 manager，也不自行创建、恢复或删除 provider。
 
 ## Worker
 
-Pi 和 xiaoO 都采用每个 runtime 实例一个 worker 的形态。worker 使用 `WorkerRequest` / `WorkerResponse` NDJSON；runtime supervisor 负责 worker 进程、turn、interaction、取消和事件转发。worker 退出或协议损坏必须产生 `WorkerUnavailable`，已接受的 turn 必须恰好产生一个 terminal event。
+Pi 适配器为每个运行时实例启动 worker。worker 使用 `WorkerRequest` / `WorkerResponse` NDJSON；runtime supervisor 负责 worker 进程、turn、interaction、取消和事件转发。worker 退出或协议损坏必须产生 `WorkerUnavailable`，已接受的 turn 必须恰好产生一个 terminal event。
 
 `submit_turn` 必须快速返回 receiver，实际 turn 在后台 task/worker 中执行。`cancel` 必须能影响正在执行的 turn，而不是只返回成功。
 
@@ -42,10 +42,10 @@ Pi 和 xiaoO 都采用每个 runtime 实例一个 worker 的形态。worker 使�
 
 ## Provider 与操作 backend
 
-Application open/restore 流程先通过 `InstanceManager` 获取 backend，再调用 runtime：
+宿主在启动或恢复时通过 `InstanceManager` 获取 backend，再调用 runtime。
 
 ```text
-normalizer -> InstanceManager::start/attach -> OperationBackend
+InstanceManager::start/attach -> OperationBackend
            -> RuntimeExecutionContext -> AgentRuntime::start
 ```
 
@@ -53,7 +53,7 @@ runtime 只能通过 `OperationBackend` 执行文件、命令和搜索操作，�
 
 ## 状态、checkpoint 和 fork
 
-runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。runtime 只实现 export/load；checkpoint snapshot 的创建、恢复、删除属于 provider manager，Application 负责协调和原子持久化。fork 同样由 Application 组合 provider snapshot 与 runtime state，生成隔离的子 session。
+runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。runtime 只实现 export/load；checkpoint snapshot 的创建、恢复、删除属于 provider manager，宿主负责将工作区快照与运行时状态关联。搜索分叉时，后端用它们恢复新分支。
 
 ## 新 runtime 清单
 
@@ -61,5 +61,5 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 2. 定义自己的 `runtime_kind`、`ext` 命名空间和版本化 state；
 3. 只从 `RuntimeExecutionContext` 获取 operation backend；
 4. 实现 capability、事件、interaction、cancel 和 worker crash 映射；
-5. 在 server 注册 runtime，并为其配置 normalizer 与 provider manager；
+5. 在宿主中接入 runtime，核对执行环境及其操作能力；
 6. 添加 protocol round-trip、worker NDJSON、state schema、terminal event exactly-once 测试。

@@ -1,12 +1,9 @@
 # 协议总览
 
-四份纯契约(wire/trait)crate 分布在 `session/contract` 与 `platform/contracts/`，与实现这些契约的 `platform/sandbox`、其 `quota` 模块及 `session/core` 分开。
+执行平台的三份契约分别定义环境管理、工作区操作和 Agent 运行时接口。
 
-四份契约按"谁跟谁对话"分层，互不依赖：
+- [沙箱控制面](../platform/contracts/sandbox/)（`platform-contracts-sandbox`）负责实例创建、加载、暂停、删除、查询和快照能力声明。
+- [工作区操作面](../platform/contracts/operation/)（`platform-contracts-operation`）提供命令执行、文件读写、搜索和导出等操作。
+- [Agent 运行时](../platform/contracts/agent/)（`platform-contracts-agent`）定义启动、回合、交互、取消和状态传递接口。运行时通过操作面访问工作区。
 
-- **[session/contract](../session/contract/)**(`session-contract`) — governor daemon 与外部客户端(HTTP/SSE)之间的**线协议**。
-- **[platform/contracts/sandbox](../platform/contracts/sandbox/)**(`platform-contracts-sandbox`) — governor 与"基础设施 provider"(local/e2b/未来的其它沙箱)之间的**控制面契约**(create/load/pause/delete/inspect)。
-- **[platform/contracts/operation](../platform/contracts/operation/)**(`platform-contracts-operation`) — 一个已 attach 的 provider 实例，对外暴露的**操作面契约**(exec/文件读写/搜索/导出等)。
-- **[platform/contracts/agent](../platform/contracts/agent/)**(`platform-contracts-agent`) — host 与 agent runtime/worker 之间的 runtime 契约(start/attach/turn/interaction/cancel/state，以及 worker NDJSON)。
-
-四者都刻意不解释对方的内部细节：session 不关心 provider/runtime 怎么实现，provider 不关心 operation/runtime 具体怎么跑，runtime 只接收 host 注入的 operation backend。跨层编排统一由 `session/core` 的 `SessionApplication` 完成。
+[协议边界](protocol_boundaries.md)说明各层如何协作。算法使用的执行接口见[编排契约](../orchestration/contract/README.md)。

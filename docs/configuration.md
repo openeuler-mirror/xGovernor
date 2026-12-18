@@ -1,224 +1,321 @@
 # 配置参考
 
-## xg-go 配置
+默认配置文件是 `~/.config/xg-go/config.json`。
 
-配置文件默认为 `~/.config/xg-go/config.json`，由安装器生成。解题 Agent 使用自身配置的模型（见[安装指南](install.md#配置)），下表供需要调整时查阅。完整示例见[示例配置](../orchestration/cli/examples/config.json)。
+- 改设置时，见[换 Agent](#换-agent)、[调整搜索档次](#调整搜索档次)或[在 E2B 上运行](#在-e2b-上运行)。
+- 查默认值时，见 [xg-go 配置](#xg-go-配置)、[限制与上限](#限制与上限)或 [资源配额与回收](#资源配额与回收)。
 
-| 字段 | 缺省值或要求 |
-| --- | --- |
-| `runs_dir` | 必填。运行记录与交付文件的存储目录。安装器写入安装目录下的 `runs`。 |
-| `algorithms_dir` | 必填。每个算法入口为 `<namespace>/__main__.py`。安装器写入前缀下的 `algorithms`。 |
-| `python_executable` | 默认 `python3`。安装器指定私有 venv 的 Python。 |
-| `agent` | 可选。默认解题 Agent，取值为 `opencode` 或 `xiaoo`。省略时从 PATH 依次查找 OpenCode、xiaoO。 |
-| `record_execution` | 默认 `false`。启用后为运行保留私有执行交互记录。 |
-| `backends` | 默认空数组。记录可选执行后端与各自配置。 |
-| `tasks` | 可选。可通过 `tasks.generic.default_network_policy` 配置 generic 任务的默认网络策略。 |
-| `lease_ttl_ms` | 默认 30,000，最小 300。运行租约期限。 |
-| `export_max_bytes` | 可选字节上限，适用于工作区归档和 CLI 导出中的补丁，缺省不限。 |
-| `limits` | 可选。与作业、宿主、评测和产物相关的限制。见[限制与上限](#限制与上限)。 |
-| `package_directory` | 默认空。插件安装需要包含 `plugins/` 与 `skills/` 的发行包路径。 |
+## 修改配置
 
-相对路径以配置文件所在目录为基准。
-
-MCTS 当前只接受 `generic` 任务模式。
+1. 等任务结束后，打开 `config.json`。
+2. 按下面的示例添加字段。已有同名字段就只改它的值。
+3. 保存文件。
 
 ### 配置生效时点
 
-一次性 CLI 命令每次启动时读取配置，修改后立即生效。常驻进程（`xg-go mcp`、xg-server）只在启动时读取，修改后需重启它们及启动它们的 Agent。修改配置前，先停止受理并等在途运行结束，避免新旧配置混用（例如修改 `runs_dir` 后，worker 会去新目录查找运行）。
+- 在终端里，下次执行命令就会用新设置。
+- 用本机插件时，重启 Agent。
+- 自己启动的 MCP 服务，重启后才会读到新设置。
 
-### 算法默认参数
+临时改用另一份配置时，把 `--config` 放在子命令前。下面的命令列出这份配置下的任务。
 
-可选的 `algorithm_parameters` 按算法名分组，只填写要调整的参数。本次运行只读取所选算法的组，参数按内置默认值、配置文件、本次运行（`--param` 或请求文件）的顺序合并，同名参数以后者为准。参数值不合法时，算法会在运行开始时报错。
+```bash
+xg-go --config ./config.json list
+```
+
+## 换 Agent
+
+想让终端默认用 xiaoO，在 `config.json` 最外层设置 `agent`。
 
 ```json
 {
-  "algorithm_parameters": {
-    "mcts": {"preset": "Medium", "max_concurrent": 2, "early_stop": true, "early_stop_patience": 3}
-  }
+  "agent": "xiaoo"
 }
 ```
 
-新安装的 xg-go 会写入 `early_stop: true` 和 `early_stop_patience: 3`。阈值 3 表示一个 Solver 父节点和它的至少两个直接子节点在最新 Oracle 下都得 1.0，具体条件见[使用说明](usage.md)。本机 Agent 和 CLI 使用同一份配置，四个档次都继承这两个参数。升级保留原配置，旧配置缺少 `early_stop` 时仍关闭早停。要开启，请将上例中这两个字段合并到 `algorithm_parameters.mcts`，再重启常驻 MCP 和入口 Agent。
+只想换一次，见[选择 Agent 和搜索范围](usage.md#选择-agent-和搜索范围)。默认模型在 [Agent 自己的配置](install.md#配置)里选。
+
+## 调整搜索档次
+
+默认算法 MCTS 会尝试多种改法，再比较得分。[档次](#搜索档次和参数)决定试几轮、同时试几种。
+
+1. 在 `config.json` 中把默认档次改为 Medium，最多同时试两种改法。
+
+   ```json
+   {
+     "algorithm_parameters": {
+       "mcts": {
+         "preset": "Medium",
+         "max_concurrent": 2,
+         "early_stop": true,
+         "early_stop_patience": 3
+       }
+     }
+   }
+   ```
+
+2. 这次要多试几轮，就选 High 档。想继续保持最多两个分支同时运行，用 `--param` 指定上限。
+
+   ```bash
+   xg-go run '修复读取空文件时的解析错误' --preset High --param max_concurrent=2
+   ```
+
+   看到运行编号后，终端会显示[任务进度](usage.md#实时跟随)。
+
+在对话里，Agent 会先问你选哪一档。如果你已指定档次、给出搜索参数或要求用默认配置，Agent 就按你的选择执行。
+
+## 在 E2B 上运行
+
+安装器只配置了本机工作目录（worktree）。要把任务放到 E2B 的远程沙箱里跑，先添加 E2B，再在[请求文件](#本机工作区上传)里选它。
+
+### 添加 E2B
+
+1. 把 E2B API 密钥单独保存到 `~/.config/xg-go/credentials/e2b.key`。文件里只写密钥。
+
+2. 设置文件权限，记下命令打印的绝对路径。
+
+   ```bash
+   chmod 600 ~/.config/xg-go/credentials/e2b.key
+   realpath ~/.config/xg-go/credentials/e2b.key
+   ```
+
+   你会看到类似的路径。
+
+   ```text
+   /home/lin/.config/xg-go/credentials/e2b.key
+   ```
+
+3. 在 `config.json` 的 `backends` 数组里追加下面这一项，和前一项用逗号隔开。保留 `file:`，把后面的路径换成上一步的输出。
+
+   ```json
+   {
+     "kind": "e2b",
+     "driver": "own",
+     "e2b": {
+       "api_url": "https://api.e2b.app",
+       "domain": "e2b.app",
+       "envd_scheme": "https",
+       "credential_ref": "file:/home/lin/.config/xg-go/credentials/e2b.key",
+       "timeout_secs": 3600
+     }
+   }
+   ```
+
+### 本机工作区上传
+
+1. 在仓库外新建 `request.json`。把 `path` 换成仓库的绝对路径，把 `goal` 换成你的目标。每个新任务用一个新的 `start_key`。
+
+   ```json
+   {
+     "start_key": "parse-empty-file-1",
+     "goal": "修复读取空文件时的解析错误，并补一个回归用例",
+     "content": "",
+     "code_source": {
+       "kind": "local_repository",
+       "path": "/home/lin/project"
+     },
+     "config": {
+       "backend": {
+         "selection": "explicit",
+         "backend": "e2b"
+       }
+     }
+   }
+   ```
+
+2. 在 `request.json` 所在目录查看完整的上传清单。
+
+   ```bash
+   xg-go run --request request.json --json </dev/null
+   ```
+
+   预览成功后，`status` 会显示下面的值。
+
+   ```text
+   confirmation_required
+   ```
+
+3. 先看 `workspace.patch` 中的补丁去向，再核对 `workspace.manifest` 里的目标 `target`（服务商和非敏感配置指纹）、文件 `files`、排除项 `excluded` 和警告 `warnings`。
+
+   未提交的改动和未被 Git 忽略的新文件也可能上传。[文件筛选规则](../orchestration/workspace-pack/README.md#rules-and-bounds)不会扫描文件里的密钥，请自己检查。
+
+4. 在本机上传 Git 仓库根目录时，确认上传也会授权在成功后尝试写回补丁。确认后，把 `TOKEN` 换成预览中的 `confirm_token` 原值，运行下面的命令。
+
+   ```bash
+   xg-go run --request request.json --confirm TOKEN
+   ```
+
+   看到下面这行后，记下编号，方便[接着看进度](usage.md#实时跟随)。
+
+   ```text
+   Run <ID> accepted
+   ```
+
+如果文件、上传目标、补丁处理方式、E2B 密钥、上传确认密钥或 `start_key` 变了，重新预览并确认。
+
+### 定期回收
+
+用发起任务的账号和配置定期回收过期的 E2B 资源。避开新任务启动的时间。
+
+```bash
+xg-go reap
+```
+
+在输出的 `runs` 里按 `run_id` 查找任务。如果有 `error` 或 `cleanup.remaining` 仍有内容，保留运行目录和原配置，排除报错后再试。
+
+## xg-go 配置
+
+下表列出 `config.json` 的顶层字段。可对照[安装示例](../orchestration/cli/examples/config.json)查看。
+
+| 字段 | 默认值或要求 |
+| --- | --- |
+| `runs_dir` | 必填。安装目录下的 `runs`，存放运行记录和补丁。只允许自己访问。 |
+| `algorithms_dir` | 必填。安装目录下的 `algorithms`，每个算法的入口是 `<算法名>/__main__.py`。 |
+| `package_directory` | 注册插件时用。安装器填入包含 `plugins/` 和 `skills/` 的安装目录，省略时为空。 |
+| `python_executable` | 安装器写入自带虚拟环境的 Python 路径。省略时用 `python3`。 |
+| `agent` | 可填 `opencode` 或 `xiaoo`。命令行 `--agent` 优先于此项。两者都没设时，先在 `PATH` 中查找 OpenCode，找不到再查找 xiaoO。 |
+| `algorithm_parameters` | 默认 `{}`。按算法名分组，见[算法默认参数](#算法默认参数)。 |
+| `backends` | 默认 `[]`。安装器加入 `worktree`，见[后端](#后端)。 |
+| `workspace_approval_key_ref` | 上传确认密钥的 `file:` 绝对路径。安装器自动生成。手动配置时，用当前账号私有的 `0600` 文件保存 32 个随机字节。 |
+| `tasks` | 默认 `{}`。见[任务与网络](#任务与网络)。 |
+| `lease_ttl_ms` | 任务续租前可以占用资源的时间。默认 30000 毫秒，至少 300 毫秒。 |
+| `record_execution` | 默认 `false`。设为 `true` 后，新任务会保存私有执行记录。记录可能包含代码和输出，请勿直接分享。 |
+| `export_max_bytes` | 工作区归档和导出补丁的字节上限。安装示例设为 `16777216`（16 MiB），省略时不限。超限的补丁列在导出记录的 `omitted` 中。 |
+| `limits` | 见[限制与上限](#限制与上限)。 |
+
+相对目录从配置文件所在目录算起。`python_executable` 填 `bin/python3` 时也从这里算起，只填 `python3` 时从 `PATH` 查找。
+
+### 算法默认参数
+
+`--algorithm` 指定算法，默认用 MCTS。只读取所选算法的参数。
+
+同一项设置，本次命令或请求文件优先，其次是配置文件，最后才用内置值。在同一处既选了档次又指定了单项参数时，以单项参数为准。
+
+新安装的 xg-go 默认开启满分早停。[默认阈值 3](usage.md#搜索档次) 要求一个 Solver 父节点和至少两个直接子节点在最新 Oracle 下都得 1.0。四个档次都继承此设置。升级保留原配置，缺少 `early_stop` 时仍关闭早停。要开启，在 `algorithm_parameters.mcts` 中加入[示例](#调整搜索档次)里的 `early_stop` 和 `early_stop_patience`，并按[配置生效时点](#配置生效时点)重启使用该配置的助手或 MCP 服务。
 
 要给某个角色指定模型，在 `algorithm_parameters.mcts.roles` 下填写角色名。例如，以下配置只指定求解者第一轮使用的模型。把示例值换成 Agent 提供的选项。无需指定推理档时，删掉 `reasoning`。
 
 ```json
 {
-  "solver-init": { "model": "model-id", "reasoning": "high" }
+  "solver-init": {
+    "model": "model-id",
+    "reasoning": "high"
+  }
 }
 ```
 
 可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
 
-MCTS 的 `preset` 接受 Low、Medium、High 和 Custom，忽略大小写。每层先展开档次，再应用该层的单项参数。本次请求选择的档次优先于部署配置；运行记录保存展开后的参数。命令行使用 `--preset Custom` 时沿用当前配置文件的 `algorithm_parameters.mcts`（上例为 Medium，并发为 2）。配置文件默认在 `~/.config/xg-go/config.json`，也可以用 `xg-go --config <路径> run --preset Custom "<目标>"` 指定。未配置的参数沿用默认值。
+#### 搜索档次和参数
 
-`workspace_approval_key_ref` 引用本机代码上传的批准密钥，由安装器生成，无需修改；缺失时无法批准上传。更换该密钥或上传目标的凭据后，需重新确认上传。
+`algorithm_parameters.mcts.preset` 和 `--preset` 都忽略大小写。选 Custom 或在终端省略档次时沿用配置文件的设置。
+
+| 档次 | 每批分支 `branching` | 迭代次数 `max_iters` | 并发上限 `max_concurrent` | `fork_policy` | `search_policy` |
+| --- | ---: | ---: | ---: | --- | --- |
+| 未配置 | 3 | 3 | 3 | `fixed` | `default` |
+| Low | 2 | 2 | 3 | `fixed` | `default` |
+| Medium | 3 | 3 | 4 | `fixed` | `default` |
+| High | 3 | 5 | 4 | `fixed` | `versioned` |
+
+前三个数值都要填正整数。各档都设 `challenge=false`、`challenge_mode=any_pass`。完整取值见 [MCTS 参数](../orchestration/algorithms/mcts/resources/run-config-v1.schema.json)。
+
+**按参数调整搜索策略**
+
+- `search_policy=versioned` 会在评分脚本更新后重测所有方案，再决定接下来试哪个分支。`default` 不做全局重测。
+- `fork_policy=fixed` 每批建 `branching` 个分支。`dynamic` 根据进度增加分支。运行环境不提供 `job_progress` 时改用 `fixed`。
+- `fork_policy=pre_write` 让第一层分支共用已读的内容。求解者首次请求写文件时，宿主拒绝写入。回合结束后，各分支从同一份快照继续。允许执行命令时，命令仍可写文件。
+- `challenge=true` 只适用于 `fixed` 和 `pre_write`。整批分支都得满分时，会要求更新评分脚本并重测。`challenge_mode=any_pass` 表示一个方案满分就通过，`all_pass` 要求全部满分。
 
 ### 后端
 
-安装器为本机 Git 仓库启用 worktree，条目为 `{"kind":"worktree","driver":"own"}`。worktree 使用当前用户的文件权限、网络和主目录。显式离线或更强的隔离要求会被拒绝。
+后端决定任务在哪里运行。`backends` 每种只填一项，`driver` 填 `own`。本机 Git 仓库优先用已配置的 worktree。选中的环境不满足要求时会报错。
 
-需要 E2B 或 Docker 时，向 `backends[]` 添加相应的 `kind`、`driver: "own"` 和同名子对象，每种最多一个。评测自动选择 E2B，其次 Docker。
+| `kind` | 同一项里还要填什么 | 使用条件 |
+| --- | --- | --- |
+| `worktree` | 无 | 沿用本机用户权限、主目录和网络，拒绝离线或更强的隔离要求。 |
+| `e2b` | `e2b` 对象，见[示例](#添加-e2b)和[字段表](#e2b-配置) | 只有 E2B 支持[上传本机仓库](#本机工作区上传)，使用 `base` 模板。 |
+| `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | Docker 暂缓支持。配置后仍可触发预检，不支持上传本机仓库。 |
 
-| 后端子对象 | 字段 |
+升级前，若配置中有 `e2b.opencode_executable` 或 `docker.opencode_executable`，请删除这些字段，否则配置校验会失败。
+
+### 任务与网络
+
+MCTS 只接受 `generic` 任务，默认允许联网。
+
+**修改 tasks.generic 的默认网络策略**
+
+要修改默认网络策略，需同时提供任务镜像和工作目录。
+
+| 字段 | 默认值或要求 |
 | --- | --- |
-| `e2b` | `api_url`、`domain`、`envd_scheme`、`credential_ref`、`timeout_secs` 必填。随包示例使用 `https://api.e2b.app`、`e2b.app`、`https`、文件引用、3600 秒。 |
-| `e2b` | `image_templates` 默认空对象，按镜像引用映射到模板 ID。 |
-| `docker` | `image` 必填，填写部署方已准备的镜像。`socket` 默认 `/var/run/docker.sock`。 |
-
-worktree、Docker 和 E2B 使用同一套 Agent 选择规则。xg-server 发起的运行也从服务使用的配置和 PATH 读取默认 Agent。
-
-**Docker 后端**（实验功能，见[实验后端](deploy.md#实验后端)）：
-
-```json
-{
-  "kind": "docker",
-  "driver": "own",
-  "docker": {
-    "image": "coding-sandbox:local",
-    "socket": "/var/run/docker.sock"
-  }
-}
-```
-
-请求中用 `{"selection":"explicit","backend":"docker"}` 显式选择。
+| `image`、`working_directory` | 必填。镜像名中的 `{reference}` 代表任务实例，工作目录指运行环境里的路径。 |
+| `default_network_policy` | 默认 `allow_internet`，可设为 `offline`。请求里的 `config.network_policy` 优先。 |
+| `instances` | 默认 `{}`。按实例名填写 `repository` 和 `commit`。 |
 
 ### 限制与上限
 
-除评测、暂态重试和下文标注的 Agent 自身限制外，以下上限缺省不限。持续使用已有配置时，已写入的上限仍然生效。时间、次数和大小上限使用正整数。重试次数可设为零以只尝试一次。
+下表字段都写在 `limits` 里。除表中另有说明外，省略时不限，填写时用正整数。`_s` 表示秒，`_ms` 表示毫秒，`_bytes` 表示字节，`_chars` 表示字符。
 
-| 范围 | 配置与默认值 |
+| 字段 | 限制什么 |
 | --- | --- |
-| 每次模型输出 | xiaoO 使用自己的模型配置。Pi 读取[会话模型清单](#会话模型清单)中的 `capabilities.max_tokens`，提供方计入输出的推理 token 也计入上限。缺省时 OpenAI 协议交给提供方决定。Anthropic Messages 必须发送上限，Pi 缺省使用内置模型值，未知模型按上下文可用空间计算。 |
-| 实验后端命令 | Docker 需用随附的 helper 重建工具镜像。Local 的退出码只确认命令及原进程组。即使命令成功，已脱组并关闭输出的后代仍可能运行，其清理状态未定。 |
-| Agent 回合 | 直接启动 OpenCode 时可设置 `ext.opencode.turn_timeout_s`。 |
-| 模型请求、命令与 Git 克隆 | `limits.model_request_timeout_s`、`limits.command_timeout_s` 分别设模型请求和命令的秒数。模型请求时限用于 xiaoO 解题的每次非流式尝试。终端命令由沙箱执行命令时限，超时结果返回给当前回合。经终端运行的搜索同受命令时限约束，直接文件操作沿用自身设置。`limits.git_clone_timeout_ms` 设托管 Git 克隆的毫秒数。独立会话服务可用 `XGOVERNOR_GIT_CLONE_TIMEOUT_MS`。 |
-| Host 操作 | `limits.host_operation_timeout_ms` 设置除 `host.agent_turn` 和 `host.exec` 外的单次 Host 操作超时，单位为毫秒，缺省不限。 |
-| 会话 | 环境变量 `XGOVERNOR_SESSION_TURN_TIMEOUT_SECS`、`XGOVERNOR_SESSION_INTERACTION_TIMEOUT_SECS` 分别限制工作回合和等待应答。可用同前缀的 `HTTP_TIMEOUT_SECS`、`STARTUP_TIMEOUT_SECS`、`FEEDBACK_TIMEOUT_SECS` 和 `MODEL_TIMEOUT_SECS` 分别限制 HTTP 等待、启动与恢复、回填写入和上下文提取。工作时间在等待用户回答时暂停。 |
-| 评测 | `limits.evaluation_timeout_s` 统一覆盖。generic 缺省 180 秒。普通任务文件和命令操作可用 `limits.task_operation_timeout_ms`。 |
-| 暂态重试 | `limits.transient_retries`，缺省重试 3 次。xg-server 可用 `XGOVERNOR_TRANSIENT_RETRIES`。 |
-| 启动请求与执行记录 | `limits.goal_max_bytes`、`limits.context_max_bytes`、`limits.recording_max_bytes`。 |
-| 本地工作区上传和差异 | `limits.workspace` 中可设置 `archive_max_bytes`、`content_max_bytes`、`file_max_bytes`、`max_files`、`git_index_max_bytes`、`git_auxiliary_file_max_bytes`、`git_metadata_max_bytes`、`git_max_entries`、`git_max_depth`、`diff_max_bytes` 和 `diff_max_files`。 |
-| 交付工作区和补丁 | `export_max_bytes`。 |
-| E2B bootstrap 输入 | `limits.e2b_bootstrap` 的 `max_entries`、`max_file_bytes`、`max_total_bytes`。独立会话服务可用 `XGOVERNOR_E2B_BOOTSTRAP_MAX_ENTRIES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_FILE_BYTES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_TOTAL_BYTES`。E2B 沙箱租期按提供方配置执行，受监督命令运行期间按活跃节流续租。命令断流后按原 tag 重新观察；无法确认退出时保留已收到的输出并报告清理未定。运行管理对账回收原分支实例；会话仍可关闭并回收原实例。 |
-| 候选材料与终选 | `limits.candidate_file_max_bytes`、`limits.candidate_file_max_chars`、`limits.candidate_max_chars`、`limits.selection_max_chars`、`limits.selection_model_timeout_ms`。候选材料省略二进制和无法解码的文件。 |
+| `goal_max_bytes`、`context_max_bytes` | 任务目标、补充说明的大小。 |
+| `model_request_timeout_s` | xiaoO 处理任务时，每次非流式模型请求的时限。 |
+| `command_timeout_s` | 沙箱命令的时限，包括通过终端运行的搜索。直接读写文件沿用各自的设置。 |
+| `git_clone_timeout_ms` | Git 克隆的时限。 |
+| `permission_timeout_ms` | 等待工具权限决定的时限。 |
+| `host_operation_timeout_ms` | 单次宿主操作的时限，Agent 回合和执行命令除外。 |
+| `evaluation_timeout_s` | 评测时限。`generic` 默认 180 秒。 |
+| `task_operation_timeout_ms` | 任务读写文件和执行命令的时限。 |
+| `transient_retries` | 设为 `0` 只尝试一次。省略时使用 `XGOVERNOR_TRANSIENT_RETRIES`，默认重试 3 次。 |
+| `recording_max_bytes` | 单次任务的私有执行记录大小。 |
+| `candidate_file_max_bytes`、`candidate_file_max_chars` | 每个候选文件的大小和字数。跳过二进制和无法解码的文件。 |
+| `candidate_max_chars`、`selection_max_chars`、`selection_model_timeout_ms` | 单个方案的材料长度、最终选择时的材料总长度、模型调用时限。 |
+| `e2b_bootstrap` | 初始化文件的条目数 `max_entries`、单文件大小 `max_file_bytes`、总大小 `max_total_bytes`。 |
 
-xg-server 的 Pi 和 xiaoO 会话通过部署环境变量配置相同的 Agent 限制。会话中显式配置的 `ext.runtime_pi.max_turns` 或 `ext.xiaoo.max_turns` 可设置回合步数上限。
+#### 工作区限制
 
-| xg-go `limits` 字段 | xg-server 环境变量 |
+下表字段写在 `limits.workspace` 里，省略时不限。
+
+| 字段 | 限制什么 |
 | --- | --- |
-| `model_request_timeout_s` | `XGOVERNOR_SESSION_AGENT_MODEL_TIMEOUT_SECS` |
-| `command_timeout_s` | `XGOVERNOR_SESSION_AGENT_COMMAND_TIMEOUT_SECS` |
-| `transient_retries` | `XGOVERNOR_TRANSIENT_RETRIES` |
+| `file_max_bytes`、`content_max_bytes`、`archive_max_bytes`、`max_files` | 上传时单文件大小、内容总大小、归档大小和文件数。 |
+| `git_index_max_bytes`、`git_auxiliary_file_max_bytes`、`git_metadata_max_bytes` | Git 索引、单个辅助文件和元数据总大小。 |
+| `git_max_entries`、`git_max_depth` | Git 条目数和目录深度。 |
+| `diff_max_bytes`、`diff_max_files` | 差异大小和文件数。 |
 
-重试次数接受非负整数，`0` 禁用重试，非法环境值导致配置失败。OpenCode、Pi 和 xiaoO 工具使用以下可选部署额度，均接受正整数且缺省不限。触顶时工具说明配置值与实际量或已知下界，并在支持分页的工具上给出续读位置。
+## E2B 配置
 
-| 变量 | 作用 |
+在 `config.json` 的 `backends` 中添加 [E2B 后端](#添加-e2b)。以下字段写入 `e2b` 对象，前五项必填。
+
+| 字段 | 用途 |
+| --- | --- |
+| `api_url` | E2B API 地址。 |
+| `domain` | 访问沙箱的域名。 |
+| `envd_scheme` | 访问沙箱的协议。 |
+| `credential_ref` | 密钥引用，填 `file:/绝对路径` 或 `env:变量名`。密钥文件归运行账号所有，权限为 `0600` 或 `0400`。 |
+| `timeout_secs` | 沙箱租期，填正整数秒。 |
+| `image_templates` | 任务镜像名到模板 ID 的映射，默认 `{}`。 |
+
+## 资源配额与回收
+
+同一部署的运行和[回收命令](#定期回收)要使用相同的数据目录与并发上限。调整上限前，先释放该环境的实例和预留名额。
+
+| 环境变量 | 默认值与作用 |
+| --- | --- |
+| `XGOVERNOR_DATA_DIR` | 存放共享配额账本 `xgovernor.db` 的目录，默认 `~/.xgovernor`。 |
+| `XG_GO_WORKSPACE_ROOTS` | 限定上传来源目录，多个绝对路径用冒号分隔。未设置时使用本次指定的仓库。 |
+| `XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL` | E2B 沙箱并发上限，默认 1024，填正整数。 |
+| `XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS` | 活跃沙箱两次续租的最短间隔，默认 60 秒。 |
+| `XGOVERNOR_E2B_CREATE_TIMEOUT_MS`、`XGOVERNOR_E2B_SNAPSHOT_TIMEOUT_MS` | 创建或加载沙箱、创建快照的请求时限。单位为毫秒，省略或填 `0` 表示不限。 |
+| `XGOVERNOR_E2B_BOOTSTRAP_MAX_ENTRIES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_FILE_BYTES`、`XGOVERNOR_E2B_BOOTSTRAP_MAX_TOTAL_BYTES` | 初始化文件的条目数、单文件大小和总大小，默认不限。 |
+
+## Agent 限制
+
+以下环境变量控制工具输出。填正整数，默认不限。
+
+| 环境变量 | 用途 |
 | --- | --- |
 | `XGOVERNOR_AGENT_TOOL_OUTPUT_BYTES` | 工具输出字节数。 |
-| `XGOVERNOR_AGENT_READ_LINES` | 文件读取每页的最大行数。 |
-| `XGOVERNOR_AGENT_SEARCH_ENTRIES` | 目录或搜索结果每页的最大条数。 |
-| `XGOVERNOR_AGENT_TERMINAL_OUTPUT_BYTES` | 终端输出字节数，与工具输出额度取较小值。 |
-
-模型请求时限应用到 Pi 的提供方请求和 xiaoO 的非流式模型尝试，命令时限应用到 Bash。
-
-## xg-server 环境变量
-
-写在 `server.env` 中，由[部署脚本](deploy.md#1-准备服务与配置环境)生成，修改后重启服务。
-
-| 名称 | 缺省值与作用 |
-| --- | --- |
-| `XGOVERNOR_BEARER_TOKEN` | 必填。非空、无空白的服务令牌。 |
-| `XGOVERNOR_BIND_ADDR` | `127.0.0.1:8787`。 |
-| `XGOVERNOR_DATA_DIR` | `~/.xgovernor`。存储会话库、资源记录及运行时数据。同一 E2B 部署的服务、CLI 和清扫应使用同一目录。未找到用户目录时使用系统临时目录。 |
-| `XGOVERNOR_DEFAULT_WORKSPACE_ROOT` | 部署方设置的默认工作区根。使用远端后端时指沙箱内路径。 |
-| `XG_GO_CONFIG` | 默认 `~/.config/xg-go/config.json`。托管运行的配置绝对路径。 |
-| `XG_GO_EXECUTABLE` | 默认先找服务二进制同目录的 `xg-go`，再找 `~/.local/share/xg-go/bin/xg-go`。 |
-| `XG_GO_ALLOWED_ORIGIN` | 默认未配置。浏览器请求带 Origin 时必须匹配允许的 HTTP(S) origin。 |
-| `XG_GO_WORKSPACE_ROOTS` | 默认空。普通 HTTP MCP 允许上传的服务主机目录。在 Linux 上用冒号分隔多个绝对路径。Git worktree 的检出与管理目录必须分别位于某个允许根下。管理目录在所有允许根外时，将主仓库根加入该配置。 |
-| `XGOVERNOR_SESSION_MODELS` | 会话模型清单的绝对文件路径，文件权限 `0600` 或 `0400`。 |
-| `XGOVERNOR_E2B_TEMPLATES` | 逗号分隔的唯一模板名列表，首项为默认。模板名使用小写字母、数字、下划线和连字符，首字符为字母或数字，最多 64 字符。单独设置 E2B 密钥不会启用会话连接。 |
-| `XGOVERNOR_DOCKER_TEMPLATES` | Docker 会话模板清单的绝对文件路径，文件权限 `0600` 或 `0400`。会话按模板名选择镜像与隔离配置。 |
-| `E2B_API_URL`、`E2B_DOMAIN`、`E2B_API_KEY` | E2B 会话部署的控制面 HTTPS URL、数据面域和服务凭据。控制面地址独立配置。 |
-| `XGOVERNOR_PI_WORKER`、`XGOVERNOR_PI_EXECUTABLE` | 分别指定 Pi worker 和 Pi CLI。默认由服务自身运行 worker 子进程，从 PATH 查找 `pi`。 |
-| `XGOVERNOR_PI_NODE` | 可信 Node 可执行文件绝对路径，供 Pi worker 和探测共用。省略时在服务启动时从绝对 PATH 条目查找 `node`。 |
-| `XGOVERNOR_PI_EXTENSION_DIR` | 部署方安装的 Pi 桥接扩展目录绝对路径，含 `index.ts` 和 `probe.ts`。缺省使用安装前缀下的目录。 |
-| `XGOVERNOR_XIAOO_ACP` | 可指定 xiaoO ACP 可执行文件，默认从 PATH 查找 `xiaoo`。 |
-| `XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL` | 默认 1024。E2B 并发上限。 |
-| `XGOVERNOR_E2B_TIMEOUT_SECS`、`XGOVERNOR_E2B_ACTIVITY_REFRESH_SECS` | 默认 3600、60 秒。沙箱租期和活跃刷新节流。 |
-| `XGOVERNOR_E2B_CREATE_TIMEOUT_MS`、`XGOVERNOR_E2B_SNAPSHOT_TIMEOUT_MS` | 分别设置 E2B 创建或加载请求、快照请求的整体截止时间。接受非负整数毫秒，`0` 和缺省均表示不限。适用于 xg-go 和 xg-server。回复丢失后仍按原资源关联信息对账。 |
-| `XGOVERNOR_LEASE_STALE_SECS`、`XGOVERNOR_ORPHAN_THRESHOLD_SECS` | 默认 45、1800 秒。会话租约和孤儿判定窗口，租约窗口最多取孤儿判定窗口。 |
-| `XGOVERNOR_ORPHAN_REAPER_INTERVAL_SECS`、`XGOVERNOR_RECLAIM_SWEEP_INTERVAL_SECS` | 默认 600、300 秒。清扫周期。 |
-| `XGOVERNOR_STREAM_ENTRY_TTL_SECS` | 默认 30 秒。未领取事件流登记期限。 |
-| `XGOVERNOR_LLM_API_BASE`、`XGOVERNOR_LLM_MODEL`、`XGOVERNOR_LLM_KEY_ENV` | 可配置会话目标整理模型的端点、模型与密钥环境变量名。未设置端点时使用原始目标。设置端点时必须显式设置 `XGOVERNOR_LLM_MODEL`，缺少模型名时服务拒绝启动。 |
-| `XGOVERNOR_DOCKER_SOCKET` | 会话使用的 Docker socket，默认 `/var/run/docker.sock`。镜像由会话模板选择。 |
-| `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` | 初始化程序的可信安装目录。默认是服务可执行文件所在安装前缀下的 `share/xgovernor/docker-bootstrap`。 |
-| `XGOVERNOR_DOCKER_SNAPSHOT_ENABLED` | 默认 `0`。设置为 `1` 启用会话的 Docker 文件系统快照。 |
-| `XGOVERNOR_DOCKER_TIMEOUT_MS`、`XGOVERNOR_DOCKER_MAX_TIMEOUT_MS` | Docker exec 的缺省期限与最大期限，省略时不限。 |
-| `XGOVERNOR_DOCKER_SNAPSHOT_TIMEOUT_MS` | Docker 快照操作期限，省略时不限。 |
-| `XGOVERNOR_DOCKER_STATE_DIR` | Docker 状态目录默认在服务数据目录下的 `docker-state`。 |
-| `XGOVERNOR_DOCKER_OUTPUT_BYTES` | Docker 工具命令输出额度，正整数字节数，缺省不限。命中后仍收齐并结清命令，返回真实退出码及额度诊断。 |
-| `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` | Docker 工具文件传输额度，正整数字节数，缺省不限。登记交付的文件可分块读取，沿用运行的 `export_max_bytes`。 |
-| `XGOVERNOR_DOCKER_SEARCH_ENTRIES` | Docker 工具搜索条目额度，正整数，缺省不限。命中时返回包含参数、配置值与实际条数的诊断。 |
-| `XGOVERNOR_SESSION_HTTP_REQUEST_BODY_BYTES` | 会话 HTTP 和 HTTP MCP 的请求体额度，正整数字节数，缺省不限。超出返回 413。 |
-| `XGOVERNOR_SESSION_HTTP_MAX_CONCURRENT_REQUESTS` | 会话 HTTP 同时处理的请求数，缺省不限。 |
-
-### E2B 运行与会话
-
-xg-go 运行使用 `config.json` 中的 E2B 设置，xg-server 会话使用 `server.env` 中的变量，两者须指向同一个 E2B 账户：
-
-| `config.json` 的 E2B 字段 | 会话服务环境 | 用途 |
-| --- | --- | --- |
-| `api_url` | `E2B_API_URL` | 控制面地址，服务要求显式 HTTPS。 |
-| `domain` | `E2B_DOMAIN` | 数据面域，服务缺省为 `e2b.app`。 |
-| `envd_scheme` | `E2B_ENVD_SCHEME` | 数据面协议，服务缺省为 `https`。 |
-| `credential_ref` | `E2B_API_KEY` | 将运行配置的凭据引用解析为同一账户的密钥，交给服务环境。 |
-| `timeout_secs` | `XGOVERNOR_E2B_TIMEOUT_SECS` | 沙箱租期（秒）。运行配置要求正整数，服务缺省或非有效值使用 3,600。会话 open 可显式传入正整数 `deployment.options.provider_options.timeout_secs`。 |
-| `image_templates` | `XGOVERNOR_E2B_TEMPLATES` | 前者把运行的任务镜像映射到模板 ID，后者列出允许打开会话的模板，首项为缺省。 |
-
-有活跃会话时不要切换 E2B 账户。纯 E2B 部署可以省略所有 Docker 设置。
-
-### 会话模型清单
-
-`XGOVERNOR_SESSION_MODELS` 指向的 JSON 文件（权限 `0600` 或 `0400`）。以部署自选别名区分条目。打开 Pi 会话时用 `"llm":{"profile":"solver"}` 选择。
-
-```json
-{
-  "schema": 1,
-  "models": {
-    "solver": {
-      "revision": 1,
-      "provider": "openai",
-      "model": "model-name",
-      "api": "openai-completions",
-      "api_base": "https://models.example.invalid/v1",
-      "credential_ref": "file:/home/your-user/.config/xg-server/credentials/solver.key",
-      "capabilities": {"input": ["text"]}
-    }
-  }
-}
-```
-
-- `api_base`：OpenAI 兼容端点，须为不含用户名、查询参数的 HTTP(S) 地址。
-- `credential_ref`：`file:/绝对路径` 指向密钥文件（属于部署账户，权限 `0600` 或 `0400`），或 `env:变量名` 从环境变量读取。不要把密钥写进 JSON、请求或日志。
-- 可选 `api`（`openai-completions` 默认、`openai-responses`、`anthropic-messages`）、`revision`（正整数，默认 1）和 `capabilities`（`reasoning`、`input`、`context_window`、`max_tokens`）。Pi 支持推理、文本或图像输入以及上下文和输出 token 上限。省略的字段优先取 Pi 内置目录值。目录中没有的模型必须显式声明 `context_window`。
-
-### Docker 会话模板
-
-实验功能。`XGOVERNOR_DOCKER_TEMPLATES` 指向的 JSON 文件（权限 `0600` 或 `0400`），每个模板指定镜像、网络（`none` 或 `bridge`）、容器内工作目录和是否初始化。`bootstrap` 为 `true` 时在容器内用 Python 3.11 或更高版本运行随包的初始化程序；镜像已配置好时用 `false`。
-
-```json
-{
-  "schema": 1,
-  "templates": {
-    "coding-offline": {
-      "image": "coding-sandbox:local",
-      "network_mode": "none",
-      "workspace_root": "/workspace",
-      "bootstrap": false
-    }
-  }
-}
-```
-
-打开会话见[打开 Docker 会话](deploy.md#打开-docker-会话)。
+| `XGOVERNOR_AGENT_READ_LINES` | 每页读取的文件行数。 |
+| `XGOVERNOR_AGENT_SEARCH_ENTRIES` | 每页列出的目录项或搜索结果数。 |
+| `XGOVERNOR_AGENT_TERMINAL_OUTPUT_BYTES` | 终端输出字节数，与工具输出上限取较小值。 |

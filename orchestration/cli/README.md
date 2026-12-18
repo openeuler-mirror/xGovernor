@@ -1,32 +1,31 @@
 # xg-go CLI
 
-See the [user command reference](../../docs/usage.md) and
-[installation guide](../../docs/install.md).
+The `orchestration-cli` crate builds `xg-go`. The installed launcher adds the
+bundled Python environment to `PATH` before starting the native binary.
 
-`orchestration-cli` builds the `xg-go` native binary. The launcher in the
-distribution sets PATH for its private Python environment. Shared admission
-decodes CLI and MCP requests into the same run contract. `worker` is an internal
-subcommand invoked through the accepted run's durable service record.
+## Start and follow a run
 
-```sh
-cargo test --locked -p orchestration-cli
-```
+Run `xg-go check` to [check the default environment](../../docs/install.md#配置) without a model request.
+
+[Install the CLI](../../docs/install.md) and
+[run a task in a local Git repository](../../docs/usage.md#发起运行).
+Use the [run ID to reconnect](../../docs/usage.md#实时跟随).
 
 ## Export and view run records
 
-Use `xg-go view` to open the configured runs directory in the browser. See the
-[replay guide](../../docs/viewer.md) for access and deployment, and the
-[usage guide](../../docs/usage.md#结果导出与回放) for exporting records.
+[Replay a run or share a single record](../../docs/viewer.md).
+Use [pending export](../../docs/usage.md#取回未评分的候选) to retrieve an unscored patch separately.
 
 ## Schedule E2B expiry cleanup
 
-See [cancellation and reclamation](../../docs/usage.md#取消与清理). The reaper opens
-the run's resource journal under its execution lock and checks ownership and
-lease expiry. Run it with the same configuration and data directory as the
-worker.
+See [scheduled cleanup](../../docs/configuration.md#定期回收).
 
-The [distribution builder](distribution/build.py) defaults to the host
-architecture. To cross-build, set up Cargo's linker and standard library for
-the destination, then pass `--target aarch64-unknown-linux-gnu` or
-`--target x86_64-unknown-linux-gnu`. The target determines the archive name,
-manifest architecture and runtime dependency platform.
+## Build a distribution
+
+Follow the [build guide](../../docs/build.md#构建安装包).
+
+## Tests
+
+```bash
+cargo test --locked -p orchestration-cli
+```

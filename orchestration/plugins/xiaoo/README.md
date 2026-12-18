@@ -3,6 +3,11 @@
 See the [installation guide](../../../docs/install.md#安装平台插件) and
 [platform usage](../../../docs/usage.md#平台插件与-skill).
 
+By default, the installer writes commands under `~/.xiaoo/commands/` and the
+Skill under `~/.xiaoo/skills/xg-go/`.
+
+Explicit MCP settings and the workspace’s `.mcp.json` take precedence over user settings in xiaoO. Make sure the active configuration includes `xg-go`.
+
 The installer merges one server into `mcpServers`. The installed registration
 launches `xg-go --config /absolute/path/config.json mcp --agent xiaoo` using the configuration
 selected at installation.
@@ -22,8 +27,7 @@ Keep a custom entry if needed. Do not overwrite the whole file or bypass ownersh
 checks.
 
 The installer keeps `.xg-go-install.json` in the same configuration directory.
-The Skill always goes to
-`~/.xiaoo/skills/xg-go/SKILL.md`, where xiaoO discovers it. A second config root
+Changing this directory does not move the commands or Skill. A second config root
 under the same account will encounter the first root's Skill as an unowned
 file. Uninstall validates the owned entry and Skill before removing them.
 

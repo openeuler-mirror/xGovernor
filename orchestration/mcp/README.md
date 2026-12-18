@@ -49,8 +49,7 @@ references. The local `xg-go mcp` entry cancels runs started on the connection
 when the stdio transport closes. Callers supply the run client. The test
 client records calls and returns receipts without executing a task.
 
-User-facing tools, algorithm selection and approval workflows are described
-in the [MCP guide](../../docs/usage.md#mcp-工具).
+See the [tool reference and examples](#mcp-tools) for local requests.
 
 Stdio messages are newline delimited. Initialization
 echoes a supported requested revision or offers 2025-11-25. Stdio supports
@@ -68,4 +67,46 @@ Progress clients can repaint `frame`, while append-only clients can show
 there are no new visible events. Stop calling when `terminal` is true or to detach.
 
 Use `run_result` for patch metadata and artifact references. Obtain the full
-patch from the local run directory or the remote viewer’s authorized artifact endpoint.
+patch from the local run directory or the [viewer](../../docs/viewer.md).
+
+## MCP tools
+
+Start the stdio server with `xg-go mcp`. Send a goal directly in `command`
+without the CLI's `run` subcommand. Keep `--agent` and `--detach` out of
+`command`. Use `--` before a goal that starts with a query verb such as
+`status` or contains words that look like options.
+
+For example, pass these arguments to `xg_go_command` to start MCTS in a local
+repository. Replace the path and use a new start key for each new task.
+
+```json
+{
+  "command": "--algorithm mcts -- Fix the punctuation in the greeting",
+  "start_key": "greeting-1",
+  "code_source": {
+    "kind": "local_repository",
+    "path": "/work/greeting"
+  },
+  "algorithm_parameters": {
+    "branching": 1
+  }
+}
+```
+
+To check progress, replace `RUN_ID` with the accepted run ID and send only
+the following argument to `xg_go_command`.
+
+```json
+{
+  "command": "status RUN_ID"
+}
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `xg_go_command` | `command` with a goal and options or a query (`status`, `list`, `cancel`, `result`). Only starts accept additional fields. |
+| `run_follow` | `run_id`, optional `after_sequence` and `limit`. Use `0` on acceptance or omit the cursor to reconnect. |
+| `run_status` | `run_id`, optional `after_sequence` and `limit` for event pages. |
+| `run_list` | Optional `limit`, `source_session_id` and `cursor`. |
+| `run_result` | `run_id`. |
+| `run_cancel` | `run_id` and an optional `reason`. Check `effective` in the response. |

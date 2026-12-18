@@ -12,11 +12,10 @@ read-only to algorithm calls. Forks enforce the admitted network policy, and
 the run supervisor renews them through the run lease. Use host environment
 credentials (`api_key_env`). Strict E2B process cleanup is required.
 
-The CLI opens the run's provider ledger in `platform.sqlite` and shares
-deployment capacity with the session service through
-`$XGOVERNOR_DATA_DIR/xgovernor.db` (default `~/.xgovernor/xgovernor.db`).
-Use the same `XGOVERNOR_E2B_MAX_SANDBOXES_GLOBAL` across both entry points
-(default 1024). SQLite serializes admission and retains uncertain reservations
+The CLI stores each run's provider ledger in `platform.sqlite`. Runs share
+the deployment's capacity ledger in `xgovernor.db`.
+See [shared quotas and cleanup](../../../docs/configuration.md#资源配额与回收).
+SQLite serializes admission and retains uncertain reservations
 until the owning process confirms cleanup.
 
 Establish `renew_run_lease` before provisioning. The backend persists expiry and
@@ -36,7 +35,8 @@ to delete platform snapshots and stop execution instances. A process crash
 requires reclamation, not resuming old jobs. Unresolved operations and resource
 identities remain in SQLite; a deadline does not authorize a replacement key.
 
-For Docker, assemble a local provider with snapshots enabled and supply its
+Docker support is on hold. The implementation uses a local provider with
+snapshots enabled. Pass its
 manager and Agent runtime to `OwnBackend::open_docker`. Docker requires a preinstalled image reference for
 a Git root. Root preparation verifies the requested commit and removes Git
 metadata before publishing the snapshot. The host should run the provider's
