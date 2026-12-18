@@ -194,10 +194,19 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         }
         return Err(command.exec().into());
     }
-    if let Action::Export { run_id, output } = args.action {
-        RunManager::open_read_only(&config.runs_dir)?
-            .with_run_configuration(&config, &run_id)?
-            .export_run(&run_id, &output, config.export_max_bytes)?;
+    if let Action::Export {
+        run_id,
+        pending,
+        output,
+    } = args.action
+    {
+        let manager = RunManager::open_read_only(&config.runs_dir)?
+            .with_run_configuration(&config, &run_id)?;
+        if let Some(node) = pending {
+            manager.export_pending(&run_id, &node, &output, config.export_max_bytes)?;
+        } else {
+            manager.export_run(&run_id, &output, config.export_max_bytes)?;
+        }
         return Ok(());
     }
     if matches!(args.action, Action::Reap) {

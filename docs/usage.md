@@ -144,6 +144,18 @@ worktree 启动时以 Git HEAD 加上工作区修改、删除和未忽略的新�
 git apply -p2 ../.xg-go/runs/RUN_ID/selected.patch
 ```
 
+### 取回未评分的候选
+
+如果 MCTS 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
+
+```sh
+xg-go export RUN_ID --pending root/c1 --output candidate.json
+```
+
+运行必须已进入终态。若进程被强制终止后仍显示运行中，可先用 `xg-go reconcile-usage RUN_ID` 核对中断状态。收到评分后，系统会删除该节点的副本。捕获提交前进程退出、提取失败、补丁为空、超出 `export_max_bytes` 或检测到凭据时，无法取回补丁。
+
+输出为新的私有 JSON 文件，含运行和节点编号、`status: "unscored"`、`selected: false`、字节数、SHA-256 和 `patch`。文件可能含业务数据，请妥善保管。默认导出不包含这些副本，系统也不会自动应用它们。
+
 ## 取消与清理
 
 - 停止跟随只脱离观察，可用原运行 ID 继续跟随。

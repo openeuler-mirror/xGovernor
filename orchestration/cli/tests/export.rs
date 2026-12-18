@@ -262,3 +262,74 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
     assert!(String::from_utf8_lossy(&refused.stderr).contains(&unsupported));
     Ok(())
 }
+
+#[test]
+fn explicit_pending_export_checks_registration_integrity_and_destination(
+) -> orchestration_run_manager::Result<()> {
+    use orchestration_contract::event::EventSource;
+    let root = tempfile::tempdir()?;
+    let runs = root.path().join("runs");
+    let (manager, id) = start(&runs)?;
+    let db = rusqlite::Connection::open(runs.join("runs.sqlite"))?;
+    let event = serde_json::from_value(json!({"type":"extension","payload":{
+        "namespace":"mcts","version":"1","schema":"urn:xgovernor:mcts:events:1","name":"node_stage",
+        "data":{"node_id":"a","state_ref":"s","stage":"pending_score"}
+    }}))?;
+    let source = EventSource {
+        source: "algorithm".into(),
+        source_sequence: 1,
+    };
+    manager.record_event(&id, source, event)?;
+    let hash = "63c3ee8ab0016400e29ceb296b0e255fb33bf11530835114f5fe6a306bde5687";
+    db.execute(
+        "INSERT INTO pending_candidates VALUES(?1,'a','s',1,11,?2,?3,NULL)",
+        rusqlite::params![id, hash, b"+candidate\n".as_slice()],
+    )?;
+    let config = root.path().join("config.json");
+    let out = root.path().join("candidate.json");
+    let export = |max, secret: &str| -> std::io::Result<bool> {
+        let settings = json!({"runs_dir":"runs","algorithms_dir":"unused","export_max_bytes":max});
+        fs::write(&config, settings.to_string())?;
+        Ok(Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .env("XGOVERNOR_BEARER_TOKEN", secret)
+            .arg("--config")
+            .arg(&config)
+            .args(["export", &id, "--pending", "a", "--output"])
+            .arg(&out)
+            .output()?
+            .status
+            .success())
+    };
+    assert!(!export(11, "")?);
+    manager.finish(&id, RunStatus::Failed, CleanupStatus::Complete, None)?;
+    assert!(!export(10, "")?);
+    assert!(!export(11, "candidate")?);
+    assert!(manager.export_pending(&id, "missing", &out, None).is_err());
+    let mut other = manager.request(&id)?;
+    other.start_key = "other".into();
+    let other = manager.start_run(other)?.run_id;
+    manager.claim(&other)?;
+    manager.finish(&other, RunStatus::Failed, CleanupStatus::Complete, None)?;
+    assert!(manager.export_pending(&other, "a", &out, None).is_err());
+    assert!(!out.exists());
+    let record = root.path().join("record.json");
+    manager.export_run(&id, &record, None)?;
+    assert!(!fs::read_to_string(&record)?.contains("+candidate"));
+    symlink(&record, &out)?;
+    assert!(!export(11, "")?);
+    fs::remove_file(&out)?;
+    assert!(export(11, "")?);
+    assert_eq!(fs::metadata(&out)?.permissions().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(&out)?)?;
+    assert_eq!(
+        saved,
+        json!({"run_id":id,"node_id":"a","status":"unscored","selected":false,
+        "bytes":11,"sha256":hash,"patch":"+candidate\n"})
+    );
+    assert!(!export(11, "")?);
+    fs::remove_file(&out)?;
+    db.execute("UPDATE pending_candidates SET sha256='wrong'", [])?;
+    assert!(!export(11, "")?);
+    assert!(!out.exists());
+    Ok(())
+}

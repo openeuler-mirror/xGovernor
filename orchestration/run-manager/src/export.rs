@@ -8,8 +8,92 @@ use orchestration_contract::run::{PatchView, RunResult};
 use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::Result;
+
+pub(crate) enum PendingCapture {
+    Patch(Vec<u8>, String),
+    Omitted(&'static str),
+}
+
+impl PendingCapture {
+    pub(crate) fn check(patch: Vec<u8>, limit: Option<u64>, secrets: &[String]) -> Self {
+        if patch.is_empty() {
+            return Self::Omitted("empty");
+        }
+        if limit.is_some_and(|max| patch.len() as u64 > max) {
+            return Self::Omitted("size_limit");
+        }
+        let Ok(text) = std::str::from_utf8(&patch) else {
+            return Self::Omitted("invalid_utf8");
+        };
+        if crate::redaction::text(text.to_owned(), secrets) != text {
+            return Self::Omitted("sensitive");
+        }
+        let hash = format!("{:x}", Sha256::digest(&patch));
+        Self::Patch(patch, hash)
+    }
+}
+
+pub(crate) fn pending(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    node: &str,
+    limit: Option<u64>,
+    secrets: &[String],
+) -> Result<Value> {
+    let mut query = tx.prepare(
+        "SELECT p.state_ref,p.bytes,length(p.patch),p.sha256,e.event,p.omission,p.source_sequence
+         FROM pending_candidates p JOIN events e ON e.run_id=p.run_id
+         AND e.source='algorithm' AND e.source_sequence=p.source_sequence
+         WHERE p.run_id=?1 AND p.node_id=?2",
+    )?;
+    let mut rows = query.query([run, node])?;
+    let row = rows
+        .next()?
+        .ok_or("no pending candidate for this run and node")?;
+    if let Some(reason) = row.get::<_, Option<String>>(5)? {
+        return Err(match reason.as_str() {
+            "size_limit" => "pending patch exceeded export_max_bytes",
+            "sensitive" => "pending patch contained sensitive data",
+            "empty" => "pending patch was empty",
+            _ => "pending patch could not be captured",
+        }
+        .into());
+    }
+    let event: orchestration_contract::event::RunEvent =
+        serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+    let state: String = row.get(0)?;
+    let bytes: u64 = row.get(1)?;
+    if event.run_id != run
+        || event.source.source != "algorithm"
+        || event.source.source_sequence != row.get::<_, u64>(6)?
+        || crate::store::pending_identity(&event.event)? != Some((node, &state))
+        || row.get::<_, u64>(2)? != bytes
+        || bytes == 0
+    {
+        return Err("damaged pending candidate".into());
+    }
+    if limit.is_some_and(|max| bytes > max) {
+        return Err("pending patch exceeds export_max_bytes".into());
+    }
+    let patch: Vec<u8> = tx.query_row(
+        "SELECT patch FROM pending_candidates WHERE run_id=?1 AND node_id=?2",
+        [run, node],
+        |r| r.get(0),
+    )?;
+    let PendingCapture::Patch(patch, sha256) = PendingCapture::check(patch, limit, secrets) else {
+        return Err("invalid or sensitive pending patch".into());
+    };
+    if patch.len() as u64 != bytes || row.get::<_, String>(3)? != sha256 {
+        return Err("damaged pending patch".into());
+    }
+    Ok(
+        serde_json::json!({"run_id":run, "node_id":node, "status":"unscored", "selected":false,
+        "bytes":bytes, "sha256":sha256, "patch":String::from_utf8(patch)?}),
+    )
+}
 
 #[derive(Serialize)]
 pub(crate) struct Omitted {
