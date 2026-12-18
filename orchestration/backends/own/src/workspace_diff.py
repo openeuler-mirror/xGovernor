@@ -1,42 +1,61 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import stat
 import sys
 
 
-def file_at(directory, name):
+def file_at(directory, name, mode):
+    if stat.S_ISLNK(mode):
+        target = os.readlink(os.fsencode(name), dir_fd=directory)
+        blob = b"blob %d\0" % len(target) + target
+        return io.BytesIO(target), {"Symlink": hashlib.sha1(blob, usedforsecurity=False).hexdigest()}
+    if not stat.S_ISREG(mode):
+        raise ValueError("diff requires regular files or symlinks")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    mode = os.fstat(fd).st_mode
+    if not stat.S_ISREG(mode):
         os.close(fd)
-        raise ValueError("diff requires regular files")
-    return os.fdopen(fd, "rb")
+        raise ValueError("diff requires regular files or symlinks")
+    return os.fdopen(fd, "rb"), "Executable" if mode & 0o111 else "Regular"
 
 
-def scan_error(error):
-    raise error
+def walk(directory, parent):
+    for name in os.listdir(directory):
+        if name == ".git":
+            continue
+        path = os.path.join(parent, name)
+        mode = os.lstat(name, dir_fd=directory).st_mode
+        if stat.S_ISDIR(mode):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                yield from walk(child, path)
+            finally:
+                os.close(child)
+        else:
+            yield path, directory, name, mode
 
 
 def manifest(maximum):
     result = {}
-    for parent, dirs, files, directory in os.fwalk(".", onerror=scan_error):
-        dirs[:] = [name for name in dirs if name != ".git"]
-        for name in files:
-            if name == ".git":
-                continue
+    root = os.open(".", os.O_DIRECTORY)
+    try:
+        for path, directory, name, mode in walk(root, ""):
             if maximum is not None and len(result) >= maximum:
                 sys.exit(42)
-            path = os.path.relpath(os.path.join(parent, name))
             path.encode("utf-8")
             digest = hashlib.sha256()
             size = 0
-            with file_at(directory, name) as file:
-                executable = bool(os.fstat(file.fileno()).st_mode & 0o111)
+            file, kind = file_at(directory, name, mode)
+            with file:
                 for chunk in iter(lambda: file.read(65536), b""):
                     digest.update(chunk)
                     size += len(chunk)
-            result[path] = {"sha256": digest.hexdigest(), "size": size, "executable": executable}
+            result[path] = {"sha256": digest.hexdigest(), "size": size, "kind": kind}
+    finally:
+        os.close(root)
     return result
 
 
@@ -48,8 +67,9 @@ def read_file(path, maximum):
             child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = child
-        with file_at(directory, name) as file:
-            return file.read(maximum + 1)
+        file, kind = file_at(directory, name, os.lstat(name, dir_fd=directory).st_mode)
+        with file:
+            return kind, file.read(maximum + 1)
     finally:
         os.close(directory)
 
@@ -59,11 +79,11 @@ def read_changed(paths, remaining):
     for path in paths:
         if any(part in ("", ".", "..") for part in path.split("/")):
             raise ValueError("diff requires workspace-relative paths")
-        data = read_file(path, remaining)
+        kind, data = read_file(path, remaining)
         remaining -= len(data)
         if remaining < 0:
             raise ValueError("diff changed files exceed transfer limit")
-        result[path] = base64.b64encode(data).decode("ascii")
+        result[path] = kind, base64.b64encode(data).decode("ascii")
     return result
 
 
