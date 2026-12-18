@@ -137,6 +137,20 @@ monitoring units: a cgroup-wide stop also kills detached processes in that cgrou
 The `omitted` array records artifacts excluded by format or size limits.
 See the [viewer format](../viewer/README.md#run-record).
 
+## Unscored candidates
+
+For managed generic MCTS runs, the worker forks each pending solver snapshot
+to extract the cumulative product patch. This takes extra backend time and
+branch capacity. SQLite commits the patch or an omission reason with the
+`pending_score` event. A solver evaluation or score deletes the copy.
+Unscored copies survive cancellation, interruption and backend reclamation
+until the run is deleted. Keep the database private.
+
+After termination, `xg-go export RUN_ID --pending NODE_ID --output PATH`
+checks the event, size, digest and credentials before writing a separate
+JSON file for manual review. These copies are excluded from run artifacts,
+automatic application and portable run records.
+
 ## Execution recordings
 
 Set `"record_execution": true` in the configuration to record execution

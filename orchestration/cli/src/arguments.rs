@@ -50,6 +50,9 @@ enum Action {
     /// Write a portable JSON run record to a new file.
     Export {
         run_id: String,
+        /// Export only this unscored candidate for manual review after the run ends.
+        #[arg(long, value_name = "NODE_ID")]
+        pending: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },

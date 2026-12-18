@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{select_backend, BackendRegistration, SolverIdentity};
-use crate::export;
+use crate::export::{self, PendingCapture};
 use crate::Result;
 
 const CHECKPOINT_INTERVAL: u64 = 1000;
@@ -223,6 +223,13 @@ impl RunManager {
                 run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
                 source TEXT NOT NULL, source_sequence INTEGER NOT NULL, event TEXT NOT NULL,
                 PRIMARY KEY(run_id, sequence), UNIQUE(run_id, source, source_sequence)
+             );
+             CREATE TABLE IF NOT EXISTS pending_candidates (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                node_id TEXT NOT NULL, state_ref TEXT NOT NULL, source_sequence INTEGER NOT NULL,
+                bytes INTEGER, sha256 TEXT, patch BLOB, omission TEXT,
+                PRIMARY KEY(run_id,node_id), UNIQUE(run_id,source_sequence),
+                CHECK ((patch IS NULL) != (omission IS NULL))
              );",
         )?;
         Ok(manager)
@@ -276,6 +283,7 @@ impl RunManager {
 
     fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(self.root.join("runs.sqlite"))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         configure_connection(&connection, ConnectionMode::Write, Duration::from_secs(10))?;
         Ok(connection)
     }
@@ -931,6 +939,30 @@ impl RunManager {
         export::write(output, &record)
     }
 
+    pub fn export_pending(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        output: &Path,
+        max_patch_bytes: Option<u64>,
+    ) -> Result<()> {
+        let candidate = self.read(run_id, |tx, record| {
+            if !terminal(record.summary.status) {
+                return Err("pending patches require a terminal run".into());
+            }
+            if record
+                .result
+                .as_ref()
+                .and_then(|r| r.selected_candidate_id.as_deref())
+                == Some(node_id)
+            {
+                return Err("candidate was selected".into());
+            }
+            export::pending(tx, run_id, node_id, max_patch_bytes, &self.secrets)
+        })?;
+        export::write(output, &candidate)
+    }
+
     pub fn list_runs(&self, request: ListRequest) -> Result<ListResponse> {
         self.list_runs_scoped(request, |_| Ok(true))
     }
@@ -1013,7 +1045,7 @@ impl RunManager {
         if source.source == "run-manager" || matches!(event, EventPayload::Lifecycle { .. }) {
             return Err("lifecycle events are reserved for run management".into());
         }
-        self.record_worker_event(run_id, source, event, false)
+        self.record_worker_event(run_id, source, event, false, None)
     }
 
     pub(crate) fn record_turn_trace(
@@ -1081,7 +1113,25 @@ impl RunManager {
                 data: serde_json::to_value(data)?,
             },
             true,
+            None,
         )
+    }
+
+    pub(crate) fn has_algorithm_event(&self, id: &str, sequence: u64) -> Result<bool> {
+        self.read(id, |tx, _| Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND source='algorithm' AND source_sequence=?2)",
+            params![id, sequence], |row| row.get(0),
+        )?))
+    }
+
+    pub(crate) fn record_pending(
+        &self,
+        id: &str,
+        source: EventSource,
+        event: EventPayload,
+        capture: PendingCapture,
+    ) -> Result<()> {
+        self.record_worker_event(id, source, event, false, Some(capture))
     }
 
     fn record_worker_event(
@@ -1090,6 +1140,7 @@ impl RunManager {
         source: EventSource,
         event: EventPayload,
         after_terminal: bool,
+        capture: Option<PendingCapture>,
     ) -> Result<()> {
         let mut event = crate::redaction::payload(event, &self.secrets)?;
         crate::redaction::excerpt(&mut event);
@@ -1098,7 +1149,35 @@ impl RunManager {
             if terminal(record.summary.status) && !after_terminal {
                 return Err("run has terminated".into());
             }
-            append_event(tx, run_id, source, event)
+            let scored = scored_node(&event);
+            if source.source != "algorithm" || (capture.is_none() && scored.is_none()) {
+                return append_event(tx, run_id, source, event).map(drop);
+            }
+            // update commits lifecycle changes even if this callback fails.
+            let pair = tx.savepoint()?;
+            if append_event(&pair, run_id, source.clone(), event.clone())? {
+                if let Some(capture) = capture {
+                    let (node, state) = pending_identity(&event)?.ok_or("invalid pending event")?;
+                    let seq = source.source_sequence;
+                    let (patch, digest, omission) = match capture {
+                        PendingCapture::Patch(bytes, hash) => (Some(bytes), Some(hash), None),
+                        PendingCapture::Omitted(reason) => (None, None, Some(reason)),
+                    };
+                    pair.execute(
+                        "INSERT INTO pending_candidates
+                         (run_id,node_id,state_ref,source_sequence,bytes,sha256,patch,omission)
+                         VALUES(?1,?2,?3,?4,length(?5),?6,?5,?7)",
+                        params![run_id, node, state, seq, patch, digest, omission],
+                    )?;
+                } else if let Some(node) = scored {
+                    pair.execute(
+                        "DELETE FROM pending_candidates WHERE run_id=?1 AND node_id=?2",
+                        params![run_id, node],
+                    )?;
+                }
+            }
+            pair.commit()?;
+            Ok(())
         })
     }
 
@@ -1228,10 +1307,11 @@ impl RunManager {
     fn update<T>(
         &self,
         id: &str,
-        change: impl FnOnce(&Transaction<'_>, &mut Record) -> Result<T>,
+        change: impl FnOnce(&mut Transaction<'_>, &mut Record) -> Result<T>,
     ) -> Result<T> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut record: Record = serde_json::from_str(
             &tx.query_row("SELECT record FROM runs WHERE id=?1", [id], |r| {
                 r.get::<_, String>(0)
@@ -1244,7 +1324,7 @@ impl RunManager {
         } else if observe_interruption(&mut record) {
             append_lifecycle(&tx, &record)?;
         }
-        let outcome = change(&tx, &mut record);
+        let outcome = change(&mut tx, &mut record);
         tx.execute(
             "UPDATE runs SET record=?1 WHERE id=?2",
             params![serde_json::to_string(&record)?, id],
@@ -1455,7 +1535,7 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn utc_timestamp(tx: &Transaction<'_>) -> rusqlite::Result<String> {
+fn utc_timestamp(tx: &Connection) -> rusqlite::Result<String> {
     tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
         row.get(0)
     })
@@ -1480,14 +1560,48 @@ fn append_lifecycle(tx: &Transaction<'_>, record: &Record) -> Result<()> {
             cleanup: record.summary.cleanup.clone(),
         },
     )
+    .map(drop)
+}
+
+fn mcts_data<'a>(event: &'a EventPayload, kind: &str) -> Option<&'a serde_json::Value> {
+    match event {
+        EventPayload::Extension {
+            namespace,
+            version,
+            name,
+            data,
+            ..
+        } if namespace == "mcts" && version == "1" && name == kind => Some(data),
+        _ => None,
+    }
+}
+
+pub(crate) fn pending_identity(event: &EventPayload) -> Result<Option<(&str, &str)>> {
+    let Some(data) = mcts_data(event, "node_stage").filter(|d| d["stage"] == "pending_score")
+    else {
+        return Ok(None);
+    };
+    let node = data["node_id"].as_str().ok_or("missing pending node")?;
+    let state = data["state_ref"]
+        .as_str()
+        .ok_or("missing pending snapshot")?;
+    Ok(Some((node, state)))
+}
+
+pub(crate) fn scored_node(event: &EventPayload) -> Option<&str> {
+    if let EventPayload::Score { node_id, .. } = event {
+        return Some(node_id);
+    }
+    let data = mcts_data(event, "evaluation").filter(|d| d["purpose"] == "solver")?;
+    data["node_id"].as_str()
 }
 
 fn append_event(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     id: &str,
     source: EventSource,
     payload: EventPayload,
-) -> Result<()> {
+) -> Result<bool> {
     let prior: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
         "SELECT event FROM events WHERE run_id=?1 AND source=?2 AND source_sequence=?3",
         params![id, source.source, source.source_sequence],
@@ -1497,7 +1611,7 @@ fn append_event(
         if serde_json::from_str::<RunEvent>(&json)?.event != payload {
             return Err("event identity conflict".into());
         }
-        return Ok(());
+        return Ok(false);
     }
     let sequence: u64 = tx.query_row(
         "SELECT COALESCE(MAX(sequence),0)+1 FROM events WHERE run_id=?1",
@@ -1522,7 +1636,7 @@ fn append_event(
             serde_json::to_string(&event)?
         ],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 // SQLite commits first. Respect the last complete JSONL row when a writer

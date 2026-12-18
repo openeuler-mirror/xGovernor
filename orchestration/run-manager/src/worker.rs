@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::Configuration;
+use crate::export::PendingCapture;
 use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::stdio::{receive, Writer};
@@ -362,7 +363,16 @@ struct Resources {
     turn_jobs: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct Solution {
+    state: Option<String>,
+    closed: bool,
+}
+
 struct Worker<'a> {
+    solutions: BTreeMap<String, Solution>,
+    // Private candidate diffs must not enter the optional backend recording.
+    capture_backend: Arc<dyn ExecutionBackend>,
     message_selection: Option<Value>,
     manager: &'a RunManager,
     config: &'a Configuration,
@@ -410,6 +420,7 @@ pub(crate) async fn execute_claimed(
 ) -> Result<()> {
     let manager = manager.with_run_configuration(config, run_id)?;
     let directory = manager.run_directory(run_id)?;
+    let capture_backend = backend.clone();
     let mut backend = backend;
     let recording = if config.record_execution {
         match RecordingBackend::open(
@@ -439,6 +450,7 @@ pub(crate) async fn execute_claimed(
         None
     };
     let mut worker = Worker::new(&manager, config, request, backend, run_id, directory);
+    worker.capture_backend = capture_backend;
     let outcome = worker.run(root).await;
     let mut result = None;
     let mut status = RunStatus::Failed;
@@ -558,6 +570,8 @@ impl<'a> Worker<'a> {
         directory: PathBuf,
     ) -> Self {
         Self {
+            solutions: BTreeMap::new(),
+            capture_backend: backend.clone(),
             message_selection: None,
             manager,
             config,
@@ -671,6 +685,7 @@ impl<'a> Worker<'a> {
         &mut self,
         method: &str,
         context: &MutationContext,
+        backend: &Arc<dyn ExecutionBackend>,
         call: F,
     ) -> Result<Value> {
         let identity = OperationIdentity {
@@ -705,7 +720,7 @@ impl<'a> Worker<'a> {
                 };
                 let resolution = tokio::time::timeout(
                     Duration::from_millis(CALL_MS),
-                    self.backend.reconcile(self.context(), identity.clone()),
+                    backend.reconcile(self.context(), identity.clone()),
                 )
                 .await;
                 match resolution {
@@ -757,6 +772,7 @@ impl<'a> Worker<'a> {
             .mutation_call(
                 "host.reclaim_run",
                 &request.context.clone(),
+                &backend,
                 backend.reclaim_run(request),
             )
             .await;
@@ -946,7 +962,7 @@ impl<'a> Worker<'a> {
                 cancelled?;
                 return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
             }
-            result = self.mutation_call("host.prepare_root", &context, backend.prepare_root(root)) => result?,
+            result = self.mutation_call("host.prepare_root", &context, &backend, backend.prepare_root(root)) => result?,
         };
         let snapshot: Snapshot = serde_json::from_value(prepared)?;
         self.root = snapshot.state_id;
@@ -1288,7 +1304,7 @@ impl<'a> Worker<'a> {
                                 validated!(validator, &raw);
                             }
                         }
-                        self.record_event(EventSource { source: "algorithm".into(), source_sequence: event.sequence }, payload).await?;
+                        self.algorithm_event(event.sequence, payload).await?;
                         match method {
                             "plugin.completed" if stop.is_none() => {
                                 let mut result = value["params"]["result"].clone();
@@ -1463,6 +1479,136 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    async fn algorithm_event(&mut self, sequence: u64, event: EventPayload) -> Result<()> {
+        let source = EventSource {
+            source: "algorithm".into(),
+            source_sequence: sequence,
+        };
+        let algorithm = &self.request.config.algorithm;
+        if algorithm.namespace != "mcts"
+            || !algorithm
+                .parameters
+                .get("task")
+                .is_some_and(|t| t["mode"] == "generic")
+        {
+            return self.record_event(source, event).await;
+        }
+        let key = |node: &str| format!("{}:{node}:solution", self.run_id);
+        if let EventPayload::Node {
+            node_id,
+            role,
+            status,
+            parents,
+        } = &event
+        {
+            if role == "solver"
+                && status == "running"
+                && !parents.is_empty()
+                && !matches!(node_id.as_str(), "" | "root" | "author")
+            {
+                self.solutions.entry(key(node_id)).or_default();
+            }
+        }
+        if let Some(node) = crate::store::scored_node(&event) {
+            self.solutions.entry(key(node)).or_default().closed = true;
+        }
+        let Some((node, state)) = crate::store::pending_identity(&event)? else {
+            return self.record_event(source, event).await;
+        };
+        if self
+            .ledger(move |m, id| m.has_algorithm_event(id, sequence))
+            .await?
+        {
+            // The normal append path still checks for a conflicting payload.
+            return self.record_event(source, event).await;
+        }
+        let solution = self
+            .solutions
+            .get_mut(&key(node))
+            .ok_or("unknown solver node")?;
+        if solution.closed
+            || state == self.root
+            || !self.resources.states.contains(state)
+            || solution.state.as_deref() != Some(state)
+        {
+            return Err("pending snapshot does not belong to this solver".into());
+        }
+        solution.closed = true;
+        let mut branch = None;
+        let id = self.run_id.clone();
+        let capture = if self.status().await? == RunStatus::Running {
+            tokio::select! {
+                cancelled = wait_for_user_cancel(self.manager, &id) =>
+                    cancelled.map(|_| PendingCapture::Omitted("cancelled")),
+                result = self.capture_pending(state, &mut branch) => result,
+            }
+        } else {
+            Ok(PendingCapture::Omitted("cancelled"))
+        };
+        let recorded = match capture {
+            Ok(capture) => {
+                self.ledger(move |m, id| m.record_pending(id, source, event, capture))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Some(branch_id) = branch {
+            let mut context = self.mutation("pending-release");
+            context.call.timeout_ms = self.call_timeout("host.release");
+            let request = ReleaseRequest {
+                context: context.clone(),
+                branch_id: branch_id.clone(),
+            };
+            let backend = self.capture_backend.clone();
+            let released = self
+                .mutation_call("host.release", &context, &backend, backend.release(request))
+                .await?;
+            if released["released"] != true {
+                return Err("pending branch release not confirmed".into());
+            }
+            self.resources.branches.remove(&branch_id);
+            self.persist().await?;
+        }
+        recorded
+    }
+
+    async fn capture_pending(
+        &mut self,
+        state: &str,
+        branch: &mut Option<String>,
+    ) -> Result<PendingCapture> {
+        let mut context = self.mutation("pending");
+        context.call.timeout_ms = self.call_timeout("host.fork");
+        let backend = self.capture_backend.clone();
+        let inherit = !backend.capabilities().can_reset_history;
+        let request = self
+            .request
+            .config
+            .fork_request(context.clone(), state.into(), inherit);
+        let fork = match self
+            .mutation_call("host.fork", &context, &backend, backend.fork(request))
+            .await
+        {
+            Ok(value) => serde_json::from_value::<Branch>(value)?,
+            Err(e) => match e.downcast_ref::<BackendError>() {
+                Some(BackendError::Rejected { .. }) => {
+                    return Ok(PendingCapture::Omitted("fork_failed"))
+                }
+                _ => return Err(e),
+            },
+        };
+        let branch_id = branch.insert(fork.branch_id);
+        let timeout = self.call_timeout("host.diff");
+        let Ok(patch) = self
+            .product_patch(backend.as_ref(), branch_id, timeout)
+            .await
+        else {
+            return Ok(PendingCapture::Omitted("extraction_failed"));
+        };
+        let limit = self.config.export_max_bytes;
+        Ok(PendingCapture::check(patch, limit, &self.manager.secrets))
+    }
+
     async fn dispatch(&mut self, value: &Value) -> Result<Value> {
         let method = value["method"].as_str().ok_or("missing host method")?;
         let mut params = value["params"].clone();
@@ -1528,7 +1674,8 @@ impl<'a> Worker<'a> {
         macro_rules! mutation {
             ($ty:ty, $call:ident) => {{
                 let request: $ty = serde_json::from_value(params.clone())?;
-                self.mutation_call(method, &request.context.clone(), backend.$call(request))
+                let context = request.context.clone();
+                self.mutation_call(method, &context, &backend, backend.$call(request))
                     .await
             }};
         }
@@ -1561,10 +1708,20 @@ impl<'a> Worker<'a> {
                 let request = self
                     .ledger(move |manager, _| manager.fork_request(params))
                     .await?;
-                self.mutation_call(method, &request.context.clone(), backend.fork(request))
+                let context = request.context.clone();
+                self.mutation_call(method, &context, &backend, backend.fork(request))
                     .await
             }
-            "host.snapshot" => mutation!(SnapshotRequest, snapshot),
+            "host.snapshot" => {
+                let snapshot = mutation!(SnapshotRequest, snapshot)?;
+                if let Some(solution) = params["idempotency_key"]
+                    .as_str()
+                    .and_then(|key| self.solutions.get_mut(key))
+                {
+                    solution.state = snapshot["state_id"].as_str().map(str::to_owned);
+                }
+                Ok(snapshot)
+            }
             "host.agent_turn" => {
                 let allowed = [
                     "plugin_id",
@@ -1684,10 +1841,10 @@ impl<'a> Worker<'a> {
             let request = self
                 .request
                 .config
-                .fork_request(context, state.into(), true);
+                .fork_request(context.clone(), state.into(), true);
             let backend = self.backend.clone();
             let branch: Branch = serde_json::from_value(
-                self.mutation_call("host.fork", &request.context.clone(), backend.fork(request))
+                self.mutation_call("host.fork", &context, &backend, backend.fork(request))
                     .await?,
             )?;
             Some(branch.branch_id)
@@ -1695,7 +1852,9 @@ impl<'a> Worker<'a> {
             None
         };
         if let Some(branch_id) = selected {
-            let patch = self.selected_patch(&branch_id).await?;
+            let patch = self
+                .product_patch(self.backend.as_ref(), &branch_id, None)
+                .await?;
             std::str::from_utf8(&patch)?;
             let path = self.directory.join("selected.patch");
             result.changed_files = self
@@ -1721,6 +1880,7 @@ impl<'a> Worker<'a> {
                 .mutation_call(
                     "host.export_workspace",
                     &request.context.clone(),
+                    &backend,
                     backend.export_workspace(request),
                 )
                 .await?;
@@ -1732,12 +1892,16 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    async fn selected_patch(&self, branch_id: &str) -> Result<Vec<u8>> {
-        let patch = self
-            .backend
+    async fn product_patch(
+        &self,
+        backend: &dyn ExecutionBackend,
+        branch_id: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let patch = backend
             .diff(DiffRequest {
                 context: CallContext {
-                    timeout_ms: None,
+                    timeout_ms,
                     ..self.context()
                 },
                 branch_id: branch_id.into(),
@@ -1874,6 +2038,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestBackend {
+        pending_timeout: Option<u64>,
         pending_root: Option<Arc<tokio::sync::Notify>>,
         turn_recovery: Option<TurnRecovery>,
         lease: Option<LeaseRenewals>,
@@ -1916,7 +2081,7 @@ mod tests {
                     ]
                     .into()
                 } else {
-                    BTreeSet::new()
+                    [Capability::Snapshot].into()
                 },
                 network_policies: [NetworkPolicy::Offline].into(),
                 isolation: Isolation::None,
@@ -1972,11 +2137,18 @@ mod tests {
             lease.returned.store(true, Ordering::SeqCst);
             result
         }
-        async fn snapshot(&self, _: SnapshotRequest) -> BackendResult<Snapshot> {
-            unreachable!()
+        async fn snapshot(&self, request: SnapshotRequest) -> BackendResult<Snapshot> {
+            Ok(Snapshot {
+                state_id: request.context.idempotency_key,
+                expires_at: "2099-01-01T00:00:00Z".into(),
+            })
         }
-        async fn fork(&self, _: ForkRequest) -> BackendResult<Branch> {
-            assert!(self.large_payloads);
+        async fn fork(&self, request: ForkRequest) -> BackendResult<Branch> {
+            if !self.large_payloads {
+                assert_eq!(request.context.call.timeout_ms, self.pending_timeout);
+                assert!(request.parent_state_id.ends_with(":solution"));
+                assert_eq!(request.network_policy, NetworkPolicy::Offline);
+            }
             Ok(Branch {
                 branch_id: "fork".into(),
             })
@@ -2032,8 +2204,10 @@ mod tests {
                 written_bytes: bytes.len() as u64,
             })
         }
-        async fn release(&self, _: ReleaseRequest) -> BackendResult<Released> {
-            unreachable!()
+        async fn release(&self, request: ReleaseRequest) -> BackendResult<Released> {
+            assert_eq!(request.context.call.timeout_ms, self.pending_timeout);
+            assert_eq!(request.branch_id, "fork");
+            Ok(Released { released: true })
         }
         fn take_turn_activity(&self, job_id: &str) -> Option<TurnActivity> {
             (self.large_payloads && job_id == "selector").then(|| TurnActivity {
@@ -2087,7 +2261,7 @@ mod tests {
             Ok(OperationResolution::Unknown)
         }
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
-            assert_eq!(r.context.timeout_ms, None);
+            assert_eq!(r.context.timeout_ms, self.pending_timeout);
             Ok(Content {
                 content: format!(
                     "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
@@ -3134,6 +3308,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 .mutation_call(
                     "host.agent_turn",
                     &context,
+                    &worker.backend.clone(),
                     std::future::ready(Ok(JobReceipt {
                         job_id: "recovered-job".into(),
                         status: Accepted::Accepted,
@@ -3220,8 +3395,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         Ok((python, site))
     }
 
-    #[tokio::test]
-    async fn delivery_failure_preserves_the_selected_product_patch() {
+    fn patch_fixture() -> (tempfile::TempDir, RunManager, Configuration, String) {
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
@@ -3251,6 +3425,188 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             "python_executable":python,
         }))
         .unwrap();
+        (directory, manager, config, run_id)
+    }
+
+    fn stage(node: &str, state: &str) -> EventPayload {
+        EventPayload::Extension {
+            namespace: "mcts".into(),
+            version: "1".into(),
+            schema: "urn:xgovernor:mcts:events:1".into(),
+            name: "node_stage".into(),
+            data: json!({"stage":"pending_score","node_id":node,"state_ref":state}),
+        }
+    }
+
+    async fn snapshot(worker: &mut Worker<'_>, node: &str, seq: u64) -> Result<String> {
+        let event = EventPayload::Node {
+            node_id: node.into(),
+            role: "solver".into(),
+            status: "running".into(),
+            parents: vec!["root".into()],
+        };
+        worker.algorithm_event(seq, event).await?;
+        let key = format!("{}:{node}:solution", worker.run_id);
+        worker.resources.branches.insert(node.into());
+        worker
+            .dispatch(&json!({"method":"host.snapshot","params":{
+                "run_id":worker.run_id,"plugin_id":"mcts","branch_id":node,"idempotency_key":key
+            }}))
+            .await?;
+        Ok(key)
+    }
+
+    #[tokio::test]
+    async fn pending_patch_survives_worker_death_and_reclamation() -> Result<()> {
+        if let Ok(settings) = std::env::var("PENDING_TEST_CONFIG") {
+            let config: Configuration = serde_json::from_str(&settings)?;
+            let manager = RunManager::open(&config.runs_dir, vec![])?;
+            let id = std::env::var("PENDING_TEST_ID")?;
+            let mut worker = Worker::new(
+                &manager,
+                &config,
+                manager.claim(&id)?,
+                Arc::new(TestBackend::default()),
+                &id,
+                manager.run_directory(&id)?,
+            );
+            worker.root = "root".into();
+            let state = snapshot(&mut worker, "root/c1", 1).await?;
+            worker.algorithm_event(2, stage("root/c1", &state)).await?;
+            assert!(!worker.resources.branches.contains("fork"));
+            assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
+            unsafe { libc::raise(libc::SIGKILL) };
+            unreachable!()
+        }
+        let (dir, manager, config, id) = patch_fixture();
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "worker::tests::pending_patch_survives_worker_death_and_reclamation",
+            ])
+            .env("PENDING_TEST_CONFIG", serde_json::to_string(&config)?)
+            .env("PENDING_TEST_ID", &id)
+            .status()
+            .await?;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        manager.reconcile_interruption(&id)?;
+        let out = dir.path().join("candidate.json");
+        RunManager::open_read_only(dir.path())?.export_pending(&id, "root/c1", &out, None)?;
+        let candidate: Value = serde_json::from_slice(&std::fs::read(out)?)?;
+        assert_eq!(candidate["patch"], PRODUCT_PATCH);
+        for name in ["selection.json", "selected.patch", "workspace.tar"] {
+            assert!(!manager.run_directory(&id)?.join(name).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_snapshots_are_bound_once_and_removed_by_scoring() -> Result<()> {
+        let (dir, manager, mut config, id) = patch_fixture();
+        config.limits.host_operation_timeout_ms = Some(5_000);
+        let mut w = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            Arc::new(TestBackend {
+                pending_timeout: config.limits.host_operation_timeout_ms,
+                ..Default::default()
+            }),
+            &id,
+            manager.run_directory(&id)?,
+        );
+        let a = snapshot(&mut w, "a", 1).await?;
+        let b = snapshot(&mut w, "b", 2).await?;
+        for node in ["root", "author", "b"] {
+            assert!(w.algorithm_event(3, stage(node, &a)).await.is_err());
+        }
+        w.algorithm_event(3, stage("a", &a)).await?;
+        w.algorithm_event(4, stage("b", &b)).await?;
+        let mutations = w.next_key;
+        w.algorithm_event(3, stage("a", &a)).await?;
+        assert!(w.algorithm_event(3, stage("b", &b)).await.is_err());
+        let evaluation = EventPayload::Extension {
+            namespace: "mcts".into(),
+            version: "1".into(),
+            schema: "urn:xgovernor:mcts:events:1".into(),
+            name: "evaluation".into(),
+            data: json!({"node_id":"a","purpose":"solver","score":0,"revision":0,"feedback":""}),
+        };
+        w.algorithm_event(5, evaluation).await?;
+        w.algorithm_event(3, stage("a", &a)).await?;
+        assert_eq!(w.next_key, mutations);
+        let db = rusqlite::Connection::open(dir.path().join("runs.sqlite"))?;
+        let remaining: String = db.query_row(
+            "SELECT group_concat(node_id) FROM pending_candidates",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining, "b");
+        w.algorithm_event(
+            6,
+            EventPayload::Score {
+                node_id: "b".into(),
+                metrics: BTreeMap::new(),
+                evaluation_version: "v1".into(),
+            },
+        )
+        .await?;
+        manager.finish(&id, RunStatus::Failed, CleanupStatus::Complete, None)?;
+        for node in ["a", "b"] {
+            assert!(manager
+                .export_pending(&id, node, &dir.path().join(node), None)
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_capture_rejects_unusable_patches_without_rewriting_them() {
+        for (text, limit, reason) in [
+            ("", None, "empty"),
+            ("+password=example", None, "sensitive"),
+            ("+change", Some(6), "size_limit"),
+        ] {
+            let capture = PendingCapture::check(text.as_bytes().to_vec(), limit, &[]);
+            assert!(matches!(capture, PendingCapture::Omitted(r) if r == reason));
+        }
+    }
+
+    #[test]
+    fn candidate_insert_failure_rolls_back_the_event() -> Result<()> {
+        let (dir, manager, _, id) = patch_fixture();
+        manager.claim(&id)?;
+        let db = rusqlite::Connection::open(dir.path().join("runs.sqlite"))?;
+        db.execute_batch(
+            "CREATE TRIGGER reject AFTER INSERT ON pending_candidates
+            BEGIN SELECT RAISE(FAIL, 'write failure'); END;",
+        )?;
+        let source = EventSource {
+            source: "algorithm".into(),
+            source_sequence: 1,
+        };
+        assert!(manager
+            .record_pending(
+                &id,
+                source,
+                stage("a", "s"),
+                PendingCapture::Omitted("empty")
+            )
+            .is_err());
+        assert!(!manager.has_algorithm_event(&id, 1)?);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pending_candidates", [], |r| r
+                .get::<_, u64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delivery_failure_preserves_the_selected_product_patch() {
+        let (_directory, manager, mut config, run_id) = patch_fixture();
+        config.limits.host_operation_timeout_ms = Some(5_000);
+        let backend = Arc::new(TestBackend::default());
         let mut worker = Worker::new(
             &manager,
             &config,
