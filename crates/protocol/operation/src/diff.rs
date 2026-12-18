@@ -128,7 +128,10 @@ fn text_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         Vec::new()
     } else {
-        text.lines().collect()
+        // Keep each line's terminator: `str::lines` drops `\n`/`\r\n`, so a
+        // change that only adds or removes the final newline, or switches
+        // between LF and CRLF, would otherwise look like an identical file.
+        text.split_inclusive('\n').collect()
     }
 }
 
@@ -169,6 +172,20 @@ mod tests {
         let (additions, deletions) = line_change_counts(&before, &after);
         assert_eq!(additions, 1);
         assert_eq!(deletions, 1);
+    }
+
+    #[test]
+    fn trailing_newline_only_change_is_reported() {
+        assert_eq!(line_change_counts("a\n", "a"), (1, 1));
+        assert_eq!(line_change_counts("a", "a\n"), (1, 1));
+        let delta = FileChangeDelta::from_contents("a.txt", Some("a\n"), Some("a"))
+            .expect("a trailing-newline change is a real change");
+        assert_eq!((delta.additions, delta.deletions), (1, 1));
+    }
+
+    #[test]
+    fn line_ending_change_is_reported() {
+        assert_eq!(line_change_counts("a\n", "a\r\n"), (1, 1));
     }
 
     #[test]
