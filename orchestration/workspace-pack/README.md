@@ -1,50 +1,42 @@
-# Workspace packages
+# 工作区打包
 
-`orchestration-workspace-pack` prepares a bounded snapshot of a Git working tree on Linux. It is a library; callers supply the repository root and a `BackendTarget` identifying the provider and its non-secret configuration fingerprint. It does not upload files or start runs.
+`orchestration-workspace-pack` 用于在 Linux 上为 Git 工作树准备受限快照。它是一个库：调用方提供仓库根目录和标识提供方及其非涉密配置指纹的 `BackendTarget`；本库本身不上传文件，也不启动运行。
 
-`prepare` includes tracked files' current contents and nonignored untracked files. It omits Git history and `.git`, preserves executable bits, and emits an uncompressed tar. Deleted tracked files are reported as omitted. Git must be installed. Inventory supports SHA-1 and SHA-256 indexes. It uses the repository index,
-`.git/info/exclude` and working-tree `.gitignore` rules in a private temporary
-directory. It does not use host-wide Git configuration or excludes. Paths
-must be UTF-8 and representable in USTAR. Unsupported paths fail preparation, without returning a partial package.
+`prepare` 会纳入已跟踪文件的当前内容和未被忽略的未跟踪文件，省略 Git 历史与 `.git`，保留可执行权限位，并生成未压缩的 tar 归档；已删除的跟踪文件会记入省略项。运行环境须已安装 Git。文件清点支持 SHA-1 和 SHA-256 索引，并在私有临时目录中依据仓库索引、`.git/info/exclude` 与工作树 `.gitignore` 规则筛选，不使用宿主机全局 Git 配置或全局忽略文件。路径必须为 UTF-8 且能用 USTAR 表示；不支持的路径会导致准备失败，且不返回残缺工作区包。
 
-The immutable `PreparedPack` owns its archive in memory. `manifest()` exposes structured file records, byte totals, excluded paths with reasons, warnings, target and archive SHA-256. Present the complete manifest, including exclusions and the fact that a remote provider receives the code. Only after explicit consent, store `Confirmation { binding_sha256: pack.binding_sha256()? }`. This digest binds the complete manifest, archive SHA-256 and target. It is a content binding, not an authentication token or a consent UI.
+不可变的 `PreparedPack` 在内存中持有归档内容。`manifest()` 暴露结构化的文件记录、字节总数、带原因的排除路径、警告、目标以及归档 SHA-256。调用方应向用户展示完整清单（含排除项以及代码将被发送到远程提供方这一事实），仅在获得明确同意后保存 `Confirmation { binding_sha256: pack.binding_sha256()? }`。该摘要将完整清单、归档 SHA-256 和目标绑定在一起，是内容绑定凭证，而非鉴权令牌或用户同意界面。
 
-Immediately before sending, call `validated_bytes(&confirmation, &target)` and upload the returned byte slice directly. A changed target, manifest, archive or working tree invalidates confirmation. Repackage and ask again; do not automatically accept changes. Writers must stop during packaging and confirmation: before/after scans and descriptor metadata checks detect ordinary changes but cannot guarantee an atomic repository-wide snapshot against an adversarial writer. Dropping the package releases its memory; the caller owns any copies it makes.
+发送前须立即调用 `validated_bytes(&confirmation, &target)` 并直接上传返回的字节切片。目标、清单、归档或工作树任一发生变化都会令确认失效，此时必须重新打包并再次征求同意，不得自动接受变更。打包与确认期间写操作应当停止：前后扫描和描述符元数据检查能发现常规修改，但无法对抗恶意并发写入实现跨整个仓库的原子快照。释放 `PreparedPack` 即释放其内存；调用方自行管理其创建的任何副本。
 
-For a deployment-scoped upload, use `prepare_scoped` with an absolute allowed
-root and repository path. Save the returned `RootIdentity` with the preview
-and pass it back on confirmation and in the worker. Both directories must
-have the same device and inode before inventory and content reads begin. For
-a linked Git worktree, choose an allowed root that contains both the checkout
-and its Git administration directories.
+对于限定部署根目录的上传，请使用 `prepare_scoped` 并传入绝对路径的允许根目录和仓库路径，将返回的 `RootIdentity` 随预览一起保存，并在确认阶段及 worker 中传回。清点与读取内容前会校验两个目录的设备号和 inode 一致。对于链接型 Git worktree，所选允许根目录必须同时包含该检出目录及其 Git 管理目录。
 
 ## Rules and bounds
 
-| Input | Handling |
+| 输入 | 处理方式 |
 | --- | --- |
-| Ignored untracked file | Omit; tracked files remain candidates even if ignored |
-| Sensitive path | Block and report; ordinary confirmation cannot include it |
-| Any symlink, including outside, absolute or cyclic targets | Block without dereferencing; intermediate directories also use `O_NOFOLLOW` |
-| Submodule/gitlink | Include checked-out files recursively under the same rules; report uninitialized paths for confirmation |
-| LFS pointer | Block; no automatic download |
-| Binary containing NUL | Include unchanged and warn; this is a heuristic, not a complete binary classifier |
-| File larger than 5 MiB | Include and warn |
-| Configured file, content, archive, or file-count limit exceeded | Reject the package and report the parameter, limit, and actual size or count |
+| 被忽略的未跟踪文件 | 省略；已跟踪文件即使命中忽略规则仍保留为候选 |
+| 敏感路径 | 拦截并报告；常规确认无法将其纳入 |
+| 任意符号链接（包括指向外部、绝对路径或循环目标） | 拦截且不解引用；中间目录同样使用 `O_NOFOLLOW` |
+| 子模块 / gitlink | 对已检出的文件按相同规则递归纳入；报告未初始化路径供确认 |
+| LFS 指针 | 拦截，不自动下载 |
+| 含 NUL 字节的二进制文件 | 原样纳入并发出警告（此为启发式检测，并非完备二进制分类器） |
+| 大于 5 MiB 的文件 | 纳入并发出警告 |
+| 超出配置的单文件、内容、归档或文件数上限 | 拒绝打包并报告对应参数、上限及实际大小或数量 |
 
-See [workspace limits](../../docs/configuration.md#工作区限制) for upload and diff quotas.
+上传与差异配额见[工作区限制](../../docs/configuration.md#工作区限制)。
 
-Sensitive rules match `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `credentials`, `credentials.json`, `application_default_credentials.json` at any depth; any `.ssh`, `.aws`, `.azure`, `.gcloud` directory and root `.config/gcloud`; extensions `.pem`, `.key`, `.p12`, `.pfx` without case sensitivity. These rules also block benign examples such as `.env.example`. Prepare a safe replacement rather than bypassing the rule. Missing required files make the resulting snapshot unsuitable for the task, even when the user accepts the displayed exclusions.
+敏感路径规则匹配任意深度的 `.env`、`.env.*`、`id_rsa`、`id_ed25519`、`credentials`、`credentials.json`、`application_default_credentials.json`，任意 `.ssh`、`.aws`、`.azure`、`.gcloud` 目录及根目录下的 `.config/gcloud`，以及不区分大小写的 `.pem`、`.key`、`.p12`、`.pfx` 扩展名。这些规则也会拦截 `.env.example` 等无害示例文件——请准备安全替代文件，而非绕过规则。即便用户接受了展示的排除项，缺失必需文件也可能导致生成的快照无法完成任务。
 
-Path rules **do not replace content secret scanning**. Omitting history removes historical-only secrets; secrets in current files, patches, backups and logs with innocuous names can still leave the machine. No content scanner or guarantee of secret-free output is provided.
+路径规则**不能替代内容密钥扫描**。省略 Git 历史仅移除仅存在于历史中的密钥；文件名无害的当前文件、补丁、备份和日志中的密钥仍可能离开本机。本库不提供内容扫描器，也不保证输出绝对不含密钥。
 
-## Sandbox extraction
+## 沙箱解压
 
-`EXTRACT_SCRIPT` embeds [scripts/extract.py](scripts/extract.py). On Linux with Python 3.11+ and libc `renameat2`, execute:
+`EXTRACT_SCRIPT` 内嵌了 [scripts/extract.py](scripts/extract.py)。在具备 Python 3.11+ 和 libc `renameat2` 的 Linux 环境中按如下方式执行：
 
 ```text
 python3 extract.py <archive.tar> <new-destination> <expected-archive-sha256>
 ```
 
-Pass arguments as separate process arguments. The destination's parent must already exist and be controlled by the caller. The destination must not exist. The expected digest must come from the confirmed manifest. The script reads a bounded regular archive without following a symlink, verifies its digest, validates all members, writes a fresh private sibling directory, then atomically publishes it with `RENAME_NOREPLACE`. It rejects absolute/parent paths, links, special files, duplicate paths, file/ancestor collisions and the same count/byte caps. It uses directory descriptors and `O_NOFOLLOW` for every output path; modes are reduced to 0644/0755, with no ownership or special-mode restoration. On failure it removes its staging directory and preserves any existing destination. If atomic no-replace publication is unavailable, it fails instead of using a weaker fallback.
+请将参数作为独立的进程参数传递。目标路径的父目录必须已存在且由调用方控制，目标路径本身必须不存在，预期摘要必须来自已确认的清单。脚本在不跟随符号链接的前提下读取受限普通归档文件、校验其摘要、检查所有成员，在私有同级临时目录中写出内容，再用 `RENAME_NOREPLACE` 原子发布。脚本拒绝绝对路径、父级路径穿越、链接、特殊文件、重复路径、文件/祖先路径冲突以及超出相同数量/字节上限的归档；所有输出路径均使用目录描述符和 `O_NOFOLLOW`，文件权限统一收敛为 `0644`/`0755`，不恢复属主或特殊权限位。失败时移除暂存目录并保留任何既有目标。若系统不支持原子不覆盖发布，脚本直接失败而不退化为较弱方案。
 
-The archive and script are not deleted by the extraction library. Their retention and transport belong to the caller. Do not run concurrently with hostile processes sharing the same operating-system user; filesystem permissions cannot isolate that identity.
+解压库不会删除归档文件与脚本，其保留和传输由调用方负责。切勿与共享同一操作系统用户的恶意进程并发运行；文件系统权限无法隔离同一用户身份。

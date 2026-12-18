@@ -1,14 +1,8 @@
-# Transitional dependencies
+# 过渡期依赖
 
-The xiaoO adapter launches the external `xiaoo acp` subcommand and communicates
-with it over ACP v1 on stdio. See the [xiaoO ACP adapter setup](../platform/agents/xiaoo/README.md).
+xiaoO 适配器通过 stdio 启动外部 `xiaoo acp` 子命令，并使用 ACP v1 与其通信。配置方式见 [xiaoO ACP 适配器说明](../platform/agents/xiaoo/README.md)。
 
-For OpenCode, install `xg-opencode-acp` alongside `xg-go` and make sure
-`opencode` is on your `PATH`. The `xg-go` package includes the adapter.
+使用 OpenCode 时，将 `xg-opencode-acp` 与 `xg-go` 安装在一起，并确保 `opencode` 在 `PATH` 中。`xg-go` 安装包已内置该适配器。
 
-The adapters use `platform/agents/support` for the host bridge and execution
-context.
-The xiaoO adapter's test-only dependencies are `platform/execution`,
-`platform/sandbox`, and `platform/contracts/sandbox`. Its stdio tests use a
-fixture process, and its Docker integration test requires a `xiaoo` build with the ACP subcommand. Adapter tests use
-`platform/sandbox` to exercise backend integration.
+适配器通过 `platform/agents/support` 使用宿主桥接与执行上下文。
+xiaoO 适配器的仅测试依赖包括 `platform/execution`、`platform/sandbox` 和 `platform/contracts/sandbox`。其 stdio 测试使用夹具进程，Docker 集成测试需要带 ACP 子命令的 `xiaoo` 构建。适配器测试借助 `platform/sandbox` 验证后端集成。

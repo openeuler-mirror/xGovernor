@@ -1,23 +1,9 @@
-# Execution backend compatibility
+# 执行后端兼容性测试
 
-The library exports one async case for each execution capability and one for
-unknown outcomes. Backend integration tests construct `Fixture` with a fresh
-run, an immutable root snapshot, an allowed workspace-relative test path and
-commands for their environment, then call these cases with their backend.
-Each case owns the resources it creates; use a separate run per case and reclaim
-the run after the case, including when assertions fail. Tests require all ten
-capabilities and the fixture's network policy to be advertised.
+本测试库为每项执行能力各导出一个异步用例，并额外提供一个结果未知（`outcome_unknown`）用例。后端集成测试需构造 `Fixture`——包含全新运行、不可变根快照、允许写入的工作区相对测试路径以及适配目标环境的命令——然后使用被测后端调用这些用例。每个用例负责其创建的资源；请为每个用例使用独立运行，并在用例结束后（包括断言失败时）回收该运行。测试要求后端声明全部十项能力以及夹具指定的网络策略。
 
-`outcome_unknown` requires the fixture to lose the first fork response **after
-the fork takes effect**. Reconciliation must eventually return that original
-branch. The hook is supplied by the backend integration test, not this library.
-It must not turn an actual failure into simulated success.
+`outcome_unknown` 要求夹具在**分叉已经生效之后**丢失首次分叉响应，对账最终必须返回最初创建的那条分支。该钩子由后端集成测试提供，而非本库实现，且绝不能把真实失败伪装成模拟成功。
 
-Commands must finish within the fixture timeout: `exec_argv` prints
-`compat-exec` and exits 7; `cancellable_argv` stays active until cancelled.
-`turn_input` asks the Agent to emit nonempty output. The root is quiescent and
-allows writing `test_path`. This suite checks interface behavior; provider
-network enforcement, process-tree stopping and joint snapshot guarantees also
-need the platform's real environment/Agent integration evidence.
+命令必须在夹具超时内结束：`exec_argv` 输出 `compat-exec` 并以退出码 7 退出；`cancellable_argv` 持续运行直至被取消。`turn_input` 要求 Agent 输出非空内容。根节点需处于静默状态并允许写入 `test_path`。本套件只验证接口行为；提供方的网络策略强制执行、进程树终止以及联合快照保障还需由平台侧的真实环境/Agent 集成证据来验证。
 
-The worktree, E2B and Docker integration tests call these shared cases.
+worktree、E2B 和 Docker 集成测试均调用这套共享用例。

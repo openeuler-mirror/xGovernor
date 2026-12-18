@@ -1,217 +1,88 @@
-# xGovernor Pi bridge: wire contract
+# xGovernor Pi 桥接：线协议契约
 
-This is the contract `index.ts` (this extension) and `platform/agents/pi/src/bridge.rs`
-(the Rust HTTP server on the other end) both implement. **No changes were made
-to the contract as originally specified** — `platform/agents/pi/src/bridge.rs`
-already implements and has passing tests (`platform/agents/pi/src/bridge.rs`'s
-`#[cfg(test)] mod tests`) against exactly the 8 endpoints and field shapes
-below, confirmed by reading that file while building this extension. Where
-this extension had to make a judgment call not fully pinned down by the wire
-shapes themselves, that is called out under "Implementation notes" — those
-are choices made *within* the contract, not changes *to* it.
+本文档定义 `index.ts`（本扩展）与 `platform/agents/pi/src/bridge.rs`（另一端的 Rust HTTP 服务）共同实现的契约。**原有契约未做任何变更**——在编写本扩展时已通过阅读 `platform/agents/pi/src/bridge.rs` 确认，该文件已完整实现下文全部 8 个端点及字段形态，并通过其自身的单元测试（`#[cfg(test)] mod tests`）。凡线协议形态本身未完全锁死、需要本扩展自行裁量的细节，均在「实现说明」中列出——这些属于契约**之内**的实现选择，而非对契约的修改。
 
-## Environment variables
+## 环境变量
 
-Set by `platform/agents/pi::PiRuntime::start` on the spawned `pi --mode rpc`
-child process. All three are required; `index.ts` throws a clear startup
-error if any are missing.
+由 `platform/agents/pi::PiRuntime::start` 在拉起 `pi --mode rpc` 子进程时设置。三个变量均为必填，任一缺失时 `index.ts` 会在启动阶段抛出明确错误。
 
-| Variable | Meaning |
+| 变量 | 说明 |
 |---|---|
-| `XGOVERNOR_BRIDGE_URL` | Base URL of the bridge, e.g. `http://127.0.0.1:54321` |
-| `XGOVERNOR_BRIDGE_TOKEN` | Bearer token for this session; sent as `Authorization: Bearer <token>` on every request |
-| `XGOVERNOR_WORKSPACE_ROOT` | Opaque path string used as the `basePath`/`cwd` passed to every Pi tool factory, so the LLM's relative paths resolve correctly before being sent to the bridge |
+| `XGOVERNOR_BRIDGE_URL` | 桥接服务基地址，例如 `http://127.0.0.1:54321` |
+| `XGOVERNOR_BRIDGE_TOKEN` | 本次会话的 Bearer 令牌；每次请求以 `Authorization: Bearer <token>` 发送 |
+| `XGOVERNOR_WORKSPACE_ROOT` | 传给各个 Pi 工具工厂作为 `basePath`/`cwd` 的不透明路径字符串，确保 LLM 传入的相对路径在发往桥接服务前正确解析 |
 
-## Endpoints
+## 端点
 
-All endpoints are `POST`, JSON request/response bodies, binary content
-base64-encoded. Non-2xx responses use `{"error": {"kind": string, "message": string}}`.
-`index.ts`'s `BridgeClient.post()` turns any non-2xx response into a thrown
-`Error` whose message includes both `kind` and `message`.
-Tool requests require non-empty `x-xgovernor-turn` and
-`x-xgovernor-operation` headers. The authenticated workspace-root lookup
-is available during startup.
+所有端点均使用 `POST` 与 JSON 请求/响应体，二进制内容采用 base64 编码。非 2xx 响应统一返回 `{"error": {"kind": string, "message": string}}`；`index.ts` 中的 `BridgeClient.post()` 会将任何非 2xx 响应转换为抛出的 `Error`，消息同时包含 `kind` 和 `message`。工具请求必须携带非空的 `x-xgovernor-turn` 和 `x-xgovernor-operation` 请求头。启动阶段可调用经鉴权的工作区根路径查询接口。
 
 ### `POST /v1/workspace-root`
-No body. Response: `{"path": string}`. Implemented for completeness /
-potential debugging use; not called during normal operation since
-`XGOVERNOR_WORKSPACE_ROOT` already supplies the same value directly.
+无请求体。响应：`{"path": string}`。为保持接口完整性及便于调试而实现；正常运行期间不会调用，因为 `XGOVERNOR_WORKSPACE_ROOT` 已直接提供相同的值。
 
 ### `POST /v1/stat`
-Request: `{"path": string}`
-Response: `{"exists": boolean, "kind": "file"|"directory"|"symlink"|"other"|null, "size_bytes": number|null, "modified_at_ms": number|null}`
+请求：`{"path": string}`
+响应：`{"exists": boolean, "kind": "file"|"directory"|"symlink"|"other"|null, "size_bytes": number|null, "modified_at_ms": number|null}`
 
 ### `POST /v1/read`
-Request: `{"path": string}`
-Response: `{"content_base64": string}`
+请求：`{"path": string}`
+响应：`{"content_base64": string}`
 
 ### `POST /v1/write`
-Request: `{"path": string, "content_base64": string, "mode": "create"|"overwrite"|"atomic_overwrite"}`
-Response: `{"path": string}`
+请求：`{"path": string, "content_base64": string, "mode": "create"|"overwrite"|"atomic_overwrite"}`
+响应：`{"path": string}`
 
 ### `POST /v1/mkdir`
-Request: `{"path": string}`
-Response: `{}`. Recursive (matches `platform_contracts_operation::OperationFileSystem::create_dir_all`, confirmed in `bridge.rs`'s `mkdir_handler`).
+请求：`{"path": string}`
+响应：`{}`。递归创建目录（对应 `platform_contracts_operation::OperationFileSystem::create_dir_all`，已在 `bridge.rs` 的 `mkdir_handler` 中确认）。
 
 ### `POST /v1/exec`
-Request: `{"command": string, "args": string[], "cwd": string|null, "env": Record<string,string>|null, "timeout_ms": number|null, "shell": string|null}`
-Response: `{"stdout_base64": string, "stderr_base64": string, "exit_code": number|null, "timed_out": boolean}`
+请求：`{"command": string, "args": string[], "cwd": string|null, "env": Record<string,string>|null, "timeout_ms": number|null, "shell": string|null}`
+响应：`{"stdout_base64": string, "stderr_base64": string, "exit_code": number|null, "timed_out": boolean}`
 
 ### `POST /v1/glob`
-Request: `{"pattern": string, "base_dir": string|null, "limit": number|null}`
-Response: `{"paths": string[]}`
+请求：`{"pattern": string, "base_dir": string|null, "limit": number|null}`
+响应：`{"paths": string[]}`
 
 ### `POST /v1/grep`
-Request: `{"query": string, "base_dir": string, "include": string|null, "mode": "files_with_matches"|"content"|"count", "head_limit": number|null}`
-Response: `{"entries": string[]}`
+请求：`{"query": string, "base_dir": string, "include": string|null, "mode": "files_with_matches"|"content"|"count", "head_limit": number|null}`
+响应：`{"entries": string[]}`
 
-## Implementation notes (choices made within the contract, not changes to it)
+## 实现说明（契约之内的选择，非契约变更）
 
-These were resolved by reading `platform/agents/pi/src/bridge.rs` and the
-`platform-contracts-operation`/`backend` crates it delegates to (`crates/platform-contracts-operation/src/capability/{exec,filesystem,search}.rs`,
-`platform/sandbox/src/local/exec.rs`), not guessed blind:
+以下结论均来自阅读 `platform/agents/pi/src/bridge.rs` 及其委托的 `platform-contracts-operation`/`backend` crate（`crates/platform-contracts-operation/src/capability/{exec,filesystem,search}.rs`、`platform/sandbox/src/local/exec.rs`），并非凭空猜测：
 
-1. **`/v1/exec`'s `command`/`args`/`shell` split.** Pi's `BashOperations.exec`
-   hands this extension a single full shell command-line string (e.g.
-   `"ls -la | grep foo && echo done"`), not a program + argv. This extension
-   always sends `command: <full line>`, `args: []`, `shell: "bash"` —
-   confirmed to be exactly how `platform_contracts_operation::capability::exec::ExecRequest`
-   is already used elsewhere in this codebase, e.g.
-   `platform/sandbox/src/local/exec.rs`'s own tests
-   (`command: command.to_string(), args: vec![], shell: Some("bash".to_string())`).
+1. **`/v1/exec` 的 `command`/`args`/`shell` 拆分方式。** Pi 的 `BashOperations.exec` 传给本扩展的是单条完整 shell 命令行字符串（例如 `"ls -la | grep foo && echo done"`），而不是程序名加参数数组。本扩展统一发送 `command: <完整命令行>`、`args: []`、`shell: "bash"`——与仓内其他位置使用 `platform_contracts_operation::capability::exec::ExecRequest` 的方式完全一致（例如 `platform/sandbox/src/local/exec.rs` 的测试：`command: command.to_string(), args: vec![], shell: Some("bash".to_string())`）。
 
-2. **Bash execution is not truly streamed.** `/v1/exec` is a single blocking
-   HTTP round trip — the bridge only returns once the command has finished.
-   Pi's `BashOperations.exec` wants an `onData` callback invoked as output
-   streams in; this extension instead calls `onData` at most twice (once
-   with the complete stdout buffer, once with the complete stderr buffer)
-   after the bridge responds. Live/interactive output is not visible to the
-   LLM until the command completes. This is a known limitation, not
-   something fixable purely on the extension side — true streaming would
-   need a different transport (e.g. SSE/chunked) on `/v1/exec`, which is out
-   of scope here.
+2. **Bash 执行并非真正流式输出。** `/v1/exec` 是一次阻塞式 HTTP 往返，桥接服务在命令结束后才返回。Pi 的 `BashOperations.exec` 期望在输出产生时持续触发 `onData` 回调；本扩展改为在桥接响应返回后最多调用两次 `onData`（完整 stdout 一次、完整 stderr 一次）。命令结束前 LLM 看不到实时/交互输出。这是已知限制，无法仅在扩展侧解决——真正流式输出需要为 `/v1/exec` 引入不同传输方式（如 SSE/分块传输），超出本文范围。
 
-3. **`write`/`edit`'s write mode is always `"atomic_overwrite"`.** Pi's
-   `WriteOperations`/`EditOperations` interfaces don't tell the extension
-   whether a given `writeFile()` call is creating a new file or overwriting
-   an existing one — both call the same method the same way. `atomic_overwrite`
-   is a safe default for both cases (it still creates the file if absent).
+3. **`write`/`edit` 的写入模式始终为 `"atomic_overwrite"`。** Pi 的 `WriteOperations`/`EditOperations` 接口不会告知扩展某次 `writeFile()` 调用是新建还是覆盖已有文件，两者调用方式完全相同。`atomic_overwrite` 对两种情况均安全（文件不存在时同样会创建）。
 
-4. **`ls`'s directory listing has no dedicated endpoint.** There is no
-   `readdir`/`list_dir` capability anywhere in this contract, and — more
-   fundamentally — none in `platform_contracts_operation::capability::filesystem::OperationFileSystem`
-   either (it only has `stat`, `read_bytes`, `write_bytes`, `create_dir_all`,
-   `temp_path`). Adding one would mean adding a new capability across every
-   backend implementation (local, e2b), which is well outside this
-   TypeScript-only piece of work. Instead, `LsOperations.readdir` is
-   synthesized via `POST /v1/glob` with `pattern: "*"` scoped to the target
-   directory, taking the basename of each returned path. This assumes the
-   bridge's glob implementation treats a bare `"*"` the way shell globs
-   conventionally do (matches within one path segment, does not cross `/`).
-   If that assumption doesn't hold, `ls` may show extra/duplicate entries
-   from nested directories — not a crash, but worth confirming against the
-   real backend implementation. **Flagging this explicitly for the Rust
-   side**: either guarantee non-recursive `"*"` semantics, or consider adding
-   a dedicated list-directory endpoint later.
+4. **`ls` 的目录列举没有专用端点。** 本契约以及更底层的 `platform_contracts_operation::capability::filesystem::OperationFileSystem` 均未提供 `readdir`/`list_dir` 能力（后者仅有 `stat`、`read_bytes`、`write_bytes`、`create_dir_all`、`temp_path`）。新增该能力需要同步修改所有后端实现（local、e2b），超出纯 TypeScript 扩展的范围。因此 `LsOperations.readdir` 通过向目标目录发起 `pattern: "*"` 的 `POST /v1/glob` 并取每条返回路径的 basename 来合成。这假设桥接服务的 glob 实现遵循常规 shell glob 语义（`"*"` 仅匹配单级路径段、不跨 `/`）。若该假设不成立，`ls` 可能显示嵌套目录中的额外或重复条目——不会崩溃，但值得对照真实后端实现确认。**在此明确提示 Rust 侧**：要么保证 `"*"` 的非递归语义，要么考虑后续增加专用的目录列举端点。
 
-5. **`find`'s `ignore` list is filtered client-side.** Pi's `FindOperations.glob`
-   is always called with an `ignore: string[]` option (e.g. `.git`,
-   `node_modules`), but `platform_contracts_operation::capability::search::GlobRequest`
-   has no `ignore` field and the wire contract's `/v1/glob` request has no
-   equivalent either. This extension fetches results from `/v1/glob` and
-   filters out any path matching an ignore pattern using a small local
-   glob-to-regex matcher (supports `*`, `**`, `?`; no brace/character-class
-   expansion). This is best-effort and may be less efficient than
-   server-side filtering for large trees, but requires no contract change.
+5. **`find` 的 `ignore` 列表在客户端侧过滤。** Pi 的 `FindOperations.glob` 调用时总会传入 `ignore: string[]` 选项（如 `.git`、`node_modules`），但 `platform_contracts_operation::capability::search::GlobRequest` 与线协议 `/v1/glob` 均无对应字段。本扩展先从 `/v1/glob` 拉取结果，再用轻量本地 glob 转正则匹配器过滤命中的忽略模式（支持 `*`、`**`、`?`，不支持花括号或字符类展开）。这属于尽力而为的方案，在大型目录树下效率不如服务端过滤，但无需修改契约。
 
-6. **`read`'s image MIME detection is a pure client-side heuristic**
-   (file-extension based: `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp`/`.svg`).
-   The bridge has no MIME-detection endpoint, and `ReadOperations.detectImageMimeType`
-   is optional, so this is not a gap — just noting the implementation choice.
+6. **`read` 的图片 MIME 检测纯属客户端启发式判断**（基于扩展名：`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp`/`.svg`）。桥接服务没有 MIME 检测端点，且 `ReadOperations.detectImageMimeType` 为可选方法，这并非缺口，仅记录实现选择。
 
-7. **The hand-rolled `grep` tool's parameter schema is narrower than Pi's
-   built-in `grep` tool.** It exposes `pattern`, `path`, `glob`, `mode`,
-   `limit` — mapping directly onto `/v1/grep`'s fields — but not
-   `ignoreCase`, `literal`, or `context`, since `/v1/grep`'s contract (and
-   `platform_contracts_operation::capability::search::GrepRequest`) has no equivalent
-   fields and matching happens entirely server-side. Pi's SDK does expose a
-   `GrepOperations` interface (`isDirectory` + `readFile`) for
-   `createGrepTool()`, but that seam is for delegating file I/O to a remote
-   filesystem while Pi's own tool still walks directories and matches
-   patterns locally — it doesn't fit a backend where matching is already
-   fully server-side. This extension instead hand-rolls the `grep` tool via
-   `pi.registerTool()`, same as Pi's own official Gondolin example extension
-   does for the same reason.
+7. **手写 `grep` 工具的参数 schema 比 Pi 内置 `grep` 更窄。** 它仅暴露直接映射到 `/v1/grep` 字段的 `pattern`、`path`、`glob`、`mode`、`limit`，不包含 `ignoreCase`、`literal` 或 `context`，因为 `/v1/grep` 契约（及 `platform_contracts_operation::capability::search::GrepRequest`）没有对应字段且匹配完全在服务端完成。虽然 Pi SDK 为 `createGrepTool()` 暴露了 `GrepOperations`（`isDirectory` + `readFile`），但该扩展点是把文件 I/O 委托给远程文件系统而仍由 Pi 在本地遍历和匹配，不适合匹配已完全服务端化的后端。因此本扩展与 Pi 官方 Gondolin 示例扩展出于同样原因，通过 `pi.registerTool()` 自行注册 `grep` 工具。
 
-8. **Host-cwd paths are rewritten onto the sandbox workspace root before
-   forwarding.** Native Pi runs with a private working directory and includes
-   that path in its system prompt. The model can return the path in tool
-   arguments. Every file and command operation therefore passes
-   incoming paths through `rewriteHostCwdPath` first: paths at/under the
-   host `process.cwd()` are remapped onto `XGOVERNOR_WORKSPACE_ROOT`
-   (preserving the relative structure), paths already inside the sandbox
-   workspace root pass through unchanged, and relative paths (an unexpected
-   fallback, since pi resolves before calling Operations) are anchored to
-   the workspace root. This is a substitution on the extension side only —
-   the wire contract is unaffected.
+8. **转发前将宿主 `cwd` 路径重写为沙箱工作区根目录。** 原生 Pi 运行在私有工作目录中，并会将该路径写入系统提示词，模型可能在工具参数中返回该路径。因此每次文件与命令操作都会先通过 `rewriteHostCwdPath` 处理入参路径：位于宿主 `process.cwd()` 或其下的路径会被重映射到 `XGOVERNOR_WORKSPACE_ROOT`（保留相对层级）；已在沙箱工作区根目录内的路径原样透传；相对路径（仅作兜底，因为 Pi 在调用 Operations 前通常会自行解析）则锚定到工作区根目录。这只是扩展侧的路径替换，不影响线协议契约。
 
-## Session tool and discovery policies
+## 会话工具与发现策略
 
-`ext.runtime_pi.tool_policy` has optional `allow` and `deny` arrays containing
-only `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`. An omitted allow list
-means all seven; an empty list means none. Deny wins and duplicates are removed.
-`tools_enabled: false` overrides both lists. Unknown names are rejected. At each
-turn boundary, provided arrays replace their previous values; omitted fields
-inherit. The extension checks both tool exposure and actual tool calls.
+`ext.runtime_pi.tool_policy` 支持可选的 `allow` 和 `deny` 数组，元素仅限 `read`、`write`、`edit`、`bash`、`ls`、`find`、`grep`。省略 `allow` 表示允许全部七项；空数组表示全部禁用。`deny` 优先且会自动去重。`tools_enabled: false` 会覆盖两个列表。未知工具名会被拒绝。在每个回合边界，传入的数组会替换先前的值，省略的字段沿用原值。扩展同时校验工具暴露列表与实际工具调用。
 
-The adapter disables native extension, skill, prompt template, theme and context
-file discovery at launch. It loads `index.ts` explicitly, and model probes use
-the same discovery flags with `probe.ts`. Set `XGOVERNOR_PI_EXTENSION_DIR` to the absolute
-path of the directory containing both files when configuring the adapter.
-Requests cannot set `ext.runtime_pi.executable`, `ext.runtime_pi.extension_dir`
-or `ext.runtime_pi.discovery`.
+适配器在启动时会关闭原生扩展、Skill、提示模板、主题和上下文文件的自动发现，仅显式加载 `index.ts`；模型探测也使用相同的发现禁用标志加载 `probe.ts`。配置适配器时请将 `XGOVERNOR_PI_EXTENSION_DIR` 设为同时包含这两个文件的目录绝对路径。请求中不得设置 `ext.runtime_pi.executable`、`ext.runtime_pi.extension_dir` 或 `ext.runtime_pi.discovery`。
 
-Example: `{"tool_policy":{"allow":["read","ls","find","grep"]}}`.
-Tool filtering selects exposed tools. Backend capabilities and leases govern
-filesystem access.
+示例：`{"tool_policy":{"allow":["read","ls","find","grep"]}}`。工具过滤仅控制向模型暴露哪些工具；文件系统访问权限仍由后端能力与租约约束。
 
-## Model protocols and capabilities
+## 模型协议与能力
 
-The deployment model catalogue declares `api_base` and one `api` from
-`openai-completions`, `openai-responses`, and `anthropic-messages`.
-Use the exact model ID. OpenAI base URLs usually include `/v1`. The
-Anthropic SDK appends `/v1/messages`.
+部署的模型目录声明 `api_base` 以及 `api`（取值 `openai-completions`、`openai-responses` 或 `anthropic-messages` 之一）。请使用精确的模型 ID。OpenAI 基地址通常包含 `/v1`；Anthropic SDK 会自动追加 `/v1/messages`。
 
-The catalogue's `capabilities` optionally overrides `reasoning`, `input`
-(`text`/`image`), `context_window`, and `max_tokens`. Without an explicit
-`max_tokens`, the extension omits generation limits on OpenAI requests.
-Anthropic requires a limit. Pi uses the built-in model value when available
-and fits the request within the context window. For uncatalogued models Pi
-uses text input, no reasoning, 128,000 context tokens and zero cost unless
-configured. Output limits must fit within the context window.
+目录中的 `capabilities` 可选覆盖 `reasoning`、`input`（`text`/`image`）、`context_window` 和 `max_tokens`。未显式配置 `max_tokens` 时，扩展在 OpenAI 请求中不传生成上限；Anthropic 要求提供上限，Pi 会在可用时使用内置模型默认值并确保请求适配上下文窗口。对于未收录在目录中的模型，除非另行配置，Pi 默认按纯文本输入、无推理、128,000 上下文 token 及零成本处理。输出上限必须落在上下文窗口之内。
 
-`model-config.ts` resolves against a clean built-in catalogue and is shared by
-extension startup, the worker's authenticated loopback model channel, and
-`probe.ts`. The extension registers models only from these launch and control
-inputs. Prompt text goes to the native prompt RPC as conversation data.
-Rust writes a minimal private `models.json` with an environment reference
-for the credential. The worker registers the resolved model through the
-authenticated channel and checks the correlated `set_model` response before
-Ready. A model change starts a new worker and native Pi process. Checkpoint,
-fork, and restore use the deployment binding to resolve the saved profile
-from the current catalogue. The runtime reports credential-free model
-metadata after startup or restoration and at each terminal turn event.
+`model-config.ts` 基于干净的内置目录进行解析，供扩展启动、worker 的受鉴权环回模型通道以及 `probe.ts` 共用。扩展仅从这些启动和控制输入注册模型，提示词文本作为对话数据发往原生 prompt RPC。Rust 侧会写出仅含环境变量引用的最小化私有 `models.json` 用于凭据传递。worker 通过受鉴权通道注册解析后的模型，并在就绪前核对对应的 `set_model` 响应。切换模型会启动新的 worker 和原生 Pi 进程。检查点、分叉与恢复均通过部署绑定从当前目录解析已保存的模型配置。运行时在启动、恢复后以及每个终态回合事件中上报不含凭据的模型元数据。
 
-The open-time probe starts the same Pi executable with an isolated agent directory,
-all discovery disabled, no tools and no session history. It loads only `probe.ts`,
-reads the model descriptor from a private temporary file, and receives a
-single model credential through the isolated environment. It uses Pi's
-provider completion API and reports a structured result through an RPC UI
-notification. Provider bodies, URLs and secrets are excluded from probe
-errors. The Rust launcher bounds the probe process to 60 seconds and reaps
-it before removing its temporary directory.
+启动探测使用同一 Pi 可执行文件，配合隔离的 Agent 目录、禁用全部自动发现、无工具且无会话历史：仅加载 `probe.ts`，从私有临时文件读取模型描述，并通过隔离环境接收单个模型凭据；调用 Pi 的 provider completion API 后通过 RPC UI 通知上报结构化结果。探测错误中会剔除提供方响应体、URL 和密钥。Rust 启动器将探测进程限时 60 秒，并在删除临时目录前回收该进程。
 
-Validation: `npm run typecheck`, `npm test`, `npm run test:integration` (requires
-Pi 1.2.0 and local loopback access). Full runtime integration:
-`cargo test -p platform-agent-pi --test real_pi -- --ignored`.
-All integration requests use local mock providers, not paid APIs.
+验证命令：`npm run typecheck`、`npm test`、`npm run test:integration`（需要 Pi 1.2.0 和本机环回访问）。完整运行时集成测试：`cargo test -p platform-agent-pi --test real_pi -- --ignored`。所有集成请求均使用本机 mock 提供方，不访问付费 API。

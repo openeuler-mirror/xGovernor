@@ -1,4 +1,3 @@
-# Agent host support
+# Agent 宿主支持库
 
-Host-side utilities shared by agent adapters, including the authenticated
-loopback bridge for workspace operations and process-group supervision.
+供各 Agent 适配器共享的宿主侧工具，包括用于工作区操作的受鉴权环回桥接服务以及进程组监管能力。

@@ -1,33 +1,24 @@
-# dsh plugin
+# dsh 插件
 
-`xg-go setup` registers the OpenCode and xiaoO plugins. If you already use
-dsh, register its plugin separately after installing `xg-go`.
+`xg-go setup` 默认注册 OpenCode 和 xiaoO 插件。如果你正在使用 dsh，请在安装 `xg-go` 后单独注册其插件：
 
 ```sh
 xg-go install --target dsh
 ```
 
-To remove the plugin, run this command before uninstalling `xg-go`.
+卸载 `xg-go` 前，先运行以下命令移除该插件：
 
 ```sh
 xg-go install --target dsh --uninstall
 ```
 
-The installer edits its marked block in the dsh home patch. The installed
-registration launches `xg-go --config /absolute/path/config.json mcp` using
-the configuration selected at installation.
+安装器会编辑 dsh 主目录补丁文件中的标记区块。已安装的注册项会使用安装时选定的配置启动 `xg-go --config /absolute/path/config.json mcp`。
 
-`--config-dir` sets the common root for `cordis.patch.yml`,
-`skills/xg-go/SKILL.md` and `.xg-go-install.json`. The default root is
-`$DSH_HOME` or `~/.dsh`. The installer expects a YAML block sequence and
-checks the marked block and Skill before uninstalling them.
+`--config-dir` 指定 `cordis.patch.yml`、`skills/xg-go/SKILL.md` 和 `.xg-go-install.json` 的共同根目录，默认为 `$DSH_HOME` 或 `~/.dsh`。安装器要求文件为 YAML 块序列格式，并在卸载前校验标记区块和 Skill。
 
-When `xg_go_command` returns `confirmation_required`, show the preview,
-including any missing submodules and upload manifest. Once the user agrees,
-append `--confirm TOKEN` using `confirm_token` and retry with the same
-arguments. Review a new preview if the workspace or credentials change.
+当 `xg_go_command` 返回 `confirmation_required` 时，向用户展示预览（含缺失子模块和上传清单）。用户同意后，用 `confirm_token` 替换 `TOKEN` 追加 `--confirm TOKEN`，并保持其余参数不变重试。若工作区或凭据发生变化，需重新审阅新预览。
 
-Run the installer test from the repository root.
+在仓库根目录运行安装器测试：
 
 ```sh
 python3 -m unittest discover -s orchestration/plugins/dsh -p test_install.py
