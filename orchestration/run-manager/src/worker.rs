@@ -145,6 +145,28 @@ pub(crate) struct StderrDiagnostic {
     writer_open: bool,
 }
 
+// Only promote a complete bundled import diagnostic. Never copy arbitrary stderr
+// or an interpreter path supplied by a plugin into the failure message.
+fn dependency_error(stderr: &str, python: &std::path::Path) -> Option<String> {
+    let line = stderr.lines().last()?.strip_prefix("Cannot load ")?;
+    let (name, path) = line
+        .strip_suffix(". Run xg-go check.")?
+        .split_once(" using ")?;
+    let known = "sqlite3 ctypes hashlib uuid zlib fcntl math binascii _socket _struct _ssl _hashlib
+                 array _posixsubprocess _multiprocessing select mmap _decimal _uuid _json _queue
+                 jsonschema jsonschema_specifications referencing rpds attrs attr typing_extensions";
+    let module = match name {
+        "sqlite3 (_sqlite3)" | "ctypes (_ctypes)" => name,
+        other => known.split_whitespace().find(|&s| s == other)?,
+    };
+    let valid = python == std::path::Path::new(path)
+        || (!python.is_absolute()
+            && ["/usr/local/bin", "/usr/bin", "/bin"]
+                .iter()
+                .any(|dir| std::path::Path::new(dir).join(python) == std::path::Path::new(path)));
+    valid.then(|| format!("Cannot load {module} using {path}. Run xg-go check."))
+}
+
 fn stderr_drain_state(stderr: &tokio::process::ChildStderr) -> std::io::Result<(usize, bool)> {
     let fd = stderr.as_raw_fd();
     let mut descriptor = libc::pollfd {
@@ -167,6 +189,7 @@ async fn capture_stderr(
     secrets: Arc<Vec<String>>,
     tail: Arc<Mutex<(String, bool)>>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
+    drained: tokio::sync::oneshot::Sender<()>,
 ) -> StderrDiagnostic {
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -227,6 +250,7 @@ async fn capture_stderr(
             *queued -= count;
         }
     }
+    let _ = drained.send(());
     let receipt = match file {
         Ok(handle) => handle.sync_data().await,
         Err(error) => Err(error),
@@ -261,6 +285,8 @@ impl std::error::Error for InitializationTimeout {}
 
 struct EventValidator {
     child: Child,
+    diagnostic: tokio::task::JoinHandle<Option<String>>,
+    idle: Duration,
     input: Writer<ChildStdin>,
     output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
 }
@@ -278,27 +304,46 @@ impl EventValidator {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
+        let stderr = child.stderr.take().ok_or("validator stderr unavailable")?;
+        let python = python.to_owned();
+        let diagnostic = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut reader = stderr.take(STDERR_TAIL_BYTES as u64);
+            reader.read_to_end(&mut bytes).await.ok()?;
+            let _ = tokio::io::copy(reader.get_mut(), &mut tokio::io::sink()).await;
+            dependency_error(std::str::from_utf8(&bytes).ok()?, &python)
+        });
         let input = child.stdin.take().ok_or("validator stdin unavailable")?;
         let output =
             BufReader::new(child.stdout.take().ok_or("validator stdout unavailable")?).lines();
         Ok(Self {
             child,
+            diagnostic,
+            idle,
             input: Writer::new(input, idle),
             output,
         })
     }
 
     async fn validate(&mut self, value: &Value) -> Result<()> {
-        let line = tokio::select! {
+        let result: Result<String> = tokio::select! {
             result = async {
                 self.input.send(value).await?;
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(self.output.next_line().await?)
-            } => result?.ok_or("event validator exited")?,
-            status = self.child.wait() => return Err(format!("event validator exited: {}", status?).into()),
+            } => result.and_then(|line| line.ok_or("event validator exited".into())),
+            status = self.child.wait() => Err(format!("event validator exited: {}", status?).into()),
         };
+        if result.is_err() {
+            if let Ok(Ok(Some(detail))) =
+                tokio::time::timeout(self.idle, &mut self.diagnostic).await
+            {
+                return Err(detail.into());
+            }
+        }
+        let line = result?;
         let response: Value = serde_json::from_str(&line)?;
         if response["valid"] != true {
             return Err("algorithm event does not match MCTS events schema".into());
@@ -328,6 +373,7 @@ struct Worker<'a> {
     resources: Resources,
     writes: Arc<tokio::sync::Mutex<()>>,
     usage: Usage,
+    startup_exit: bool,
     stderr_capture: Option<tokio::task::JoinHandle<StderrDiagnostic>>,
     sequence: u64,
     next_key: u64,
@@ -522,6 +568,7 @@ impl<'a> Worker<'a> {
             resources: Resources::default(),
             writes: Arc::default(),
             usage: Usage::default(),
+            startup_exit: false,
             stderr_capture: None,
             sequence: 0,
             next_key: 0,
@@ -979,12 +1026,14 @@ impl<'a> Worker<'a> {
         let secrets = Arc::clone(&self.manager.secrets);
         let stderr_path = self.directory.join("algorithm.stderr");
         let (stop_stderr, stop) = tokio::sync::oneshot::channel();
+        let (drained, ready) = tokio::sync::oneshot::channel();
         self.stderr_capture = Some(tokio::spawn(capture_stderr(
             stderr,
             stderr_path,
             secrets,
             capture,
             stop,
+            drained,
         )));
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
         let reader = tokio::spawn(async move {
@@ -1026,10 +1075,20 @@ impl<'a> Worker<'a> {
             })
             .await;
         let _ = send(&mut input, json!({"jsonrpc":"2.0","id":"manager-shutdown","method":"plugin.shutdown","params":ShutdownParams {plugin_id:self.context().plugin_id,grace_period_ms:100}})).await;
-        let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+        let exit = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
         terminate_algorithm_group(pid);
         reader.abort();
         let _ = stop_stderr.send(());
+        if self.startup_exit
+            && matches!(exit, Ok(Ok(status)) if !status.success())
+            && ready.await.is_ok()
+        {
+            if let Some(detail) =
+                dependency_error(&tail.lock().unwrap().0, &self.config.python_executable)
+            {
+                return Err(detail.into());
+            }
+        }
         outcome
     }
 
@@ -1107,7 +1166,10 @@ impl<'a> Worker<'a> {
                                 format!("invalid algorithm message ({} encoded bytes): {error}", bytes.len()))?
                         }
                         None if stop.is_some() => return Ok((RunStatus::Cancelled, stopped_result("user_cancelled"))),
-                        None => return Err("algorithm exited without a confirmed terminal".into()),
+                        None => {
+                            self.startup_exit = !initialized && validator.is_some();
+                            return Err("algorithm exited without a confirmed terminal".into());
+                        }
                     };
                     if value["jsonrpc"] != "2.0" { return Err("invalid algorithm JSON-RPC version".into()); }
                     if let Some(id) = value["id"].as_str().filter(|id|
@@ -1736,6 +1798,9 @@ impl<'a> Worker<'a> {
         let stderr = stderr?;
         if !output.status.success() {
             let (tail, truncated) = stderr.diagnostic(&self.manager.secrets);
+            if let Some(detail) = dependency_error(&tail, &self.config.python_executable) {
+                return Err(std::io::Error::other(detail).into());
+            }
             let mut detail = format!("task patch filter exited with {}", output.status);
             if truncated {
                 detail.push_str(" (stderr truncated)");
@@ -2065,6 +2130,39 @@ mod tests {
                 "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
             "approval":{}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_sqlite_reaches_the_run_failure_without_other_stderr() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let python = std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":root.path(), "algorithms_dir":root.path(), "python_executable":python,
+        }))?;
+        let entry = config.algorithm_entry("mcts")?;
+        std::fs::create_dir(entry.parent().unwrap())?;
+        let script = r#"import sys
+print("private detail", file=sys.stderr)
+sys.modules["_sqlite3"] = None
+from xgovernor_mcts.bridge.managed import main
+main()
+"#;
+        std::fs::write(entry, script)?;
+        let backend = Arc::new(TestBackend::default());
+        let registration = BackendRegistration {
+            kind: BackendKind::E2b,
+            capabilities: backend.capabilities(),
+        };
+        let manager = RunManager::open(root.path(), vec![registration])?;
+        let run_id = manager.start_run(test_request("mcts"))?.run_id;
+        execute(&manager, &config, backend, &run_id).await?;
+        let result = manager.result_run(ResultRequest { run_id })?;
+        let message = result.failure.unwrap().message;
+        for expected in ["sqlite3", &python, "xg-go check"] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert!(!message.contains("private detail"));
+        Ok(())
     }
 
     #[tokio::test]

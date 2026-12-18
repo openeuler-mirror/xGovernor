@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 import sys
 
-import jsonschema
+from xgovernor_tasks.common.imports import dependency_imports
 
-from xgovernor_sdk.stdio_transport import receive
+with dependency_imports():
+    import jsonschema
+    from xgovernor_sdk.stdio_transport import receive
 
 
 def load_validator():
