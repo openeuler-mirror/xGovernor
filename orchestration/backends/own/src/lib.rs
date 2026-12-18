@@ -7,7 +7,6 @@ mod host;
 mod package;
 pub use package::WorkspaceUpload;
 mod reap;
-pub use borrowed_root::{borrowed_root_ready, BorrowedRoot};
 pub use reap::{lock_run, RunLock};
 mod runtime;
 mod store;
@@ -184,7 +183,6 @@ struct Inner {
     policy: NetworkPolicy,
     environment: Environment,
     snapshot_ttl: Option<chrono::Duration>,
-    borrowed_root: OnceLock<BorrowedRoot>,
     workspace_upload: OnceLock<WorkspaceUpload>,
     worktree: Option<WorktreeSource>,
     llm: Option<ResolvedModel>,
@@ -407,7 +405,6 @@ impl OwnBackend {
                 policy,
                 environment,
                 snapshot_ttl,
-                borrowed_root: OnceLock::new(),
                 workspace_upload: OnceLock::new(),
                 worktree,
                 llm,

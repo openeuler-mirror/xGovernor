@@ -19,8 +19,7 @@ that connection.
 
 The plugin supports the V1 config hook and the V2 MCP transform API. Local mode
 launches `xg-go --config /absolute/path/config.json mcp --agent opencode` using the configuration
-selected at installation. Remote mode connects to the configured HTTP MCP
-endpoint and supplies its bearer and optional lease client ID. The plugin
+selected at installation. The plugin
 leaves the user's JSON/JSONC configuration in place.
 
 `--config-dir` sets the common root for `plugins/xg-go.js`,
@@ -28,12 +27,6 @@ leaves the user's JSON/JSONC configuration in place.
 The default root is `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`.
 
 For install or uninstall conflicts, see [Plugin file conflicts](../../README.md).
-
-## Remote session service
-
-Set `XG_GO_MCP_URL` to the HTTP MCP endpoint and supply
-`XGOVERNOR_BEARER_TOKEN`. For a session endpoint set `XG_GO_CLIENT_ID`
-to the lease holder. [Platform usage](../../../docs/usage.md#平台插件与-skill)
 
 Run the installer test from the repository root.
 

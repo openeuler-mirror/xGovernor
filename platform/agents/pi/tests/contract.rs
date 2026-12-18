@@ -12,11 +12,6 @@
 //! available — Cargo only defines `CARGO_BIN_EXE_<name>` while building
 //! integration tests/benchmarks, not while building a package's own library
 //! unit tests.
-//!
-//! Shared fixtures (fake pi path, `InstanceManager` wiring, in-memory
-//! repository, etc.) live in `tests/support/mod.rs` and are also used by
-//! `tests/restore.rs` (Phase 2 lazy-restoration tests,
-//! `platform/docs/pi_session_restore_plan.md`).
 
 mod support;
 #[path = "../src/version.rs"]
@@ -24,22 +19,18 @@ mod version;
 
 use platform_agent_pi::EXT_NAMESPACE;
 use platform_contracts_agent::{
-    AgentNetworkPolicy, AgentRuntime, DeploymentBinding, LlmApi, ModelCredential, ResolvedModel,
-    RuntimeCancelRequest, RuntimeError, RuntimeEvent, RuntimeInteractionAnswer,
-    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest, RuntimeTurnOutcome,
+    AgentNetworkPolicy, AgentRuntime, LlmApi, ModelCredential, ResolvedModel, RuntimeCancelRequest,
+    RuntimeError, RuntimeEvent, RuntimeExtensions, RuntimeInteractionAnswer,
+    RuntimeInteractionRequest as RuntimeInteractionInput, RuntimeStartRequest,
+    RuntimeToolActivityPhase, RuntimeToolActivityStatus, RuntimeTurnOutcome,
     RuntimeTurnRequest as RuntimeTurnInput,
 };
 use serde_json::{json, Value};
-use session_contract::{
-    SessionExtensions, SessionOpenRequest, SessionRuntimeCapability, SessionToolActivityPhase,
-    SessionToolActivityStatus, SessionTurnOutcome, SessionTurnRequest,
-};
-use session_core::SecurityContext;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{
-    application, application_with_runtime, build_managers, new_pi_runtime, pi_runtime_ext,
-    start_runtime, started_runtime, workspace_facts, MemoryRepository, LOCAL_BACKEND_ID,
+    new_pi_runtime, pi_runtime_ext, start_runtime, started_runtime, workspace_facts,
+    LOCAL_BACKEND_ID,
 };
 use tempfile::TempDir;
 
@@ -249,116 +240,37 @@ async fn api_base_creates_a_session_isolated_openai_compatible_provider() {
 }
 
 #[tokio::test]
-async fn open_and_submit_turn_streams_output_from_a_real_pi_process_and_completes() {
-    let workspace = TempDir::new().expect("tempdir");
-    let (app, repository) = application(workspace.path().to_str().unwrap().to_string());
-    let ctx = SecurityContext::new("test");
-
-    let response = app
-        .open(
-            &ctx,
-            SessionOpenRequest {
-                runtime_id: None,
-                runtime_kind: None,
-                conversation_id: "conversation-1".into(),
-                sender_id: "sender-1".into(),
-                workspace: Default::default(),
-                deployment: Default::default(),
-                requested_capabilities: session_contract::SessionCapabilityRequest {
-                    runtime: [SessionRuntimeCapability::StateExport]
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                },
-                llm: None,
-                ext: pi_runtime_ext(),
-                lease: Default::default(),
-            },
-        )
+async fn pi_streams_output_and_tool_activity_before_completion() {
+    let workspace = TempDir::new().unwrap();
+    let runtime = started_runtime(workspace.path().to_str().unwrap()).await;
+    let state = runtime.export_state("runtime-1").await.unwrap();
+    assert_eq!(state.state["backend_id"], LOCAL_BACKEND_ID);
+    let persisted_session_dir = state.state["pi_session_dir"].as_str().unwrap().to_owned();
+    let mut events = runtime
+        .submit_turn(RuntimeTurnInput {
+            runtime_id: "runtime-1".into(),
+            turn_id: "turn-1".into(),
+            text: "hello-from-contract-test".into(),
+            entry: Default::default(),
+            model: None,
+            binding: Default::default(),
+            reasoning_effort: None,
+            ext: Default::default(),
+        })
         .await
-        .expect("open must succeed when Pi advertises state export");
-
-    assert!(
-        response
-            .effective_capabilities
-            .runtime
-            .contains(&SessionRuntimeCapability::StateExport),
-        "open response must advertise the requested state-export capability"
-    );
-
-    // Phase 1 (`platform/docs/pi_session_restore_plan.md` §2): `open_impl` must have
-    // called `PiRuntime::export_state` and persisted a non-null blob
-    // carrying enough to rebuild `start()` after a restart.
-    let record = repository
-        .0
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("open() must have saved a SessionRecord");
-    assert_eq!(record.runtime.runtime_kind, "pi");
-    assert!(
-        record
-            .capabilities
-            .runtime
-            .contains(&session_core::RuntimeCapability::StateExport),
-        "persisted session capabilities must include state export"
-    );
-    assert_ne!(
-        record.runtime.state,
-        Value::Null,
-        "PiRuntime::export_state must produce a non-null state blob"
-    );
-    assert_eq!(
-        record
-            .runtime
-            .state
-            .get("backend_id")
-            .and_then(Value::as_str),
-        Some(LOCAL_BACKEND_ID),
-        "persisted state must carry the backend_id start() provisioned against"
-    );
-    let persisted_session_dir = record
-        .runtime
-        .state
-        .get("pi_session_dir")
-        .and_then(Value::as_str)
-        .expect("persisted state must carry pi_session_dir")
-        .to_string();
-    assert!(
-        std::path::Path::new(&persisted_session_dir).is_dir(),
-        "start() must have created the per-runtime_id --session-dir directory at {persisted_session_dir}"
-    );
-
-    let submission = app
-        .submit_turn(
-            &ctx,
-            SessionTurnRequest {
-                runtime_id: "runtime-1".into(),
-                text: "hello-from-contract-test".into(),
-                entry: Default::default(),
-                llm: None,
-                reasoning_effort: None,
-                client_request_id: None,
-                ext: Default::default(),
-                lease: Default::default(),
-            },
-        )
-        .await
-        .expect("submit_turn must be accepted");
-
-    let mut events = submission.events.expect("new turn carries an event stream");
+        .unwrap();
     let mut saw_output = false;
     let mut saw_tool_activity = false;
     let mut saw_tool_input = false;
     let mut saw_completed = false;
     while let Some(event) = events.recv().await {
         match event {
-            session_contract::SessionEvent::OutputDelta { delta, .. } => {
+            RuntimeEvent::OutputDelta { delta, .. } => {
                 if delta.contains("hello-from-contract-test") {
                     saw_output = true;
                 }
             }
-            session_contract::SessionEvent::ToolActivity {
+            RuntimeEvent::ToolActivity {
                 activity_id,
                 phase,
                 name,
@@ -366,10 +278,10 @@ async fn open_and_submit_turn_streams_output_from_a_real_pi_process_and_complete
                 summary,
                 ..
             } => {
-                if phase == SessionToolActivityPhase::Begin {
+                if phase == RuntimeToolActivityPhase::Begin {
                     assert_eq!(activity_id, "call-1");
                     assert_eq!(name, "noop");
-                    assert_eq!(status, SessionToolActivityStatus::Running);
+                    assert_eq!(status, RuntimeToolActivityStatus::Running);
                     let summary = summary.expect("tool begin must preserve Pi args");
                     assert_eq!(
                         serde_json::from_str::<Value>(&summary).expect("args must be valid JSON"),
@@ -380,17 +292,17 @@ async fn open_and_submit_turn_streams_output_from_a_real_pi_process_and_complete
                     );
                     saw_tool_input = true;
                 }
-                if phase == SessionToolActivityPhase::End {
-                    assert_eq!(status, SessionToolActivityStatus::Succeeded);
+                if phase == RuntimeToolActivityPhase::End {
+                    assert_eq!(status, RuntimeToolActivityStatus::Succeeded);
                     saw_tool_activity = true;
                 }
             }
-            session_contract::SessionEvent::TurnCompleted { outcome, .. } => {
-                assert_eq!(outcome, SessionTurnOutcome::Complete);
+            RuntimeEvent::Completed { outcome, .. } => {
+                assert_eq!(outcome, RuntimeTurnOutcome::Complete);
                 saw_completed = true;
                 break;
             }
-            session_contract::SessionEvent::TurnFailed { error, .. } => {
+            RuntimeEvent::Failed { error, .. } => {
                 panic!("turn unexpectedly failed: {error:?}");
             }
             _ => {}
@@ -407,17 +319,6 @@ async fn open_and_submit_turn_streams_output_from_a_real_pi_process_and_complete
     assert!(saw_tool_input, "expected tool input to flow through");
     assert!(saw_completed, "expected a terminal turn_completed event");
 
-    // Confirm the spawned `fake_pi` process actually received
-    // `--session-dir <persisted_session_dir>` on its own argv (not just that
-    // our bookkeeping believes it did) — see `fake_pi.rs`'s
-    // `record_launch_args_if_session_dir_present`. Checked here, after the
-    // turn has fully round-tripped through the real subprocess, rather than
-    // immediately after `open()`: `start()` only guarantees the child was
-    // spawned, not that it has already run past its own first line of code,
-    // so reading the file any earlier races the child's own scheduling. By
-    // this point the child has emitted a `prompt` response, tool-activity
-    // events, and a completion — proof it is alive and has long since run
-    // past `record_launch_args_if_session_dir_present`.
     let launch_args_path =
         std::path::Path::new(&persisted_session_dir).join("fake_pi_launch_args.json");
     let launch_args_json = std::fs::read_to_string(&launch_args_path).unwrap_or_else(|error| {
@@ -1089,7 +990,7 @@ async fn start_rejects_a_malformed_executable_ext_payload() {
     // `backend_id` is present and valid here so this failure is unambiguously
     // about the malformed `executable` field, not a side effect of the
     // (separately tested) missing-backend_id path below.
-    let ext: SessionExtensions = [(
+    let ext: RuntimeExtensions = [(
         EXT_NAMESPACE.to_string(),
         json!({ "executable": 123, "backend_id": LOCAL_BACKEND_ID }),
     )]
@@ -1143,7 +1044,7 @@ async fn start_rejects_a_missing_or_empty_backend_id() {
     assert!(matches!(error, RuntimeError::InvalidRequest { .. }));
 
     let runtime = new_pi_runtime();
-    let ext: SessionExtensions = [(EXT_NAMESPACE.to_string(), json!({ "backend_id": "" }))]
+    let ext: RuntimeExtensions = [(EXT_NAMESPACE.to_string(), json!({ "backend_id": "" }))]
         .into_iter()
         .collect();
     let error = runtime
@@ -1171,7 +1072,7 @@ async fn start_rejects_a_missing_or_empty_backend_id() {
 async fn start_uses_the_injected_backend_without_resolving_a_provider_registry() {
     let workspace = TempDir::new().expect("tempdir");
     let runtime = new_pi_runtime();
-    let ext: SessionExtensions = [(
+    let ext: RuntimeExtensions = [(
         EXT_NAMESPACE.to_string(),
         json!({ "backend_id": "does-not-exist" }),
     )]
@@ -1254,234 +1155,6 @@ async fn native_pi_exit_during_startup_does_not_publish_a_ready_runtime() {
         .check_alive("failed-native-start")
         .await
         .unwrap_or(false));
-}
-
-#[tokio::test]
-async fn session_descriptor_tracks_confirmed_model_protocol_and_capabilities() {
-    use platform_contracts_agent::LlmCapabilities;
-    use platform_sandbox::quota::ProviderDeployment;
-    use session_core::{SessionDeploymentPolicy, SessionDomainError, SessionRepository};
-
-    struct Models;
-
-    impl SessionDeploymentPolicy for Models {
-        fn resolve_model(&self, profile: &str) -> Result<ResolvedModel, SessionDomainError> {
-            let (api, max_tokens) = match profile {
-                "default" => (LlmApi::OpenaiResponses, 1024),
-                "alternate" => (LlmApi::AnthropicMessages, 512),
-                _ => {
-                    return Err(SessionDomainError::InvalidRequest {
-                        message: "Unknown test model".into(),
-                    });
-                }
-            };
-            Ok(ResolvedModel {
-                profile: profile.into(),
-                revision: 1,
-                provider: "gateway".into(),
-                model: format!("{profile}-model"),
-                api,
-                api_base: "https://unused.example.test/v1".into(),
-                capabilities: Some(LlmCapabilities {
-                    context_window: Some(8192),
-                    max_tokens: Some(max_tokens),
-                    ..Default::default()
-                }),
-                credential: ModelCredential::new(b"test-credential".to_vec()),
-            })
-        }
-
-        fn binding(
-            &self,
-            backend: &str,
-            template: Option<&str>,
-            profile: Option<&str>,
-        ) -> Result<DeploymentBinding, SessionDomainError> {
-            let model = profile
-                .map(|profile| self.resolve_model(profile))
-                .transpose()?;
-            Ok(platform_deployment::model::deployment_binding(
-                model.as_ref(),
-                backend,
-                template,
-                &json!({"kind":backend}),
-            ))
-        }
-    }
-
-    let workspace = TempDir::new().unwrap();
-    let root = workspace.path().to_str().unwrap();
-    let repository = Arc::new(MemoryRepository::default());
-    let app = application_with_runtime(
-        new_pi_runtime(),
-        support::build_managers_with_deployment(Some(ProviderDeployment {
-            binding: Models.binding(LOCAL_BACKEND_ID, None, None).unwrap(),
-            options: json!({"workspace_root":root}),
-        })),
-        repository.clone(),
-        root.into(),
-    )
-    .with_deployment_policy(Arc::new(Models));
-    let ctx = SecurityContext::new("test");
-    let request: SessionOpenRequest = serde_json::from_value(json!({
-        "conversation_id":"test",
-        "sender_id":"test",
-        "llm":{"profile":"default"},
-        "ext":pi_runtime_ext()
-    }))
-    .unwrap();
-    app.open(&ctx, request).await.unwrap();
-    let record = repository.get("runtime-1").await.unwrap().unwrap();
-    assert_eq!(
-        record.llm.as_ref().unwrap().api,
-        Some(session_contract::LlmApi::OpenaiResponses)
-    );
-    let mut submission = app
-        .submit_turn(
-            &ctx,
-            serde_json::from_value(json!({
-                "runtime_id":"runtime-1", "text":"hello", "llm":{"profile":"alternate"}
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let events = submission.events.as_mut().unwrap();
-    while let Some(event) = events.recv().await {
-        if matches!(
-            event,
-            session_contract::SessionEvent::TurnCompleted { .. }
-                | session_contract::SessionEvent::TurnFailed { .. }
-        ) {
-            break;
-        }
-    }
-    let record = repository.get("runtime-1").await.unwrap().unwrap();
-    let llm = record.llm.unwrap();
-    assert_eq!(llm.api, Some(session_contract::LlmApi::AnthropicMessages));
-    assert_eq!(llm.capabilities.unwrap().max_tokens, Some(512));
-}
-
-/// End-to-end regression for the original symptom: after `cancel`, the
-/// application must release its single-turn gate as soon as the forced
-/// `Cancelled` terminal arrives, not after the LLM transport's 300s timeout.
-#[tokio::test]
-async fn application_accepts_the_next_turn_after_a_forced_cancel() {
-    let workspace = TempDir::new().expect("tempdir");
-    let runtime = new_pi_runtime().with_cancel_grace(Duration::from_millis(200));
-    let repository = Arc::new(MemoryRepository::default());
-    let app = application_with_runtime(
-        runtime,
-        build_managers(),
-        repository,
-        workspace.path().to_str().unwrap().to_string(),
-    );
-    let ctx = SecurityContext::new("test");
-
-    app.open(
-        &ctx,
-        SessionOpenRequest {
-            runtime_id: None,
-            runtime_kind: None,
-            conversation_id: "conversation-1".into(),
-            sender_id: "sender-1".into(),
-            workspace: Default::default(),
-            deployment: Default::default(),
-            requested_capabilities: Default::default(),
-            llm: None,
-            ext: pi_runtime_ext(),
-            lease: Default::default(),
-        },
-    )
-    .await
-    .expect("open must succeed");
-
-    let submission = app
-        .submit_turn(
-            &ctx,
-            SessionTurnRequest {
-                runtime_id: "runtime-1".into(),
-                text: "trigger-hung-turn".into(),
-                entry: Default::default(),
-                llm: None,
-                reasoning_effort: None,
-                client_request_id: None,
-                ext: Default::default(),
-                lease: Default::default(),
-            },
-        )
-        .await
-        .expect("hung turn must be accepted");
-    let mut events = submission.events.expect("turn carries an event stream");
-
-    let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        first,
-        session_contract::SessionEvent::OutputDelta { ref delta, .. }
-            if delta.contains("waiting for a dead upstream")
-    ));
-    app.cancel(&ctx, "runtime-1", Some("turn-1"))
-        .await
-        .expect("cancel must be accepted");
-
-    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = events.recv().await {
-            match event {
-                session_contract::SessionEvent::TurnCompleted { outcome, usage, .. } => {
-                    assert_eq!(usage, session_contract::SessionUsageReport::Unknown);
-                    return outcome;
-                }
-                session_contract::SessionEvent::TurnFailed { error, .. } => {
-                    panic!("forced cancel surfaced as Failed: {error:?}")
-                }
-                _ => {}
-            }
-        }
-        panic!("turn stream closed without a terminal event");
-    })
-    .await
-    .expect("cancel must terminate the turn within the grace period");
-    assert_eq!(outcome, SessionTurnOutcome::Cancelled);
-
-    // Before this fix the gate stayed claimed for the transport's 300s
-    // timeout and this submission returned `Conflict` (HTTP 409).
-    let submission = app
-        .submit_turn(
-            &ctx,
-            SessionTurnRequest {
-                runtime_id: "runtime-1".into(),
-                text: "hello after cancel".into(),
-                entry: Default::default(),
-                llm: None,
-                reasoning_effort: None,
-                client_request_id: None,
-                ext: Default::default(),
-                lease: Default::default(),
-            },
-        )
-        .await
-        .expect("the next turn must be accepted after a forced cancel");
-    let mut events = submission.events.expect("turn carries an event stream");
-    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = events.recv().await {
-            match event {
-                session_contract::SessionEvent::TurnCompleted { outcome, .. } => return outcome,
-                session_contract::SessionEvent::TurnFailed { error, .. } => {
-                    panic!("restarted turn failed: {error:?}")
-                }
-                _ => {}
-            }
-        }
-        panic!("restarted turn closed without a terminal event");
-    })
-    .await
-    .expect("the lazily restarted worker must finish the next turn");
-    assert_eq!(outcome, SessionTurnOutcome::Complete);
-
-    app.close(&ctx, "runtime-1", Default::default()).await.ok();
 }
 
 #[cfg(target_os = "linux")]

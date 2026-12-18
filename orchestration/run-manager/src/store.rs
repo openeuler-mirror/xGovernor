@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{select_backend, BackendRegistration, SolverIdentity};
-use crate::entry::HostedStartError;
 use crate::export;
 use crate::Result;
 
@@ -220,9 +219,6 @@ impl RunManager {
             "CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS hosted_roots (
-                run_id TEXT PRIMARY KEY, binding TEXT NOT NULL
-             );
              CREATE TABLE IF NOT EXISTS events (
                 run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
                 source TEXT NOT NULL, source_sequence INTEGER NOT NULL, event TEXT NOT NULL,
@@ -345,9 +341,8 @@ impl RunManager {
     }
 
     pub fn start_run(&self, request: StartRequest) -> std::result::Result<StartResponse, RunError> {
-        self.accept(request, None).map_err(|error| {
+        self.start_checked(request, &[], false).map_err(|error| {
             error
-                .cause()
                 .downcast_ref::<RunError>()
                 .cloned()
                 .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run admission failed"))
@@ -360,23 +355,7 @@ impl RunManager {
         missing: &[String],
         auto_apply: bool,
     ) -> Result<StartResponse> {
-        self.start_checked(request, None, missing, auto_apply, &mut false)
-    }
-
-    pub(crate) fn accept(
-        &self,
-        request: StartRequest,
-        hosted_root: Option<crate::entry::hosted::HostedRoot>,
-    ) -> std::result::Result<StartResponse, HostedStartError> {
-        let mut commit_attempted = false;
-        self.start_checked(request, hosted_root, &[], false, &mut commit_attempted)
-            .map_err(|error| {
-                if commit_attempted {
-                    HostedStartError::Uncertain(error)
-                } else {
-                    HostedStartError::Rejected(error)
-                }
-            })
+        self.start_checked(request, missing, auto_apply)
     }
 
     /// Resolve the upload target before reading the repository or requesting consent.
@@ -401,10 +380,8 @@ impl RunManager {
     fn start_checked(
         &self,
         request: StartRequest,
-        hosted_root: Option<crate::entry::hosted::HostedRoot>,
         missing: &[String],
         auto_apply: bool,
-        commit_attempted: &mut bool,
     ) -> Result<StartResponse> {
         crate::entry::validate_start_request(&request)?;
         if let CodeSource::WorkspacePackage {
@@ -460,18 +437,13 @@ impl RunManager {
         match existing {
             Ok(json) => {
                 let record: Record = serde_json::from_str(&json)?;
-                let prior = read_hosted_root(&tx, &record.summary.run_id)?;
-                if record.request != request
-                    || prior.as_ref().map(|root| root.digest())
-                        != hosted_root.as_ref().map(|root| root.digest())
-                {
+                if record.request != request {
                     return Err(RunError::new(
                         RunErrorCode::StartKeyConflict,
                         "start key conflicts with an existing request",
                     )
                     .into());
                 }
-                *commit_attempted = true;
                 tx.commit()?;
                 self.project(&record.summary.run_id)?;
                 return Ok(StartResponse {
@@ -525,14 +497,7 @@ impl RunManager {
                 serde_json::to_string(&record)?
             ],
         )?;
-        if let Some(root) = hosted_root {
-            tx.execute(
-                "INSERT INTO hosted_roots(run_id,binding) VALUES(?1,?2)",
-                params![record.summary.run_id, serde_json::to_string(&root)?],
-            )?;
-        }
         append_lifecycle(&tx, &record)?;
-        *commit_attempted = true;
         tx.commit()?;
         self.project(&record.summary.run_id)?;
         Ok(StartResponse {
@@ -966,19 +931,6 @@ impl RunManager {
         export::write(output, &record)
     }
 
-    /// Find the last run inserted by an acceptance transaction among the given IDs.
-    pub fn latest_accepted_run(&self, run_ids: &[String]) -> Result<Option<String>> {
-        Ok(self
-            .reader_connection()?
-            .query_row(
-                "SELECT id FROM runs WHERE id IN (SELECT value FROM json_each(?1))
-                 ORDER BY rowid DESC LIMIT 1",
-                [serde_json::to_string(run_ids)?],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
     pub fn list_runs(&self, request: ListRequest) -> Result<ListResponse> {
         self.list_runs_scoped(request, |_| Ok(true))
     }
@@ -1202,13 +1154,6 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn hosted_root(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<crate::entry::hosted::HostedRoot>> {
-        read_hosted_root(&self.reader_connection()?, run_id)
-    }
-
     pub(crate) fn find_start(&self, start_key: &str) -> Result<Option<StartResponse>> {
         let connection = self.reader_connection()?;
         let record = connection
@@ -1402,22 +1347,6 @@ impl RunManager {
         tx.commit()?;
         Ok(())
     }
-}
-
-fn read_hosted_root(
-    connection: &Connection,
-    run_id: &str,
-) -> Result<Option<crate::entry::hosted::HostedRoot>> {
-    let binding = connection
-        .query_row(
-            "SELECT binding FROM hosted_roots WHERE run_id=?1",
-            [run_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    binding
-        .map(|binding| serde_json::from_str(&binding).map_err(Into::into))
-        .transpose()
 }
 
 fn worker_vanished(record: &Record) -> bool {

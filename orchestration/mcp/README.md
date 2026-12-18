@@ -7,7 +7,7 @@ The CLI's `xg-go mcp` entry constructs `McpServer::new(client)` and calls
 
 Use `xg_go_command` to start a run. Send the goal and options in `command`.
 Starts also accept `start_key`, `content`, `code_source`, `config`,
-`algorithm_parameters` and `source_session`. Bound sessions supply the source.
+`algorithm_parameters` and `source_session`.
 
 Generic MCTS builds the combined goal in order from the goal inside `command`,
 `config.algorithm.parameters.task.arguments.goal`, and `content`. It skips empty
@@ -33,7 +33,6 @@ returned `confirm_token` for `TOKEN`. Repeat the request with all other fields
 unchanged.
 
 For `status`, `list`, `cancel` and `result`, send only `command`. Follow with `run_follow`.
-In a bound session, query `status` once to get the latest run ID and keep it for every page.
 
 `run_status` returns a snapshot with the algorithm and any recorded solver agent.
 Pass `after_sequence` or `limit` to read events. Resume status and follow from `next_sequence`.
@@ -55,8 +54,7 @@ in the [MCP guide](../../docs/usage.md#mcp-工具).
 
 Stdio messages are newline delimited. Initialization
 echoes a supported requested revision or offers 2025-11-25. Stdio supports
-2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. Streamable HTTP supports the
-last three revisions for both initialization and the MCP protocol header.
+2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25.
 Status without a cursor or limit returns a current snapshot. Event pages and lists accept limits from 1 to 1000.
 
 `run_follow` reads the same authorized status stream as the CLI. Omit
@@ -64,12 +62,10 @@ Status without a cursor or limit returns a current snapshot. Event pages and lis
 receive new lines. Start a newly accepted run at `after_sequence: 0`.
 Each tool call returns at most one new page. When a cursor has caught up, the
 call waits until visible events arrive, the run ends, or the caller ends the
-request. Continue immediately on `has_more`. The hosted session turn endpoint
-streams follow updates over SSE when requested.
+request. Continue immediately on `has_more`.
 Progress clients can repaint `frame`, while append-only clients can show
 `text`. The text response includes the cursor and terminal flag even when
 there are no new visible events. Stop calling when `terminal` is true or to detach.
 
 Use `run_result` for patch metadata and artifact references. Obtain the full
-patch from the local run directory, the remote viewer’s authorized artifact
-endpoint, or the source workspace path returned by a hosted session.
+patch from the local run directory or the remote viewer’s authorized artifact endpoint.

@@ -1,5 +1,5 @@
 //! Translate text commands to the existing run operations.
-use super::{normalize_start_request, public_error};
+use super::normalize_start_request;
 use crate::{
     config::{Configuration, SolverAgentKind},
     Result,
@@ -12,12 +12,9 @@ use orchestration_mcp::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
 
 pub enum CommandSource {
     Local,
-    Server,
-    Session,
 }
 
 pub struct Command {
@@ -45,15 +42,11 @@ impl Command {
     }
 
     pub fn parse(text: &str, force_start: bool) -> Result<Self> {
-        let cmd = Self::turn(text, force_start)?;
+        let cmd = Self::parse_words(text.split_whitespace().collect(), force_start, Some(text))?;
         if cmd.action == Some(RunAction::Follow) {
             return Err(invalid("Use run_follow with the run ID to follow a run."));
         }
         Ok(cmd)
-    }
-
-    pub fn turn(text: &str, force_start: bool) -> Result<Self> {
-        Self::parse_words(text.split_whitespace().collect(), force_start, Some(text))
     }
 
     pub fn words(words: Vec<String>, force_start: bool) -> Result<Self> {
@@ -203,10 +196,6 @@ impl Command {
         Ok(())
     }
 
-    pub fn needs_run_id(&self) -> bool {
-        self.action != Some(RunAction::List) && self.text.is_empty()
-    }
-
     pub fn into_query(mut self, latest: Option<String>) -> Result<Query> {
         if !self.text.is_empty() {
             self.options.insert("run_id".into(), self.text.into());
@@ -238,23 +227,14 @@ impl Command {
         let task = options["task"].as_str();
         let reference = options["ref"].as_str();
         let code_source = match (source, repo, task, reference) {
-            (origin, ..) if fields.contains_key("code_source") => {
+            _ if fields.contains_key("code_source") => {
                 let code = fields.remove("code_source").unwrap();
-                if matches!(origin, CommandSource::Session)
-                    || repo.or(task).or(reference).is_some()
+                if repo.or(task).or(reference).is_some()
                     || !matches!(code["kind"].as_str(), Some("local_repository" | "task"))
                 {
                     return Err(invalid("invalid or conflicting code source"));
                 }
                 code
-            }
-            (CommandSource::Session, None, None, None) => {
-                json!({"kind":"snapshot","state_id":"session_workspace"})
-            }
-            (CommandSource::Session, ..) => {
-                return Err(invalid(
-                    "use the bound session workspace without a separate source or upload approval",
-                ))
             }
             (_, None, Some(task), Some(reference)) => {
                 json!({"kind":"task","task":task,"reference":reference})
@@ -262,14 +242,6 @@ impl Command {
             (CommandSource::Local, repo, None, None) => json!(CodeSource::LocalRepository {
                 path: std::path::absolute(repo.unwrap_or("."))?
             }),
-            (CommandSource::Server, Some(repo), None, None) if Path::new(repo).is_absolute() => {
-                json!({"kind":"local_repository","path":repo})
-            }
-            (CommandSource::Server, _, None, None) => {
-                return Err(invalid(
-                    "specify a server code source with --repo ABSOLUTE_PATH",
-                ))
-            }
             _ => return Err(invalid("use --repo or --task NAME --ref REF")),
         };
         let algorithm = options["algorithm"].as_str();
@@ -377,14 +349,6 @@ pub(super) fn verify<'a>(
     Ok(upload.then_some(manifest))
 }
 
-pub fn confirm_run(request: &StartRequest, token: Option<&str>) -> Result<Option<Value>> {
-    if let Some(token) = token {
-        verify(request, token, false)?;
-        return Ok(None);
-    }
-    Ok(Some(confirmation(request, None)))
-}
-
 pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) -> Value {
     let algorithm = &request.config.algorithm;
     let manifest = workspace.as_ref().map_or("", |(_, reference)| *reference);
@@ -399,12 +363,6 @@ pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) ->
         "start_key":request.start_key,"confirm_token":token});
     if let Some((workspace, _)) = workspace {
         receipt["workspace"] = workspace;
-    } else if matches!(request.code_source, CodeSource::Snapshot { .. }) {
-        receipt["code_source"] = json!(request.code_source);
     }
     receipt
-}
-
-pub fn command_error(error: Box<dyn std::error::Error + Send + Sync>) -> RunError {
-    query::client_error(public_error(error))
 }

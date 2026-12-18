@@ -1,29 +1,6 @@
 use crate::*;
-use platform_storage::{configure_connection, ConnectionMode};
-
-/// Trusted worker input. The provider snapshot remains owned by the source host.
-pub struct BorrowedRoot {
-    pub state_id: String,
-    pub digest: String,
-    pub manifest: SnapshotManifest,
-}
 
 impl OwnBackend {
-    pub fn accept_borrowed_root(&self, root: BorrowedRoot) -> BackendResult<()> {
-        if self.0.environment != Environment::E2b || root.manifest.backend_id != self.backend_id() {
-            return Err(error(
-                ErrorCode::CapabilityDenied,
-                "checkpoint backend differs from run admission",
-            ));
-        }
-        self.0.borrowed_root.set(root).map_err(|_| {
-            error(
-                ErrorCode::IdempotencyConflict,
-                "a root checkpoint is already admitted",
-            )
-        })
-    }
-
     pub(super) async fn verify_root_instance(&self, runtime_id: &str) -> BackendResult<()> {
         let instance = self
             .0
@@ -74,28 +51,4 @@ fn verify_root_network(
         ));
     }
     Ok(())
-}
-
-/// Read the durable handoff receipt without opening the backend for execution.
-/// This survives reclamation of the run's own root.
-pub fn borrowed_root_ready(path: &Path, digest: &str) -> BackendResult<bool> {
-    use rusqlite::{Connection, OpenFlags};
-    if !path.try_exists().map_err(internal)? {
-        return Ok(false);
-    }
-    let connection =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(internal)?;
-    configure_connection(
-        &connection,
-        ConnectionMode::ReadOnly,
-        std::time::Duration::from_secs(5),
-    )
-    .map_err(internal)?;
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM own_objects WHERE kind='root_handoff' AND id=?1)",
-            [digest],
-            |row| row.get(0),
-        )
-        .map_err(internal)
 }

@@ -137,10 +137,7 @@ impl OwnBackend {
             _ => Err(internal("invalid lease result")),
         }
     }
-    pub(super) async fn prepare_root_impl(
-        &self,
-        mut r: PrepareRootRequest,
-    ) -> BackendResult<Snapshot> {
+    pub(super) async fn prepare_root_impl(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
         let deadline = startup_deadline(&r.context.call);
         self.check(&r.context.call, Some(Capability::PrepareRoot))?;
         if r.root.network_policy != self.0.policy {
@@ -148,18 +145,6 @@ impl OwnBackend {
                 ErrorCode::CapabilityDenied,
                 "root policy differs from run admission",
             ));
-        }
-        if let Some(seed) = self.0.borrowed_root.get() {
-            if !matches!(&r.root.workspace, WorkspaceSource::Snapshot { state_id } if state_id == &seed.state_id)
-            {
-                return Err(error(
-                    ErrorCode::CapabilityDenied,
-                    "root does not match the admitted checkpoint",
-                ));
-            }
-            r.root
-                .working_directory
-                .clone_from(&seed.manifest.workspace.root);
         }
         let cwd = Path::new(&r.root.working_directory);
         if !cwd.is_absolute()
@@ -179,26 +164,14 @@ impl OwnBackend {
         let request = r.clone();
         match self.mutation(&r.context, "host.prepare_root", &r, async move {
             let branch = id();
-            let borrowed = b.0.borrowed_root.get();
             match &request.root.workspace {
                 WorkspaceSource::Package { .. } => unreachable!(),
                 WorkspaceSource::Snapshot { state_id } => {
-                    if let Some(seed) = borrowed {
-                        b.restore_manifest(
-                            seed.manifest.clone(),
-                            &branch,
-                            false,
-                            platform_contracts_agent::AdmissionPurpose::BorrowedRootStart,
-                            deadline,
-                        ).await?;
-                        b.verify_root_instance(&branch).await?;
-                    } else {
-                        let state = b.state(state_id)?;
-                        if state.manifest.workspace.root != request.root.working_directory {
-                            return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
-                        }
-                        b.load(state_id, &branch, true, deadline).await?;
+                    let state = b.state(state_id)?;
+                    if state.manifest.workspace.root != request.root.working_directory {
+                        return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
                     }
+                    b.load(state_id, &branch, true, deadline).await?;
                 }
                 WorkspaceSource::Git { repository, commit } => {
                     if let Some(source) = &b.0.worktree {
@@ -271,9 +244,6 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             b.0.store.put("branch", &branch, &BranchRecord { released: false, output: String::new(), root: true })?;
             let snapshot = b.capture_prepared_root(&branch, b.save_snapshot(&branch)).await?;
             b.stop_branch(&branch).await?;
-            if let Some(seed) = borrowed {
-                b.0.store.put("root_handoff", &seed.digest, &snapshot.state_id)?;
-            }
             Ok(MutationResult::PrepareRoot(snapshot))
         }).await? { MutationResult::PrepareRoot(v) => Ok(v), _ => Err(internal("invalid prepared root result")) }
     }

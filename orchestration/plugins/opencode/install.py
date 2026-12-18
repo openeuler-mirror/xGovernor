@@ -11,7 +11,6 @@ sys.path.insert(0, str(HERE.parent))
 from install_support import Installation, STATE, command_file, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
 
 COMMAND = "commands/xg-go.md"
-REMOTE = "xg-go-remote.py"
 PANEL = "plugins/xg-go-view/tui.tsx"
 REPLAY = "plugins/xg-go-view/replay.mjs"
 FILES = {
@@ -19,7 +18,6 @@ FILES = {
     "skills/xg-go/SKILL.md": HERE.parents[1] / "skills/xg-go/SKILL.md",
     PANEL: HERE / "tui.tsx",
     COMMAND: HERE / COMMAND,
-    REMOTE: HERE.parent / "remote.py",
     REPLAY: HERE.parents[1] / "viewer/static/replay.js",
 }
 
@@ -64,9 +62,6 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     command = json.dumps([launch_command(), *launch_args(config), "--agent", "opencode"])
     contents[plugin] = contents[plugin].replace(
         b'const command = ["xg-go", "mcp", "--agent", "opencode"];', f"const command = {command};".encode("utf-8"), 1,
-    )
-    contents[plugin] = contents[plugin].replace(
-        b'const python = "python3";', f"const python = {json.dumps(sys.executable)};".encode(), 1,
     )
     contents.update({root / f"commands/{name}.md": prompt.encode()
                      for name, prompt in render_commands(algorithms, include_generic=False).items()})

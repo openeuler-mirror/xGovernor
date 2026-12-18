@@ -15,7 +15,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 pub const PROTOCOL: &str = "2025-11-25";
-/// Use the same version set at transport validation and initialization.
 pub fn supports_protocol(version: &str) -> bool {
     matches!(
         version,
@@ -24,19 +23,6 @@ pub fn supports_protocol(version: &str) -> bool {
 }
 
 pub use query::{validate_page_size, MAX_PAGE_SIZE};
-
-#[derive(Clone, Copy)]
-pub enum StartScope {
-    Stdio,
-    Http { local_repositories: bool },
-    BoundSession,
-}
-
-impl StartScope {
-    pub fn supports_protocol(self, version: &str) -> bool {
-        supports_protocol(version) && (matches!(self, Self::Stdio) || version != "2024-11-05")
-    }
-}
 
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -122,16 +108,11 @@ impl Progress {
 
 pub struct McpServer<C> {
     client: C,
-    scope: StartScope,
 }
 
 impl<C: RunClient> McpServer<C> {
     pub fn new(client: C) -> Self {
-        Self::with_scope(client, StartScope::Stdio)
-    }
-
-    pub fn with_scope(client: C, scope: StartScope) -> Self {
-        Self { client, scope }
+        Self { client }
     }
 
     /// Handle one classic MCP JSON-RPC message. Notifications have no response.
@@ -173,14 +154,14 @@ impl<C: RunClient> McpServer<C> {
             "initialize" => {
                 json!({
                     "protocolVersion": params["protocolVersion"].as_str()
-                        .filter(|version| self.scope.supports_protocol(version)).unwrap_or(PROTOCOL),
+                        .filter(|version| supports_protocol(version)).unwrap_or(PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "xg-go", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "For confirmation_required, show the preview without the token. Obtain user consent before retrying with --confirm and the supplied confirm_token. Local Git checkouts can receive uncommitted changes from worktree or E2B runs. Check the outcome and ask before manual application. Summarize terminal results briefly. Host tools may truncate or compact long answers."
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools(self.scope)}),
+            "tools/list" => json!({"tools": tools()}),
             "tools/call" => {
                 let Some(action) = actions()
                     .into_iter()
@@ -191,7 +172,7 @@ impl<C: RunClient> McpServer<C> {
                 let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let response = match action {
                     RunAction::Command => {
-                        let schema = command_schema(self.scope);
+                        let schema = command_schema();
                         let text = arguments.as_object_mut().and_then(|f| f.remove("command"));
                         match (text, arguments) {
                             (Some(Value::String(text)), Value::Object(fields))
@@ -353,12 +334,12 @@ fn actions() -> [RunAction; 6] {
     ]
 }
 
-fn tools(scope: StartScope) -> Vec<Value> {
+fn tools() -> Vec<Value> {
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
             RunAction::Command => (
                 "Start a run or pass status, list, cancel or result as command text. Use run_follow for progress. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. Use start_key for retries. Show confirmation details and wait for consent before appending --confirm TOKEN. Briefly summarize final results.",
-                command_schema(scope),
+                command_schema(),
             ),
             action => {
                 let description = match action {
@@ -420,32 +401,21 @@ fn build_start_schema() -> Value {
     schema
 }
 
-fn command_schema(scope: StartScope) -> Value {
+fn command_schema() -> Value {
     let mut schema = start_schema().clone();
     let sources = &mut schema["properties"]["code_source"];
     sources["oneOf"]
         .as_array_mut()
         .expect("code source variants")
-        .retain_mut(
-            |variant| match (scope, variant["properties"]["kind"]["enum"][0].as_str()) {
-                (StartScope::Stdio | StartScope::Http { .. }, Some("task")) => true,
-                (
-                    StartScope::Stdio
-                    | StartScope::Http {
-                        local_repositories: true,
-                    },
-                    Some("local_repository"),
-                ) => true,
-                _ => false,
-            },
-        );
+        .retain(|variant| {
+            matches!(
+                variant["properties"]["kind"]["enum"][0].as_str(),
+                Some("task" | "local_repository")
+            )
+        });
     let fields = schema["properties"].as_object_mut().unwrap();
     for key in ["approval", "goal", "algorithm"] {
         fields.remove(key);
-    }
-    if matches!(scope, StartScope::BoundSession) {
-        fields.remove("code_source");
-        fields.remove("source_session");
     }
     fields.insert("command".into(), json!({"type":"string"}));
     schema["required"] = json!(["command"]);

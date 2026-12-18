@@ -1,9 +1,9 @@
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from install import COMMAND, STATE, install
 
@@ -27,10 +27,26 @@ class InstallationTest(unittest.TestCase):
     def test_live_follow_returns_the_complete_terminal_report(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            install(root)
-            env = dict(os.environ, XG_GO_MCP_URL="https://example.test/api/v1/mcp",
-                       XGOVERNOR_BEARER_TOKEN="test")
-            subprocess.run(["node", "--input-type=module"], cwd=root, env=env, check=True, text=True,
+            cli = root / "xg-go"
+            cli.write_text(r'''#!/usr/bin/env python3
+import json, sys
+assert sys.argv[-3:] == ["mcp", "--agent", "opencode"]
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {"protocolVersion": "2025-11-25"}
+    if message["method"] == "tools/call":
+        assert message["params"]["name"] == "run_follow"
+        finished = "report\n" + "答" * 400000 + "\n\n```\n    sample\n```\nTAIL"
+        page = {"terminal": True, "next_sequence": 17, "frame": "progress", "finished": finished}
+        result = {"structuredContent": {"result": page}}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+''')
+            cli.chmod(0o700)
+            with patch("install.launch_command", return_value=str(cli)):
+                install(root)
+            subprocess.run(["node", "--input-type=module"], cwd=root, check=True, text=True,
                            input=r"""
 import assert from "node:assert/strict";
 import plugin from "./plugins/xg-go.js";
@@ -40,8 +56,6 @@ await plugin.setup({
   mcp: { transform: () => {} },
 });
 const finished = "report\n" + "答".repeat(400000) + "\n\n```\n    sample\n```\nTAIL";
-const page = { terminal: true, next_sequence: 17, frame: "progress", finished };
-globalThis.fetch = async () => Response.json({ result: { structuredContent: { result: page } } });
 const reply = await follow.execute({ run_id: "run" }, {
   signal: new AbortController().signal, progress() {},
 });

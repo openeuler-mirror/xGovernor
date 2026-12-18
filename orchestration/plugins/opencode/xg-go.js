@@ -1,19 +1,9 @@
 // OpenCode loads this entry as a local plugin. Runs belong to the MCP application.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
 
-const python = "python3";
 const command = ["xg-go", "mcp", "--agent", "opencode"];
-
-function connection() {
-  if (process.env.XG_GO_MCP_URL === undefined) return { type: "local", command };
-  const validator = fileURLToPath(new URL("../xg-go-remote.py", import.meta.url));
-  const { url, headers } = JSON.parse(execFileSync(python, [validator], { encoding: "utf8" }));
-  headers.Authorization = `Bearer ${process.env.XGOVERNOR_BEARER_TOKEN}`;
-  return { type: "remote", url, oauth: false, headers };
-}
 
 function rpcResult({ result, error }) {
   if (error || result?.isError) throw new Error(error?.message || result.content[0].text);
@@ -33,24 +23,6 @@ async function* runFrames(rpc, { run_id, after_sequence }) {
     if (page.terminal) return;
     cursor = page.next_sequence;
   }
-}
-
-async function* remoteFrames(binding, args, signal) {
-  const headers = { ...binding.headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
-  let id = 0;
-  async function rpc(method, params, notification = false) {
-    const message = { jsonrpc: "2.0", method, params };
-    if (!notification) message.id = ++id;
-    const reply = await fetch(binding.url, {
-      method: "POST", redirect: "error", signal, headers, body: JSON.stringify(message),
-    });
-    if (!reply.ok) throw new Error(`Run follow returned HTTP ${reply.status}`);
-    if (!notification) return rpcResult(await reply.json());
-  }
-  const server = await rpc("initialize", initialize);
-  headers["MCP-Protocol-Version"] = server.protocolVersion;
-  await rpc("notifications/initialized", {}, true);
-  yield* runFrames(rpc, args);
 }
 
 async function* localFrames(args, signal) {
@@ -96,10 +68,8 @@ async function follow(args, context) {
   let cursor = args.after_sequence;
   const detached = () => ({ content: `已脱离 ${args.run_id} · next_sequence=${cursor ?? 0}\n在对话中提供这个运行 ID，请助手继续显示进度。` });
   if (signal.aborted) return detached();
-  const binding = connection();
-  const pages = binding.type === "remote" ? remoteFrames(binding, args, signal) : localFrames(args, signal);
   try {
-    for await (const page of pages) {
+    for await (const page of localFrames(args, signal)) {
       cursor = page.next_sequence;
       await context.progress({
         run_id: args.run_id, title: page.state, output: page.frame, next_sequence: cursor,
@@ -196,7 +166,7 @@ export default {
     });
     await ctx.mcp.transform((editor) => {
       if (editor.get("xg-go")) throw new Error("MCP server xg-go is already configured");
-      editor.set("xg-go", { ...connection(), codemode: false });
+      editor.set("xg-go", { type: "local", command, codemode: false });
     });
   },
   async server({ client } = {}) {
@@ -234,7 +204,7 @@ export default {
         if (Object.hasOwn(config.mcp, "xg-go")) {
           throw new Error("MCP server xg-go is already configured");
         }
-        config.mcp["xg-go"] = { ...connection(), enabled: true };
+        config.mcp["xg-go"] = { type: "local", command, enabled: true };
       },
     };
   },
