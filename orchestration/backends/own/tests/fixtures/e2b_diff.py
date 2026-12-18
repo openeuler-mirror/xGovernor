@@ -39,9 +39,11 @@ class Handler(BaseHTTPRequestHandler):
         args = guard_args[8:]
         assert args[:4] == ["python3", "-I", "-B", "-c"]
         assert args[4] == self.server.diff_script.read_text()
-        assert args[5:] in (["manifest", ""], ["read", "6", "tracked.txt"], ["read", "7", "tracked.txt"])
         assert self.server.attachments in (1, 2)
         directory = self.server.workspace / str(self.server.attachments)
+        names = ["tracked.txt", "z-link"]
+        size = sum((directory / name).lstat().st_size for name in names)
+        assert args[5:] in (["manifest", ""], ["read", str(size), *names])
         result = subprocess.check_output(
             [sys.executable, "-I", "-B", str(self.server.diff_script), *args[5:]],
             cwd=directory,
@@ -77,6 +79,7 @@ with tempfile.TemporaryDirectory() as temporary, HTTPServer(("127.0.0.1", 0), Ha
         folder = root / index
         folder.mkdir()
         (folder / "tracked.txt").write_text(text)
+        (folder / "z-link").symlink_to("tracked.txt" if index == "1" else "missing")
     print(f"http://127.0.0.1:{server.server_port}", flush=True)
     print(root, flush=True)
     server.timeout = 6

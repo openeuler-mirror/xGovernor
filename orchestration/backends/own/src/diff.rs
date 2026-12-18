@@ -8,22 +8,33 @@ pub(super) const BASELINE: &str = "diff_baseline";
 const MAX_BATCH_PATH_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum FileKind {
+    Regular,
+    Executable,
+    Symlink(String), // Git blob ID of the link target
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct FileDigest {
     sha256: String,
     size: u64,
-    executable: bool,
+    kind: FileKind,
 }
 
 impl FileDigest {
+    fn is_link(&self) -> bool {
+        matches!(self.kind, FileKind::Symlink(_))
+    }
+
     fn same_content(&self, other: &Self) -> bool {
-        self.size == other.size && self.sha256 == other.sha256
+        self.is_link() == other.is_link() && self.size == other.size && self.sha256 == other.sha256
     }
 
     fn mode(&self) -> &'static str {
-        if self.executable {
-            "100755"
-        } else {
-            "100644"
+        match self.kind {
+            FileKind::Regular => "100644",
+            FileKind::Executable => "100755",
+            FileKind::Symlink(_) => "120000",
         }
     }
 }
@@ -113,7 +124,7 @@ impl OwnBackend {
             render_workspace_diff(&base, &candidate, &old, &new)
         })
         .await
-        .map_err(internal)?;
+        .map_err(internal)??;
         Ok(Content { content })
     }
 
@@ -258,7 +269,7 @@ async fn read_changed(
         rest = next;
         let expected_bytes: u64 = batch.iter().map(|(_, digest)| digest.size).sum();
         let expected_bytes = expected_bytes.to_string();
-        let mut contents: BTreeMap<String, String> = workspace_json(
+        let mut contents: BTreeMap<String, (FileKind, String)> = workspace_json(
             backend,
             "read",
             std::iter::once(expected_bytes.as_str()).chain(batch.iter().map(|(path, _)| *path)),
@@ -266,13 +277,14 @@ async fn read_changed(
         )
         .await?;
         for &(path, expected) in batch {
-            let encoded = contents
+            let (kind, encoded) = contents
                 .remove(path)
                 .ok_or_else(|| internal("missing changed file"))?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(internal)?;
-            if bytes.len() as u64 != expected.size
+            if kind != expected.kind
+                || bytes.len() as u64 != expected.size
                 || format!("{:x}", Sha256::digest(&bytes)) != expected.sha256
             {
                 return Err(error(
@@ -329,9 +341,44 @@ async fn workspace_json<'a, T: serde::de::DeserializeOwned>(
         ));
     }
     if result.exit_code != Some(0) {
-        return Err(internal(format!("workspace diff {mode} failed")));
+        let detail = diff_diagnostic(&result.stderr);
+        return Err(internal(format!("workspace diff {mode} failed: {detail}")));
     }
     serde_json::from_slice(&result.stdout).map_err(internal)
+}
+
+fn diff_diagnostic(stderr: &[u8]) -> String {
+    // Tracebacks can contain arbitrary paths and credentials. Only retain known
+    // exception names, numeric errno and fixed messages from the helper.
+    let tail = &stderr[stderr.len().saturating_sub(4096)..];
+    let text = String::from_utf8_lossy(tail);
+    let line = text.lines().last().unwrap_or_default();
+    let (class, message) = line.split_once(": ").unwrap_or((line, ""));
+    if let Some(number) = message
+        .strip_prefix("[Errno ")
+        .and_then(|s| s.split_once(']'))
+        .and_then(|(n, _)| n.parse::<i32>().ok())
+    {
+        return format!(
+            "[Errno {number}] {}",
+            std::io::Error::from_raw_os_error(number)
+        );
+    }
+    match class {
+        "ValueError"
+            if matches!(
+                message,
+                "diff requires regular files or symlinks"
+                    | "diff requires workspace-relative paths"
+                    | "diff changed files exceed transfer limit"
+            ) =>
+        {
+            line.into()
+        }
+        "UnicodeEncodeError" | "UnicodeDecodeError" | "RecursionError" | "MemoryError"
+        | "TypeError" | "ValueError" | "OSError" | "ImportError" => class.into(),
+        _ => "no safe diagnostic".into(),
+    }
 }
 
 fn render_workspace_diff(
@@ -339,15 +386,28 @@ fn render_workspace_diff(
     current: &Manifest,
     old_files: &BTreeMap<String, Vec<u8>>,
     new_files: &BTreeMap<String, Vec<u8>>,
-) -> String {
+) -> BackendResult<String> {
     let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
-    let mut patch = String::new();
+    let mut changes = Vec::new();
     for path in paths {
         let old = base.get(path);
         let new = current.get(path);
         if old == new {
             continue;
         }
+        // Git represents a type change as two complete file sections.
+        if old
+            .zip(new)
+            .is_some_and(|(a, b)| a.is_link() != b.is_link())
+        {
+            changes.push((path, old, None));
+            changes.push((path, None, new));
+        } else {
+            changes.push((path, old, new));
+        }
+    }
+    let mut patch = String::new();
+    for (path, old, new) in changes {
         let a = patch_path('a', path);
         let b = patch_path('b', path);
         let git_header = format!("diff --git {a} {b}\n");
@@ -365,8 +425,12 @@ fn render_workspace_diff(
         let from = if old.is_some() { &a } else { "/dev/null" };
         let to = if new.is_some() { &b } else { "/dev/null" };
         let (old_bytes, new_bytes) = (
-            old_files.get(path).map(Vec::as_slice).unwrap_or_default(),
-            new_files.get(path).map(Vec::as_slice).unwrap_or_default(),
+            old.and_then(|_| old_files.get(path))
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            new.and_then(|_| new_files.get(path))
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
         );
         match (
             std::str::from_utf8(old_bytes),
@@ -386,6 +450,12 @@ fn render_workspace_diff(
                             new.mode()
                         ));
                     }
+                    (Some(old), Some(new)) => {
+                        if let (FileKind::Symlink(a), FileKind::Symlink(b)) = (&old.kind, &new.kind)
+                        {
+                            patch.push_str(&format!("index {a}..{b} 120000\n"));
+                        }
+                    }
                     _ => {}
                 }
                 patch.push_str(
@@ -395,33 +465,16 @@ fn render_workspace_diff(
                         .to_string(),
                 );
             }
+            // A binary summary for just one half could leave an applicable deletion.
+            _ if base.get(path).is_some_and(FileDigest::is_link)
+                || current.get(path).is_some_and(FileDigest::is_link) =>
+            {
+                return Err(internal("symlink patches require UTF-8 content"));
+            }
             _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
         }
     }
-    patch
-}
-
-#[cfg(test)]
-pub(super) fn workspace_diff(
-    base: &BTreeMap<String, Vec<u8>>,
-    current: &BTreeMap<String, Vec<u8>>,
-) -> String {
-    let manifest = |files: &BTreeMap<String, Vec<u8>>| -> Manifest {
-        files
-            .iter()
-            .map(|(path, bytes)| {
-                (
-                    path.clone(),
-                    FileDigest {
-                        size: bytes.len() as u64,
-                        sha256: format!("{:x}", Sha256::digest(bytes)),
-                        executable: false,
-                    },
-                )
-            })
-            .collect()
-    };
-    render_workspace_diff(&manifest(base), &manifest(current), base, current)
+    Ok(patch)
 }
 
 fn patch_path(prefix: char, path: &str) -> String {
@@ -450,6 +503,17 @@ fn patch_path(prefix: char, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_retains_errno_without_traceback_or_filename() {
+        let stderr = format!(
+            "{}\nOSError: [Errno 40] Too many levels of symbolic links: 'private'\n",
+            "secret".repeat(1000)
+        );
+        let detail = diff_diagnostic(stderr.as_bytes());
+        assert!(detail.contains("Errno 40"));
+        assert!(!detail.contains("secret") && !detail.contains("private"));
+    }
 
     #[tokio::test]
     async fn cold_reattachment_preserves_workspace_diff() {
@@ -483,7 +547,7 @@ mod tests {
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let warm_root;
-            let base = {
+            let (base_manifest, base) = {
                 let ledger = SqliteProviderInstanceLedger::open(&journal).unwrap();
                 ledger
                     .record_created("branch", "owner", &instance)
@@ -496,9 +560,10 @@ mod tests {
                     .await
                     .unwrap();
                 let files = changed_files(&manifest, &Manifest::new(), None).unwrap();
-                read_changed(attached.as_ref(), &files, Some(deadline))
+                let base = read_changed(attached.as_ref(), &files, Some(deadline))
                     .await
-                    .unwrap()
+                    .unwrap();
+                (manifest, base)
             };
             let ledger = SqliteProviderInstanceLedger::open(&journal).unwrap();
             let persisted = ledger
@@ -516,17 +581,16 @@ mod tests {
             let current = read_changed(cold.as_ref(), &files, Some(deadline))
                 .await
                 .unwrap();
-            assert_eq!(
-                workspace_diff(&base, &current),
-                concat!(
-                    "diff --git a/tracked.txt b/tracked.txt\n",
-                    "--- a/tracked.txt\n",
-                    "+++ b/tracked.txt\n",
-                    "@@ -1 +1 @@\n",
-                    "-before\n",
-                    "+after\n",
-                )
-            );
+            let patch = render_workspace_diff(&base_manifest, &manifest, &base, &current).unwrap();
+            assert!(patch.contains(" 120000\n") && patch.contains("+missing\n"));
+            assert!(patch.starts_with(concat!(
+                "diff --git a/tracked.txt b/tracked.txt\n",
+                "--- a/tracked.txt\n",
+                "+++ b/tracked.txt\n",
+                "@@ -1 +1 @@\n",
+                "-before\n",
+                "+after\n",
+            )));
             return;
         }
 

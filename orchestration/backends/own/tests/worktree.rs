@@ -337,11 +337,21 @@ async fn diff_fixture(
     agent: Arc<TestAgent>,
     large_file: bool,
 ) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
+    diff_fixture_with(root, agent, large_file, |_| {}).await
+}
+
+async fn diff_fixture_with(
+    root: &Path,
+    agent: Arc<TestAgent>,
+    large_file: bool,
+    setup: impl FnOnce(&Path),
+) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "-q"]);
+    setup(&source);
     fs::write(source.join("baseline.sh"), "#!/bin/sh\n").unwrap();
-    git(&source, &["add", "baseline.sh"]);
+    git(&source, &["add", "."]);
     if large_file {
         let file = fs::File::create(source.join("unchanged.dat")).unwrap();
         file.set_len(17 * 1024 * 1024).unwrap();
@@ -686,8 +696,106 @@ async fn diff_excludes_git_files_in_the_candidate() {
     assert!(!patch.content.contains("nested/.git"));
 }
 
+#[tokio::test]
+async fn workspace_patch_round_trips_symlinks_and_type_changes() {
+    use std::os::unix::fs::symlink;
+
+    let root = TestDirectory::new();
+    let targets = ["baseline.sh", "dir", "missing"];
+    let (backend, provider, request) =
+        diff_fixture_with(&root.0, Arc::new(TestAgent::default()), false, |source| {
+            fs::create_dir(source.join("dir")).unwrap();
+            fs::write(source.join("dir/file"), "inside").unwrap();
+            for (i, target) in targets.iter().enumerate() {
+                for action in ["keep", "delete", "modify"] {
+                    symlink(target, source.join(format!("{action}-{i}"))).unwrap();
+                }
+            }
+            fs::write(source.join("to link"), "baseline.sh").unwrap();
+            symlink("dir", source.join("to-file")).unwrap();
+        })
+        .await;
+    assert!(backend
+        .diff(request.clone())
+        .await
+        .unwrap()
+        .content
+        .is_empty());
+    let instance = provider
+        .list_instances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.metadata["request_id"] == format!("load:{}", request.branch_id))
+        .unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    for (i, target) in targets.iter().enumerate() {
+        fs::remove_file(workspace.join(format!("delete-{i}"))).unwrap();
+        fs::remove_file(workspace.join(format!("modify-{i}"))).unwrap();
+        symlink(targets[(i + 1) % 3], workspace.join(format!("modify-{i}"))).unwrap();
+        symlink(target, workspace.join(format!("add-{i}"))).unwrap();
+    }
+    fs::remove_file(workspace.join("to link")).unwrap();
+    symlink("baseline.sh", workspace.join("to link")).unwrap();
+    fs::remove_file(workspace.join("to-file")).unwrap();
+    fs::write(workspace.join("to-file"), "dir").unwrap();
+    fs::write(root.0.join("outside"), "private contents").unwrap();
+    symlink(root.0.join("outside"), workspace.join("external")).unwrap();
+
+    let patch = backend.diff(request).await.unwrap().content;
+    assert!(!patch.contains("private contents"));
+    assert!(!patch.contains("keep-"));
+    let source = root.0.join("source");
+    fs::write(root.0.join("patch"), patch).unwrap();
+    git(&source, &["apply", "--check", "--", "../patch"]);
+    git(&source, &["apply", "--", "../patch"]);
+    for (i, _) in targets.iter().enumerate() {
+        assert!(source
+            .join(format!("delete-{i}"))
+            .symlink_metadata()
+            .is_err());
+        for name in [format!("modify-{i}"), format!("add-{i}")] {
+            assert_eq!(
+                fs::read_link(source.join(&name)).unwrap(),
+                fs::read_link(workspace.join(name)).unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_link(source.join("external")).unwrap(),
+        root.0.join("outside")
+    );
+    assert_eq!(
+        fs::read_link(source.join("to link")).unwrap(),
+        Path::new("baseline.sh")
+    );
+    assert!(source.join("to-file").symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read(source.join("to-file")).unwrap(), b"dir");
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn diff_reports_the_helper_error_without_private_data() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    fs::write(
+        workspace.join(std::ffi::OsStr::from_bytes(b"secret-\xff")),
+        "",
+    )
+    .unwrap();
+    let message = backend.diff(request).await.unwrap_err().to_string();
+    assert!(message.contains("UnicodeEncodeError"), "{message}");
+    assert!(!message.contains("secret") && !message.contains("Traceback"));
+    backend.cleanup().await.unwrap();
+}
+
 #[test]
-fn workspace_diff_reader_rejects_invalid_paths_and_symlinks() {
+fn workspace_diff_reader_rejects_invalid_paths_and_symlink_parents() {
     use std::os::unix::fs::symlink;
 
     let root = TestDirectory::new();
@@ -695,14 +803,12 @@ fn workspace_diff_reader_rejects_invalid_paths_and_symlinks() {
     fs::create_dir_all(workspace.join("nested")).unwrap();
     fs::write(root.0.join("outside"), "outside").unwrap();
     fs::write(workspace.join("nested/file"), "inside").unwrap();
-    symlink("nested/file", workspace.join("file-link")).unwrap();
-    symlink("nested", workspace.join("directory-link")).unwrap();
+    symlink("..", workspace.join("directory-link")).unwrap();
 
     for (path, lexical_error) in [
         ("../outside", true),
         ("nested//file", true),
-        ("file-link", false),
-        ("directory-link/file", false),
+        ("directory-link/outside", false),
     ] {
         let output = Command::new("python3")
             .current_dir(&workspace)
