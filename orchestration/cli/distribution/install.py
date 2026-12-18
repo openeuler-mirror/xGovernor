@@ -45,9 +45,11 @@ import errno
 import fcntl
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -254,7 +256,17 @@ def viewer_address(unit):
     return f"Find the replay viewer address with journalctl --user-unit {unit}."
 
 
-def viewer_service(prefix, config, *, remove=False):
+def viewer_flag(option):
+    result = subprocess.run(["systemctl", "--user", option, VIEWER_UNIT], capture_output=True, text=True)
+    if result.returncode not in (0, 1, 3, 4) or (
+        result.returncode and subprocess.run(["systemctl", "--user", "show-environment"],
+                                             capture_output=True).returncode
+    ):
+        raise ValueError(f"Cannot determine {VIEWER_UNIT} state ({option}): {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def viewer_service(prefix, config, *, remove=False, snapshot=None):
     args = [str(prefix / "bin/xg-go"), "--config", str(config), "view"]
     manual_args = ["xg-go"]
     if Path(config) != Path.home() / DEFAULT_CONFIG:
@@ -277,23 +289,30 @@ def viewer_service(prefix, config, *, remove=False):
         return subprocess.run([*ctl, *options], capture_output=True, text=True)
 
     available = shutil.which("systemctl") and query("show-environment").returncode == 0
+    link = unit.parent / "default.target.wants" / unit.name
+    if not remove:
+        if not available:
+            return manual
+        fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
+        if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
+            return f"warning: A different viewer service is already registered. {manual}"
+    owned_path(unit, stat.S_ISREG)
+    if snapshot is not None:
+        snapshot["viewer"] = {
+            "unit": str(unit), "link": str(link), "manager": bool(available),
+            "enabled": bool(available and viewer_flag("is-enabled")),
+            "active": bool(available and viewer_flag("is-active")),
+        }
+        return
     if remove:
-        owned_path(unit, stat.S_ISREG)
         if available:
             subprocess.run([*ctl, "disable", "--now", unit.name], check=True, stdout=sys.stderr)
-        link = unit.parent / "default.target.wants" / unit.name
         if link.is_symlink() and link.resolve() == unit:
             link.unlink()
         unit.unlink()
         if available:
             subprocess.run([*ctl, "daemon-reload"], check=True, stdout=sys.stderr)
         return None
-    if not available:
-        return manual
-    fragment = query("show", "--property=FragmentPath", "--value", unit.name).stdout.strip()
-    if (os.path.lexists(unit) and not owned) or (fragment and Path(fragment) != unit):
-        return f"warning: A different viewer service is already registered. {manual}"
-    owned_path(unit, stat.S_ISREG)
     if not owned:
         unit.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=unit.parent) as staged:
@@ -304,7 +323,7 @@ def viewer_service(prefix, config, *, remove=False):
     return viewer_address(unit.name)
 
 
-def uninstall(prefix, *, rollback=False):
+def uninstall(prefix):
     deployment = read_deployment(prefix)
     directories = deployment_dirs(prefix, deployment)
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
@@ -314,12 +333,11 @@ def uninstall(prefix, *, rollback=False):
     for path in files:
         validate_file(path)
     if deployment["name"] == "xg-go":
-        if not rollback:
-            sys.dont_write_bytecode = True
-            sys.path.insert(0, str(Path(__file__).resolve().parent / "plugins"))
-            from install_support import uninstall_plugins
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "plugins"))
+        from install_support import uninstall_plugins
 
-            uninstall_plugins(prefix)
+        uninstall_plugins(prefix)
         viewer_service(prefix, deployment["paths"]["config"], remove=True)
     for path in files:
         path.unlink(missing_ok=True)
@@ -411,9 +429,9 @@ def write_json(path, data):
     temporary.replace(path)
 
 
-def journal_paths(prefix):
-    digest = hashlib.sha256(os.fsencode(prefix)).hexdigest()
-    journal = Path.home() / f".xg-install-{digest}"
+def journal_paths():
+    # One command may cover both bundles. Recovery uses the same scope as the home lock.
+    journal = Path.home() / ".xg-install-transaction"
     return journal, journal.with_suffix(".done")
 
 
@@ -464,7 +482,11 @@ def retire(journal, retired):
     if os.path.lexists(retired):
         raise FileExistsError(f"Installation retirement path already exists: {retired}")
     journal.rename(retired)
-    clean_retired(retired)
+    # The rename commits the operation. Retry cleanup at the next invocation.
+    try:
+        clean_retired(retired)
+    except (OSError, KeyboardInterrupt):
+        print(f"warning: Could not remove {retired}.", file=sys.stderr)
 
 
 def clean_retired(retired):
@@ -491,14 +513,7 @@ def apply_plan(journal, plan):
         if file_state(staged) != states[destination][1]:
             raise ValueError(f"Staged installation file changed: {staged}")
         check_file_state(path, states[destination])
-        temporary = path.parent / plan["temporary"]
-        temporary.unlink(missing_ok=True)
-        if staged.is_symlink():
-            temporary.symlink_to(os.readlink(staged))
-        else:
-            os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            shutil.copy2(staged, temporary)
-        temporary.replace(path)
+        replace_file(staged, path, plan["temporary"])
     for entry in plan["remove"]:
         path = Path(entry)
         check_file_state(path, states[entry])
@@ -510,25 +525,139 @@ def apply_plan(journal, plan):
     if file_state(journal / DEPLOYMENT) != states[str(destination)][1]:
         raise ValueError(f"Staged installation file changed: {journal / DEPLOYMENT}")
     check_file_state(destination, states[str(destination)])
-    temporary = destination.parent / plan["temporary"]
+    replace_file(journal / DEPLOYMENT, destination, plan["temporary"])
+
+
+def replace_file(staged, path, temporary_name):
+    temporary = path.parent / temporary_name
     temporary.unlink(missing_ok=True)
-    shutil.copy2(journal / DEPLOYMENT, temporary)
-    temporary.replace(destination)
+    if staged.is_symlink():
+        temporary.symlink_to(os.readlink(staged))
+    else:
+        os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        shutil.copy2(staged, temporary)
+    temporary.replace(path)
 
 
-def recover(journal, retired):
+def backup(journal, plans, undo):
+    paths = undo["files"]
+    viewer = undo.get("viewer")
+    if viewer:
+        paths.update(dict.fromkeys((viewer["unit"], viewer["link"])))
+        wants = Path(viewer["link"]).parent
+        undo["mkdir"].extend(map(str, missing_dirs([wants])))
+        if wants.exists():
+            undo["pruned"][str(wants)] = stat.S_IMODE(wants.stat().st_mode)
+    for plan in plans.values():
+        paths.update(dict.fromkeys(plan["states"]))
+        undo["mkdir"].extend(plan["mkdir"])
+        for directory in reversed(plan["prune"]):
+            if Path(directory).exists():
+                undo["pruned"][directory] = stat.S_IMODE(Path(directory).stat().st_mode)
+    for index, entry in enumerate(paths):
+        path = Path(entry)
+        if path.is_relative_to(journal) or path.is_relative_to(journal.with_suffix(".done")):
+            raise ValueError(f"Installation target overlaps the recovery directory: {path}")
+        state = file_state(path)
+        if state is not None:
+            copy = journal / str(index)
+            shutil.copy2(path, copy, follow_symlinks=False)
+            check_file_state(copy, [state])
+            paths[entry] = [copy.name, state]
+    write_json(journal / PLAN, undo)
+
+
+def restore_plugins(journal, undo):
+    records = journal / "plugins.json"
+    if not records.exists():
+        return
+    # Reuse the plugin installer's pending manifest even after setup has exited.
+    helper = journal / "install_support.py"
+    owned_path(helper, stat.S_ISREG)
+    check_file_state(helper, [undo["plugin_helper"]])
+    support = runpy.run_path(str(helper))
+    for root, pending, final, modes, directories in reversed(json.loads(records.read_bytes())):
+        state = json.loads(pending)
+        manifest = Path(root) / support["STATE"]
+        previous = state.get("previous_manifest")
+        current = support["read"](manifest)
+        if current not in (previous.encode() if previous is not None else None, pending.encode(), final.encode()):
+            raise ValueError(f"Plugin manifest changed: {manifest}")
+        # Construction handles a partially published registration. A finished
+        # registration uses the same pending record saved before publication.
+        plugin = support["Installation"](Path(root), state["platform"], (), uninstall=False,
+                                         dynamic=lambda path: str(path) in state["objects"])
+        if current == final.encode():
+            plugin.state, plugin.owned_paths = plugin._manifest(pending.encode())
+            plugin._restore_pending()
+        for path, mode in modes.items():
+            Path(path).chmod(mode)
+        for path in reversed(directories):
+            remove_empty(Path(path))
+    records.unlink()
+
+
+def restore(journal, undo):
+    restore_plugins(journal, undo)
+    viewer = undo.get("viewer")
+    manager = viewer and viewer["manager"] and (journal / "viewer").exists()
+    ctl = ["systemctl", "--user"]
+    if manager and not viewer["active"] and viewer_flag("is-active"):
+        subprocess.run([*ctl, "stop", VIEWER_UNIT], check=True)
+    for directory, mode in undo["pruned"].items():
+        path = Path(directory)
+        if not path.exists():
+            path.mkdir(mode=mode)
+            path.chmod(mode)
+    for entry, saved in undo["files"].items():
+        path = Path(entry)
+        current = file_state(path)
+        (path.parent / undo["temporary"]).unlink(missing_ok=True)
+        if saved is None:
+            path.unlink(missing_ok=True)
+        elif current != saved[1]:
+            staged = journal / saved[0]
+            if file_state(staged) != saved[1]:
+                raise ValueError(f"Damaged backup for {entry}")
+            replace_file(staged, path, undo["temporary"])
+    for directory in sorted(set(undo["mkdir"]), key=lambda p: len(Path(p).parts), reverse=True):
+        remove_empty(Path(directory))
+    if manager:
+        subprocess.run([*ctl, "daemon-reload"], check=True)
+        if viewer_flag("is-enabled") != viewer["enabled"]:
+            subprocess.run([*ctl, "enable" if viewer["enabled"] else "disable", VIEWER_UNIT], check=True)
+        if viewer["active"]:
+            subprocess.run([*ctl, "start", VIEWER_UNIT], check=True)
+
+
+def recover(journal, retired, *, aborting=False):
+    # Defer cancellation during startup recovery. On failure we are already exiting.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+    try:
+        return recover_locked(journal, retired)
+    finally:
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        except KeyboardInterrupt:
+            if not aborting:
+                raise
+
+
+def recover_locked(journal, retired):
     for path in (journal, retired):
         check_journal(path)
     if retired.exists():
         clean_retired(retired)
-    if not journal.exists():
-        return None
-    plan_file = journal / PLAN
-    # Staging alone cannot change the deployment. A published plan always rolls forward.
-    if plan_file.is_file():
-        apply_plan(journal, json.loads(plan_file.read_bytes()))
-    retire(journal, retired)
-    return True
+    if journal.exists():
+        try:
+            owned_path(journal / PLAN, stat.S_ISREG)
+            restored = (journal / PLAN).is_file()
+            if restored:
+                restore(journal, json.loads((journal / PLAN).read_bytes()))
+            retire(journal, retired)
+            return restored
+        except BaseException as error:
+            raise ValueError(f"Rollback incomplete. Backup: {journal}. Could not restore: {error}") from error
 
 
 def check_configuration(source, prefix, config):
@@ -548,7 +677,7 @@ def check_configuration(source, prefix, config):
         raise ValueError(detail)
 
 
-def install(source, prefix, config, distribution, deployment, journal, retired, lock):
+def stage(source, prefix, config, distribution, deployment, journal, lock):
     name = distribution["name"]
     upgrade = deployment is not None
     if upgrade:
@@ -563,7 +692,7 @@ def install(source, prefix, config, distribution, deployment, journal, retired, 
         old_files = set()
 
     owned = owned_integration_files(deployment) if upgrade and name == "xg-go" else set()
-    create_journal(journal)
+    journal.mkdir()
     staged = journal / "payload"
     staged.mkdir()
     install_payload(source, staged, prefix, name, lock)
@@ -617,19 +746,14 @@ def install(source, prefix, config, distribution, deployment, journal, retired, 
     states = {path: [file_state(Path(path)), file_state(journal / staged_file)]
               for path, staged_file in sources.items()}
     states.update({str(path): [file_state(path), None] for path in obsolete})
-    plan = {
+    return {
         "states": states,
         "mkdir": list(map(str, append_dirs)),
         "write": {**writes, **external},
         "remove": list(map(str, obsolete)),
         "prune": list(map(str, prune)),
         "deployment": str(destination),
-        "temporary": f".xg-install-{secrets.token_hex(16)}",
     }
-    write_json(journal / PLAN, plan)
-    apply_plan(journal, plan)
-    retire(journal, retired)
-    return deployment["paths"].get("config")
 
 
 def configuration_path(config, prefix):
@@ -645,7 +769,38 @@ def configuration_path(config, prefix):
     return config
 
 
-def main(*, upgrade_existing=False, rollback=False):
+class PluginRecoveryError(ValueError):
+    pass
+
+
+def run_setup(prefix, config, version, existing, release, lock, journal):
+    log, agent, _ = release
+    command = [prefix / "python/bin/python3", "-IB", prefix / "plugins/setup.py", config,
+               "--install-version", version, "--log", log]
+    if existing:
+        command.append("--upgrade")
+    if agent != "default":
+        command.extend(["--agent", agent])
+    with subprocess.Popen(command, pass_fds=(lock,), stdout=3) as process:
+        try:
+            status = process.wait()
+        except KeyboardInterrupt:
+            process.terminate()
+            process.wait()
+            raise
+    if status:
+        errors = [line.removeprefix("Setup error: ") for line in Path(log).read_text(errors="replace").splitlines()
+                  if line.startswith("Setup error: ")]
+        detail = errors[-1] if errors else "Could not set up the agent"
+        if status == 3:
+            raise PluginRecoveryError(
+                f"{detail}. Rollback incomplete. Backup: {journal}. "
+                "Resolve the plugin error before restoring the viewer, configuration and packages."
+            )
+        raise ValueError(detail)
+
+
+def main(*, release=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--config", type=Path, help="xg-go configuration path")
@@ -657,7 +812,11 @@ def main(*, upgrade_existing=False, rollback=False):
     if sys.version_info < (3, 11):
         parser.error("Python 3.11+ is required")
     source = Path(__file__).resolve().parent
-    try:
+    upgrade_existing = release is not None
+    journal, retired = journal_paths()
+    plans = {}
+
+    def prepare(source):
         bundled = Path(__file__).name != "uninstall.py"
         if not bundled and not args.uninstall:
             command = shlex.join(["python3", str(source / "uninstall.py"), "--uninstall"])
@@ -674,7 +833,10 @@ def main(*, upgrade_existing=False, rollback=False):
         default = Path.home() / ".local/share" / name if name is not None else source
         prefix = (args.prefix or default).expanduser().absolute()
         config = args.config
-        if not args.uninstall:
+        owned_path(prefix, stat.S_ISDIR)
+        if args.uninstall:
+            uninstall(prefix)
+        else:
             if name not in PACKAGE_DIRS:
                 parser.error("Unsupported bundle")
             if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == Path.home():
@@ -691,17 +853,6 @@ def main(*, upgrade_existing=False, rollback=False):
                 parser.error("--config is only supported by xg-go")
             if config is not None:
                 config = configuration_path(config, prefix)
-        owned_path(prefix, stat.S_ISDIR)
-        journal, retired = journal_paths(prefix)
-        viewer = None
-        descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            recovering = recover(journal, retired)
-            if args.uninstall:
-                if not recovering or (prefix / DEPLOYMENT).is_file():
-                    uninstall(prefix, rollback=rollback)
-                return
             upgrade = args.upgrade
             deployment = (
                 read_deployment(prefix)
@@ -756,31 +907,67 @@ def main(*, upgrade_existing=False, rollback=False):
                     )
                 config = deployment["paths"].get("config")
             else:
-                try:
-                    config = install(
-                        source,
-                        prefix,
-                        config,
-                        distribution,
-                        deployment,
-                        journal,
-                        retired,
-                        descriptor,
-                    )
-                except Exception:
-                    if journal.exists() and not (journal / PLAN).is_file():
-                        retire(journal, retired)
-                    raise
+                plans[name] = stage(source, prefix, config, distribution, deployment, journal / name, descriptor)
+            return name, prefix, config, distribution, deployment is not None
+
+    # The release launcher forwards terminal interrupts as SIGTERM.
+    for sig in (signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN if release is not None else signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        recover(journal, retired)
+        if args.uninstall:
+            prepare(source)
+            return
+        create_journal(journal)
+        try:
+            packages = [prepare(source)]
+            if release and release[2]:
+                packages.append(prepare(source.parent / "xg-server"))
+            name, prefix, config, distribution, existing = packages[0]
+            undo = {"files": {}, "mkdir": [], "pruned": {}, "temporary": f".xg-install-{secrets.token_hex(16)}"}
+            viewer = None
             if name == "xg-go":
-                if upgrade_existing and deployment is None:
-                    check_configuration(source, prefix, config)
+                undo["files"][str(config)] = None
+                viewer = viewer_service(prefix, config, remove=args.no_viewer, snapshot=undo)
+                if release:
+                    helper = Path(shutil.copy2(source / "plugins/install_support.py", journal))
+                    undo["plugin_helper"] = file_state(helper)
+            backup(journal, plans, undo)
+            for package, plan in plans.items():
+                plan["temporary"] = undo["temporary"]
+                apply_plan(journal / package, plan)
+            if release and not existing:
+                check_configuration(source, prefix, config)
+            if "viewer" in undo:
+                (journal / "viewer").touch()
                 viewer = viewer_service(prefix, config, remove=args.no_viewer)
-        finally:
-            os.close(descriptor)
+            if release:
+                run_setup(prefix, config, distribution["version"], existing, release, descriptor, journal)
+            retire(journal, retired)
+        except PluginRecoveryError:
+            raise
+        except BaseException:
+            if recover(journal, retired, aborting=True):
+                print("Installation changes rolled back.", file=sys.stderr)
+            elif release:
+                print("No installation changes.", file=sys.stderr)
+            raise
+    except KeyboardInterrupt:
+        parser.exit(1, "error: Installer interrupted.\n")
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"error: {error}\n")
+    finally:
+        os.close(descriptor)
+    for package in packages:
+        report(*package, upgrade_existing, viewer if package[0] == "xg-go" else None)
+
+
+def report(name, prefix, config, distribution, existing, upgrade_existing, viewer):
     if not upgrade_existing or name == "xg-server":
-        if upgrade_existing and (upgrade or deployment is not None):
+        if upgrade_existing and existing:
             print(f"Upgraded {name} {distribution['version']} in {prefix}")
         else:
             print(f"Installed {name} {distribution['version']} into {prefix}")

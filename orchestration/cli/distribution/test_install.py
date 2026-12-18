@@ -98,7 +98,6 @@ esac
 
         launcher = release / "install.sh"
         launcher.write_text(build.render_launcher(distribution, "0.1.0"))
-        archive = release / f"xg-go-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
         config = home / ".config/xg-go/config.json"
         env = dict(
             os.environ,
@@ -113,9 +112,10 @@ esac
 
         command = ["sh", str(launcher), "--from", str(release), "--no-plugin"]
 
-        def publish(commit):
+        def publish(commit, bundle=bundle):
+            archive = release / f"{bundle.name}-0.1.0-{sys.platform}-{os.uname().machine}.tar.gz"
             (bundle / install.DISTRIBUTION).write_text(json.dumps({
-                "name": "xg-go", "version": "0.1.0", "commit": commit,
+                "name": bundle.name, "version": "0.1.0", "commit": commit,
                 "platform": sys.platform, "machine": os.uname().machine,
                 "python": list(sys.version_info[:2]), "files": install.inventory(bundle),
             }))
@@ -375,6 +375,207 @@ fi
                     self.assertEqual(manifest.read_bytes(), original_manifest)
                     self.assertEqual(executable.read_bytes(), original_program)
             subprocess.run(["xg-go"], check=True, env=env, capture_output=True)
+
+    def upgrade_fixture(self, *, server=False):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        publish, command, env, config, manifest = self.release_fixture(root)
+        bundle = root / "xg-go"
+        other = root / "xg-server"
+        other.mkdir()
+        for name in install.PACKAGE_DIRS["xg-server"]:
+            (other / name).mkdir()
+        shutil.copy2(bundle / "install.py", other)
+        (other / "bin/xg-server").write_text("original")
+        (bundle / "share/obsolete").write_text("original")
+        publish("a", other)
+        publish("a")
+        if server:
+            command.append("--with-server")
+        subprocess.run(command, check=True, env=env, capture_output=True)
+        if server:
+            (manifest.parent.parent / "xg-server/sessions.db").write_text("session")
+        config.chmod(0o640)
+        (config.parent / "credentials/workspace-approval.key").write_bytes(b"saved key")
+        (manifest.parent / "runs/history").write_text("completed")
+        (other / "bin/xg-server").write_text("replacement")
+        (bundle / "share/obsolete").unlink()
+        (bundle / "share/bash-completion/xg-go").write_text("new")
+        with (bundle / "bin/xg-go").open("a") as program:
+            program.write("exit 42\n")
+        publish("b", other)
+        return root, publish, command, env, config, manifest
+
+    def snapshot(self, env):
+        return {path: install.file_state(path) for path in Path(env["HOME"]).rglob("*")
+                if path.is_symlink() or path.is_file()}
+
+    def check_restored(self, before, env):
+        self.assertEqual(self.snapshot(env), before)
+        self.assertFalse(list(Path(env["HOME"]).glob(".xg-install-*")))
+        subprocess.run(["xg-go"], check=True, env=env, capture_output=True)
+
+    def test_second_package_publication_failure_restores_both_packages(self):
+        root, publish, command, env, _, _ = self.upgrade_fixture(server=True)
+        before = self.snapshot(env)
+        with (root / "xg-go/install.py").open("a") as script:
+            script.write("""
+replace = os.replace
+def fail_publish(src, dst):
+    if Path(dst).parts[-2:] == ("xg-server", DEPLOYMENT):
+        (Path(os.environ["TMPDIR"]) / "observed").write_bytes(
+            (Path(dst).parents[1] / "xg-go" / DEPLOYMENT).read_bytes())
+        raise OSError("manifest write failed")
+    replace(src, dst)
+os.replace = fail_publish
+""")
+        publish("b")
+        result = subprocess.run(command, env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads((root / "observed").read_bytes())["commit"], "b")
+        self.check_restored(before, env)
+
+    def test_second_plugin_failure_removes_only_the_new_server(self):
+        root, publish, command, env, config, _ = self.upgrade_fixture()
+        conflict = config.parents[1] / "xiaoo/mcp.json"
+        conflict.parent.mkdir()
+        conflict.write_text('{"mcpServers":{"xg-go":{}}}')
+        before = self.snapshot(env)
+        publish("b")
+        result = subprocess.run([*command[:-1], "--with-server"], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"mcp.json", result.stderr)
+        self.check_restored(before, env)
+
+    def test_configuration_write_failure_restores_plugins_and_settings(self):
+        root, publish, command, env, _, _ = self.upgrade_fixture()
+        before = self.snapshot(env)
+        with (root / "xg-go/plugins/install_support.py").open("a") as script:
+            script.write("""
+replace = _replace
+def _replace(path, data, **options):
+    replace(path, data, **options)
+    if path.name == "config.json":
+        (Path(os.environ["TMPDIR"]) / "written").write_bytes(data)
+        raise OSError("configuration sync failed")
+""")
+        publish("b")
+        result = subprocess.run([*command[:-1], "--agent", "xiaoo"], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads((root / "written").read_bytes())["agent"], "xiaoo")
+        self.check_restored(before, env)
+
+    def test_killed_upgrade_recovers_before_next_direct_install(self):
+        root, publish, command, env, config, manifest = self.upgrade_fixture()
+        before = self.snapshot(env)
+        with (root / "xg-go/plugins/install_support.py").open("a") as script:
+            script.write("""
+replace = _replace
+def _replace(path, data, **options):
+    replace(path, data, **options)
+    if path.name == "config.json":
+        os.kill(os.getppid(), 9)
+        os._exit(1)
+""")
+        publish("b")
+        result = subprocess.run([*command[:-1], "--agent", "xiaoo"], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(manifest.read_bytes())["commit"], "b")
+        self.assertTrue((config.parents[1] / "opencode/plugins/xg-go.js").exists())
+        direct = [sys.executable, root / "xg-go/install.py"]
+        result = subprocess.run(direct, env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.check_restored(before, env)
+
+    def test_download_interrupted_while_disabling_viewer_restores_active_service(self):
+        root, publish, command, env, config, manifest = self.upgrade_fixture()
+        unit = config.parents[1] / "systemd/user" / install.VIEWER_UNIT
+        link = unit.parent / "default.target.wants" / unit.name
+        with (patch.dict(os.environ, env), patch.object(install, "viewer_address"),
+              patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, ""))):
+            install.viewer_service(manifest.parent, config)
+        link.parent.mkdir()
+        link.parent.chmod(0o750)
+        link.symlink_to(unit)
+        (root / "systemctl").write_text("""#!/bin/sh
+case "$2" in
+    disable)
+        rm "$HOME/.config/systemd/user/default.target.wants/$4"
+        rmdir "$HOME/.config/systemd/user/default.target.wants"
+        touch "$TMPDIR/stopped"
+        python3 -c 'import os, signal; os.killpg(os.getpgrp(), signal.SIGINT)' ;;
+    start)
+        kill -TERM "$PPID"
+        mv "$TMPDIR/stopped" "$TMPDIR/restarted" ;;
+    is-active) test ! -e "$TMPDIR/stopped" ;;
+    is-enabled) test -L "$HOME/.config/systemd/user/default.target.wants/$3" ;;
+esac
+""")
+        curl = root / "curl"
+        curl.write_text("""#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+cp "$TMPDIR/release/${2##*/}" "$2"
+""")
+        curl.chmod(0o755)
+        before = self.snapshot(env)
+        publish("b")
+        result = subprocess.run([*command[:2], "--base-url", "https://example.invalid", "--no-viewer",
+                                 "--no-plugin"], env=env, capture_output=True, start_new_session=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((root / "restarted").exists(), result.stderr)
+        self.assertEqual(stat.S_IMODE(link.parent.stat().st_mode), 0o750)
+        self.check_restored(before, env)
+
+    def test_direct_server_upgrade_stops_on_backup_failure(self):
+        root, _, _, env, _, manifest = self.upgrade_fixture(server=True)
+        before = self.snapshot(env)
+        server = manifest.parent.parent / "xg-server/bin/xg-server"
+        program = """
+import runpy, shutil, sys
+from pathlib import Path
+original = shutil.copy2
+target = Path(sys.argv.pop(1))
+def copy(src, dst, **kwargs):
+    if src == target:
+        raise OSError(str(target))
+    return original(src, dst, **kwargs)
+shutil.copy2 = copy
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", program, server, root / "xg-server/install.py",
+                                 "--upgrade"], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(os.fsencode(server), result.stderr)
+        self.check_restored(before, env)
+
+    def test_viewer_recovery_failure_keeps_private_backup_for_retry(self):
+        root, publish, _, env, _, _ = self.upgrade_fixture()
+        ctl = root / "systemctl"
+        ctl.write_text("""#!/bin/sh
+case "$2" in
+    show-environment) exit 0 ;;
+    is-active|is-enabled) test -f "$TMPDIR/$2" ;;
+    enable) touch "$TMPDIR/is-active" "$TMPDIR/is-enabled"; exit 1 ;;
+    stop) rm "$TMPDIR/is-active" ;;
+    disable) rm "$TMPDIR/is-enabled" ;;
+    daemon-reload) test -f "$TMPDIR/ready" ;;
+esac
+""")
+        before = self.snapshot(env)
+        publish("b")
+        direct = [sys.executable, root / "xg-go/install.py"]
+        failed = subprocess.run([*direct, "--upgrade"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        backup, = Path(env["HOME"]).glob(".xg-install-*")
+        self.assertIn(str(backup), failed.stderr)
+        self.assertIn("daemon-reload", failed.stderr)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+        (root / "ready").touch()
+        subprocess.run(direct, env=env, capture_output=True)
+        self.assertFalse((root / "is-active").exists() or (root / "is-enabled").exists())
+        self.check_restored(before, env)
 
     def test_viewer_service_lifecycle_and_missing_user_manager(self):
         with tempfile.TemporaryDirectory() as directory:
