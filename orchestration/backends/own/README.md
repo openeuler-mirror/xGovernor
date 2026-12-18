@@ -1,80 +1,27 @@
-# Own execution backend
+# Own 执行后端
 
-`OwnBackend` implements `orchestration_contract::execution::ExecutionBackend`
-through the shared execution layer and the selected provider's
-`InstanceManager`. The caller supplies the Agent runtime and the admitted
-host-only provider configuration.
+`OwnBackend` 通过公共执行层和所选提供方的 `InstanceManager` 实现 `orchestration_contract::execution::ExecutionBackend`。调用方负责提供 Agent 运行时和经准入检查的宿主侧提供方配置。
 
-Create one backend and SQLite store per run. Pass the authenticated platform
-owner, persisted run/plugin identities, admitted grants and network policy,
-model configuration and Agent bootstrap extensions to `open`. The root is
-read-only to algorithm calls. Forks enforce the admitted network policy, and
-the run supervisor renews them through the run lease. Use host environment
-credentials (`api_key_env`). Strict E2B process cleanup is required.
+每次运行创建一个后端实例和对应的 SQLite 存储。调用 `open` 时传入经过鉴权的平台归属者、持久化的运行/插件标识、已准入的授权与网络策略、模型配置以及 Agent 启动扩展。根节点对算法调用只读；分支强制执行已准入的网络策略，并由运行监管器通过运行租约续期。模型凭据通过宿主环境变量（`api_key_env`）提供，且要求严格清理 E2B 进程。
 
-The CLI stores each run's provider ledger in `platform.sqlite`. Runs share
-the deployment's capacity ledger in `xgovernor.db`.
-See [shared quotas and cleanup](../../../docs/configuration.md#资源配额与回收).
-SQLite serializes admission and retains uncertain reservations
-until the owning process confirms cleanup.
+CLI 将每次运行的提供方账本存放在 `platform.sqlite`，共享的部署容量账本存放在 `xgovernor.db`。详见[资源配额与回收](../../../docs/configuration.md#资源配额与回收)。SQLite 负责串行化准入，并在所属进程确认清理完成前保留不确定状态的预占记录。
 
-Establish `renew_run_lease` before provisioning. The backend persists expiry and
-runs its own reaper; the owning host must reopen durable runs after process
-restart so expired resources and unresolved operations can be reclaimed.
+置备资源前需先建立 `renew_run_lease`。后端会持久化过期时间并运行自身的回收器；进程重启后，宿主必须重新打开持久化运行，以便回收过期资源和未决操作。
 
-Use `prepare_root` with an E2B template, exact Git commit, workspace directory
-and admitted policy. Offline templates must already contain that commit and
-task dependencies. OCI images require an explicit host-resolved mapping through
-`register_image_template`; a local Docker image ID cannot be used by E2B.
-A trusted host can open a run-owned root through `provision_root` and publish
-its initial state with `register_root`. `fork` enforces
-exactly the admitted network policy. `inherit_history=false` starts a fresh
-Agent on the restored filesystem without inspecting opaque Agent state.
-Snapshot metadata expires after 24 hours; call `cleanup` from run reclamation
-to delete platform snapshots and stop execution instances. A process crash
-requires reclamation, not resuming old jobs. Unresolved operations and resource
-identities remain in SQLite; a deadline does not authorize a replacement key.
+调用 `prepare_root` 时需提供 E2B 模板、精确的 Git 提交、工作区目录以及已准入的网络策略。离线模板必须已预置该提交及任务依赖。OCI 镜像必须通过 `register_image_template` 显式建立宿主侧映射，E2B 不能直接使用本机 Docker 镜像 ID。受信任宿主也可通过 `provision_root` 打开归属本次运行的根节点，并用 `register_root` 发布其初始状态。`fork` 严格执行已准入的网络策略；`inherit_history=false` 会在恢复后的文件系统上启动全新 Agent，不窥探不透明的 Agent 内部状态。快照元数据 24 小时后过期，需在运行回收阶段调用 `cleanup` 删除平台快照并停止执行实例。进程崩溃后应执行回收而非直接续跑旧作业。未决操作和资源标识会保留在 SQLite 中，超时本身不授权换用新的幂等键。
 
-Docker support is on hold. The implementation uses a local provider with
-snapshots enabled. Pass its
-manager and Agent runtime to `OwnBackend::open_docker`. Docker requires a preinstalled image reference for
-a Git root. Root preparation verifies the requested commit and removes Git
-metadata before publishing the snapshot. The host should run the provider's
-maintenance and configure its independent expiry sweep.
+Docker 支持目前处于暂停状态。其实现依赖启用了快照功能的本地提供方，需将对应的管理器和 Agent 运行时传给 `OwnBackend::open_docker`。Docker 针对 Git 根节点需要预装的镜像引用；根节点准备阶段会校验请求的提交并在发布快照前移除 Git 元数据。宿主应定期执行提供方维护任务，并配置独立的过期清理。
 
-Mutations are exclusive per branch. Jobs retain their guard until the runtime
-and process supervisor report completion. Cancellation returns `Cancelling`
-until the job publishes a terminal. Repeated mutation keys replay the original
-result and job identity; changed payloads are rejected. Unknown token usage is
-an empty usage map.
+变更操作按分支互斥。作业在运行时和进程监管器均报告完成前保持占位锁。取消请求在作业发布终态前返回 `Cancelling`。重复的幂等键会重放原始结果和作业标识，但修改载荷会被拒绝。未知的 token 用量以空用量映射表示。
 
-`diff` compares workspace manifests, reading only changed files. The run
-store caches the immutable baseline manifest and tracks temporary branch
-release. The provider lifecycle may continue release after the query returns.
-See the [configuration reference](../../../docs/configuration.md#后端) for the
-distribution's supported backend settings.
+`diff` 通过比对工作区清单只读取发生变更的文件。运行存储会缓存不可变的基线清单并跟踪临时分支释放；提供方生命周期可在查询返回后继续异步释放资源。发行版支持的后端设置见[配置参考](../../../docs/configuration.md#后端)。
 
 ```sh
 cargo test --locked -p orchestration-backend-own
 ```
 
-`export_workspace` publishes a complete tar with a byte limit and SHA-256, using
-descriptor-relative paths to reject traversal and symlink destinations. It
-includes new files and symlinks and applies the same product path rules as
-generic patch delivery. It omits the root `.xgovernor`, reserved scratch
-directories, and cache directories such as `__pycache__`. It excludes `.git`
-unless requested.
-Special files are rejected. Over-limit exports never publish a partial
-destination. Exported artifacts survive `reclaim_run`. Reclamation waits for
-running work and retains unknown resource and operation identities.
+`export_workspace` 输出带字节上限和 SHA-256 摘要的完整 tar 归档，使用相对于描述符的路径以拒绝路径穿越和符号链接逃逸。归档包含新增文件和符号链接，并沿用通用补丁交付的产品路径规则：省略根目录 `.xgovernor`、保留的临时目录以及 `__pycache__` 等缓存目录，默认排除 `.git`（除非显式请求）。特殊文件会被拒绝。超出大小上限的导出绝不发布残缺目标文件。已导出的产物在 `reclaim_run` 后继续保留；回收会等待在途作业结束，并保留状态未知的资源和操作标识。
 
-Use `--agent opencode` or `--agent xiaoo` with `xg-go run` to choose the solver.
-Sign in with that Agent before starting or resuming a run. Snapshots do not
-include credentials.
+使用 `xg-go run` 时，通过 `--agent opencode` 或 `--agent xiaoo` 选择求解者。启动或恢复运行前请先登录对应 Agent；快照不包含凭据。
 
-To choose a model for a role, set `algorithm_parameters.mcts.roles` in the
-[configuration file](../../../docs/configuration.md). The Agent switches
-models before that role's turn. Without a selection, the role uses the message
-model and variant from when the same Agent initiated the task, including after
-snapshot recovery. If no applicable source is available, it falls back to the
-Agent default.
+如需按角色指定模型，可在[配置文件](../../../docs/configuration.md)中设置 `algorithm_parameters.mcts.roles`，Agent 会在对应角色回合前切换模型。未显式指定时，角色会沿用同一 Agent 发起任务时所用的消息模型与变体（包括快照恢复后）；若无可用来源，则回退到 Agent 默认配置。

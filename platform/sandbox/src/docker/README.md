@@ -1,94 +1,47 @@
-# Docker provider
+# Docker 提供方
 
-Docker support is on hold. For local repositories, use
-[worktree](../worktree/README.md) or [E2B](../../../../docs/configuration.md#在-e2b-上运行).
+Docker 支持目前处于暂停状态。对于本机仓库，请使用 [worktree](../worktree/README.md) 或 [E2B](../../../../docs/configuration.md#在-e2b-上运行)。
 
-## Supported features
+## 支持的功能
 
-Each branch has a separate container. Run code comes from a Git repository
-in the image. Uploads from a local workspace require E2B. With snapshots
-enabled, branches can restore the same filesystem image into separate
-writable layers.
+每个分支运行在独立容器中。待运行的代码来自镜像内的 Git 仓库；如需上传本机工作区，请使用 E2B。启用快照后，各分支可将同一文件系统镜像恢复到各自独立的可写层。
 
-## Requirements and limits
+## 要求与限制
 
-Use a local Linux Docker daemon with cgroup v2 and CPU, memory, swap and PID
-limits. Docker shares the host kernel. The provider uses an unprivileged tool
-user and publishes no ports. Use only trusted local images.
+需使用启用了 cgroup v2 以及 CPU、内存、swap 和 PID 限制的本机 Linux Docker 守护进程。Docker 与宿主机共享内核；本提供方使用非特权工具用户且不发布任何端口。请仅使用受信任的本机镜像。
 
-Templates with `bootstrap: true` use the bundled `bootstrap.py`, `helper.py`,
-and `command_tree.py`
-from `share/xgovernor/docker-bootstrap` under the installation prefix. The
-provider binds these files into the container as read-only mounts.
-The image supplies Python 3.11 or later. The bootstrap exec has only CHOWN
-under seccomp and no-new-privileges and prepares ownership before exposing
-tools. Tool execs select UID/GID 10001 explicitly. Restored containers use
-that default user and an empty capability bounding set.
+带有 `bootstrap: true` 的模板会使用安装前缀下 `share/xgovernor/docker-bootstrap` 中内置的 `bootstrap.py`、`helper.py` 和 `command_tree.py`，由提供方以只读挂载方式绑定进容器。镜像需提供 Python 3.11 或更高版本。引导执行在 seccomp 与 `no-new-privileges` 约束下仅保留 `CHOWN` 能力，用于在暴露工具前准备目录属主；工具执行显式使用 UID/GID `10001`。恢复后的容器使用该默认用户及空的能力边界集。
 
-Build the bundled tool image from this directory's `image/` build context.
+在本目录的 `image/` 构建上下文中构建内置工具镜像：
 
 ```sh
 docker build -t xgovernor-tool-prototype:v2 platform/sandbox/src/docker/image
 ```
 
-Set `XGOVERNOR_DOCKER_BOOTSTRAP_DIR` for an installation that keeps the
-bootstrap files at another deployment-owned absolute path. Tool file transfers
-and command output have no default size limit. Set
-`XGOVERNOR_DOCKER_TOOL_FILE_BYTES` or `XGOVERNOR_DOCKER_OUTPUT_BYTES` for
-explicit tool limits. Search has no default entry limit. With
-`XGOVERNOR_DOCKER_SEARCH_ENTRIES` set, a search that exceeds the configured
-number of entries reports the limit and actual match count as a truncated search. Narrow the query or raise the configured limit to retrieve more matches. Artifact export
-reads in chunks under the caller's export
-limit. Rebuild older tool images or update the deployment bootstrap files with the bundled protocol 4 helper before deploying.
-The `xg-go` backend enables filesystem snapshots.
-Set the network policy in the backend configuration. The policy is fixed
-for runs using that backend. Use `network_mode: "none"` for offline
-operation. A network-enabled backend requires inter-container
-communication to be disabled on the host's Docker bridge.
+如果部署将引导文件存放在其他归属部署的绝对路径，请设置 `XGOVERNOR_DOCKER_BOOTSTRAP_DIR`。工具文件传输和命令输出默认不设大小上限；可设置 `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` 或 `XGOVERNOR_DOCKER_OUTPUT_BYTES` 施加显式限制。搜索默认不设条目上限；设置 `XGOVERNOR_DOCKER_SEARCH_ENTRIES` 后，若匹配数超过上限，会以截断搜索形式报告上限和实际匹配数，可缩小查询范围或调高上限以获取更多结果。产物导出按调用方的导出上限分块读取。部署前请使用内置的协议 4 辅助脚本重建旧版工具镜像或更新部署引导文件。`xg-go` 后端默认启用文件系统快照。网络策略在后端配置中设定，对使用该后端的运行保持固定：离线运行使用 `network_mode: "none"`；启用网络的后端须在宿主机 Docker 网桥上禁用容器间通信。
 
-A snapshot stops the source container to quiesce filesystem writes, commits
-its writable layer, and restarts the source for checkpoints. A resumed or
-restored container starts with fresh processes. Each restored container has
-its own writable layer backed by the immutable snapshot. Keep the source and
-snapshot images locally available until their references are released.
+创建快照时会先停止源容器以使文件系统写入进入静默状态，提交其可写层，并在检查点完成后重启源容器。恢复或重建的容器以全新进程启动，每个恢复出的容器拥有基于不可变快照的独立可写层。在相关引用释放前，请保留本机的源镜像与快照镜像。
 
-## Resource expiry
+## 资源过期与回收
 
-For `xg-go` runs the deployment label is `xg-go-<run_id>` and the state
-directory is `docker-state` inside the run directory. Use the matching
-label and state directory to identify resources in Docker. Container and snapshot lifetimes are fixed
-at creation by `XGOVERNOR_DOCKER_RESOURCE_TTL_SECS` and
-`XGOVERNOR_DOCKER_SNAPSHOT_TTL_SECS`, defaulting to 24 hours each. Set the
-container lifetime to cover the expected branch execution time.
+对于 `xg-go` 运行，部署标签为 `xg-go-<run_id>`，状态目录为运行目录下的 `docker-state`。可通过匹配的标签和状态目录在 Docker 中定位对应资源。容器与快照的存活时间在创建时由 `XGOVERNOR_DOCKER_RESOURCE_TTL_SECS` 和 `XGOVERNOR_DOCKER_SNAPSHOT_TTL_SECS` 固定，默认均为 24 小时；请确保容器存活时间覆盖预期的分支执行时长。
 
-Set up a periodic job to run the expiry sweep independently of xGovernor.
-Use the same deployment ID, state directory, local Docker socket and CLI
-as the provider. Set `RUN_DIRECTORY` and `RUN_ID` for the affected run.
+请独立于 xGovernor 配置定期任务以执行过期清理，使用与提供方相同的部署 ID、状态目录、本机 Docker socket 与 CLI，并为受影响的运行设置 `RUN_DIRECTORY` 和 `RUN_ID`：
 
 ```sh
 python3 platform/sandbox/src/docker/reap_expired.py \
   --state-dir "$RUN_DIRECTORY/docker-state" --deployment "xg-go-$RUN_ID"
 ```
 
-The sweep checks Docker labels against the deployment records. It skips
-images with known dependencies. Resources without usable ownership or expiry
-information can remain on disk.
+清理脚本会对照部署记录核查 Docker 标签，跳过存在已知依赖的镜像。缺少有效归属或过期信息的资源可能会继续留在磁盘上。
 
-## Known issues
+## 已知问题
 
-- A worker crash can leave containers or snapshot images behind. An
-  interrupted restore can also leave a snapshot reference or reservation
-  outstanding. A missing container in one listing gives an incomplete view
-  of the original request. Keep the run record and check Docker
-  before attempting the restore again.
-- Automatic expiry can miss unrecorded containers or snapshots that were
-  being created. Check the worker log and verify the configured image is present.
-- A slow Docker Engine can serialize restore creation and snapshot operations.
-  Check the worker log for cleanup errors even when a maintenance pass returns.
+- worker 崩溃可能遗留容器或快照镜像；恢复过程被中断也可能留下未释放的快照引用或预占。单次列表中缺少某容器并不能完整反映原始请求状态——再次尝试恢复前，请保留运行记录并检查 Docker 状态。
+- 自动过期清理可能会漏掉尚未记录或正在创建中的容器与快照。请检查 worker 日志并确认配置的镜像存在。
+- 较慢的 Docker Engine 可能会将恢复创建与快照操作串行化。即使维护轮次正常返回，也请检查 worker 日志中是否存在清理错误。
 
-To check a failed run, first stop the affected worker. Set `DEPLOYMENT`
-to its deployment label and use the same Docker
-socket as xGovernor. For example, on the default local socket:
+排查失败的运行时，先停止受影响的 worker，将 `DEPLOYMENT` 设为对应的部署标签，并使用与 xGovernor 相同的 Docker socket。例如在默认本机 socket 上执行：
 
 ```sh
 docker container ls -a --no-trunc \
@@ -97,9 +50,4 @@ docker image ls -a --no-trunc \
   --filter "label=io.xgovernor.docker-prototype=$DEPLOYMENT"
 ```
 
-Inspect the full IDs and labels with `docker container inspect` and
-`docker image inspect`. Compare them with the affected run.
-Remove a verified stopped container with `docker container rm ID`.
-Use `docker image rm ID` only after checking that no container or retained
-snapshot uses that image. Keep resources with uncertain ownership, along with
-the related quota records, for administrator review.
+用 `docker container inspect` 和 `docker image inspect` 查看完整 ID 与标签，并与受影响的运行记录比对。确认已停止的容器可用 `docker container rm ID` 删除；确认没有任何容器或保留快照引用该镜像后，再用 `docker image rm ID` 删除。归属不确定的资源及关联配额记录请予以保留，交由管理员复核。

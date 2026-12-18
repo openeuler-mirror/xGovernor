@@ -1,31 +1,19 @@
-# Worktree provider
+# Worktree 提供方
 
-For local Git tasks, `xg-go` creates a private Git repository for each run.
-Each branch gets a separate checkout. See [local runs and submodules](../../../../docs/usage.md#处理子模块).
+对于本机 Git 任务，`xg-go` 会为每次运行创建一个私有 Git 仓库，每个分支拥有独立的检出目录。详见[处理子模块](../../../../docs/usage.md#处理子模块)。
 
-## Requirements and limits
+## 要求与限制
 
-Use a trusted repository on Linux with Git installed. Keep the run directory
-outside both the source checkout and its Git directory.
+请在已安装 Git 的 Linux 环境中使用受信任的仓库，并将运行目录放在源检出目录及其 Git 目录之外。
 
-Commands run with your permissions, home directory and network access.
-Each branch has its own temporary directory. Worktrees do not support
-offline execution or enforce per-branch resource limits.
+命令以当前用户的权限、主目录和网络访问权限运行。每个分支拥有独立的临时目录。本机 worktree 不支持离线执行，也不强制执行单分支资源限制。
 
-## Supported features
+## 支持的功能
 
-Take a snapshot when the branch is idle. Git excludes ignored, untracked
-files such as build output. Restoring a snapshot creates a new checkout
-with its own writable files.
+分支空闲时可创建快照；Git 会排除被忽略的未跟踪文件（例如构建产物）。恢复快照会创建拥有独立可写文件的新检出目录。
 
 ## Known issues
 
-After an interruption, [retry cleanup](../../../../docs/usage.md#取消与清理).
-Keep the original run directory if cleanup reports an error or leftover
-resources. A missing ledger, an unreadable lease or a mismatched Git
-registration can block cleanup.
+运行中断后，请[重试清理](../../../../docs/usage.md#取消与清理)。如果清理报告错误或残留资源，请保留原始运行目录；账本缺失、租约不可读或 Git 注册信息不匹配都可能阻塞清理。
 
-Once the worker has stopped, compare the leftover checkout with the
-`gitdir` entries under `worktree/repository/worktrees/` in the run directory.
-Only remove files and registrations that an administrator has verified
-belong to this run and are no longer in use.
+待 worker 停止后，将残留检出目录与运行目录下 `worktree/repository/worktrees/` 中的 `gitdir` 条目逐一核对。仅在管理员确认文件与注册项确实归属该运行且不再使用后，再行删除。

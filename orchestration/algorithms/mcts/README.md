@@ -1,8 +1,8 @@
-# MCTS algorithm
+# MCTS 算法
 
-Python 3.11+ package `xgovernor-mcts`. Search scheduling is in `engine/`, shared memory in `memory/`, algorithm lifecycle assembly in `bridge/`, and offline drivers in `benchmarks/`.
+Python 3.11+ 软件包 `xgovernor-mcts`。搜索调度位于 `engine/`，共享记忆位于 `memory/`，算法生命周期装配位于 `bridge/`，离线驱动位于 `benchmarks/`。
 
-Run these commands from the repository root.
+请在仓库根目录运行以下命令：
 
 ```sh
 python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
@@ -10,13 +10,11 @@ python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
 python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 ```
 
-The host starts `python3 -m xgovernor_mcts.engine.main --mode generic --task-id <id> --goal <goal>` over stdio. The algorithm uses host capabilities for execution and does not hold model or sandbox credentials. The SDK provides the execution client and stdio transport. The task package provides task operations. MCTS role profiles are in `roles/tasks/`.
+宿主通过 stdio 启动 `python3 -m xgovernor_mcts.engine.main --mode generic --task-id <id> --goal <goal>`。算法通过宿主能力执行操作，本身不持有模型或沙箱凭据。SDK 提供执行客户端和 stdio 传输，任务包提供任务操作。MCTS 角色配置位于 `roles/tasks/`。
 
-For durable runs, set `algorithms_dir` to `orchestration/algorithms`.
-Install the three packages above with the interpreter set in `python_executable`.
+持久化运行时，请将 `algorithms_dir` 设为 `orchestration/algorithms`，并使用 `python_executable` 指定的 Python 解释器安装上述三个软件包。
 
-Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
-`schema: "urn:xgovernor:mcts:run-config:1"` and parameters such as:
+配置时使用 `config.algorithm.namespace: "mcts"`、`version: "1"`、`schema: "urn:xgovernor:mcts:run-config:1"`，参数示例如下：
 
 ```json
 {
@@ -27,120 +25,52 @@ Use `config.algorithm.namespace: "mcts"`, `version: "1"`,
 }
 ```
 
-The parameter schema is [run-config-v1.schema.json](resources/run-config-v1.schema.json).
-Task arguments go to the task loader. The generic task uses the run goal.
+参数 schema 见 [run-config-v1.schema.json](resources/run-config-v1.schema.json)。任务参数会传递给任务加载器；通用任务直接使用本次运行的目标描述。
 
-## MCTS run parameters
+## MCTS 运行参数
 
-The xg-go entry point accepts `--preset Low|Medium|High|Custom` (case-insensitive) or
-`algorithm_parameters.preset` in a start request. It expands the selected preset
-before sending the run to MCTS. Custom uses the active xg-go configuration. See the [preset table](../../../docs/usage.md).
+`xg-go` 入口接受 `--preset Low|Medium|High|Custom`（不区分大小写）或启动请求中的 `algorithm_parameters.preset`，并在将任务交给 MCTS 前展开对应档次。`Custom` 使用当前生效的 `xg-go` 配置。各档次说明见[搜索档次表](../../../docs/usage.md)。
 
-Search behavior is controlled by run parameters; the authoritative schema is
-[run-config-v1.schema.json](resources/run-config-v1.schema.json), which rejects
-unknown fields. Beyond the `task` object, the search-related parameters are:
+搜索行为由运行参数控制；权威 schema 为 [run-config-v1.schema.json](resources/run-config-v1.schema.json)，不接受未定义字段。除 `task` 对象外，与搜索相关的参数如下：
 
-| Parameter | Type / default | Values | Meaning |
+| 参数 | 类型 / 默认值 | 取值范围 | 说明 |
 | --- | --- | --- | --- |
-| `max_iters` | int, required | `>= 1` | Search iteration limit. Expansion stops when `expansion_count` reaches `max_iters + 1`. |
-| `branching` | int, required | `>= 1` | Number of children frozen per expansion batch. |
-| `max_concurrent` | int, default `3` | `>= 1` | Maximum concurrently running solver jobs. |
-| `scheduling_policy` | string, default `auto` | `auto`, `async`, `batch` | Pipeline fixed-width expansions when compatible, or force the original batch scheduler with `batch`. |
-| `search_policy` | string, default `default` | `default`, `versioned` | `versioned` rescores the whole tree with the newest oracle after each Author/oracle revision and rebuilds UCT; `default` keeps the legacy per-node evaluation without a global rebuild. |
-| `fork_policy` | string, default `fixed` | `fixed`, `dynamic`, `pre_write` | `fixed` schedules `branching` siblings per batch. `dynamic` lets the fork judge decide whether to keep exploring and falls back to `fixed` without host `job_progress`. `pre_write` lets the first batch share the solver’s reading history. |
-| `challenge` | bool, default `false` | `true`, `false` | When an entire batch of `branching` leaves is already 1.0, force an Author revision and rescore the whole tree. |
-| `challenge_mode` | string, default `any_pass` | `any_pass`, `all_pass` | After a challenge revision, `any_pass` succeeds when any rescored node is 1.0; `all_pass` succeeds only when every candidate node is 1.0. |
-| `early_stop` | boolean, `true` in new xg-go installations, `false` when omitted | `true`, `false` | Stop when the full-score threshold is met and the Author is idle. |
-| `early_stop_patience` | integer, default `3` | `>= 1` | A threshold of N requires one full-score Solver and at least N − 1 of its direct children scoring 1.0. |
+| `max_iters` | int，必填 | `>= 1` | 搜索迭代上限。当 `expansion_count` 达到 `max_iters + 1` 时停止扩展。 |
+| `branching` | int，必填 | `>= 1` | 每批扩展生成的子节点数量。 |
+| `max_concurrent` | int，默认 `3` | `>= 1` | 同时运行的求解者（Solver）作业数上限。 |
+| `scheduling_policy` | string，默认 `auto` | `auto`、`async`、`batch` | 兼容时对固定宽度扩展启用流水线调度，或使用 `batch` 强制采用原有批处理调度器。 |
+| `search_policy` | string，默认 `default` | `default`、`versioned` | `versioned` 在每次出题者（Author）/ Oracle 修订后用最新 Oracle 重评整棵树并重建 UCT；`default` 保持原有的逐节点评测，不全局重建。 |
+| `fork_policy` | string，默认 `fixed` | `fixed`、`dynamic`、`pre_write` | `fixed` 每批调度 `branching` 个兄弟节点；`dynamic` 由分叉评审决定是否继续探索，宿主不支持 `job_progress` 时回退为 `fixed`；`pre_write` 让首批兄弟节点共享求解者的阅读历史。 |
+| `challenge` | bool，默认 `false` | `true`、`false` | 当一整批 `branching` 个叶子节点均得 1.0 时，强制触发出题者修订并重评整棵树。 |
+| `challenge_mode` | string，默认 `any_pass` | `any_pass`、`all_pass` | 挑战修订后，`any_pass` 只要任一重评节点得 1.0 即通过；`all_pass` 要求所有候选节点均得 1.0。 |
+| `early_stop` | boolean，新安装 xg-go 默认 `true`，省略时为 `false` | `true`、`false` | 达到满分早停阈值且出题者空闲时停止搜索。 |
+| `early_stop_patience` | integer，默认 `3` | `>= 1` | 阈值为 N 时，要求一个满分求解者节点及其至少 N − 1 个直接子节点均得 1.0。 |
 
-### Scheduling and early stopping
+### 调度与早停
 
-`auto` and `async` pipeline fixed branching with multiple solver slots across
-Low, Medium, High and Custom runs. Single concurrency, Challenge, dynamic and
-pre-write forks keep their previous schedulers. Explicit `async` reports the
-reason for falling back. Use `--param scheduling_policy=batch` to wait for
-all siblings before expanding another parent.
+在 Low、Medium、High 和 Custom 运行中，当存在多个求解者并发槽位且采用固定分叉时，`auto` 和 `async` 会启用流水线调度。单并发、Challenge、`dynamic` 和 `pre_write` 分叉保持原有调度器。显式指定 `async` 但无法启用时，会报告回退原因。使用 `--param scheduling_policy=batch` 可等待同批兄弟节点全部完成后再扩展下一个父节点。
 
-Each reservation spends one expansion and queues all siblings in FIFO order.
-When a slot opens, completed nodes can expand while siblings are still running.
-The scheduler prefers shallower candidates, then UCT path order with node ID
-as the tie breaker. It protects one expansion per shallower in-flight node
-before going deeper. A new `versioned` Oracle pauses dispatch, drains running
-work and rescores the tree before resuming the reserved queue.
+每次预留会消耗一次扩展配额，并按 FIFO 顺序将全部兄弟节点入队。当槽位空出时，已完成的节点可在其他兄弟节点仍在运行期间继续扩展。调度器优先选择更浅层的候选节点，其次按 UCT 路径顺序，最后按节点 ID 打破平局。在向更深层扩展前，会为每个较浅层的在途节点保留一次扩展机会。当 `versioned` 模式下发布新 Oracle 时，调度器会暂停派发、排空在途作业并重评整棵树，然后再恢复预留队列。
 
-In a pipeline, `batch_id` and `round` denote logical expansion groups that
-can overlap. The `scheduler` extension records reservations, dispatches,
-wait reasons, queue and slot counts, early stopping and cleanup. Compare
-`parent_choice`, `scheduler` and `node_stage` (forking) timestamps for dispatch
-latency.
+在流水线模式下，`batch_id` 和 `round` 表示可以重叠的逻辑扩展组。`scheduler` 扩展事件会记录预留、派发、等待原因、队列与槽位数量、早停和清理情况。可通过对比 `parent_choice`、`scheduler` 和 `node_stage`（forking）时间戳分析派发延迟。
 
-New xg-go installations enable early stopping for Agent and CLI runs across
-all presets. Upgrades preserve the existing configuration. Pass
-`--param early_stop=false` to disable it for one run.
-By default, one Solver and two of its direct children must each score 1.0
-under the latest Oracle. This can happen in two batches. The initial root
-does not count. A chain of three nodes does not qualify. A threshold of 1
-requires only one eligible full-score Solver.
-Challenge runs first. In `versioned` mode, the
-coordinator checks the tree after rescoring. In `default` mode it uses existing
-evaluations for the latest revision only.
+新安装的 `xg-go` 在所有档次下默认为 Agent 和 CLI 运行开启早停，升级则保留原有配置。传入 `--param early_stop=false` 可在单次运行中关闭早停。默认情况下，需要一个求解者节点和它的两个直接子节点在最新 Oracle 下均得 1.0；这可以跨两批完成。初始根节点不计入，三节点连成的直链也不满足条件。阈值为 1 时，只需单个符合条件的满分求解者节点即可。Challenge 会优先于早停触发。在 `versioned` 模式下，协调器在重评后检查整棵树；在 `default` 模式下，仅使用最新修订版本上已有的评测结果。
 
-While memory merges, unread findings or an Author turn are pending, search
-continues. A failed Author update disables early stopping for
-the rest of the run. On early stop, the usual selector considers eligible full
-scores across the entire tree at that revision. The `search_stopped` event
-records `early_stop_satisfied`, the triggering nodes (parent first, then its
-direct children in `consecutive_nodes`), patience, Oracle version, and used
-and remaining expansion counts. Pipeline checks also run during active work.
-Once confirmed, early stopping discards queued work and requests cancellation
-of outstanding Solver turns and evaluations. It waits for terminal notifications
-before releasing branches, even when cancellation is unavailable. Late results
-are excluded. Remaining expansions may be zero if the last group was reserved
-but still running. Exhausting both work and budget yields `node_budget`.
+当存在待处理的记忆合并、未读发现或进行中的出题者回合时，搜索不会早停。若出题者更新失败，本次运行剩余阶段会关闭早停。触发早停时，常规选择器会在该修订版本下遍历整棵树的合格满分候选。`search_stopped` 事件会记录 `early_stop_satisfied`、触发节点（`consecutive_nodes` 中父节点在前，随后是其直接子节点）、`patience`、Oracle 版本以及已用和剩余扩展次数。流水线模式下也会在作业进行期间检查早停条件。早停确认后，调度器会丢弃排队中的任务，并请求取消未完成的求解者回合和评测作业；即使取消不可用，也会等待终态通知后再释放分支。迟到的结果会被排除。如果最后一组扩展已预留但仍在运行，剩余扩展次数可能为 0。当工作队列和预算同时耗尽时，停止原因为 `node_budget`。
 
-Combination rules:
+参数组合规则：
 
-- `challenge=true` is honored only with `fork_policy=fixed` or
-  `fork_policy=pre_write`; otherwise it is disabled with a progress note.
-- `fork_policy=dynamic` downgrades to `fixed` when the host does not grant
-  `job_progress`.
+- `challenge=true` 仅在 `fork_policy=fixed` 或 `fork_policy=pre_write` 时生效；否则会自动关闭并输出进度提示。
+- 当宿主未授予 `job_progress` 能力时，`fork_policy=dynamic` 会降级为 `fixed`。
 
-With `pre_write`, the host rejects the first file write. When the turn ends,
-each sibling resumes from the same snapshot and can write independently.
-Commands can still modify files if the role can run them. If the solver finishes
-without requesting a write, the remaining siblings start from the root.
+使用 `pre_write` 时，宿主会拒绝求解者的首次文件写入。该回合结束后，每个兄弟节点都会从同一快照恢复并独立写入。如果角色允许执行命令，命令本身仍可能修改文件。如果求解者在结束时未请求任何写入，其余兄弟节点将从根节点启动。
 
-The first stdio version transports structured events in the existing progress
-summary with the prefix
-`mcts.event.v1 ` followed by a JSON contract event payload. A dedicated event
-transport awaits a future protocol version. Before persistence the manager
-strictly validates the entire envelope against the installed events schema;
-invalid or unknown payloads fail the run and are never written as public events.
-The manager persists
-node, score, selection and artifact events using the common contract types;
-MCTS expansion, oracle revisions and stop details use version 1 of the
-[MCTS event extension schema](resources/events-v1.schema.json). Legacy progress
-notifications remain namespaced extensions. Lifecycle events belong to the
-manager. Artifact references are published by the manager after export.
+首个 stdio 版本在现有进度摘要中传输结构化事件，格式为前缀 `mcts.event.v1 ` 后接 JSON 契约事件载荷；专用事件传输通道留待后续协议版本。持久化之前，运行管理器会按已安装的事件 schema 严格校验整个信封；无效或未知载荷会导致运行失败，且绝不会写入公开事件流。管理器使用通用契约类型持久化节点、评分、选择和产物事件；MCTS 扩展、Oracle 修订和停止详情使用第 1 版 [MCTS 事件扩展 schema](resources/events-v1.schema.json)。旧版进度通知保留为带命名空间的扩展。生命周期事件由管理器负责，产物引用由管理器在导出后发布。
 
-Failed Solver paths are excluded from expansion and selection. Other paths
-continue, including when the host rejects a search branch fork. Failure to
-publish the initial oracle stops the search and cancels active Solver jobs.
+失败的求解者路径会被排除在扩展和最终选择之外，其他路径继续执行（包括宿主拒绝某次搜索分支分叉的情况）。如果发布初始 Oracle 失败，搜索会停止并取消所有活跃的求解者作业。
 
-The Author keeps one live branch from initialization through revisions and
-final selection. Each published oracle has a snapshot for scoring and recovery.
-An invalid or interrupted revision discards the affected session. The next
-revision or review can resume from the last published snapshot.
+出题者从初始化、各轮修订到最终选择全程保持一条活跃分支。每次发布的 Oracle 都对应一个用于评分和恢复的快照。若修订无效或中断，受影响的会话会被丢弃，下一次修订或评审可从最近一次已发布的快照恢复。
 
-Before selection, the coordinator cancels pending memory work, waits for
-active Author turns, and handles any remaining `versioned` retests.
-The selector compares each
-candidate against the clean search root on an isolated branch. It deduplicates
-the resulting product diffs and sends only distinct patches and the task to
-the Author session for review. The selector profile supplies the review rules.
-The run releases the Author branch at shutdown.
+进入最终选择前，协调器会取消待处理的记忆任务、等待活跃的出题者回合结束，并完成剩余的 `versioned` 重测。选择器会在隔离分支上将每个候选与干净的搜索根节点做对比，对生成的产品差异去重，仅将去重后的补丁和任务说明发给出题者会话评审。评审规则由选择器角色配置提供。运行结束时释放出题者分支。
 
-When the search finishes with an eligible candidate, it uses the usual export
-and official evaluation steps. If no candidate is eligible, the run ends in
-`failed`. When a node failed, the failure message identifies the first failure
-observed by the search and includes the first line of its cause.
+当搜索结束且存在合格候选时，按常规流程执行导出与正式评测。若没有合格候选，运行以 `failed` 结束。若存在失败节点，失败信息会指出搜索中观测到的首个失败及其原因的首行。

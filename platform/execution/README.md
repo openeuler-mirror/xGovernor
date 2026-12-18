@@ -1,6 +1,3 @@
-# Execution
+# 执行层
 
-Execution coordinates an agent runtime and its sandbox. It provides the
-operation context binding, execution leases, turn cancellation and resource
-sweeps. Callers supply the instance identity and keep their own durable
-records and access policy.
+执行层负责协调 Agent 运行时及其沙箱，提供操作上下文绑定、执行租约、回合取消和资源清理能力。调用方提供实例标识，并自行维护持久化记录与访问策略。

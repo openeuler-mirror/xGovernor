@@ -1,25 +1,13 @@
-# Installed OpenCode entry
+# 已安装 OpenCode 入口端到端测试
 
-This opt-in test requires a production bundle installed into a private
-`XG_GO_E2E_HOME`, a configured E2B backend, OpenCode with ACP support, and model
-credentials. Missing explicit inputs skip the test with a reason.
+本测试默认不启用，运行前需要：安装到私有 `XG_GO_E2E_HOME` 的生产安装包、已配置好的 E2B 后端、支持 ACP 的 OpenCode 以及模型凭据。缺少显式输入时，测试会自动跳过并说明原因。
 
-Use an offline generic request with a fresh `start_key` and a `local_repository`
-source. Review the E2B upload preview and save the approved `workspace.manifest`
-as `expected_manifest` at the top level of the request file.
-Set `XG_GO_E2E_OPENCODE_REQUEST` to the path of this file and
-`XG_GO_E2E_OPENCODE` to the absolute OpenCode executable. Set
-`XG_GO_E2E_TIMEOUT` to the allowed monitor duration in seconds (default 3000).
+请准备一个使用新 `start_key` 和 `local_repository` 来源的离线通用请求，审阅 E2B 上传预览，并将已批准的 `workspace.manifest` 保存为请求文件顶层的 `expected_manifest`。将 `XG_GO_E2E_OPENCODE_REQUEST` 设为该请求文件路径，将 `XG_GO_E2E_OPENCODE` 设为 OpenCode 可执行文件的绝对路径，并将 `XG_GO_E2E_TIMEOUT` 设为允许的监控时长（单位秒，默认 `3000`）。
 
 ```sh
 python3 -m unittest discover -s tests/e2e -v
 ```
 
-The test installs the plugin and starts OpenCode. The probe calls `xg_go_command`
-and checks that the upload manifest matches `expected_manifest` exactly. Only then
-does it append `--confirm TOKEN` using `confirm_token` and repeat the command with
-the same start key. It uses the configured solver model and retrieves the result.
+测试会安装插件并启动 OpenCode。探针调用 `xg_go_command`，核对上传清单与 `expected_manifest` 完全一致后，才使用 `confirm_token` 追加 `--confirm TOKEN` 并以相同的 `start_key` 重发命令，随后使用配置的求解者模型运行并取回结果。
 
-The host needs permission to create and stop systemd units. Hold the server's
-heavy lock and limit the worker and monitoring units together. Keep the private
-home and run records until resource identities and evidence have been collected.
+宿主机需要具备创建和停止 systemd 单元的权限。执行时请持有服务器的重型任务锁，并对 worker 和监控单元一并限额。在收集完资源标识与验证证据前，请保留私有主目录和运行记录。
