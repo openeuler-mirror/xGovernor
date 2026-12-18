@@ -49,6 +49,7 @@ from xgovernor_mcts.bridge.managed import DEFAULTS
 from xgovernor_mcts.bridge.memory_host import AuthorWorker, HostMergeClient
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
+from xgovernor_sdk.protocol import ProtocolError
 
 
 class HostJobFailed(ExpansionFailed):
@@ -163,6 +164,15 @@ def _oracle_is_valid(task, data: bytes) -> bool:
         ["bash", "--noprofile", "--norc", "-n"], input=data, env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
     ).returncode == 0
+
+
+def _oracle_missing(error):
+    # The SDK flattens file errors into ProtocolError. Only a specific
+    # not-found diagnostic establishes absence. Both cases still need repair.
+    return isinstance(error, FileNotFoundError) or (
+        isinstance(error, ProtocolError)
+        and str(error).startswith("host RPC host.file_read failed: -32603 Internal: not found: ")
+    )
 
 
 def _extract_python_source(text: str) -> str | None:
@@ -316,73 +326,79 @@ class BenchmarkStrategy:
                 self.start_author_worker(executor)
 
     def _prepare_initial_oracle(self, executor, host, branch_id, number):
+        script = _oracle_kind(self.task) == "script"
+
+        def observe(stage, **fields):
+            if script:
+                executor.extension("node_stage", node_id="author", round=number,
+                                   attempt=attempt, stage=stage, **fields)
+
         try:
             executor.check()
-            receipt = host.agent_turn(branch_id, self._prompts.init_author(), timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:init", profile="author-init")
-            _turn_binding(executor, receipt, "author", author_round=number)
-            with self._initial_author_lock:
-                self._initial_author = (branch_id, receipt)
-            author_job = executor.wait_job(receipt)
-            _branch_message(executor, author_job, "author", author_round=number)
-            if reason := _turn_stop(author_job):
-                raise ExpansionStopped(f"Author initialization stopped: {reason}")
-            author_output = _job_field(author_job, "output", "")
             oracle_path = self.task.oracle_host_path
             oracle_rel_path = self.task.spec.oracle_rel_path
             paths = paths_for(self.task)
             repo_path = paths.repo_file(oracle_rel_path)
             prompt_path = f"{getattr(self.task, 'prompt_repo', paths.repository)}/{oracle_rel_path}"
-            data = b""
-            author_output = author_output or ""
+            prompt = self._prompts.init_author()
+            author_output = ""
             attempts = author_materialize_attempts()
-            for attempt in range(1, attempts + 2):
+            for attempt in range(attempts + 1):
+                key = f"{executor.context.run_id}:author:init"
+                if attempt:
+                    key += f":rescue:{attempt}"
+                # Cancellation must claim the current job, including a repair turn.
+                with self._initial_author_lock:
+                    if self._initial_author is None:
+                        raise SearchAborted("Initial Author branch released")
+                    executor.check()
+                    receipt = host.agent_turn(
+                        branch_id, prompt, timeout_ms=executor.operation_timeout_ms(),
+                        idempotency_key=key, profile="author-init",
+                    )
+                    self._initial_author = (branch_id, receipt)
+                _turn_binding(executor, receipt, "author", attempt=attempt, author_round=number)
+                job = executor.wait_job(receipt)
+                _branch_message(executor, job, "author", attempt=attempt, author_round=number)
+                reason = _turn_stop(job)
+                if reason:
+                    if not script or reason != "model_output_limit":
+                        phase = "repair" if attempt else "initialization"
+                        raise ExpansionStopped(f"Author {phase} stopped: {reason}")
+                    observe("model_output_limit")
+                if not script:
+                    author_output = _job_field(job, "output", "") or author_output
+                executor.check()
                 try:
                     data = host.file_read(branch_id, repo_path, timeout_ms=executor.operation_timeout_ms())
-                except Exception as exc:
-                    executor.emit(
-                        "plugin.progress",
-                        {
-                            "summary": (
-                                f"Author file unavailable after {attempt - 1} repair turns ({exc})"
-                            )
-                        },
-                    )
-                    data = b""
-                if _oracle_is_valid(self.task, data):
-                    break
-                if attempt > attempts:
-                    break
-                if _oracle_kind(self.task) == "python":
-                    problem = "does not exist" if not data.strip() else "exists but is not syntactically valid Python"
-                    check = f"Run `python3 -m py_compile {prompt_path}` before finishing if shell access is available."
+                except (OSError, ProtocolError) as exc:
+                    if _oracle_missing(exc):
+                        observe("oracle_missing", exists=False)
+                        problem = "does not exist"
+                    else:
+                        observe("oracle_unavailable", reason="read_failed")
+                        problem = "could not be read"
                 else:
-                    problem = "does not exist" if not data.strip() else "exists but is empty or not a valid executable script"
-                    check = f"Run `bash -n {prompt_path}` before finishing if shell access is available."
-                rescue = (
-                    f"HARD FAILURE ({attempt}): {prompt_path} {problem}. "
-                    f"Create exactly {prompt_path} now with a file-writing tool. It must "
-                    f"satisfy the Author contract and be runnable by the scorer. {check} "
-                    "Do not return code only in chat."
+                    if _oracle_is_valid(self.task, data):
+                        observe("oracle_valid", exists=True, bytes=len(data))
+                        break
+                    observe("oracle_incomplete", exists=True, bytes=len(data))
+                    language = "Bash" if script else "Python"
+                    problem = f"is not valid {language}" if data.strip() else "is empty"
+                if attempt == attempts:
+                    continue
+                check = "bash -n" if script else "python3 -m py_compile"
+                context = "Your response hit the output limit. " if reason else ""
+                prompt = (
+                    f"{context}{prompt_path} {problem}. Check the path and write or repair only this file "
+                    f"using a file-writing tool. Run `{check} {prompt_path}` if shell access is available. "
+                    "Keep the original verification requirements. Do not return code only in chat."
                 )
-                executor.check()
-                executor.extension("retry", node_id="author", round=number, attempt=attempt, reason=problem)
-                receipt = host.agent_turn(
-                    branch_id,
-                    rescue,
-                    timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{executor.context.run_id}:author:init:rescue:{attempt}",
-                    profile="author-init",
-                )
-                _turn_binding(executor, receipt, "author", attempt=attempt, author_round=number)
-                author_job = executor.wait_job(receipt)
-                _branch_message(executor, author_job, "author", attempt=attempt, author_round=number)
-                if reason := _turn_stop(author_job):
-                    raise ExpansionStopped(f"Author repair stopped: {reason}")
-                author_output = _job_field(author_job, "output", "") or author_output
-            if not _oracle_is_valid(self.task, data):
-                generated = None
-                if _oracle_kind(self.task) == "python":
-                    generated = _extract_python_source(author_output)
+                if script:
+                    prompt += " Do not fix the product. Finish once the checker reports meaningful PASS/FAIL results."
+                executor.extension("retry", node_id="author", round=number, attempt=attempt + 1, reason=problem)
+            else:
+                generated = None if script else _extract_python_source(author_output)
                 if generated and _oracle_is_valid(self.task, generated.encode("utf-8")):
                     data = generated.encode("utf-8")
                     host.file_write(
@@ -395,14 +411,24 @@ class BenchmarkStrategy:
                     executor.emit("plugin.progress", {"summary": "Materialized Author-generated oracle from response text"})
                 else:
                     executor.emit("plugin.progress", {"summary": "Author produced no valid oracle."})
-                    raise RuntimeError(f"author did not create valid oracle: {repo_path}")
+                    stop = f" ({reason})" if reason else ""
+                    raise RuntimeError(f"author did not create valid oracle: {repo_path} {problem}{stop}")
             executor.check()
-            oracle_path.parent.mkdir(parents=True, exist_ok=True)
-            oracle_path.write_bytes(data)
-            stamp_testcases_version(oracle_path, 0)
-            oracle_bytes = oracle_path.read_bytes()
-            host.file_write(branch_id, repo_path, oracle_bytes, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:oracle:v0")
-            state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{executor.context.run_id}:author:v0:snapshot")["state_id"]
+            try:
+                oracle_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=oracle_path.parent) as staging:
+                    staged = Path(staging) / oracle_path.name
+                    staged.write_bytes(data)
+                    stamp_testcases_version(staged, 0)
+                    oracle_bytes = staged.read_bytes()
+                    host.file_write(branch_id, repo_path, oracle_bytes, timeout_ms=executor.operation_timeout_ms(),
+                                    idempotency_key=f"{executor.context.run_id}:oracle:v0")
+                    state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
+                                          idempotency_key=f"{executor.context.run_id}:author:v0:snapshot")["state_id"]
+                    staged.replace(oracle_path)
+            except Exception:
+                observe("oracle_publish_failed")
+                raise
             self._published_oracle = (0, oracle_bytes, state)
         except Exception as exc:
             note_failure = getattr(executor, "_note_initial_author_failure", None)
