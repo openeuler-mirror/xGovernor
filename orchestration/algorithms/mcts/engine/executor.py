@@ -375,23 +375,39 @@ class BenchmarkStrategy:
                     if _oracle_missing(exc):
                         observe("oracle_missing", exists=False)
                         problem = "does not exist"
+                        action = "Create the file"
                     else:
                         observe("oracle_unavailable", reason="read_failed")
                         problem = "could not be read"
+                        action = "Check the path and inspect any existing content before writing"
                 else:
                     if _oracle_is_valid(self.task, data):
                         observe("oracle_valid", exists=True, bytes=len(data))
                         break
                     observe("oracle_incomplete", exists=True, bytes=len(data))
-                    language = "Bash" if script else "Python"
-                    problem = f"is not valid {language}" if data.strip() else "is empty"
+                    if data.strip():
+                        language = "Bash" if script else "Python"
+                        problem = f"is not valid {language}"
+                        action = "Inspect and repair the existing script in place"
+                    else:
+                        problem = "is empty"
+                        action = "Fill the empty file"
                 if attempt == attempts:
                     continue
                 check = "bash -n" if script else "python3 -m py_compile"
-                context = "Your response hit the output limit. " if reason else ""
+                if reason == "model_output_limit":
+                    instruction = (
+                        f"Your response hit the output limit. {action}. Use a file-writing tool only on this file. "
+                        "Skip repeated analysis. Shorten the script to core executable PASS/FAIL checks. "
+                        "Trim comments and redundant logic. Avoid a single large write. "
+                        "Save a minimal runnable checker with real checks first, then add any remaining "
+                        "required checks in small edits."
+                    )
+                else:
+                    instruction = "Check the path and write or repair only this file using a file-writing tool."
                 prompt = (
-                    f"{context}{prompt_path} {problem}. Check the path and write or repair only this file "
-                    f"using a file-writing tool. Run `{check} {prompt_path}` if shell access is available. "
+                    f"{prompt_path} {problem}. {instruction} "
+                    f"Run `{check} {prompt_path}` if shell access is available. "
                     "Keep the original verification requirements. Do not return code only in chat."
                 )
                 if script:

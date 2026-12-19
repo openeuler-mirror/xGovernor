@@ -63,6 +63,10 @@ class InitialOracleTests(unittest.TestCase):
              patch.object(self.host, "file_read", side_effect=read):
             self.strategy._author_init(self.executor)
 
+    def repair_prompts(self):
+        return [p["input"] for op, p in self.host.calls
+                if op == "agent_turn" and ":rescue:" in p["idempotency_key"]]
+
     def stages(self):
         validator = load_validator()
         stages = []
@@ -90,14 +94,40 @@ class InitialOracleTests(unittest.TestCase):
         self.assertIsNone(self.strategy.author_error)
         self.assertIn(VALID, self.task.oracle_host_path.read_bytes())
         self.assertEqual(self.stages(), [(0, LIMIT), (0, "oracle_missing"), (1, LIMIT), (1, "oracle_valid")])
-        repair, = [p for op, p in self.host.calls if op == "agent_turn" and ":rescue:" in p["idempotency_key"]]
-        self.assertIn(ORACLE_PATH, repair["input"])
-        self.assertNotIn(self.task.issue_text(), repair["input"])
+        repair, = self.repair_prompts()
+        self.assertIn(ORACLE_PATH, repair)
+        self.assertNotIn(self.task.issue_text(), repair)
+
+    def test_repeated_limits_guide_creation_then_incremental_repair(self):
+        with patch.dict(os.environ, {"XIAOO_AUTHOR_MATERIALIZE_ATTEMPTS": "3"}):
+            self.author(None, b"", b"if true; then\n", VALID)
+        self.assertIsNone(self.strategy.author_error)
+        create, empty, repair = self.repair_prompts()
+        self.assertIn("create", create.lower())
+        self.assertIn("empty", empty.lower())
+        self.assertIn("in place", repair.lower())
+        for prompt in (create, empty, repair):
+            self.assertIn("output limit", prompt.lower())
+            self.assertIn("shorten", prompt.lower())
+            self.assertIn("minimal runnable", prompt.lower())
+            self.assertIn("small edits", prompt.lower())
+
+    def test_ordinary_repairs_do_not_suggest_an_output_limit(self):
+        with patch.dict(os.environ, {"XIAOO_AUTHOR_MATERIALIZE_ATTEMPTS": "2"}):
+            self.author(None, b"if true; then\n", VALID, outcome=None)
+        self.assertIsNone(self.strategy.author_error)
+        missing, invalid = self.repair_prompts()
+        for prompt in (missing, invalid):
+            self.assertNotIn("output limit", prompt.lower())
+            self.assertNotIn("shorten", prompt.lower())
+            self.assertNotIn("small edits", prompt.lower())
 
     def test_read_failure_does_not_claim_the_file_is_absent(self):
         self.author(None, VALID, read_error="permission denied")
         self.assertIsNone(self.strategy.author_error)
         self.assertIn((0, "oracle_unavailable"), self.stages())
+        repair, = self.repair_prompts()
+        self.assertNotIn("does not exist", repair)
         self.assertNotIn("private-path", str(self.executor.events))
 
     def test_invalid_script_exhausts_repairs_without_publication(self):
