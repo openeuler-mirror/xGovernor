@@ -547,8 +547,14 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 .provider
                 .temporary_directory(&instance.instance_id)
                 .map_err(internal)?;
+            let command_dir = source
+                .provider
+                .command_temporary_directory(&instance.instance_id)
+                .map_err(internal)?;
+            let name = format!("workspace-{}.tar", id());
             Some(LocalArchive::new(
-                directory.join(format!("workspace-{}.tar", id())),
+                directory.join(&name),
+                command_dir.join(name),
             )?)
         } else {
             None
@@ -577,7 +583,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                 .chain(
                     archive
                         .as_ref()
-                        .map(|archive| archive.path.to_string_lossy().into_owned()),
+                        .map(|archive| archive.command_path.to_string_lossy().into_owned()),
                 )
                 .collect(),
                 cwd: Some(backend.paths().workspace_root().clone()),
@@ -670,12 +676,13 @@ for parent, dirs, files in os.walk('.', onerror=fail):
 }
 
 struct LocalArchive {
+    command_path: std::path::PathBuf,
     path: std::path::PathBuf,
     file: std::fs::File,
 }
 
 impl LocalArchive {
-    fn new(path: std::path::PathBuf) -> BackendResult<Self> {
+    fn new(path: std::path::PathBuf, command_path: std::path::PathBuf) -> BackendResult<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -684,7 +691,11 @@ impl LocalArchive {
             .mode(0o600)
             .open(&path)
             .map_err(internal)?;
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            command_path,
+            file,
+        })
     }
 }
 

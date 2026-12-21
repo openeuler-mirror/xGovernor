@@ -14,7 +14,11 @@ def cancel(_signum, _frame):
 
 def main():
     lease, stop, receipt, timeout_ms, grace_ms, *command = sys.argv[1:]
-    fd = os.open(lease, os.O_RDWR | os.O_NOFOLLOW)
+    if lease.isdecimal():
+        fd = int(lease)
+        os.set_inheritable(fd, False)
+    else:
+        fd = os.open(lease, os.O_RDWR | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -39,6 +43,14 @@ def main():
         # No writer may outlive the exclusive branch lock.
         stop_on_exit=True,
     )
+
+    # Confirm cancellation and timeout cleanup even if procfs missed a child.
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise ChildProcessError("worktree command cleanup unconfirmed")
 
     with open(receipt, "x", encoding="ascii") as result:
         json.dump([code, timed_out], result)

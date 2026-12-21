@@ -1,6 +1,7 @@
 //! Run-private Git worktrees with host-local operations.
 
 mod git;
+mod isolation;
 mod ledger;
 mod operations;
 
@@ -37,6 +38,7 @@ pub struct WorktreeConfig {
 pub struct WorktreeProvider {
     kind: ProviderKind,
     config: Arc<WorktreeConfig>,
+    bwrap: Option<Arc<isolation::Bwrap>>,
     operations: Arc<Mutex<HashMap<Id, Weak<operations::WorktreeOperations>>>>,
 }
 
@@ -117,10 +119,28 @@ impl WorktreeProvider {
         Ok(provider)
     }
 
+    /// Opt in at admission, including any deployment-specific configuration and credential paths.
+    pub fn open_with_bwrap(config: WorktreeConfig, protected: &[PathBuf]) -> Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err(unsupported("bubblewrap requires Linux"));
+        }
+        let mut provider = Self::open(config)?;
+        // The run manager supplies <runs_dir>/<run_id>. Resolve it before taking its parent.
+        let runs = provider
+            .run_directory()
+            .parent()
+            .ok_or_else(|| invalid("missing runs directory"))?;
+        let bwrap = isolation::Bwrap::new(runs, protected)?;
+        bwrap.probe(&provider.config.state_dir)?;
+        provider.bwrap = Some(Arc::new(bwrap));
+        Ok(provider)
+    }
+
     fn from_config(config: WorktreeConfig) -> Self {
         Self {
             kind: ProviderKind(KIND.into()),
             config: Arc::new(config),
+            bwrap: None,
             operations: Default::default(),
         }
     }
@@ -154,6 +174,15 @@ impl WorktreeProvider {
     pub fn temporary_directory(&self, instance: &ProviderInstanceId) -> Result<PathBuf> {
         let id = Id::parse_str(&instance.0).map_err(|_| invalid("invalid worktree instance ID"))?;
         Ok(self.scratch(id).join("tmp"))
+    }
+
+    pub fn command_temporary_directory(&self, instance: &ProviderInstanceId) -> Result<PathBuf> {
+        let directory = self.temporary_directory(instance)?;
+        Ok(if self.bwrap.is_some() {
+            isolation::TMP.into()
+        } else {
+            directory
+        })
     }
 
     /// Directory shared by the run owner and the out-of-process reaper.
@@ -329,6 +358,7 @@ impl WorktreeProvider {
                 .add_worktree(&self.workspace(record.id), &commit)?;
             ensure_directory(&self.scratch(record.id))?;
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
+            ensure_directory(&self.scratch(record.id).join("home"))?;
             let _lease = operations::branch_lease(&self.scratch(record.id))?;
 
             record.phase = Phase::Ready;
@@ -627,9 +657,11 @@ impl OperationAttach for WorktreeProvider {
             operations.retain(|_, operation| operation.strong_count() != 0);
             let scratch = provider.scratch(record.id);
             ensure_directory(&scratch.join("tmp"))?;
+            ensure_directory(&scratch.join("home"))?;
             let operation = Arc::new(operations::WorktreeOperations::new(
                 provider.workspace(record.id),
                 scratch,
+                provider.bwrap.clone(),
             )?);
             operations.insert(record.id, Arc::downgrade(&operation));
             Ok(operation as Arc<dyn OperationBackend>)
