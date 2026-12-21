@@ -67,7 +67,7 @@ impl Command {
             query::schema(action)["properties"].take()
         } else {
             json!({"algorithm":null,"repo":null,"task":null,"ref":null,
-                "confirm":null,"goal":null,"content":null,"preset":null})
+                "confirm":null,"goal":null,"content":null,"preset":null,"prompt_profile":null})
         };
         if force_start && original.is_none() {
             allowed["agent"] = Value::Null;
@@ -89,7 +89,10 @@ impl Command {
                 break;
             }
             let (word, inline) = match word.split_once('=') {
-                Some((name, value)) if action.is_some() && name.starts_with("--") => {
+                Some((name, value))
+                    if (action.is_some() && name.starts_with("--"))
+                        || name == "--prompt-profile" =>
+                {
                     (name, Some(value))
                 }
                 _ => (word, None),
@@ -242,6 +245,14 @@ impl Command {
             return Err(invalid("--algorithm conflicts with algorithm"));
         }
         let mut parameters = self.parameters;
+        if let Some(profile) = options.get("prompt_profile") {
+            if fields
+                .insert("prompt_profile".into(), profile.clone())
+                .is_some()
+            {
+                return Err(invalid("repeated prompt_profile"));
+            }
+        }
         if let Some(preset) = options["preset"].as_str() {
             if algorithm
                 .or(hint)

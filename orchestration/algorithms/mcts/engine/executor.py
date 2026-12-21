@@ -262,10 +262,11 @@ class BenchmarkStrategy:
     _initial_author: tuple[str, dict | None] | None = field(default=None, init=False, repr=False)
     _initial_author_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
+    renderer: Any = field(default=None, repr=False, kw_only=True)
     _prompts: Any = field(init=False, repr=False)
 
     def __post_init__(self):
-        self._prompts = prompts_for(self.task)
+        self._prompts = self.renderer or prompts_for(self.task)
 
     def prepare(self, executor: "RunExecutor") -> None:
         """Materialize the task root and snapshot a clean search root (no oracle)."""
@@ -1010,9 +1011,11 @@ class RunExecutor:
         self.managed_parameters = managed_parameters
         self.run_directory = Path.cwd()
         self.context = RunContext(params["plugin_id"], params["run_id"], params["root_state_id"], set(params["granted_capabilities"]))
+        renderer = getattr(strategy, "renderer", None)
         self.host = RpcHostCapabilities(
             transport, plugin_id=params["plugin_id"], run_id=params["run_id"],
             granted=self.context.granted_capabilities, external_dispatch=True,
+            profile_prompt=renderer.role_prompt if renderer is not None else None,
         )
         self.strategy = strategy
         mp = DEFAULTS | (self.managed_parameters or {})

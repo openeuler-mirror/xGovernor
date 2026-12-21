@@ -149,7 +149,8 @@ def configure_profiles(host, mode, roles=()):
     for role in roles:
         if role not in profiles:
             raise LaunchSpecError(f"Unknown MCTS role {role!r} for mode {mode!r}")
-    host.profile_prompt = lambda name: resolve_profile_source(mode, name, manifest=manifest).read_text()
+    if getattr(host, "profile_prompt", None) is None:
+        host.profile_prompt = lambda name: resolve_profile_source(mode, name, manifest=manifest).read_text()
     host.profile_policies = {name: spec["tool_policy"] for name, spec in profiles.items() if "tool_policy" in spec}
 
 

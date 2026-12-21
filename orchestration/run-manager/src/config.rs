@@ -21,6 +21,8 @@ use crate::Result;
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub runs_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_profiles: BTreeMap<String, PromptProfile>,
     pub algorithms_dir: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<SolverAgentKind>,
@@ -48,6 +50,91 @@ pub struct Configuration {
     pub package_directory: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptProfile {
+    pub directory: PathBuf,
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+pub(crate) fn profile_metadata(snapshot: &Value) -> Value {
+    use sha2::{Digest, Sha256};
+    let roles = |key: &str| {
+        snapshot[key]
+            .as_object()
+            .into_iter()
+            .flat_map(|items| items.keys().cloned())
+            .collect::<Vec<_>>()
+    };
+    serde_json::json!({
+        "name":snapshot["name"], "roles":roles("templates"), "turns":roles("turn_templates"),
+        "sha256":format!("{:x}",Sha256::digest(snapshot.to_string().as_bytes()))
+    })
+}
+
+impl PromptProfile {
+    pub(crate) fn snapshot(&self, name: &str) -> std::result::Result<Value, String> {
+        if self.fallback.as_deref().is_some_and(|v| v != "generic") {
+            return Err("prompt profile fallback must be generic".into());
+        }
+        if !self.directory.is_dir() {
+            return Err(format!("prompt profile {name}: directory not found"));
+        }
+        use std::io::Read;
+        const FILE_LIMIT: u64 = 64 * 1024;
+        const TOTAL_LIMIT: usize = 256 * 1024;
+        let mut total = 0;
+        let mut templates = BTreeMap::new();
+        let mut turns = BTreeMap::new();
+        for role in [
+            "author-init",
+            "author-step",
+            "solver-init",
+            "solver-step",
+            "submission-selector",
+        ] {
+            for (prefix, target) in [("prompt", &mut templates), ("turn", &mut turns)] {
+                if prefix == "turn" && role == "submission-selector" {
+                    continue;
+                }
+                let file = format!("{prefix}_{}.txt", role.replace('-', "_"));
+                let path = self.directory.join(&file);
+                let meta = match path.symlink_metadata() {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("{file}: {e}")),
+                };
+                if !meta.is_file() {
+                    return Err(format!("{file}: expected a regular file"));
+                }
+                let mut text = String::new();
+                std::fs::File::open(path)
+                    .and_then(|input| input.take(FILE_LIMIT + 1).read_to_string(&mut text))
+                    .map_err(|e| format!("{file}: {e}"))?;
+                total += text.len();
+                if text.len() > FILE_LIMIT as usize || total > TOTAL_LIMIT {
+                    return Err(format!(
+                        "{file}: prompt size exceeds 64 KiB per file or 256 KiB per profile"
+                    ));
+                }
+                if text.trim().is_empty() || text.contains('\0') {
+                    return Err(format!("{file}: expected non-empty UTF-8 text without NUL"));
+                }
+                target.insert(role, text);
+            }
+        }
+        if templates.is_empty() && turns.is_empty() {
+            return Err(format!("prompt profile {name}: no role templates found"));
+        }
+        let mut snapshot = serde_json::json!({"name": name, "templates":templates});
+        if !turns.is_empty() {
+            snapshot["turn_templates"] = serde_json::json!(turns);
+        }
+        Ok(snapshot)
+    }
+}
+
 impl Configuration {
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
@@ -56,6 +143,11 @@ impl Configuration {
             .parent()
             .ok_or("configuration has no parent")?
             .to_path_buf();
+        for profile in config.prompt_profiles.values_mut() {
+            if profile.directory.is_relative() {
+                profile.directory = parent.join(&profile.directory);
+            }
+        }
         for entry in [&mut config.runs_dir, &mut config.algorithms_dir] {
             if entry.is_relative() {
                 *entry = parent.join(&entry);

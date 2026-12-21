@@ -36,6 +36,9 @@ enum Action {
         /// Installed algorithm name. Defaults to mcts when the request omits it.
         #[arg(short, long)]
         algorithm: Option<String>,
+        /// Name from prompt_profiles in config.json.
+        #[arg(long, conflicts_with = "request")]
+        prompt_profile: Option<String>,
         /// MCTS search level. Custom uses algorithm_parameters.mcts in the active config.
         #[arg(long, value_parser = ["Low", "Medium", "High", "Custom"], ignore_case = true, conflicts_with = "request")]
         preset: Option<String>,

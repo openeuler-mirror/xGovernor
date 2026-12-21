@@ -174,6 +174,7 @@ xg-go reap
 | `package_directory` | 注册插件时用。安装器填入包含 `plugins/` 和 `skills/` 的安装目录，省略时为空。 |
 | `python_executable` | 安装器写入自带虚拟环境的 Python 路径。省略时用 `python3`。 |
 | `agent` | 可填 `opencode` 或 `xiaoo`。命令行 `--agent` 优先于此项。两者都没设时，先在 `PATH` 中查找 OpenCode，找不到再查找 xiaoO。 |
+| `prompt_profiles` | 自定义角色和轮次模板，见[自定义提示词](#自定义提示词)。 |
 | `algorithm_parameters` | 默认 `{}`。按算法名分组，见[算法默认参数](#算法默认参数)。 |
 | `backends` | 默认 `[]`。安装器加入 `worktree`，见[后端](#后端)。 |
 | `workspace_approval_key_ref` | 上传确认密钥的 `file:` 绝对路径。安装器自动生成。手动配置时，用当前账号私有的 `0600` 文件保存 32 个随机字节。 |
@@ -184,6 +185,48 @@ xg-go reap
 | `limits` | 见[限制与上限](#限制与上限)。 |
 
 相对目录从配置文件所在目录算起。`python_executable` 填 `bin/python3` 时也从这里算起，只填 `python3` 时从 `PATH` 查找。
+
+### 自定义提示词
+
+在 `config.json` 顶层添加以下配置。相对路径以配置文件所在目录为基准。
+
+```json
+{
+  "prompt_profiles": {
+    "strict": {"directory": "strict-prompts", "fallback": "generic"},
+    "performance": {"directory": "prompts/performance"}
+  }
+}
+```
+
+在 `strict-prompts/` 中放入下表任意一个或多个 UTF-8 普通文本文件。`fallback` 只能填 `generic`，也可省略。第一层定义角色，第二层描述本轮任务。两层独立覆盖，实际输入按角色模板、空行、本轮内容拼接。缺少第一层文件时使用内置角色模板。缺少第二层文件时调用原有 generic 方法。提供第二层文件后，对应轮次只使用新内容，不追加原来的指令。
+
+| 角色 | 第一层 | 第二层 | 第二层额外变量 |
+| --- | --- | --- | --- |
+| Solver 首轮 | `prompt_solver_init.txt` | `turn_solver_init.txt` | 无 |
+| Solver 后续 | `prompt_solver_step.txt` | `turn_solver_step.txt` | `{{feedback}}` 必填，可用 `{{score}}`、`{{parent_solution}}`、`{{query}}`、`{{reflection}}` |
+| Author 首轮 | `prompt_author_init.txt` | `turn_author_init.txt` | `{{oracle_path}}` |
+| Author 后续 | `prompt_author_step.txt` | `turn_author_step.txt` | `{{findings}}` 必填，可用 `{{oracle_path}}` |
+| 最终选择 | `prompt_submission_selector.txt` | 框架提供候选差异 | 无 |
+
+两层都支持 `{{goal}}`、`{{content}}`、`{{repo_path}}`。第一层 Solver 后续模板仍支持 `{{score}}`、`{{feedback}}`、`{{parent_solution}}`，建议将动态反馈集中在第二层。变量值只替换一次，不执行表达式。替换模板不会改变工具权限、评分方式、验证脚本路径、候选选择输出格式或交付规则。
+
+例如只创建 `strict-prompts/turn_solver_step.txt`：
+
+```text
+目标：{{goal}}
+上轮得分：{{score}}
+验证输出：{{feedback}}
+请根据反馈补充测试，仅修改 tests/ 下的文件。
+```
+
+```bash
+xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
+```
+
+未指定 Profile 时沿用 generic。Profile 只改变 MCTS 的提示词，和搜索档次 `--preset Custom` 相互独立。MCP 结构化请求使用 `"prompt_profile": "strict"`，也可在请求文件的 `config.algorithm.parameters.prompt_profile` 中指定名称。只选一种方式，不能内联模板。
+
+单文件最多 64 KiB，所有模板合计最多 256 KiB。请求和确认回执只记录名称、覆盖列表和 SHA-256 摘要。确认前修改模板需要重新确认。启动时将正文冻结到运行私有文件 `prompt-profile.json`，后续修改只影响新任务。最终提示词会发送给模型，请勿写入密钥。选择器的 `SELECTED: candidate_XX` 输出要求由框架追加。
 
 ### 算法默认参数
 
