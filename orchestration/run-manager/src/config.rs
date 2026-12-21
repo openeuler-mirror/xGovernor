@@ -230,6 +230,10 @@ pub struct DockerDescriptor {
     pub image: String,
     #[serde(default = "default_docker_socket")]
     pub socket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_user: Option<String>,
+    #[serde(flatten)]
+    pub limits: platform_deployment::limits::DockerLimitOverrides,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +386,17 @@ impl Configuration {
         .map_err(|error| RunError::new(RunErrorCode::InvalidRequest, error.to_string()).into())
     }
 
+    pub(crate) fn generic_docker(&self, request: &StartRequest) -> Option<&DockerDescriptor> {
+        if !matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic") {
+            return None;
+        }
+        let backend = configured_backend(self, &request.config.backend).ok()?;
+        if backend.kind != BackendKind::Docker {
+            return None;
+        }
+        backend.docker.as_ref()
+    }
+
     pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {
         let (environment, workspace, working_directory) = match &request.code_source {
             CodeSource::Snapshot { state_id } => (
@@ -405,7 +420,11 @@ impl Configuration {
                     return Err("task commit must be a full immutable Git SHA".into());
                 }
                 (
-                    EnvironmentRef::Image(task.image.replace("{reference}", reference)),
+                    // Mirror the image selected by the host's Docker provider.
+                    EnvironmentRef::Image(self.generic_docker(request).map_or_else(
+                        || task.image.replace("{reference}", reference),
+                        |docker| docker.image.clone(),
+                    )),
                     WorkspaceSource::Git {
                         repository: source.repository.clone(),
                         commit: source.commit.clone(),
@@ -466,5 +485,104 @@ impl Configuration {
             working_directory,
             network_policy: request.config.network_policy,
         })
+    }
+}
+
+#[cfg(test)]
+mod docker_settings_tests {
+    use super::DockerDescriptor;
+    use platform_sandbox::docker::{DockerConfig, DEFAULT_TOOL_USER};
+    use serde_json::json;
+
+    #[test]
+    fn rejects_unknown_and_mistyped_settings() {
+        for value in [
+            json!({"image":"fixture","cpu":4}),
+            json!({"image":"fixture","cpus":"4"}),
+            json!({"image":"fixture","pids":-1}),
+        ] {
+            assert!(serde_json::from_value::<DockerDescriptor>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn file_overrides_env_per_field() {
+        // Do not mutate process-wide environment while other tests run.
+        if std::env::var_os("XG_TEST_DOCKER_OVERRIDES").is_none() {
+            for scenario in ["defaults", "mixed", "environment", "root"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .arg("docker_settings_tests::file_overrides_env_per_field")
+                    .env_clear()
+                    .env("XG_TEST_DOCKER_OVERRIDES", scenario);
+                if scenario != "defaults" {
+                    child
+                        .env(
+                            "XGOVERNOR_DOCKER_TOOL_USER",
+                            if scenario == "root" {
+                                "0:1000"
+                            } else {
+                                "2000:2001"
+                            },
+                        )
+                        .env(
+                            "XGOVERNOR_DOCKER_CPUS",
+                            if scenario == "mixed" { "bad" } else { "3" },
+                        )
+                        .env("XGOVERNOR_DOCKER_MEMORY_MB", "4096")
+                        .env("XGOVERNOR_DOCKER_MAX_TIMEOUT_MS", "3000");
+                }
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        let resolve = |value| {
+            let settings: DockerDescriptor = serde_json::from_value(value).unwrap();
+            DockerConfig::from_env_with_overrides(settings.tool_user.as_deref(), &settings.limits)
+        };
+        let minimal = json!({"image":"fixture"});
+        match std::env::var("XG_TEST_DOCKER_OVERRIDES").unwrap().as_str() {
+            "root" => assert!(resolve(minimal).is_err()),
+            "defaults" => {
+                let cfg = resolve(minimal).unwrap();
+                assert_eq!(cfg.tool_user, DEFAULT_TOOL_USER);
+                assert_eq!(cfg.limits, Default::default());
+                for invalid in [
+                    json!({"image":"fixture","tool_user":"abc"}),
+                    json!({"image":"fixture","tool_user":"1000:0"}),
+                    json!({"image":"fixture","tool_user":"0:1000"}),
+                    json!({"image":"fixture","memory_mb":0}),
+                    json!({"image":"fixture","snapshot_max_bytes":0}),
+                ] {
+                    assert!(resolve(invalid).is_err());
+                }
+            }
+            "environment" => {
+                let cfg = resolve(minimal).unwrap();
+                assert_eq!(cfg.tool_user, "2000:2001");
+                assert_eq!(cfg.limits.cpus, 3);
+                assert_eq!(cfg.limits, DockerConfig::from_env().unwrap().limits);
+            }
+            "mixed" => {
+                let cfg=resolve(json!({"image":"fixture","tool_user":"1000:1001","cpus":4,"max_containers":6,"timeout_ms":2000,"tool_file_bytes":12345,"snapshot_max_count":42})).unwrap();
+                assert_eq!(cfg.tool_user, "1000:1001");
+                assert_eq!(cfg.limits.cpus, 4);
+                assert_eq!(cfg.limits.memory_mb, 4096);
+                assert_eq!(cfg.limits.max_containers, 6);
+                assert_eq!(cfg.limits.file_bytes, Some(12345));
+                assert_eq!(cfg.limits.snapshot_max_count, 42);
+                assert_eq!(cfg.limits.timeout_ms, Some(2000));
+                assert_eq!(cfg.limits.max_timeout_ms, Some(3000));
+                assert!(resolve(json!({"image":"fixture","cpus":4,"timeout_ms":4000})).is_err());
+                assert!(resolve(minimal).is_err());
+            }
+            _ => unreachable!(),
+        }
     }
 }

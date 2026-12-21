@@ -107,6 +107,7 @@ pub fn normalize_start_request(
     config
         .entry("network_policy")
         .or_insert_with(|| json!(network));
+    let default_requirements = !config.contains_key("requirements");
     config
         .entry("requirements")
         .or_insert_with(|| json!(task_requirements(isolation)));
@@ -137,6 +138,15 @@ pub fn normalize_start_request(
     }
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
+    // Only default generic Docker requests to the shared-kernel boundary.
+    // Explicit requirements are enforced unchanged by select_backend.
+    if default_requirements
+        && deployment
+            .and_then(|cfg| cfg.generic_docker(&request))
+            .is_some()
+    {
+        request.config.requirements.isolation = Isolation::Container;
+    }
     let algorithm = &mut request.config.algorithm;
     let configured =
         deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace));

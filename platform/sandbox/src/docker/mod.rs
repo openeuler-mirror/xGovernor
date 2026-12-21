@@ -1,7 +1,7 @@
 //! Host-managed Docker environments with filesystem snapshots and no host mounts.
 mod bootstrap;
 mod operations;
-use bootstrap::{bootstrapped, BOOTSTRAP, BOOTSTRAP_USER, TOOL_USER};
+use bootstrap::{bootstrapped, BOOTSTRAP, BOOTSTRAP_USER};
 mod snapshots;
 
 use crate::OperationAttach;
@@ -112,7 +112,7 @@ mod config;
 mod control;
 pub(super) const HELPER_PROTOCOL: u64 = 4;
 
-pub use config::{DockerConfig, DockerLimits};
+pub use config::{DockerConfig, DockerLimits, DEFAULT_TOOL_USER};
 use control::{Control, Journal};
 
 fn invalid(message: impl ToString) -> ProviderControlError {
@@ -229,7 +229,7 @@ impl DockerProvider {
                 != if matches!(c["Labels"][BOOTSTRAP].as_str(), Some("v2" | "v3")) {
                     BOOTSTRAP_USER
                 } else {
-                    TOOL_USER
+                    self.config.tool_user.as_str()
                 }
             || h["Privileged"] != false
             || h["Init"] != true
@@ -694,7 +694,11 @@ impl DockerProvider {
             "--security-opt",
             "no-new-privileges:true",
             "--user",
-            if bootstrap { BOOTSTRAP_USER } else { TOOL_USER },
+            if bootstrap {
+                BOOTSTRAP_USER
+            } else {
+                self.config.tool_user.as_str()
+            },
             "--workdir",
             workspace,
             "--log-driver",
@@ -1029,13 +1033,14 @@ esac
             socket: "/unused".into(),
             image: "tool".into(),
             deployment: "fixture".into(),
+            tool_user: DEFAULT_TOOL_USER.into(),
             state_dir: directory.path().into(),
             limits: Default::default(),
         };
         let memory = config.limits.memory_mb * 1024 * 1024;
         let inspected = json!({
             "Id":"fixture", "Image":"tool", "State":{"Running":true}, "Mounts":[],
-            "Config":{"WorkingDir":"/workspace", "User":TOOL_USER, "Labels":{(LABEL):"fixture"}},
+            "Config":{"WorkingDir":"/workspace", "User":config.tool_user, "Labels":{(LABEL):"fixture"}},
             "HostConfig":{"Privileged":false,"Init":true,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],
                 "PidMode":"","IpcMode":"private","NetworkMode":"none","NanoCpus":u64::from(config.limits.cpus)*1_000_000_000,
                 "Memory":memory,"MemorySwap":memory,"PidsLimit":config.limits.pids,
@@ -1111,6 +1116,7 @@ print(json.dumps(dict(ok=True, value=helper.handle(request))))
             socket: "/unused".into(),
             image: "tool".into(),
             deployment: "fixture".into(),
+            tool_user: DEFAULT_TOOL_USER.into(),
             limits: Default::default(),
             state_dir: dir.into(),
         };
@@ -1255,6 +1261,7 @@ print(json.dumps(dict(ok=True, value=helper.handle(request))))
             socket: "tcp://host".into(),
             image: "test:v1".into(),
             deployment: "test".into(),
+            tool_user: DEFAULT_TOOL_USER.into(),
             limits: DockerLimits::default(),
             state_dir: std::env::temp_dir().join("xg-config-test"),
         };

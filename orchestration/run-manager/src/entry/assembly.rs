@@ -140,7 +140,9 @@ pub(super) async fn assemble(
             .docker
             .as_ref()
             .expect("Docker configuration validated");
-        let mut config = DockerConfig::from_env().map_err(docker_unavailable)?;
+        let mut config =
+            DockerConfig::from_env_with_overrides(settings.tool_user.as_deref(), &settings.limits)
+                .map_err(docker_unavailable)?;
         config.image = settings.image.clone();
         config.socket = settings.socket.clone();
         config.deployment = format!("xg-go-{}", context.run_id);

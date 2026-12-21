@@ -306,6 +306,7 @@ mod tests {
             socket: "/run/docker.sock".into(),
             image: "test".into(),
             deployment: "test".into(),
+            tool_user: crate::docker::DEFAULT_TOOL_USER.into(),
             limits: Default::default(),
             state_dir: dir.path().into(),
         });
@@ -329,6 +330,7 @@ mod tests {
             socket: "/run/docker.sock".into(),
             image: "test".into(),
             deployment: "test".into(),
+            tool_user: crate::docker::DEFAULT_TOOL_USER.into(),
             limits: Default::default(),
             state_dir: dir.path().into(),
         };

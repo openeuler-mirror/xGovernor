@@ -78,14 +78,16 @@ async fn admitted_service_on_path(
         )
         .into());
     }
-    if matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic") {
+    let descriptor = configured_backend(config, &request.config.backend)?;
+    if descriptor.kind != BackendKind::Docker
+        && matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic")
+    {
         return Err(RunError::new(
             RunErrorCode::InvalidRequest,
             "start a generic task with --repo instead of --task generic",
         )
         .into());
     }
-    let descriptor = configured_backend(config, &request.config.backend)?;
     if descriptor.kind == BackendKind::Worktree && !select_local_worktree(service, config, request)
     {
         return Err(RunError::new(
@@ -504,6 +506,260 @@ assert not sys.stdin.readline()
             "approval":{}
         }))?;
         Ok((service, config, request))
+    }
+
+    fn generic_request(config: &Configuration, options: Value) -> Result<StartRequest> {
+        Ok(normalize_start_request(
+            json!({
+                "start_key":"docker-test", "goal":"verify workspace", "content":"",
+                "code_source":{"kind":"task","task":"generic","reference":"fixture"},
+                "config":options, "approval":{}
+            }),
+            None,
+            None,
+            Some(config),
+        )?)
+    }
+
+    #[test]
+    fn generic_defaults_follow_selected_backend_without_relaxing_explicit_requirements(
+    ) -> Result<()> {
+        use orchestration_contract::execution::Isolation;
+        let root = tempfile::tempdir()?;
+        let (_, mut config, _) = e2b_fixture(root.path(), "controlled-coding")?;
+        config.backends.push(serde_json::from_value(json!({
+            "kind":"docker","driver":"own","docker":{"image":"host-image"}
+        }))?);
+        let explicit = json!({"backend":{"selection":"explicit","backend":"docker"}});
+        assert_eq!(
+            generic_request(&config, json!({}))?
+                .config
+                .requirements
+                .isolation,
+            Isolation::Sandbox
+        );
+        assert_eq!(
+            generic_request(&config, explicit)?
+                .config
+                .requirements
+                .isolation,
+            Isolation::Container
+        );
+        config.backends.retain(|b| b.kind == BackendKind::Docker);
+        assert_eq!(
+            generic_request(&config, json!({}))?
+                .config
+                .requirements
+                .isolation,
+            Isolation::Container
+        );
+        let strict = json!({"requirements":crate::config::task_requirements(Isolation::Sandbox)});
+        assert_eq!(
+            generic_request(&config, strict)?
+                .config
+                .requirements
+                .isolation,
+            Isolation::Sandbox
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    // XGOVERNOR_DOCKER_IMAGE must have Python 3.11+, Git and a repository at
+    // /testbed. XG_TEST_COMMIT must contain readme.txt with one line: Docker generic.
+    // For source builds set XGOVERNOR_DOCKER_BOOTSTRAP_DIR to the absolute
+    // platform/sandbox/src/docker/image directory.
+    #[ignore = "requires Docker and an offline Git fixture (XGOVERNOR_DOCKER_IMAGE, XG_TEST_COMMIT)"]
+    async fn docker_admits_generic_task_reference() -> Result<()> {
+        use orchestration_contract::execution::{
+            ForkRequest, Isolation, MutationContext, PrepareRootRequest, ReclaimRunRequest,
+            RenewRunLeaseRequest,
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let (service, mut config, _) = e2b_fixture(path, "controlled-coding")?;
+        // The normal admission probe exits after initialize. Keep the fixture
+        // alive for creation and export of the root session and its fork.
+        let solver = ACP_PROBE.replace("MODE", "controlled-coding").replace(
+            "assert not sys.stdin.readline()",
+            r#"for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method in ("session/new", "_org.openeuler.xiaoo/session/import"):
+        result = {"sessionId": "fixture"}
+    elif method == "_org.openeuler.xiaoo/session/export":
+        result = {"state": {}}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)"#,
+        );
+        fs::write(path.join("xiaoo"), solver)?;
+        let image = std::env::var("XGOVERNOR_DOCKER_IMAGE")?;
+        config.backends = vec![serde_json::from_value(json!({
+            "kind":"docker","driver":"own",
+            "docker":{"image":image,"tool_user":"1000:1001","cpus":1,"memory_mb":768,"pids":96}
+        }))?];
+        config.tasks = serde_json::from_value(json!({"generic":{
+            "image":"must-not-override-docker","working_directory":"/testbed",
+            "default_network_policy":"offline","instances":{"fixture":{
+                "repository":"https://example.invalid/fixture.git","commit":std::env::var("XG_TEST_COMMIT")?
+            }}
+        }}))?;
+        let (request, _) = command::Command::words(
+            ["--task", "generic", "--ref", "fixture", "verify workspace"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            true,
+        )?
+        .request(&config, None)?;
+        assert_eq!(request.config.requirements.isolation, Isolation::Container);
+        let manager = admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+            .await?
+            .manager;
+        let strict = generic_request(
+            &config,
+            json!({"requirements":crate::config::task_requirements(Isolation::Sandbox)}),
+        )?;
+        assert_eq!(
+            manager.start_run(strict).unwrap_err().code,
+            RunErrorCode::CapabilityMismatch
+        );
+        let root = config.root_description(&request)?;
+        assert_eq!(root.environment, EnvironmentRef::Image(image));
+        let id = manager.start_run(request.clone())?.run_id;
+        manager.claim(&id)?;
+        let backend = open_run_backend(
+            &manager,
+            &config,
+            &id,
+            Some(BackendKind::Docker),
+            &request,
+            true,
+            None,
+        )
+        .await?;
+        let context = |key: &str| MutationContext {
+            call: CallContext {
+                run_id: id.clone(),
+                plugin_id: request.config.algorithm.namespace.clone(),
+                timeout_ms: Some(60000),
+            },
+            idempotency_key: key.into(),
+        };
+        let result: Result<()> = async {
+            backend
+                .renew_run_lease(RenewRunLeaseRequest {
+                    context: context("lease"),
+                    ttl_ms: 180000,
+                })
+                .await?;
+            let snapshot = backend
+                .prepare_root(PrepareRootRequest {
+                    context: context("prepare"),
+                    root,
+                })
+                .await?;
+            let branch = backend
+                .fork(ForkRequest {
+                    context: context("fork"),
+                    parent_state_id: snapshot.state_id,
+                    network_policy: request.config.network_policy,
+                    inherit_history: false,
+                })
+                .await?;
+            use orchestration_contract::execution::{ExecRequest, JobState};
+            let job = backend
+                .exec(ExecRequest {
+                    context: context("identity"),
+                    branch_id: branch.branch_id,
+                    cwd: "/testbed".into(),
+                    argv: vec![
+                        "python3".into(),
+                        "-c".into(),
+                        r#"import os
+from pathlib import Path
+assert (os.getuid(), os.getgid()) == (1000, 1001)
+assert not Path('.git').exists()
+assert Path('readme.txt').read_text() == 'Docker generic\n'
+cg = Path('/sys/fs/cgroup')
+if (cg / 'cgroup.controllers').exists():
+    assert int((cg / 'memory.max').read_text()) == 768 * 1024 * 1024
+    assert int((cg / 'pids.max').read_text()) == 96
+    quota, period = (cg / 'cpu.max').read_text().split()
+    assert int(quota) == int(period)
+"#
+                        .into(),
+                    ],
+                })
+                .await?;
+            let state = backend.wait_job(context("wait").call, &job.job_id).await?;
+            if !matches!(&state,JobState::Completed(done) if done.exit_code == Some(0)) {
+                return Err(format!("Docker fixture command failed: {state:?}").into());
+            }
+            Ok(())
+        }
+        .await;
+        let cleanup = backend
+            .reclaim_run(ReclaimRunRequest {
+                context: context("cleanup"),
+            })
+            .await;
+        result?;
+        let cleanup = cleanup?;
+        assert_eq!(
+            cleanup.status,
+            orchestration_contract::execution::ReclaimStatus::Complete
+        );
+        assert!(cleanup.remaining.is_empty(), "{cleanup:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generic_task_admission_depends_on_selected_backend() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let (service, mut config, mut request) = e2b_fixture(path, "controlled-text")?;
+        request.code_source = CodeSource::Task {
+            task: "generic".into(),
+            reference: "fixture".into(),
+        };
+        config.backends.push(serde_json::from_value(json!({
+            "kind":"worktree","driver":"own"
+        }))?);
+        config.backends.push(serde_json::from_value(json!({
+            "kind":"docker","driver":"own","docker":{"image":"fixture"}
+        }))?);
+        for kind in [BackendKind::E2b, BackendKind::Worktree] {
+            request.config.backend = BackendSelection::Explicit(kind);
+            let error =
+                admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+                    .await
+                    .err()
+                    .unwrap();
+            assert!(error
+                .to_string()
+                .contains("start a generic task with --repo"));
+        }
+        config
+            .backends
+            .retain(|backend| backend.kind == BackendKind::Docker);
+        // The unsupported solver must be reached without requiring a Docker daemon.
+        for selection in [
+            BackendSelection::Auto,
+            BackendSelection::Explicit(BackendKind::Docker),
+        ] {
+            request.config.backend = selection;
+            let error =
+                admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+                    .await
+                    .err()
+                    .unwrap();
+            assert!(error
+                .to_string()
+                .contains("The installed xiaoO version is not supported"));
+        }
+        Ok(())
     }
 
     #[tokio::test]

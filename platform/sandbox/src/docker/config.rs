@@ -14,11 +14,27 @@ pub struct DockerConfig {
     pub socket: String,
     pub image: String,
     pub deployment: String,
+    /// Numeric ``uid:gid`` that tool processes run as inside containers.
+    /// Both IDs must be nonzero; bootstrap aligns workspace ownership.
+    pub tool_user: String,
     pub limits: DockerLimits,
     pub state_dir: PathBuf,
 }
 fn env(name: &str, default: &str) -> String {
     std::env::var(format!("XGOVERNOR_DOCKER_{name}")).unwrap_or_else(|_| default.into())
+}
+/// The image owner the stock tool image and the bundled bootstrap were built for.
+pub const DEFAULT_TOOL_USER: &str = "10001:10001";
+fn is_user_spec(value: &str) -> bool {
+    // Keep the same decimal range as image/bootstrap.py.
+    let valid = |part: &str| {
+        part.len() <= 10
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<i32>().is_ok_and(|id| id > 0)
+    };
+    value
+        .split_once(':')
+        .is_some_and(|(uid, gid)| valid(uid) && valid(gid))
 }
 fn is_provider_setting(name: &std::ffi::OsStr) -> bool {
     let Some(suffix) = name
@@ -35,6 +51,7 @@ fn is_provider_setting(name: &std::ffi::OsStr) -> bool {
             | "DEPLOYMENT"
             | "STATE_DIR"
             | "BOOTSTRAP_DIR"
+            | "TOOL_USER"
             | "CPUS"
             | "MEMORY_MB"
             | "PIDS"
@@ -64,7 +81,14 @@ impl DockerConfig {
     }
 
     pub fn from_env() -> Result<Self, ProviderControlError> {
-        let limits = DockerLimits::from_env().map_err(invalid)?;
+        Self::from_env_with_overrides(None, &Default::default())
+    }
+
+    pub fn from_env_with_overrides(
+        tool_user: Option<&str>,
+        settings: &platform_deployment::limits::DockerLimitOverrides,
+    ) -> Result<Self, ProviderControlError> {
+        let limits = DockerLimits::from_env_with_overrides(settings).map_err(invalid)?;
         let fallback = std::env::var("XGOVERNOR_DB_PATH")
             .ok()
             .map(PathBuf::from)
@@ -75,6 +99,16 @@ impl DockerConfig {
             socket: env("SOCKET", "/var/run/docker.sock"),
             image: env("IMAGE", "xgovernor-tool-prototype:v2"),
             deployment: env("DEPLOYMENT", "docker-prototype"),
+            tool_user: match tool_user {
+                Some(user) => user.to_owned(),
+                None => match std::env::var("XGOVERNOR_DOCKER_TOOL_USER") {
+                    Ok(user) => user,
+                    Err(std::env::VarError::NotPresent) => DEFAULT_TOOL_USER.into(),
+                    Err(_) => {
+                        return Err(invalid("XGOVERNOR_DOCKER_TOOL_USER must be ASCII uid:gid"))
+                    }
+                },
+            },
             limits,
             state_dir: std::env::var_os("XGOVERNOR_DOCKER_STATE_DIR")
                 .map(PathBuf::from)
@@ -97,11 +131,24 @@ impl DockerConfig {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(invalid(
-                "Docker requires a local socket, executable, image and safe deployment identifier",
+                "Docker requires a local socket, executable, image, safe deployment identifier",
+            ));
+        }
+        if !is_user_spec(&self.tool_user) {
+            return Err(invalid(
+                "Docker tool_user requires decimal uid:gid, each in 1..=2147483647",
             ));
         }
         l.validate().map_err(invalid)?;
         Ok(())
+    }
+    /// The uid part of [`Self::tool_user`], used to verify the helper's identity.
+    pub(super) fn tool_uid(&self) -> u64 {
+        self.tool_user
+            .split(':')
+            .next()
+            .and_then(|uid| uid.parse().ok())
+            .expect("validated tool user")
     }
     pub(super) fn file_limit(&self) -> Option<usize> {
         self.limits.file_bytes
@@ -290,6 +337,7 @@ mod tests {
         assert!(!enables("XGOVERNOR_DOCKER_UNKNOWN"));
         assert!(enables("XGOVERNOR_DOCKER_IMAGE"));
         assert!(enables("XGOVERNOR_DOCKER_TOOL_FILE_BYTES"));
+        assert!(enables("XGOVERNOR_DOCKER_TOOL_USER"));
     }
 
     #[test]
@@ -299,16 +347,48 @@ mod tests {
             socket: "/run/docker.sock".into(),
             image: "test".into(),
             deployment: "test".into(),
+            tool_user: DEFAULT_TOOL_USER.into(),
             limits: Default::default(),
             state_dir: "/tmp/test".into(),
         };
         assert!(c.validate().is_ok());
+        assert_eq!(c.tool_uid(), 10001);
         c.limits.max_timeout_ms = Some(10_000);
         c.limits.timeout_ms = Some(10_001);
         assert!(c.validate().is_err());
         c.limits = Default::default();
         c.limits.max_containers = 0;
         assert!(c.validate().is_err());
+        c.limits = Default::default();
+        // A host may point the tool user at a non-root numeric owner an image ships with.
+        for user in ["1000:1000", "2147483647:2147483647", "1000:2000"] {
+            c.tool_user = user.into();
+            assert!(c.validate().is_ok(), "{user}");
+        }
+        for user in [
+            "",
+            "1000",
+            "1000:",
+            "0:0",
+            "0:1000",
+            "1000:0",
+            "000:1",
+            "1:00",
+            ":1000",
+            "1000:1000:1",
+            "user:group",
+            "-1:1",
+            "1:1x",
+            "2147483648:1",
+            "1:2147483648",
+            "9999999999:1",
+            "０:1",
+            "+1:2",
+            " 1:2",
+        ] {
+            c.tool_user = user.into();
+            assert!(c.validate().is_err(), "{user}");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 pub(super) const BOOTSTRAP: &str = "io.xgovernor.bootstrap";
 pub(super) const BOOTSTRAP_USER: &str = "0:0";
-pub(super) const TOOL_USER: &str = "10001:10001";
 pub(super) const MOUNTED_SCRIPT: &str = "/opt/xgovernor-bootstrap/bootstrap.py";
 const MOUNTED_HELPER: &str = "/opt/xgovernor-bootstrap/helper.py";
 const BOOTSTRAP_FILES: [(&str, &str); 3] = [
@@ -134,6 +133,7 @@ esac
             socket: "/var/run/docker.sock".into(),
             deployment: "test".into(),
             image: "test".into(),
+            tool_user: "1000:1000".into(),
             limits: Default::default(),
             state_dir: scratch.path().join("state"),
         })
@@ -148,8 +148,10 @@ esac
             .is_err());
         let calls = std::fs::read_to_string(scratch.path().join("calls")).unwrap();
         assert_eq!(calls.lines().count(), 2);
-        assert!(calls.lines().all(|line| line
-            .ends_with("/usr/bin/python3 -I /opt/xgovernor-bootstrap/bootstrap.py /testbed")));
+        // The configured tool user is handed to the script as its second argument.
+        assert!(calls.lines().all(|line| line.ends_with(
+            "/usr/bin/python3 -I /opt/xgovernor-bootstrap/bootstrap.py /testbed 1000:1000"
+        )));
         assert_eq!(
             std::fs::read_to_string(scratch.path().join("bytes")).unwrap(),
             "0\n0\n"
@@ -176,6 +178,8 @@ impl DockerProvider {
         ) {
             return Err(invalid("invalid bootstrap Python interpreter"));
         }
+        // The bundled script defaults to the stock owner; pass the configured
+        // tool user so an image owned by another uid keeps that owner.
         let output = self
             .config
             .run(
@@ -190,6 +194,7 @@ impl DockerProvider {
                     "-I",
                     MOUNTED_SCRIPT,
                     workspace,
+                    &self.config.tool_user,
                 ]),
                 None,
                 300_000,

@@ -1219,7 +1219,9 @@ pub(crate) mod tests {
     }
 
     fn snapshot_test_backend(path: &Path, environment: Environment) -> OwnBackend {
-        use platform_sandbox::docker::{DockerConfig, DockerLimits, DockerProvider};
+        use platform_sandbox::docker::{
+            DockerConfig, DockerLimits, DockerProvider, DEFAULT_TOOL_USER,
+        };
 
         let provider = Arc::new(
             DockerProvider::new(DockerConfig {
@@ -1227,6 +1229,7 @@ pub(crate) mod tests {
                 socket: "/var/run/docker.sock".into(),
                 image: "test:v2".into(),
                 deployment: "heartbeat-receipt".into(),
+                tool_user: DEFAULT_TOOL_USER.into(),
                 state_dir: path.to_owned(),
                 limits: DockerLimits::default(),
             })
