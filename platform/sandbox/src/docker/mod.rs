@@ -2,6 +2,8 @@
 mod bootstrap;
 mod operations;
 use bootstrap::{bootstrapped, BOOTSTRAP, BOOTSTRAP_USER};
+#[cfg(test)]
+mod release_tests;
 mod snapshots;
 
 use crate::OperationAttach;
@@ -288,9 +290,18 @@ impl DockerProvider {
             let id = &instance.instance_id.0;
             let control = self.control(id)?;
             let state = control.state()?;
+            if state == "closed" {
+                // The instance list may predate a completed release.
+                continue;
+            }
             if state == "closing" {
-                self.config.checked(args(&["rm", "-f", id])).await?;
-                control.set("closed")?;
+                // A live release owns the gate. Only take over abandoned closes.
+                if let Ok(_guard) = control.gate.try_lock() {
+                    if control.state()? == "closing" {
+                        self.remove_if_present(id).await?;
+                        control.set("closed")?;
+                    }
+                }
                 continue;
             }
             let output = self
@@ -482,6 +493,53 @@ impl DockerProvider {
             });
         }
         Ok(())
+    }
+
+    // Caller holds the instance gate. Another process may still remove the
+    // container after inspect, so confirm absence before accepting a conflict.
+    async fn remove_if_present(&self, id: &str) -> Result<bool, ProviderControlError> {
+        match self.raw_inspect(id).await {
+            Ok(_) => {}
+            Err(ProviderControlError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let output = self
+            .config
+            .run(&args(&["rm", "-f", id]), None, 30_000)
+            .await?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            if !(message.contains("No such container:")
+                || (message.contains("removal of container ")
+                    && message.contains(" is already in progress")))
+            {
+                return Err(transport(message));
+            }
+            self.wait_removed(id, crate::exec_control::CLEANUP_WAIT)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn wait_removed(
+        &self,
+        id: &str,
+        limit: std::time::Duration,
+    ) -> Result<(), ProviderControlError> {
+        tokio::time::timeout(limit, async {
+            loop {
+                match self.raw_inspect(id).await {
+                    Err(ProviderControlError::NotFound { .. }) => return Ok(()),
+                    Err(error) => return Err(error),
+                    Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| ProviderControlError::Timeout {
+            operation: "confirm Docker container removal".into(),
+            timeout_ms: limit.as_millis() as u64,
+        })?
     }
 
     async fn raw_inspect(&self, id: &str) -> Result<Value, ProviderControlError> {
@@ -890,14 +948,7 @@ impl ProviderLifecycle for DockerProvider {
         control.set("closing")?;
         control.invalidate();
         let _guard = control.gate.lock().await;
-        let deleted = match self.raw_inspect(&id.0).await {
-            Ok(_) => {
-                self.config.checked(args(&["rm", "-f", &id.0])).await?;
-                true
-            }
-            Err(ProviderControlError::NotFound { .. }) => false,
-            Err(error) => return Err(error),
-        };
+        let deleted = self.remove_if_present(&id.0).await?;
         control.set("closed")?;
         Ok(ProviderDeleteOutcome {
             backend_id: request.backend_id,
