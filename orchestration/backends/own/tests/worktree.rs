@@ -195,6 +195,13 @@ async fn worktree_agent_turn_returns_a_terminal_result() {
 }
 
 async fn worktree_fixture(root: &Path) -> (OwnBackend, PathBuf, CallContext, Snapshot) {
+    worktree_fixture_with_isolation(root, false).await
+}
+
+async fn worktree_fixture_with_isolation(
+    root: &Path,
+    bwrap: bool,
+) -> (OwnBackend, PathBuf, CallContext, Snapshot) {
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "-q"]);
@@ -214,7 +221,7 @@ async fn worktree_fixture(root: &Path) -> (OwnBackend, PathBuf, CallContext, Sna
         NetworkPolicy::AllowInternet,
         context.clone(),
         Arc::new(TestAgent::default()),
-        None,
+        bwrap,
     );
     backend
         .renew_run_lease(RenewRunLeaseRequest {
@@ -292,13 +299,18 @@ fn assemble(
     network: NetworkPolicy,
     context: CallContext,
     agent: Arc<dyn AgentRuntime>,
-    llm: Option<ResolvedModel>,
+    bwrap: bool,
 ) -> (OwnBackend, Arc<WorktreeProvider>) {
+    let config = WorktreeConfig {
+        state_dir: state_dir.into(),
+        source_repository: source,
+    };
     let provider = Arc::new(
-        WorktreeProvider::open(WorktreeConfig {
-            state_dir: state_dir.into(),
-            source_repository: source,
-        })
+        if bwrap {
+            WorktreeProvider::open_with_bwrap(config, &[])
+        } else {
+            WorktreeProvider::open(config)
+        }
         .unwrap(),
     );
     let manager = Arc::new(InstanceManager::new(
@@ -323,7 +335,7 @@ fn assemble(
         context,
         grants(),
         network,
-        llm,
+        None,
         Default::default(),
         provider.clone(),
         repository.into(),
@@ -389,7 +401,7 @@ async fn diff_fixture_with(
         network_policy,
         call.clone(),
         agent,
-        None,
+        false,
     );
     backend
         .renew_run_lease(RenewRunLeaseRequest {
@@ -554,6 +566,34 @@ async fn diff_rejects_a_cached_manifest_without_executable_modes() {
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
         legacy
     );
+    backend.cleanup().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires bubblewrap and Linux namespaces"]
+async fn bwrap_workspace_archive_respects_size_limits() {
+    check_archive(true).await;
+}
+
+#[tokio::test]
+async fn worktree_workspace_archive_respects_size_limits() {
+    check_archive(false).await;
+}
+
+async fn check_archive(bwrap: bool) {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture_with_isolation(&root.0, bwrap).await;
+    let fixture = worktree_compat(&backend, context, state);
+    compat::export_workspace(&fixture, root.0.to_str().unwrap()).await;
+    let output = Command::new("tar")
+        .arg("-xOf")
+        .arg(root.0.join("selected.tar"))
+        .arg("compat.txt")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"one");
     backend.cleanup().await.unwrap();
 }
 
@@ -854,7 +894,7 @@ async fn admission_rejects_open_host_for_container_task() {
         NetworkPolicy::AllowInternet,
         context,
         Arc::new(TestAgent::default()),
-        None,
+        false,
     );
     let manager = RunManager::open(
         root.0.join("runs"),

@@ -44,7 +44,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        Self::in_directory(tempfile::tempdir().unwrap())
+    }
+
+    fn in_directory(root: tempfile::TempDir) -> Self {
         let source = root.path().join("source");
         let state_dir = root.path().join("run");
         fs::create_dir(&source).unwrap();
@@ -626,39 +629,64 @@ async fn assert_files_busy(backend: &dyn OperationBackend) {
     }
 }
 
+// The inherited lock identifies the whole process family across PID namespaces.
+fn descendants(mode: &str) -> ExecRequest {
+    ExecRequest {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import fcntl, os, signal, sys, time
+lock = open('family.lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open('detached', 'w').close()
+    time.sleep(60)
+elif sys.argv[1] == 'exit':
+    while not os.path.exists('detached'):
+        time.sleep(.01)
+else:
+    if sys.argv[1] == 'timeout':
+        signal.signal(signal.SIGTERM, lambda *_: None)
+    time.sleep(60)
+"#
+            .into(),
+            mode.into(),
+            Id::new_v4().to_string(),
+        ],
+        timeout_ms: Some(if mode == "timeout" { 1500 } else { 15000 }),
+        ..Default::default()
+    }
+}
+
+fn assert_reaped(workspace: &Path) {
+    assert!(workspace.join("detached").exists());
+    fs::File::open(workspace.join("family.lock"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+async fn wait_detached(workspace: &Path) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !workspace.join("detached").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn foreground_exit_reaps_detached_process_before_unlocking_files() {
     let fixture = Fixture::new();
     let provider = fixture.provider();
     let instance = provider.create(fixture.create_request()).await.unwrap();
     let backend = provider.attach(&instance).await.unwrap();
-    let result = backend
-        .exec()
-        .exec(ExecRequest {
-            command: "python3".into(),
-            args: vec![
-                "-c".into(),
-                "import subprocess
-child = subprocess.Popen(['sleep', '10'], start_new_session=True)
-print(child.pid)
-"
-                .into(),
-            ],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let result = backend.exec().exec(descendants("exit")).await.unwrap();
     assert_eq!(result.exit_code, Some(0));
-    let pid = String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse::<i32>()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    assert_reaped(&workspace(&instance));
     let file = backend
         .files()
         .read_bytes(ReadBytesRequest {
@@ -671,11 +699,14 @@ print(child.pid)
 
 #[tokio::test]
 async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
+    let fixture = Fixture::new();
+    check_cancellation(&fixture, fixture.provider()).await;
+}
+
+async fn check_cancellation(fixture: &Fixture, provider: WorktreeProvider) {
     use crate::execution::OPERATION_CONTEXT;
     use platform_contracts_operation::OperationContext;
 
-    let fixture = Fixture::new();
-    let provider = fixture.provider();
     let instance = provider.create(fixture.create_request()).await.unwrap();
     let worktree = workspace(&instance);
     let backend = provider.attach(&instance).await.unwrap();
@@ -708,39 +739,11 @@ async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
                     turn_id: "running".into(),
                     operation_id: "exec".into(),
                 },
-                command_backend.exec().exec(ExecRequest {
-                    command: "python3".into(),
-                    args: vec![
-                        "-c".into(),
-                        "
-import os, time
-if os.fork() == 0:
-    os.setsid()
-    with open('child.pid', 'w') as f:
-        f.write(str(os.getpid()))
-    time.sleep(60)
-else:
-    time.sleep(60)
-"
-                        .into(),
-                    ],
-                    ..Default::default()
-                }),
+                command_backend.exec().exec(descendants("cancel")),
             )
             .await
     });
-    let process = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(value) = fs::read_to_string(worktree.join("child.pid")) {
-                if let Ok(pid) = value.parse::<i32>() {
-                    break pid;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_detached(&worktree).await;
     let other = fixture.provider().attach(&instance).await.unwrap();
     assert_files_busy(other.as_ref()).await;
     let capture = provider
@@ -761,6 +764,357 @@ else:
         Some(128 + libc::SIGTERM)
     );
     control.finish_turn("running").await.unwrap();
-    assert_eq!(unsafe { libc::kill(process, 0) }, -1);
+    assert_reaped(&worktree);
     make_snapshot(&provider, &instance).await;
+}
+
+#[cfg(target_os = "linux")]
+mod bwrap {
+    use super::*;
+
+    fn open(fixture: &Fixture) -> WorktreeProvider {
+        WorktreeProvider::open_with_bwrap(fixture.config.clone(), &[]).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn data_directory_allows_private_runs_but_not_host_files() {
+        use std::os::unix::fs::symlink;
+
+        // Set HOME and the deployment directory only in the child test process.
+        const CHILD: &str = "XG_WORKTREE_DATA_LAYOUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for missing_home in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let data = root.path().join(".xgovernor");
+                let home = if missing_home {
+                    root.path().join("absent")
+                } else {
+                    root.path().to_owned()
+                };
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "worktree::tests::bwrap::data_directory_allows_private_runs_but_not_host_files",
+                    ])
+                    .env(CHILD, "1")
+                    .env("HOME", home)
+                    .env("XGOVERNOR_DATA_DIR", &data)
+                    .status()
+                    .unwrap();
+                assert!(status.success() && data.join("runs/id/worktree").is_dir());
+            }
+            return;
+        }
+
+        let mut fixture = Fixture::new();
+        let data = PathBuf::from(std::env::var_os("XGOVERNOR_DATA_DIR").unwrap());
+        let run = data.join("runs/id");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(data.join("marker"), "private").unwrap();
+        fixture.config.state_dir = data.join("current");
+        symlink(&run, &fixture.config.state_dir).unwrap();
+        let provider = open(&fixture);
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let backend = provider.attach(&instance).await.unwrap();
+        let script = r#"
+test ! -e "$1"
+test -f tracked.txt
+test "$HOME" = /home/xg
+test "$TMPDIR" = /tmp
+touch result /tmp/temp "$HOME/cache"
+"#;
+        let result = backend
+            .exec()
+            .exec(ExecRequest {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-ec".into(),
+                    script.into(),
+                    "check".into(),
+                    data.join("marker").display().to_string(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(workspace(&instance).join("result").is_file());
+
+        assert!(isolation::Bwrap::new(&data, &[]).is_err());
+        let rejects = |protected: &[PathBuf]| {
+            matches!(
+                WorktreeProvider::open_with_bwrap(fixture.config.clone(), protected),
+                Err(ProviderControlError::InvalidRequest { .. })
+            )
+        };
+        assert!(rejects(&[data]));
+        let home = std::env::home_dir().unwrap();
+        if home.exists() {
+            fs::create_dir(home.join(".config")).unwrap();
+            symlink("/usr", home.join(".config/xg-go")).unwrap();
+            assert!(rejects(&[]));
+            fs::remove_file(home.join(".config/xg-go")).unwrap();
+            symlink(&run, home.join(".ssh")).unwrap();
+            assert!(rejects(&[]));
+        }
+    }
+
+    #[test]
+    fn plan_rejects_aliases_and_redirected_mount_points() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::in_directory(tempfile::tempdir_in("/tmp").unwrap());
+        let runs = fixture._root.path();
+        let scratch = &fixture.config.state_dir;
+        let workspace = scratch.join("workspace");
+        let tmp = scratch.join("tmp");
+        for path in [&tmp, &workspace, &scratch.join("home")] {
+            fs::create_dir(path).unwrap();
+        }
+        let alias = runs.join("credentials");
+        symlink(&workspace, &alias).unwrap();
+        let plan = isolation::Bwrap::new(runs, &[alias]).unwrap();
+        assert!(plan
+            .arguments(&workspace, scratch, &workspace, vec![])
+            .is_err());
+        let plan = isolation::Bwrap::new(runs, &[]).unwrap();
+        let args = plan
+            .arguments(&workspace, scratch, &workspace, vec![])
+            .unwrap();
+        assert_eq!(args.iter().filter(|s| Path::new(s) == tmp).count(), 1);
+        assert!(!args
+            .iter()
+            .any(|s| matches!(s.as_str(), "/etc" | "/opt" | "/sys")));
+        let target = tmp.join(workspace.strip_prefix("/tmp").unwrap());
+        fs::remove_dir(&target).unwrap();
+        symlink(&workspace, target).unwrap();
+        assert!(plan
+            .arguments(&workspace, scratch, &workspace, vec![])
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn confines_files_and_environment_under_tmp() {
+        let fixture = Fixture::in_directory(tempfile::tempdir_in("/tmp").unwrap());
+        let runs = fixture._root.path();
+        git_at(runs, &["init", "-q"]);
+        let provider = open(&fixture);
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let mut sibling = fixture.create_request();
+        sibling.correlation = Value::Null;
+        let other = provider.create(sibling).await.unwrap();
+        let backend = provider.attach(&instance).await.unwrap();
+        let tmp = provider.temporary_directory(&instance.instance_id).unwrap();
+        let scratch = tmp.parent().unwrap();
+        let home = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        fs::create_dir(runs.join("other-run")).unwrap();
+        let markers = [
+            scratch.join("marker"),
+            tmp.join("marker"),
+            workspace(&other).join("marker"),
+            runs.join("other-run/marker"),
+            home.path().join("marker"),
+        ];
+        for path in &markers {
+            fs::write(path, "private").unwrap();
+        }
+        let mut request = ExecRequest {
+            command: "/usr/bin/python3".into(),
+            args: vec![
+                "-I".into(),
+                "-c".into(),
+                r#"
+import os, pathlib, sys
+assert os.environ['PATH'] == '/missing'
+assert os.environ['HOME'] == '/home/xg' and os.environ['TMPDIR'] == '/tmp'
+assert os.environ['LD_PRELOAD'] == '/missing/isolated.so'
+assert os.statvfs('/').f_flag & os.ST_RDONLY
+assert pathlib.Path('tracked.txt').read_text() == 'base'
+assert pathlib.Path('/tmp/marker').read_text() == 'private'
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    assert not path.exists(), name
+    for action in [lambda: path.write_text('changed'), path.unlink]:
+        try:
+            action()
+        except OSError:
+            continue
+        raise AssertionError(name)
+"#
+                .into(),
+            ],
+            env: Some(vec![
+                ("PATH".into(), "/missing".into()),
+                ("HOME".into(), "/missing".into()),
+                ("TMPDIR".into(), "/missing".into()),
+                ("LD_PRELOAD".into(), "/missing/isolated.so".into()),
+            ]),
+            ..Default::default()
+        };
+        request
+            .args
+            .extend(markers.iter().map(|path| path.display().to_string()));
+        let result = backend.exec().exec(request).await.unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.exit_code, Some(0), "{stderr}");
+        assert_eq!(stderr.matches("isolated.so").count(), 1, "{stderr}");
+        for path in &markers {
+            assert_eq!(fs::read(path).unwrap(), b"private");
+        }
+        let result = backend
+            .exec()
+            .exec(ExecRequest {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"test ! -e "$1" && test ! -e "$2" && test ! -e /etc/shadow &&
+                   test ! -e "$3" && command -v git && ! git status"#
+                        .into(),
+                    "check".into(),
+                    provider
+                        .config
+                        .state_dir
+                        .join("ledger.sqlite")
+                        .display()
+                        .to_string(),
+                    format!("/proc/{}/environ", std::process::id()),
+                    scratch.join("execution.lock").display().to_string(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        make_snapshot(&provider, &instance).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap, Linux namespaces and GCC"]
+    async fn builds_and_checkpoints_with_branch_private_tmp_and_home() {
+        let fixture = Fixture::new();
+        let provider = open(&fixture);
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let mut sibling = fixture.create_request();
+        sibling.correlation = Value::Null;
+        let other = provider.create(sibling).await.unwrap();
+        let a = provider.attach(&instance).await.unwrap();
+        let b = provider.attach(&other).await.unwrap();
+        let script = r#"
+echo "$1" > /tmp/shared
+echo "$1" > "$HOME/cache"
+echo 'int main(void){return 0;}' | gcc -x c - -o program
+./program
+python3 -c 'import sys; assert open("/tmp/shared").read().strip() == open("/home/xg/cache").read().strip() == sys.argv[1]' "$1"
+echo "$1" > result
+"#;
+        let build = |name: &str| ExecRequest {
+            command: "/bin/sh".into(),
+            args: vec!["-ec".into(), script.into(), "build".into(), name.into()],
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(a.exec().exec(build("one")), b.exec().exec(build("two")));
+        for result in [a.unwrap(), b.unwrap()] {
+            assert_eq!(
+                result.exit_code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        for (branch, expected) in [(&instance, "one\n"), (&other, "two\n")] {
+            let tmp = provider.temporary_directory(&branch.instance_id).unwrap();
+            let home = tmp.parent().unwrap().join("home");
+            assert_eq!(fs::read_to_string(tmp.join("shared")).unwrap(), expected);
+            assert_eq!(fs::read_to_string(home.join("cache")).unwrap(), expected);
+        }
+        let snapshot = make_snapshot(&provider, &instance).await;
+        let restored = provider
+            .load(load_request(&snapshot, "restored"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(workspace(&restored).join("result")).unwrap(),
+            b"one\n"
+        );
+        let tmp = provider.temporary_directory(&restored.instance_id).unwrap();
+        assert!(!tmp.join("shared").exists());
+        assert!(!tmp.parent().unwrap().join("home/cache").exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn reaps_on_exit_timeout_and_cancellation() {
+        for mode in ["exit", "timeout"] {
+            let fixture = Fixture::new();
+            let provider = open(&fixture);
+            let instance = provider.create(fixture.create_request()).await.unwrap();
+            let backend = provider.attach(&instance).await.unwrap();
+            let result = backend.exec().exec(descendants(mode)).await.unwrap();
+            assert_eq!(result.timed_out, mode == "timeout");
+            if mode == "exit" {
+                assert_eq!(result.exit_code, Some(0));
+            }
+            assert_reaped(&workspace(&instance));
+            make_snapshot(&provider, &instance).await;
+        }
+        let fixture = Fixture::new();
+        check_cancellation(&fixture, open(&fixture)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn guard_death_fences_the_branch_and_stops_descendants() {
+        let fixture = Fixture::new();
+        let provider = open(&fixture);
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let workspace = workspace(&instance);
+        let backend = provider.attach(&instance).await.unwrap();
+        let worker = backend.clone();
+        let request = descendants("cancel");
+        let tag = request.args.last().unwrap().clone();
+        let handle = tokio::spawn(async move { worker.exec().exec(request).await });
+        wait_detached(&workspace).await;
+        // Only signal our own direct child with the matching command token.
+        let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+        let guard = children
+            .split_whitespace()
+            .find(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|args| {
+                    args.starts_with(b"/usr/bin/python3\0")
+                        && args.split(|b| *b == 0).any(|arg| arg == tag.as_bytes())
+                })
+            })
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(guard, libc::SIGKILL) }, 0);
+        assert!(matches!(
+            handle.await.unwrap(),
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::RunningOrCompleted,
+                ..
+            })
+        ));
+        assert!(backend
+            .files()
+            .stat(&BackendPath("tracked.txt".into()))
+            .await
+            .is_err());
+        let lock = fs::File::open(workspace.join("family.lock")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

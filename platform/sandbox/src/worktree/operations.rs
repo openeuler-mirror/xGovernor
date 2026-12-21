@@ -23,7 +23,7 @@ use platform_contracts_operation::{
 };
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
-use super::{io, KIND};
+use super::{io, isolation, KIND};
 use crate::exec_control::{
     classify_before_dispatch, not_started, not_started_with_stderr, CommandControl,
 };
@@ -36,13 +36,22 @@ pub(super) struct WorktreeOperations {
     control: Arc<CommandControl>,
     root: PathBuf,
     scratch: PathBuf,
+    bwrap: Option<Arc<isolation::Bwrap>>,
 }
 
 impl WorktreeOperations {
-    pub(super) fn new(workspace: PathBuf, scratch: PathBuf) -> super::Result<Self> {
+    pub(super) fn new(
+        workspace: PathBuf,
+        scratch: PathBuf,
+        bwrap: Option<Arc<isolation::Bwrap>>,
+    ) -> super::Result<Self> {
+        let home = match &bwrap {
+            Some(plan) => plan.host_home.clone(),
+            None => std::env::home_dir(),
+        };
         let local = crate::local::build_local_backend(
             workspace,
-            std::env::home_dir(),
+            home,
             None,
             Some("/bin/bash".into()),
             None,
@@ -53,6 +62,7 @@ impl WorktreeOperations {
             local,
             control: Default::default(),
             scratch,
+            bwrap,
         })
     }
 
@@ -153,18 +163,6 @@ impl OperationExec for WorktreeOperations {
         let token = uuid::Uuid::new_v4().to_string();
         let marker = self.scratch.join(format!("{token}.cancel"));
         let receipt = self.scratch.join(format!("{token}.receipt"));
-        let temp = self.scratch.join("tmp");
-        let mut env = std::collections::BTreeMap::from([
-            (
-                "PATH".to_owned(),
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-            ),
-            ("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()),
-        ]);
-        if let Some(home) = std::env::home_dir() {
-            env.insert("HOME".into(), home.to_string_lossy().into_owned());
-        }
-        env.extend(request.env.unwrap_or_default());
         let cwd = request.cwd.unwrap_or_else(|| self.workspace_root().clone());
         let command = match request.shell {
             Some(shell) if request.args.is_empty() => vec![shell, "-c".into(), request.command],
@@ -173,8 +171,20 @@ impl OperationExec for WorktreeOperations {
                 .chain(request.args)
                 .collect(),
         };
-        let mut args = vec![
-            "-I".into(),
+        let isolated = self.bwrap.is_some();
+        let lease = self
+            .file_lease(if isolated {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            })
+            .map_err(not_started)?;
+        let cwd = self.path(&cwd).map_err(classify_before_dispatch)?;
+        let mut args = vec!["-I".into()];
+        if isolated {
+            args.push("-S".into());
+        }
+        args.extend([
             "-c".into(),
             #[cfg(not(target_os = "macos"))]
             concat!(
@@ -189,49 +199,93 @@ impl OperationExec for WorktreeOperations {
             include_str!("guard_macos.py").into(),
             #[cfg(target_os = "macos")]
             std::process::id().to_string(),
-            self.scratch
-                .join("execution.lock")
-                .to_string_lossy()
-                .into_owned(),
+            if isolated {
+                lease.as_raw_fd().to_string()
+            } else {
+                self.scratch
+                    .join("execution.lock")
+                    .to_string_lossy()
+                    .into_owned()
+            },
             marker.to_string_lossy().into_owned(),
             receipt.to_string_lossy().into_owned(),
             request.timeout_ms.unwrap_or(0).to_string(),
             crate::process_group::TERMINATION_GRACE
                 .as_millis()
                 .to_string(),
-        ];
+        ]);
+        let (python, env) = if let Some(bwrap) = &self.bwrap {
+            args.push(isolation::BWRAP.into());
+            args.extend(
+                bwrap
+                    .arguments(
+                        &self.root,
+                        &self.scratch,
+                        Path::new(&cwd.0),
+                        request.env.unwrap_or_default(),
+                    )
+                    .map_err(not_started)?,
+            );
+            (
+                isolation::PYTHON,
+                std::collections::BTreeMap::from([(
+                    "PATH".to_string(),
+                    isolation::HOST_PATH.to_string(),
+                )]),
+            )
+        } else {
+            let temp = self.scratch.join("tmp");
+            let mut env = std::collections::BTreeMap::from([
+                (
+                    "PATH".to_owned(),
+                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+                ),
+                ("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()),
+            ]);
+            if let Some(home) = std::env::home_dir() {
+                env.insert("HOME".into(), home.to_string_lossy().into_owned());
+            }
+            env.extend(request.env.unwrap_or_default());
+            ("python3", env)
+        };
         args.extend(command);
         let env = serde_json::to_vec(&env).map_err(not_started)?;
-        let lease = self.file_lease(libc::LOCK_SH).map_err(not_started)?;
-        let cwd = self.path(&cwd).map_err(classify_before_dispatch)?;
         let mut helper = self
             .local
             .prepare_command(&ExecRequest {
-                command: "python3".into(),
+                command: python.into(),
                 args,
                 cwd: Some(cwd.clone()),
                 ..Default::default()
             })
             .map_err(classify_before_dispatch)?;
-        // The supervisor takes its own exclusive lock after spawn. Pin the
-        // checked directory across that handoff instead of resolving it again.
+        if isolated {
+            helper.env_clear().env("PATH", isolation::HOST_PATH);
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(target_os = "linux")]
         options.custom_flags(libc::O_PATH | libc::O_DIRECTORY);
         let directory = options.open(&cwd.0).map_err(not_started)?;
         helper.current_dir(&self.root);
-        // SAFETY: the closure owns the descriptor and only calls fchdir and
-        // reads errno between fork and exec.
+        // Pass the exclusive lock through exec so the validated private /tmp
+        // cannot change before bwrap mounts it. Popen closes it in the child.
+        let inherited = isolated.then_some(lease);
+        // SAFETY: the closure owns both descriptors and only uses
+        // async-signal-safe calls between fork and exec.
         unsafe {
             helper.pre_exec(move || {
+                if let Some(lock) = &inherited {
+                    if libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::fchdir(directory.as_raw_fd()) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        drop(lease);
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
         let flight = control.register_exclusive(context)?;
@@ -243,6 +297,7 @@ impl OperationExec for WorktreeOperations {
                     return Err(not_started(error));
                 }
             };
+            drop(helper);
             let mut stdin = child.stdin.take().expect("piped worktree input");
             let result = async {
                 let feed = async move {
@@ -539,7 +594,7 @@ mod receipt_tests {
     async fn concurrent_worktree_command_is_rejected_without_adding_a_flight() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let backend = WorktreeOperations::new(root.clone(), root).unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root, None).unwrap();
         let running = backend.control.register_exclusive(None).unwrap();
 
         let error = OperationBackend::exec(&backend)
@@ -567,7 +622,7 @@ mod receipt_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("target");
-        let backend = WorktreeOperations::new(root.clone(), root.clone()).unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root.clone(), None).unwrap();
         let source = root.join("export");
         std::fs::write(&source, b"source").unwrap();
         let handle = backend
