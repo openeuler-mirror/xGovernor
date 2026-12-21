@@ -1855,14 +1855,21 @@ impl<'a> Worker<'a> {
             let patch = self
                 .product_patch(self.backend.as_ref(), &branch_id, None)
                 .await?;
-            std::str::from_utf8(&patch)?;
             let path = self.directory.join("selected.patch");
-            result.changed_files = self
+            let (changed_files, patch_complete) = self
                 .blocking(move || {
+                    let text = std::str::from_utf8(&patch)?;
                     atomic_write(&path, &patch)?;
-                    Ok(crate::application::statistics(&path))
+                    let files = crate::application::statistics(&path);
+                    // Git numstat can silently skip a standalone Own Backend binary
+                    // summary in a mixed diff. Hunk content always has a prefix.
+                    let complete = text.is_empty()
+                        || (files.as_ref().is_some_and(|files| !files.is_empty())
+                            && !text.lines().any(|line| line.starts_with("Binary files ")));
+                    Ok((files, complete))
                 })
                 .await?;
+            result.changed_files = changed_files;
             result
                 .artifacts
                 .push(artifact("selected.patch", "patch", "text/x-diff"));
@@ -1876,18 +1883,33 @@ impl<'a> Worker<'a> {
                 include_vcs_metadata: false,
             };
             let backend = self.backend.clone();
-            let summary = self
+            let exported = self
                 .mutation_call(
                     "host.export_workspace",
                     &request.context.clone(),
                     &backend,
                     backend.export_workspace(request),
                 )
-                .await?;
-            self.write_json("workspace-summary.json", summary).await?;
-            result
-                .artifacts
-                .push(artifact("workspace.tar", "workspace", "application/x-tar"));
+                .await;
+            match exported {
+                Ok(summary) => {
+                    self.write_json("workspace-summary.json", summary).await?;
+                    result.artifacts.push(artifact(
+                        "workspace.tar",
+                        "workspace",
+                        "application/x-tar",
+                    ));
+                }
+                Err(error) if export_too_large(error.as_ref()) => {
+                    if !patch_complete {
+                        return Err("workspace archive exceeds export_max_bytes and selected.patch cannot be verified as complete (binary summary or unparseable patch)".into());
+                    }
+                    result
+                        .limitations
+                        .push("workspace archive omitted: it exceeds export_max_bytes".into());
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -1988,6 +2010,15 @@ fn artifact(id: &str, kind: &str, media_type: &str) -> ArtifactRef {
         expires_at: None,
     }
 }
+fn export_too_large(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<BackendError>(),
+        Some(BackendError::Rejected {
+            code: ErrorCode::ExportTooLarge,
+            ..
+        })
+    )
+}
 async fn wait_for_user_cancel(manager: &RunManager, run_id: &str) -> Result<()> {
     let mut ticks = tokio::time::interval_at(
         tokio::time::Instant::now() + CONTROL_POLL_INTERVAL,
@@ -2043,6 +2074,8 @@ mod tests {
         turn_recovery: Option<TurnRecovery>,
         lease: Option<LeaseRenewals>,
         large_payloads: bool,
+        archive_size: Option<u64>,
+        product_diff: Option<&'static str>,
     }
 
     struct LeaseRenewals {
@@ -2262,6 +2295,11 @@ mod tests {
         }
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
             assert_eq!(r.context.timeout_ms, self.pending_timeout);
+            if let Some(diff) = self.product_diff {
+                return Ok(Content {
+                    content: diff.into(),
+                });
+            }
             Ok(Content {
                 content: format!(
                     "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
@@ -2275,9 +2313,31 @@ mod tests {
             r: ExportWorkspaceRequest,
         ) -> BackendResult<WorkspaceExported> {
             assert_eq!(r.context.call.timeout_ms, None);
+            if let Some(size) = self.archive_size {
+                if r.max_bytes.is_none_or(|limit| size <= limit) {
+                    std::fs::write(
+                        Path::new(&r.run_directory).join(&r.path),
+                        vec![0u8; size as usize],
+                    )
+                    .unwrap();
+                    return Ok(WorkspaceExported {
+                        size_bytes: size,
+                        file_count: 0,
+                        sha256: "0".repeat(64),
+                    });
+                }
+            }
+            let (code, message) = if self.archive_size.is_some() {
+                (
+                    ErrorCode::ExportTooLarge,
+                    "complete workspace archive exceeds limit",
+                )
+            } else {
+                (ErrorCode::DeadlineExceeded, "export timed out")
+            };
             Err(BackendError::Rejected {
-                code: ErrorCode::DeadlineExceeded,
-                message: "export timed out".into(),
+                code,
+                message: message.into(),
             })
         }
     }
@@ -3665,5 +3725,124 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         assert!(error
             .to_string()
             .contains("backend workspace diff is not a unified patch"));
+    }
+
+    #[tokio::test]
+    async fn archive_limit_requires_a_complete_product_patch() {
+        const BINARY: &str = "Binary files a/image.png and b/image.png differ\n";
+        const MIXED: &str = concat!(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n",
+            "Binary files /dev/null and b/image.png differ\n",
+        );
+        const TEXT: &str = concat!(
+            "--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+            "--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+Binary files a/x and b/x differ\n",
+        );
+        const TRUNCATED: &str = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n";
+        for (limit, product_diff, expected_status) in [
+            (None, None, RunStatus::Completed),
+            (Some(2048), None, RunStatus::Completed),
+            (Some(1024), Some(BINARY), RunStatus::Completed),
+            // The default fixture includes a binary cache excluded by the task filter.
+            (Some(1023), None, RunStatus::Completed),
+            (Some(1023), Some(""), RunStatus::Completed),
+            (Some(1023), Some(TEXT), RunStatus::Completed),
+            (Some(1023), Some(BINARY), RunStatus::Failed),
+            (Some(1023), Some(MIXED), RunStatus::Failed),
+            (
+                Some(1023),
+                Some("Binary files a/old.bin and /dev/null differ\n"),
+                RunStatus::Failed,
+            ),
+            (
+                Some(1023),
+                Some(concat!(
+                    "diff --git a/img b/img\nindex 1234567..7654321 100644\n",
+                    "Binary files a/img and b/img differ\n",
+                )),
+                RunStatus::Failed,
+            ),
+            (Some(1023), Some(TRUNCATED), RunStatus::Failed),
+        ] {
+            let omitted = limit.is_some_and(|limit| limit < 1024);
+            let (_directory, manager, mut config, run_id) = patch_fixture();
+            config.export_max_bytes = limit;
+            let backend = Arc::new(TestBackend {
+                archive_size: Some(1024),
+                product_diff,
+                ..Default::default()
+            });
+            let mut worker = Worker::new(
+                &manager,
+                &config,
+                manager.claim(&run_id).unwrap(),
+                backend,
+                &run_id,
+                manager.run_directory(&run_id).unwrap(),
+            );
+            worker.root = "root".into();
+            worker.resources.branches.insert("selected".into());
+            let selection = json!({"summary":"selected","answer":"answer","stop_reason":"node_budget",
+                "selected_candidate_id":"node","branch_id":"selected","limitations":["prior"]});
+            let (status, result) = worker.deliver(selection).await.unwrap();
+            assert_eq!(
+                status, expected_status,
+                "{product_diff:?}: {:?}",
+                result.limitations
+            );
+            manager
+                .finish(&run_id, status, CleanupStatus::Unknown, Some(result))
+                .unwrap();
+            let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
+            assert_eq!(terminal.run.status, expected_status);
+            if expected_status == RunStatus::Failed {
+                assert!(matches!(
+                    terminal.run.patch_application,
+                    Some(orchestration_contract::run::PatchApplication::NotAttempted)
+                ));
+                assert!(terminal
+                    .failure
+                    .unwrap()
+                    .message
+                    .contains("cannot be verified as complete"));
+            } else {
+                assert!(terminal.failure.is_none());
+            }
+            let result = terminal.result.unwrap();
+            assert_eq!(result.answer, "answer");
+            assert_eq!(
+                std::fs::read_to_string(worker.directory.join("selected.patch")).unwrap(),
+                product_diff.unwrap_or(PRODUCT_PATCH)
+            );
+            let mut expected = vec!["selection.json", "events.jsonl", "selected.patch"];
+            if !omitted {
+                expected.push("workspace.tar");
+            }
+            assert_eq!(
+                result
+                    .artifacts
+                    .iter()
+                    .map(|a| a.artifact_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            for name in ["workspace.tar", "workspace-summary.json"] {
+                assert_eq!(worker.directory.join(name).exists(), !omitted);
+            }
+            let saved: Value = serde_json::from_slice(
+                &std::fs::read(worker.directory.join("selection.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["limitations"], json!(result.limitations));
+            assert_eq!(result.limitations[0], "prior");
+            assert_eq!(result.limitations.len(), if omitted { 2 } else { 1 });
+            if omitted {
+                assert!(result.limitations[1].contains("export_max_bytes"));
+                assert_eq!(
+                    result.limitations[1].contains("archive omitted"),
+                    expected_status == RunStatus::Completed
+                );
+            }
+        }
     }
 }
