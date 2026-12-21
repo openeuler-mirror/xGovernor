@@ -348,7 +348,7 @@ impl WorktreeProvider {
         let _lease =
             operations::branch_lease(&self.scratch(branch.id)).map_err(|error| match error {
                 ProviderControlError::Conflict { .. } => {
-                    unsupported("checkpoint with an active command")
+                    unsupported("checkpoint while the worktree is busy")
                 }
                 other => other,
             })?;

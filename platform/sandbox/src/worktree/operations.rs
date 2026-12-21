@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -21,7 +21,7 @@ use platform_contracts_operation::{
     OperationBackend, OperationBackendCapabilities, OperationError, OperationExecutionControl,
     PathStat, SharedExportedFileHandle,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use super::{io, KIND};
 use crate::exec_control::{
@@ -56,17 +56,24 @@ impl WorktreeOperations {
         })
     }
 
-    fn checked_path(&self, path: &Path) -> Result<PathBuf, OperationError> {
-        let path = crate::local::normalize_absolute_host_path(&self.root.join(path))?;
+    // The supervisor and checkpoint take this same lock exclusively. Acquire it
+    // before resolving any component and retain it through the final file access.
+    fn file_lease(&self, mode: libc::c_int) -> Result<File, OperationError> {
+        self.control.check_context()?;
+        lock_branch(&self.scratch, mode).map_err(execution_error)
+    }
+
+    fn checked_path(root: &Path, path: &Path) -> Result<PathBuf, OperationError> {
+        let path = crate::local::normalize_absolute_host_path(&root.join(path))?;
         let denied = || OperationError::PermissionDenied {
             path: path.display().to_string(),
         };
-        if !path.starts_with(&self.root) {
+        if !path.starts_with(root) {
             return Err(denied());
         }
         for ancestor in path.ancestors() {
             match std::fs::canonicalize(ancestor) {
-                Ok(resolved) if resolved.starts_with(&self.root) => return Ok(path),
+                Ok(resolved) if resolved.starts_with(root) => return Ok(path),
                 Ok(_) => return Err(denied()),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::NotFound && !ancestor.is_symlink() => {}
@@ -77,25 +84,30 @@ impl WorktreeOperations {
     }
 
     fn path(&self, path: &BackendPath) -> Result<BackendPath, OperationError> {
-        self.checked_path(Path::new(&path.0))
+        Self::checked_path(&self.root, Path::new(&path.0))
             .map(|path| BackendPath(path.to_string_lossy().into_owned()))
     }
 }
 
 pub(super) fn branch_lease(scratch: &Path) -> super::Result<File> {
+    lock_branch(scratch, libc::LOCK_EX)
+}
+
+fn lock_branch(scratch: &Path, mode: libc::c_int) -> super::Result<File> {
     let file = OpenOptions::new()
+        .custom_flags(libc::O_NOFOLLOW)
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(scratch.join("execution.lock"))
         .map_err(io)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
         Ok(file)
     } else {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {
-            Err(super::conflict("worktree has an active command"))
+            Err(super::conflict("worktree is busy"))
         } else {
             Err(io(error))
         }
@@ -122,7 +134,7 @@ impl OperationPathResolver for WorktreeOperations {
         &self,
         mut request: ResolvePathRequest,
     ) -> Result<BackendPath, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_SH)?;
         if let ResolveBase::Explicit(path) = &mut request.base {
             *path = self.path(path)?;
         }
@@ -190,15 +202,36 @@ impl OperationExec for WorktreeOperations {
         ];
         args.extend(command);
         let env = serde_json::to_vec(&env).map_err(not_started)?;
+        let lease = self.file_lease(libc::LOCK_SH).map_err(not_started)?;
+        let cwd = self.path(&cwd).map_err(classify_before_dispatch)?;
         let mut helper = self
             .local
             .prepare_command(&ExecRequest {
                 command: "python3".into(),
                 args,
-                cwd: Some(self.path(&cwd).map_err(classify_before_dispatch)?),
+                cwd: Some(cwd.clone()),
                 ..Default::default()
             })
             .map_err(classify_before_dispatch)?;
+        // The supervisor takes its own exclusive lock after spawn. Pin the
+        // checked directory across that handoff instead of resolving it again.
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_PATH | libc::O_DIRECTORY);
+        let directory = options.open(&cwd.0).map_err(not_started)?;
+        helper.current_dir(&self.root);
+        // SAFETY: the closure owns the descriptor and only calls fchdir and
+        // reads errno between fork and exec.
+        unsafe {
+            helper.pre_exec(move || {
+                if libc::fchdir(directory.as_raw_fd()) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        drop(lease);
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
         let flight = control.register_exclusive(context)?;
@@ -326,12 +359,12 @@ impl OperationFileSystem for WorktreeOperations {
     }
 
     async fn stat(&self, path: &BackendPath) -> Result<PathStat, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_SH)?;
         self.local.files().stat(&self.path(path)?).await
     }
 
     async fn read_bytes(&self, mut request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_SH)?;
         request.path = self.path(&request.path)?;
         self.local.files().read_bytes(request).await
     }
@@ -340,18 +373,18 @@ impl OperationFileSystem for WorktreeOperations {
         &self,
         mut request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_EX)?;
         request.path = self.path(&request.path)?;
         self.local.files().write_bytes(request).await
     }
 
     async fn create_dir_all(&self, path: &BackendPath) -> Result<(), OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_EX)?;
         self.local.files().create_dir_all(&self.path(path)?).await
     }
 
     async fn temp_path(&self, mut request: TempPathRequest) -> Result<BackendPath, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_EX)?;
         if [&request.prefix, &request.suffix]
             .into_iter()
             .flatten()
@@ -376,7 +409,7 @@ impl OperationFileSystem for WorktreeOperations {
 #[async_trait]
 impl OperationSearch for WorktreeOperations {
     async fn glob(&self, mut request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_SH)?;
         request.base_dir = Some(
             self.path(
                 request
@@ -387,17 +420,17 @@ impl OperationSearch for WorktreeOperations {
         );
         self.local.search_operations().glob_with(
             request,
-            &|path| self.checked_path(path).is_ok(),
+            &|path| Self::checked_path(&self.root, path).is_ok(),
             false,
         )
     }
 
     async fn grep(&self, mut request: GrepRequest) -> Result<GrepResult, OperationError> {
-        self.control.check_context()?;
+        let _lease = self.file_lease(libc::LOCK_SH)?;
         request.base_dir = self.path(&request.base_dir)?;
         self.local.search_operations().grep_with(
             request,
-            &|path| self.checked_path(path).is_ok(),
+            &|path| Self::checked_path(&self.root, path).is_ok(),
             false,
         )
     }
@@ -409,30 +442,60 @@ impl OperationExport for WorktreeOperations {
         &self,
         mut request: ExportFileRequest,
     ) -> Result<SharedExportedFileHandle, OperationError> {
-        self.control.check_context()?;
+        let lease = self.file_lease(libc::LOCK_SH)?;
         request.path = self.path(&request.path)?;
+        let path = PathBuf::from(&request.path.0);
         let handle = self.local.export().export_file(request).await?;
         Ok(Arc::new(WorktreeExport {
             control: self.control.clone(),
-            handle,
+            root: self.root.clone(),
+            path,
+            metadata: handle.metadata().clone(),
+            lease: Arc::new(lease),
         }))
     }
 }
 
 struct WorktreeExport {
     control: Arc<CommandControl>,
-    handle: SharedExportedFileHandle,
+    root: PathBuf,
+    path: PathBuf,
+    metadata: ExportedFileMeta,
+    lease: Arc<File>,
 }
 
 #[async_trait]
 impl ExportedFileHandle for WorktreeExport {
     fn metadata(&self) -> &ExportedFileMeta {
-        self.handle.metadata()
+        &self.metadata
     }
 
     async fn open_read(&self) -> Result<ExportedFileReader, OperationError> {
         self.control.check_context()?;
-        self.handle.open_read().await
+        let path = WorktreeOperations::checked_path(&self.root, &self.path)?;
+        // Open synchronously under the lease, even if the caller cancels.
+        let file =
+            File::open(&path).map_err(|error| crate::local::io_error_for_path(&path, error))?;
+        Ok(Box::new(WorktreeReader {
+            file: tokio::fs::File::from_std(file),
+            _lease: self.lease.clone(),
+        }))
+    }
+}
+
+// Callers may drop the export handle before consuming the stream.
+struct WorktreeReader {
+    file: tokio::fs::File,
+    _lease: Arc<File>,
+}
+
+impl AsyncRead for WorktreeReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().file).poll_read(cx, buf)
     }
 }
 

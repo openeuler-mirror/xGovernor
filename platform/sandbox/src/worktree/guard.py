@@ -36,6 +36,8 @@ def main():
     code, timed_out = run_command(
         command, None, env, int(timeout_ms), int(grace_ms),
         lambda: stopping or os.path.exists(stop), output,
+        # No writer may outlive the exclusive branch lock.
+        stop_on_exit=True,
     )
 
     with open(receipt, "x", encoding="ascii") as result:
