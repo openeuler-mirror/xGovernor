@@ -172,6 +172,7 @@ pub struct RunManager {
     root: PathBuf,
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
+    pub(crate) prompt_snapshot: Option<serde_json::Value>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
     pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
@@ -210,6 +211,7 @@ impl RunManager {
             root,
             backends,
             secrets: Default::default(),
+            prompt_snapshot: None,
             admitted_solver: None,
             solver_override: None,
             stdio_owner: None,
@@ -300,6 +302,7 @@ impl RunManager {
             },
             backends: Vec::new(),
             secrets: Default::default(),
+            prompt_snapshot: None,
             admitted_solver: None,
             solver_override: None,
             stdio_owner: None,
@@ -497,6 +500,33 @@ impl RunManager {
             result: None,
             failure: None,
         };
+        // Publish the private snapshot before workers can claim this run.
+        // A changed profile must never reuse a previous confirmation.
+        if let Some(metadata) = record
+            .request
+            .config
+            .algorithm
+            .parameters
+            .get("prompt_profile")
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let snapshot = self
+                .prompt_snapshot
+                .as_ref()
+                .filter(|data| crate::config::profile_metadata(data) == *metadata)
+                .ok_or_else(|| {
+                    RunError::new(
+                        RunErrorCode::InvalidRequest,
+                        "prompt profile changed; submit the request again",
+                    )
+                })?;
+            let directory = self.root.join(&record.summary.run_id);
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            atomic_write(
+                &directory.join("prompt-profile.json"),
+                snapshot.to_string().as_bytes(),
+            )?;
+        }
         tx.execute(
             "INSERT INTO runs(id,start_key,record) VALUES(?1,?2,?3)",
             params![

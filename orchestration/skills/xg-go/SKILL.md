@@ -16,8 +16,10 @@ asks again in a later turn.
 
 Before a new MCTS run (including the default algorithm), ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
 
+If the user selects an MCTS prompt profile, keep `--prompt-profile NAME` before any `--` separator or set the structured MCP field `prompt_profile` once. Preserve the name on confirmation and retries. Never inline templates. Omit the field for default prompts. The Custom search preset does not select a profile.
+
 Pass the user's command to `xg_go_command` in the `command` field.
-Use `GOAL [--algorithm NAME] [--preset LEVEL] [--param KEY=VALUE]...`.
+Use `GOAL [--algorithm NAME] [--preset LEVEL] [--prompt-profile NAME] [--param KEY=VALUE]...`.
 For local stdio add `--repo` with the absolute workspace path before any `--` unless a source was supplied.
 Keep the goal's punctuation and spacing. Use the structured API for option values containing whitespace.
 On `confirmation_required`, show the goal, algorithm, parameters and workspace details. Keep the token private.

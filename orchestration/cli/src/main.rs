@@ -17,6 +17,20 @@ use std::path::PathBuf;
 
 include!("arguments.rs");
 
+fn run_words(
+    mut direct: Vec<String>,
+    prompt_profile: Option<String>,
+    preset: Option<String>,
+) -> Result<Command> {
+    if let Some(profile) = prompt_profile {
+        direct.splice(..0, ["--prompt-profile".into(), profile]);
+    }
+    if let Some(preset) = preset {
+        direct.splice(..0, ["--preset".into(), preset]);
+    }
+    Command::words(direct, true)
+}
+
 impl Arguments {
     fn normalize_output_flags(&mut self) {
         let words = match &mut self.action {
@@ -243,20 +257,18 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
             request,
             agent,
             detach,
-            mut direct,
+            direct,
+            prompt_profile,
             algorithm,
             preset,
             confirm,
         } => {
-            if let Some(preset) = preset {
-                direct.splice(..0, ["--preset".into(), preset]);
-            }
             let mut command = if let Some(path) = request {
                 let wire =
                     serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?;
                 Command::file(wire.0)?
             } else {
-                Command::words(direct, true)?
+                run_words(direct, prompt_profile, preset)?
             };
             if let Some(token) = confirm {
                 command.set_confirmation(token)?;
@@ -362,6 +374,35 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn custom_flags_before_and_after_goal() {
+        for args in [
+            ["--prompt-profile", "fast", "repair"],
+            ["repair", "--prompt-profile", "fast"],
+        ] {
+            let parsed =
+                Arguments::try_parse_from(["xg-go", "run"].into_iter().chain(args)).unwrap();
+            let Action::Run {
+                prompt_profile,
+                direct,
+                ..
+            } = parsed.action
+            else {
+                unreachable!()
+            };
+            let cfg =
+                serde_json::from_value(json!({"runs_dir":"runs","algorithms_dir":"algorithms"}))
+                    .unwrap();
+            let command = run_words(direct, prompt_profile, None).unwrap();
+            assert!(command
+                .request(&cfg, None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unknown prompt profile: fast"));
+        }
+    }
 
     #[test]
     fn direct_flags_build_the_same_request_as_json() {

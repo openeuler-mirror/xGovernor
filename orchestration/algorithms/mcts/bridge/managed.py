@@ -51,6 +51,14 @@ def normalize_parameters(layers):
     return validate_parameters(parameters)
 
 
+def validate_admission(payload):
+    if isinstance(payload, dict):
+        from xgovernor_mcts.roles.prompt_profile import validate_snapshot
+        validate_snapshot(payload["snapshot"])
+        payload = payload["layers"]
+    return normalize_parameters(payload)
+
+
 def main():
     with dependency_imports():
         from xgovernor_mcts.bridge.lifecycle import RunRegistry
@@ -72,6 +80,11 @@ def main():
     with dependency_imports():
         spec = MODES.get(task_config["mode"])
 
+    profile = None
+    if "prompt_profile" in parameters:
+        from xgovernor_mcts.roles.prompt_profile import ProfileRenderer, load_snapshot
+        profile = load_snapshot(parameters["prompt_profile"])
+
     def strategy_factory(params):
         arguments = dict(task_config.get("arguments", {}))
         arguments.setdefault("goal", params["goal"])
@@ -80,7 +93,8 @@ def main():
         ))
         arguments.setdefault("task_id", params["run_id"])
         task = spec.loader()(spec, **arguments)
-        return BenchmarkStrategy(task, oracle=getattr(task, "oracle_host_path", None),
+        renderer = ProfileRenderer(task, params, profile) if profile else None
+        return BenchmarkStrategy(task, renderer=renderer, oracle=getattr(task, "oracle_host_path", None),
                                  evaluation_version=f"{spec.id}:{spec.scorer}:v1")
 
     def executor_factory(params, transport, emit, *, strategy):
@@ -93,7 +107,7 @@ def main():
 if __name__ == "__main__":
     # Admission sends defaults, deployment settings and request overrides in order.
     try:
-        result = normalize_parameters(json.load(sys.stdin.buffer))
+        result = validate_admission(json.load(sys.stdin.buffer))
     except jsonschema.ValidationError as error:
         detail = error.message if error.validator in ("required", "additionalProperties") else error.validator
         result = f"invalid algorithm parameter {error.json_path}: {detail}"

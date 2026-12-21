@@ -16,6 +16,16 @@
     "custom": {}
   },
   "properties": {
+    "prompt_profile": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "roles", "turns", "sha256"],
+      "properties": {
+        "name": {"type":"string", "minLength":1, "maxLength":128},
+        "roles": {"type":"array", "uniqueItems":true, "items":{"enum":["author-init","author-step","solver-init","solver-step","submission-selector"]}},
+        "turns": {"type":"array", "uniqueItems":true, "items":{"enum":["author-init","author-step","solver-init","solver-step"]}},
+        "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$"}
+      }
+    },
     "max_iters": {"type": "integer", "minimum": 1, "default": 3},
     "branching": {"type": "integer", "minimum": 1, "default": 3},
     "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},

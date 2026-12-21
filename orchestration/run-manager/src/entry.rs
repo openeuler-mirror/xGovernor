@@ -112,7 +112,7 @@ async fn admitted_service_on_path(
         worktree_path(request),
     )
     .await?;
-    let manager = RunManager::open(
+    let mut manager = RunManager::open(
         &config.runs_dir,
         vec![BackendRegistration {
             kind: descriptor.kind,
@@ -121,6 +121,16 @@ async fn admitted_service_on_path(
     )?
     .with_secrets(crate::worker::configured_secrets(config))
     .with_admitted_solver(descriptor.kind, identity, &service.manager);
+    if let Some(profile) = request.config.algorithm.parameters.get("prompt_profile") {
+        let name = profile["name"].as_str().ok_or("invalid prompt profile")?;
+        manager.prompt_snapshot = Some(
+            config
+                .prompt_profiles
+                .get(name)
+                .ok_or("unknown prompt profile")?
+                .snapshot(name)?,
+        );
+    }
     Ok(Service {
         manager,
         configuration: service.configuration.clone(),
@@ -504,6 +514,101 @@ assert not sys.stdin.readline()
             "approval":{}
         }))?;
         Ok((service, config, request))
+    }
+
+    #[test]
+    fn profile_entry_points_and_limits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path();
+        let (_, mut config, _) = e2b_fixture(path, "controlled-coding")?;
+        config.python_executable = std::env::var("XGOVERNOR_TEST_PYTHON")
+            .unwrap_or_else(|_| "python3".into())
+            .into();
+        config.prompt_profiles = serde_json::from_value(json!({"fast":{"directory":path}}))?;
+        let file = path.join("prompt_solver_init.txt");
+        fs::write(&file, "private")?;
+        let run = |text: &str, fields: Value| {
+            command::Command::parse(text, false)?
+                .with_fields(fields.as_object().unwrap().clone())?
+                .request(&config, None)
+        };
+        let cli = run("improve --preset Custom --prompt-profile=fast", json!({}))?.0;
+        let meta = &cli.config.algorithm.parameters["prompt_profile"];
+        assert_eq!(meta["roles"], json!(["solver-init"]));
+        for fields in [
+            json!({"prompt_profile":"fast"}),
+            json!({"algorithm_parameters":{"prompt_profile":"fast"}}),
+        ] {
+            assert_eq!(
+                run("improve", fields.clone())?
+                    .0
+                    .config
+                    .algorithm
+                    .parameters["prompt_profile"],
+                *meta
+            );
+            assert!(run("improve --prompt-profile fast", fields.clone()).is_err());
+            assert!(run("improve --mode generic", fields.clone()).is_err());
+            assert!(run("improve --algorithm other", fields).is_err());
+        }
+        assert!(run("improve", json!({"prompt_profile":{"name":"fast"}})).is_err());
+        let selected = &config.prompt_profiles["fast"];
+        fs::write(&file, vec![b'a'; 65537])?;
+        assert!(selected.snapshot("fast").is_err());
+        for role in ["solver_init", "solver_step", "author_init", "author_step"] {
+            fs::write(path.join(format!("prompt_{role}.txt")), vec![b'a'; 65536])?;
+        }
+        selected.snapshot("fast").unwrap();
+        fs::write(path.join("turn_solver_init.txt"), "x")?;
+        assert!(selected.snapshot("fast").is_err());
+        fs::remove_file(&file)?;
+        std::os::unix::fs::symlink("turn_solver_init.txt", &file)?;
+        assert!(selected.snapshot("fast").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_is_bound_to_confirmation_and_private_run_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let (service, mut config, base) = e2b_fixture(path, "controlled-coding")?;
+        config.python_executable = std::env::var("XGOVERNOR_TEST_PYTHON")
+            .unwrap_or_else(|_| "python3".into())
+            .into();
+        config.prompt_profiles = serde_json::from_value(json!({"fast":{"directory":path}}))?;
+        let file = path.join("turn_solver_step.txt");
+        fs::write(&file, "private-first {{feedback}}")?;
+        let normalized = || {
+            let mut raw = serde_json::to_value(&base).unwrap();
+            raw["prompt_profile"] = json!("fast");
+            normalize_start_request(raw, None, None, Some(&config))
+        };
+        let original = normalized()?;
+        let receipt = command::confirmation(&original, None);
+        let token = receipt["confirm_token"].as_str().unwrap();
+        assert!(!receipt.to_string().contains("private-first"));
+        assert_eq!(
+            receipt["parameters"]["prompt_profile"]["turns"],
+            json!(["solver-step"])
+        );
+        fs::write(&file, "private-next {{feedback}}")?;
+        let changed = normalized()?;
+        assert!(command::verify(&changed, token, false).is_err());
+        let manager = admitted_service_on_path(&service, &config, &changed, Some(path.as_os_str()))
+            .await?
+            .manager;
+        assert!(manager.start_run(original).is_err());
+        let id = manager.start_run(changed)?.run_id;
+        let dir = manager.run_directory(&id)?;
+        fs::write(&file, "later")?;
+        let snapshot = dir.join("prompt-profile.json");
+        assert_eq!(snapshot.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(snapshot)?.contains("private-next"));
+        assert!(!fs::read_to_string(dir.join("config.json"))?.contains("private-next"));
+        assert!(!serde_json::to_string(&manager.request(&id)?)?.contains("private-next"));
+        assert!(normalized().is_err());
+        Ok(())
     }
 
     #[tokio::test]

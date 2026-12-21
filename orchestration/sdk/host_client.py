@@ -13,8 +13,13 @@ from xgovernor_sdk.job_registry import JobRegistry
 from xgovernor_sdk.rpc_transport import MessageTransport, RpcPeer
 
 
+class RenderedPrompt(str):
+    """A complete role + turn input, kept intact when replaying a turn."""
+
+
 class RpcHostCapabilities:
-    def __init__(self, transport: MessageTransport, *, plugin_id: str, run_id: str, granted: set[str], jobs: JobRegistry | None = None, external_dispatch: bool = False, default_timeout_ms: Callable[[], int | None] | None = None) -> None:
+    def __init__(self, transport: MessageTransport, *, plugin_id: str, run_id: str, granted: set[str], jobs: JobRegistry | None = None, external_dispatch: bool = False, default_timeout_ms: Callable[[], int | None] | None = None, profile_prompt: Callable[[str], str] | None = None) -> None:
+        self.profile_prompt = profile_prompt
         self.plugin_id = plugin_id
         self.run_id = run_id
         self.granted = set(granted)
@@ -64,7 +69,7 @@ class RpcHostCapabilities:
         return self._call("fork", "host.fork", params)
 
     def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int | None, idempotency_key: str, profile: str | None = None, tool_policy: dict[str, str] | None = None) -> dict[str, Any]:
-        if profile is not None and getattr(self, "profile_prompt", None) is not None:
+        if profile is not None and not isinstance(text, RenderedPrompt) and getattr(self, "profile_prompt", None) is not None:
             text = self.profile_prompt(profile) + "\n\n" + text
         if profile in self.profile_policies:
             tool_policy = {**(tool_policy or {}), **self.profile_policies[profile]}

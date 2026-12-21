@@ -59,6 +59,7 @@ pub fn normalize_start_request(
     let fields = value
         .as_object_mut()
         .ok_or_else(|| invalid_start("start request must be an object"))?;
+    let prompt_profile = fields.remove("prompt_profile");
     let name = fields
         .remove("algorithm")
         .map(|name| {
@@ -138,14 +139,55 @@ pub fn normalize_start_request(
     let mut request: StartRequest =
         serde_json::from_value(value).map_err(|_| invalid_start("invalid start request"))?;
     let algorithm = &mut request.config.algorithm;
+    if let Some(profile) = prompt_profile {
+        if algorithm
+            .parameters
+            .insert("prompt_profile".into(), profile)
+            .is_some()
+        {
+            return Err(invalid_start("repeated prompt_profile"));
+        }
+    }
     let configured =
         deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace));
     let mut parameters = configured.cloned().unwrap_or_default();
+    if parameters.contains_key("prompt_profile") {
+        return Err(invalid_start(
+            "select a named prompt profile per run, not in deployment defaults",
+        ));
+    }
+    if algorithm.namespace != "mcts" && algorithm.parameters.contains_key("prompt_profile") {
+        return Err(invalid_start("prompt_profile applies only to MCTS"));
+    }
     if algorithm.namespace == "mcts" {
+        let mut snapshot = None;
+        if let Some(profile) = algorithm.parameters.get_mut("prompt_profile") {
+            let name = profile
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .ok_or_else(|| invalid_start("prompt_profile must be a configured name"))?;
+            let selected = deployment
+                .and_then(|cfg| cfg.prompt_profiles.get(name))
+                .ok_or_else(|| invalid_start(&format!("unknown prompt profile: {name}")))?;
+            let data = selected
+                .snapshot(name)
+                .map_err(|message| invalid_start(&message))?;
+            *profile = crate::config::profile_metadata(&data);
+            snapshot = Some(data);
+        }
         let python = deployment
             .map(|config| config.python_executable.as_path())
             .unwrap_or_else(|| Path::new("python3"));
-        algorithm.parameters = mcts_parameters(python, &parameters, &algorithm.parameters)?;
+        algorithm.parameters = mcts_parameters(
+            python,
+            &parameters,
+            &algorithm.parameters,
+            snapshot.as_ref(),
+        )?;
     } else {
         parameters.append(&mut algorithm.parameters);
         algorithm.parameters = parameters;
@@ -163,6 +205,7 @@ fn mcts_parameters(
     python: &Path,
     configured: &BTreeMap<String, Value>,
     overrides: &BTreeMap<String, Value>,
+    snapshot: Option<&Value>,
 ) -> Result<BTreeMap<String, Value>, RunError> {
     // Only caller-supplied values need the installed validator. The built-in
     // defaults come directly from the schema shipped with this binary.
@@ -190,10 +233,12 @@ fn mcts_parameters(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| unavailable())?;
-    let sent = serde_json::to_writer(
-        child.stdin.take().unwrap(),
-        &[&defaults, configured, overrides],
-    );
+    let layers = [&defaults, configured, overrides];
+    let stdin = child.stdin.take().unwrap();
+    let sent = match snapshot {
+        Some(data) => serde_json::to_writer(stdin, &json!({"layers": layers, "snapshot":data})),
+        None => serde_json::to_writer(stdin, &layers),
+    };
     let output = child.wait_with_output().map_err(|_| unavailable())?;
     if sent.is_err() || !output.status.success() {
         return Err(unavailable());
