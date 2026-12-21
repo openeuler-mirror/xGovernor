@@ -89,7 +89,7 @@ impl AcpStateTransfer {
                 let mut result = client
                     .extension(export, json!({"sessionId":id}))
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(export_error)?;
                 result
                     .as_object_mut()
                     .and_then(|reply| reply.remove("state"))
@@ -102,6 +102,18 @@ impl AcpStateTransfer {
                     .map(Value::String)
             }
         }
+    }
+}
+
+fn export_error(error: crate::Error) -> RuntimeError {
+    match error {
+        // A matching RPC error settles the export before any provider snapshot.
+        // Keep the code, but don't persist diagnostics that may echo session data.
+        crate::Error::Rpc { error, .. } => RuntimeError::InvalidRequest {
+            code: "acp_export_rejected".into(),
+            message: format!("ACP state export rejected (RPC {})", i32::from(error.code)),
+        },
+        other => unavailable(other),
     }
 }
 
@@ -120,5 +132,23 @@ async fn standalone(command: &mut Command) -> Result<String, RuntimeError> {
 fn invalid_state() -> RuntimeError {
     RuntimeError::StateCorrupt {
         message: "invalid native ACP state".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_export_reply_is_not_a_rejection() {
+        let error = crate::Error::Connection {
+            reason: "unexpected EOF",
+            stderr: String::new(),
+            cleanup_confirmed: true,
+        };
+        assert!(matches!(
+            export_error(error),
+            RuntimeError::WorkerUnavailable { .. }
+        ));
     }
 }
