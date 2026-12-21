@@ -275,11 +275,29 @@ xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 
 | `kind` | 同一项里还要填什么 | 使用条件 |
 | --- | --- | --- |
-| `worktree` | 无 | 沿用本机用户权限、主目录和网络，拒绝离线或更强的隔离要求。 |
+| `worktree` | 可选 `worktree.isolation` | Linux 默认 `bwrap`，macOS 仅支持 `none`。共享网络，拒绝离线或强于 `workspace` 的隔离要求。 |
 | `e2b` | `e2b` 对象，见[示例](#添加-e2b)和[字段表](#e2b-配置) | 只有 E2B 支持[上传本机仓库](#本机工作区上传)，使用 `base` 模板。 |
 | `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | 支持 `--task generic` 任务引用，不支持上传本机仓库。 |
 
 升级前，若配置中有 `e2b.opencode_executable` 或 `docker.opencode_executable`，请删除这些字段，否则配置校验会失败。
+
+#### Worktree 命令隔离
+
+Linux 上省略 `worktree` 或 `isolation` 时，默认值为 `bwrap`。在 `config.json` 的 `backends` 数组中，对应的完整条目如下。
+
+```json
+{
+  "kind": "worktree",
+  "driver": "own",
+  "worktree": { "isolation": "bwrap" }
+}
+```
+
+执行 `xg-go check` 可[检查本机环境](install.md#配置)。隔离不可用时，新任务会报错，系统不会自动关闭隔离或改用其他后端。任务受理后，若后台进程读到的模式发生变化，运行会失败。请确认配置后重新提交。运行目录的 `state.json` 中可查看 `worktree_isolation`。
+
+**关闭隔离会允许命令以你的权限读写和删除工作树外的宿主文件。** 只在完全信任代码且能接受该风险时，将上例的 `"bwrap"` 改为 `"none"`。macOS 默认且仅支持 `none`。
+
+使用 `none` 时，命令行会在受理任务时向标准错误输出告警。`--json` 的标准输出仍是 JSON。stdio MCP 在文本和 `structuredContent.result.warning` 中返回告警，OpenCode 和 xiaoO 插件沿用该结果。
 
 #### Docker generic 任务
 

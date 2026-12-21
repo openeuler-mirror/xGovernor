@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import pty
 import select
 import subprocess
 import sys
@@ -63,7 +64,8 @@ def exercise(root, cli, installer, native_fixture):
     config = root / ".config/xg-go/config.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps(dict(runs_dir=str(runs), algorithms_dir=str(root / "algorithms"),
-                                     backends=[dict(kind="worktree", driver="own")])))
+                                     backends=[dict(kind="worktree", driver="own",
+                                                    worktree=dict(isolation="none"))])))
     algorithm = root / "algorithms/fixture/__main__.py"
     algorithm.parent.mkdir(parents=True)
     algorithm.write_text(ALGORITHM)
@@ -100,6 +102,25 @@ def exercise(root, cli, installer, native_fixture):
 
     def mcp(command):
         return subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    master, terminal = pty.openpty()
+    try:
+        started = subprocess.run([cli, "run", "--detach", "--agent", "xiaoo",
+                                  "--repo", repository, "-a", "fixture",
+                                  "--param", "max_iters=1", "--param", "branching=2",
+                                  "--", "wait"], env=env, stdout=terminal, stderr=subprocess.PIPE,
+                                 timeout=20, check=True)
+        assert b"worktree.isolation" in started.stderr and b"host files" in started.stderr
+        assert select.select([master], [], [], 5)[0], "missing CLI receipt"
+        line = os.read(master, 1024).decode().strip()
+        assert line.startswith("Run ") and line.endswith(" accepted"), line
+        run = line.split()[1]
+        until((runs / run / "algorithm-ready").exists)
+        subprocess.run([cli, "cancel", run], env=env, check=True)
+        until(lambda: state(runs, run, "cancelled"))
+    finally:
+        os.close(terminal)
+        os.close(master)
 
     with mcp([entry["command"], *entry["args"]]) as connection:
         run = start(connection, "wait")

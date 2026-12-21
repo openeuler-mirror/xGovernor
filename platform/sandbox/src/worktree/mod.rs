@@ -26,6 +26,59 @@ type Id = uuid::Uuid;
 const KIND: &str = "worktree";
 const SOURCE_REF: &str = "refs/xg/source";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorktreeIsolation {
+    #[cfg_attr(target_os = "linux", default)]
+    #[cfg_attr(not(target_os = "linux"), serde(skip_deserializing))]
+    Bwrap,
+    #[cfg_attr(not(target_os = "linux"), default)]
+    None,
+}
+
+impl WorktreeIsolation {
+    pub fn python_environment(self) -> (&'static str, std::ffi::OsString) {
+        match self {
+            Self::Bwrap => (isolation::PYTHON, isolation::HOST_PATH.into()),
+            Self::None => ("python3", std::env::var_os("PATH").unwrap_or_default()),
+        }
+    }
+
+    /// Check the configured filesystem without creating a persistent runs directory.
+    pub fn check(self, runs: &Path, protected: &[PathBuf]) -> Result<()> {
+        if self == Self::None {
+            return Ok(());
+        }
+        let mut parent = runs;
+        while !parent.try_exists().map_err(io)? {
+            parent = parent
+                .parent()
+                .ok_or_else(|| invalid("missing runs parent"))?;
+        }
+        let probe = tempfile::tempdir_in(parent.canonicalize().map_err(io)?).map_err(io)?;
+        let root = if parent == runs { runs } else { probe.path() };
+        self.prepare(root, probe.path(), protected)?;
+        Ok(())
+    }
+
+    fn prepare(
+        self,
+        runs: &Path,
+        state: &Path,
+        protected: &[PathBuf],
+    ) -> Result<Option<Arc<isolation::Bwrap>>> {
+        if self == Self::None {
+            return Ok(None);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(unsupported("bubblewrap requires Linux"));
+        }
+        let bwrap = isolation::Bwrap::new(runs, protected)?;
+        bwrap.probe(state)?;
+        Ok(Some(Arc::new(bwrap)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
     /// Existing private directory for this run, outside the source checkout.
@@ -39,6 +92,7 @@ pub struct WorktreeProvider {
     kind: ProviderKind,
     config: Arc<WorktreeConfig>,
     bwrap: Option<Arc<isolation::Bwrap>>,
+    recovery_only: bool,
     operations: Arc<Mutex<HashMap<Id, Weak<operations::WorktreeOperations>>>>,
 }
 
@@ -76,7 +130,11 @@ impl WorktreeProvider {
         .await
     }
 
-    pub fn open(mut config: WorktreeConfig) -> Result<Self> {
+    pub fn open(
+        mut config: WorktreeConfig,
+        isolation: WorktreeIsolation,
+        protected: &[PathBuf],
+    ) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(unsupported(
                 "host process supervision requires Linux or macOS",
@@ -105,6 +163,11 @@ impl WorktreeProvider {
                 return Err(invalid("state directory and Git source must be separate"));
             }
         }
+        let runs = config
+            .state_dir
+            .parent()
+            .ok_or_else(|| invalid("missing runs directory"))?;
+        let bwrap = isolation.prepare(runs, &config.state_dir, protected)?;
         config.state_dir = config.state_dir.join("worktree");
         ensure_private_directory(&config.state_dir)?;
         let ledger = Ledger::open(&config.state_dir)?;
@@ -112,27 +175,12 @@ impl WorktreeProvider {
         for part in ["repository", "worktrees", "scratch"] {
             ensure_directory(&config.state_dir.join(part))?;
         }
-        let provider = Self::from_config(config);
+        let mut provider = Self::from_config(config);
+        provider.bwrap = bwrap;
+        provider.recovery_only = false;
         provider
             .repository()
             .initialize(&provider.config.source_repository)?;
-        Ok(provider)
-    }
-
-    /// Opt in at admission, including any deployment-specific configuration and credential paths.
-    pub fn open_with_bwrap(config: WorktreeConfig, protected: &[PathBuf]) -> Result<Self> {
-        if !cfg!(target_os = "linux") {
-            return Err(unsupported("bubblewrap requires Linux"));
-        }
-        let mut provider = Self::open(config)?;
-        // The run manager supplies <runs_dir>/<run_id>. Resolve it before taking its parent.
-        let runs = provider
-            .run_directory()
-            .parent()
-            .ok_or_else(|| invalid("missing runs directory"))?;
-        let bwrap = isolation::Bwrap::new(runs, protected)?;
-        bwrap.probe(&provider.config.state_dir)?;
-        provider.bwrap = Some(Arc::new(bwrap));
         Ok(provider)
     }
 
@@ -141,6 +189,7 @@ impl WorktreeProvider {
             kind: ProviderKind(KIND.into()),
             config: Arc::new(config),
             bwrap: None,
+            recovery_only: true,
             operations: Default::default(),
         }
     }
@@ -642,6 +691,11 @@ impl ProviderLifecycle for WorktreeProvider {
 #[async_trait]
 impl OperationAttach for WorktreeProvider {
     async fn attach(&self, instance: &ProviderInstance) -> Result<Arc<dyn OperationBackend>> {
+        if self.recovery_only {
+            return Err(unsupported(
+                "cannot execute commands during worktree recovery",
+            ));
+        }
         if instance.provider != self.kind {
             return Err(conflict("instance belongs to a different provider"));
         }

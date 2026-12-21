@@ -169,6 +169,10 @@ impl Bwrap {
     }
 
     pub(super) fn probe(&self, state: &Path) -> Result<()> {
+        self.probe_with(state, Path::new(BWRAP))
+    }
+
+    pub(super) fn probe_with(&self, state: &Path, executable: &Path) -> Result<()> {
         let probe = tempfile::tempdir_in(state).map_err(io)?;
         let scratch = probe.path();
         let root = scratch.join("workspace");
@@ -176,17 +180,46 @@ impl Bwrap {
             ensure_directory(dir)?;
         }
         let args = self.arguments(&root, scratch, &root, vec![])?;
-        let output = Command::new(BWRAP)
+        let output = Command::new(executable)
             .env_clear()
             .env("PATH", HOST_PATH)
             .args(args)
             .arg("/bin/true")
             .output()
-            .map_err(|e| failure(format!("cannot start {BWRAP}, install bubblewrap: {e}")))?;
+            .map_err(|e| failure(format!(
+                "Cannot start {BWRAP}. Install bubblewrap or explicitly set worktree.isolation to \"none\" for trusted code: {e}"
+            )))?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr.to_ascii_lowercase();
+            let hint = if [
+                "unknown option",
+                "unrecognized option",
+                "invalid option",
+                "unknown argument",
+                "unexpected argument",
+            ]
+            .iter()
+            .any(|part| message.contains(part))
+            {
+                "Upgrade bubblewrap for --die-with-parent, --share-net and --remount-ro support."
+            } else if [
+                "namespace",
+                "operation not permitted",
+                "permission denied",
+                "eperm",
+                "userns",
+            ]
+            .iter()
+            .any(|part| message.contains(part))
+            {
+                "Check user.max_user_namespaces, kernel.unprivileged_userns_clone and AppArmor userns policy. For trusted code only, explicitly set worktree.isolation to \"none\"."
+            } else {
+                "Check bubblewrap support and mount permissions."
+            };
             return Err(failure(format!(
-                "bubblewrap probe failed, check namespace permissions and bubblewrap version: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "bubblewrap probe failed. {hint} {}",
+                stderr.trim()
             )));
         }
         Ok(())

@@ -58,7 +58,7 @@ fn worktree_submodule_confirmation_binds_the_command_and_records_omissions() {
         root.join("config.json"),
         json!({
             "runs_dir": "runs", "algorithms_dir": "algorithms", "agent": "opencode",
-            "backends": [{"kind": "worktree", "driver": "own"}]
+            "backends": [{"kind": "worktree", "driver": "own", "worktree":{"isolation":"none"}}]
         })
         .to_string(),
     )
@@ -367,7 +367,7 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         root.join("config.json"),
         json!({
             "runs_dir":"runs", "algorithms_dir":"algorithms", "agent":"xiaoo",
-            "backends":[{"kind":"worktree","driver":"own"}],
+            "backends":[{"kind":"worktree","driver":"own","worktree":{"isolation":"none"}}],
         })
         .to_string(),
     )
@@ -410,7 +410,10 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         "{}",
         String::from_utf8_lossy(&cli.stderr)
     );
+    let warning = String::from_utf8(cli.stderr).unwrap();
+    assert!(warning.contains("worktree.isolation") && warning.contains("host files"));
     let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert!(cli.get("warning").is_none());
 
     let mut stdio = command()
         .args(["mcp", "--agent", "opencode"])
@@ -439,6 +442,9 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
     let mcp = &response["result"]["structuredContent"]["result"];
     assert_eq!(cli["status"], "accepted");
     assert_eq!(mcp["status"], "accepted");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(mcp["warning"], warning.trim());
+    assert!(text.contains(warning.trim()));
 
     let manager = RunManager::open_read_only(&root.join("runs")).unwrap();
     let observed = |receipt: &Value| {
@@ -457,6 +463,11 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
             assert!(Instant::now() < deadline, "run {id} did not settle");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let state: Value = serde_json::from_slice(
+            &fs::read(root.join("runs").join(id).join("state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["worktree_isolation"], "none");
         let request = manager.request(id).unwrap();
         assert_eq!(
             manager.solver_agent(id).unwrap(),

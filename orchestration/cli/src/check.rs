@@ -6,14 +6,13 @@ use orchestration_run_manager::{config::Configuration, entry, Result};
 
 const WORKER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-fn python(path: &Path, mode: &str, errors: &mut Vec<String>) {
+fn python(
+    path: &Path,
+    mode: &str,
+    search_path: impl AsRef<std::ffi::OsStr>,
+    errors: &mut Vec<String>,
+) {
     let mut command = Command::new(path);
-    let path_env = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = if mode == "runtime" {
-        WORKER_PATH.as_ref()
-    } else {
-        path_env.as_os_str()
-    };
     command.env_clear().env("PATH", search_path);
     let probe = include_str!("../distribution/preflight.py");
     match command.args(["-IB", "-c", probe, mode]).output() {
@@ -71,11 +70,21 @@ pub async fn run(path: &Path) -> Result<()> {
             if !config.algorithm_entry("mcts")?.is_file() {
                 errors.push("Missing MCTS entry. Check algorithms_dir or reinstall xg-go.".into());
             }
-            python(&config.python_executable, "runtime", &mut errors);
+            python(
+                &config.python_executable,
+                "runtime",
+                WORKER_PATH,
+                &mut errors,
+            );
             match entry::default_local_backend(&config) {
                 Ok(b) if b.driver == "own" => match (b.kind, &b.e2b, &b.docker) {
                     (BackendKind::Worktree, None, None) => {
-                        python(Path::new("python3"), "worktree", &mut errors);
+                        let mode = b.worktree_isolation().expect("worktree backend");
+                        let (interpreter, search_path) = mode.python_environment();
+                        python(Path::new(interpreter), "worktree", search_path, &mut errors);
+                        if let Err(e) = config.check_worktree(mode) {
+                            errors.push(e.to_string());
+                        }
                     }
                     (BackendKind::E2b, Some(e2b), None) if e2b.timeout_secs > 0 => {
                         errors.extend(entry::upload_errors(&config, e2b));

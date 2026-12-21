@@ -76,6 +76,43 @@ impl OwnBackend {
         let Some(lock) = lock_run(directory).map_err(internal)? else {
             return Ok(None);
         };
+        let Some((backend, provider)) =
+            Self::recover_local(directory, run_id, owner, runtime, lock, true)?
+        else {
+            return Ok(None);
+        };
+        if !provider.has_repository().map_err(internal)?
+            && backend.remaining_resources().await?.is_empty()
+        {
+            return Ok(None);
+        }
+        backend
+            .reclaim_resources(Duration::ZERO, true, &[])
+            .await
+            .map(Some)
+    }
+
+    /// Read durable jobs under the accountant's lock, even before the lease expires.
+    pub fn open_local_for_usage(
+        directory: &Path,
+        run_id: &str,
+        owner: &str,
+        runtime: Arc<dyn AgentRuntime>,
+        lock: RunLock,
+    ) -> BackendResult<Self> {
+        Self::recover_local(directory, run_id, owner, runtime, lock, false)?
+            .map(|(backend, _)| backend)
+            .ok_or_else(|| internal("missing local run"))
+    }
+
+    fn recover_local(
+        directory: &Path,
+        run_id: &str,
+        owner: &str,
+        runtime: Arc<dyn AgentRuntime>,
+        lock: RunLock,
+        require_expiry: bool,
+    ) -> BackendResult<Option<(Self, Arc<WorktreeProvider>)>> {
         let path = directory.join("backend.sqlite");
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {}
@@ -97,12 +134,15 @@ impl OwnBackend {
                     && admission.environment.as_deref() == Some("worktree")
             })
             .ok_or_else(|| internal("worktree run ownership could not be verified"))?;
-        let lease = store
-            .get::<LeaseRecord>("lease", "run")?
-            .ok_or_else(|| internal("worktree run lease could not be verified"))?;
-        let expiry = chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
-        if !lease.reclaiming && expiry > chrono::Utc::now() {
-            return Ok(None);
+        if require_expiry {
+            let lease = store
+                .get::<LeaseRecord>("lease", "run")?
+                .ok_or_else(|| internal("worktree run lease could not be verified"))?;
+            let expiry =
+                chrono::DateTime::parse_from_rfc3339(&lease.expires_at).map_err(internal)?;
+            if !lease.reclaiming && expiry > chrono::Utc::now() {
+                return Ok(None);
+            }
         }
         let repository = admission
             .worktree
@@ -151,15 +191,7 @@ impl OwnBackend {
                 _execution_lock: lock,
             }),
         )?;
-        if !provider.has_repository().map_err(internal)?
-            && backend.remaining_resources().await?.is_empty()
-        {
-            return Ok(None);
-        }
-        backend
-            .reclaim_resources(Duration::ZERO, true, &[])
-            .await
-            .map(Some)
+        Ok(Some((backend, provider)))
     }
 
     /// Keep trusted connection settings and the credential reference available

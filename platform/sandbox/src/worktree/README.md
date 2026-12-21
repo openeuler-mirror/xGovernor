@@ -4,9 +4,27 @@
 
 ## 要求与限制
 
-请在已安装 Git 的 Linux 环境中使用受信任的仓库，并将运行目录放在源检出目录及其 Git 目录之外。
+请使用普通用户账号和可信仓库，安装 Git，并将运行目录放在源检出目录及其 Git 目录之外。Linux 默认使用 bubblewrap，启动前可用 `xg-go check` 检查。macOS 只支持 [`none` 模式](../../../../docs/configuration.md#worktree-命令隔离)。
 
-命令以当前用户的权限、主目录和网络访问权限运行。每个分支拥有独立的临时目录。本机 worktree 不支持离线执行，也不强制执行单分支资源限制。
+仅支持通过 ACP 将全部工具调用委托给 xGovernor 的 Agent。Agent 进程、文件接口和快照采集在宿主机运行。bubblewrap 只隔离委托执行的命令，包括验证脚本。命令共享宿主网络，可访问回环服务和抽象 Unix 套接字。worktree 不支持离线执行或单分支资源限额，隔离级别为 `workspace`。
+
+### Linux 默认模式
+
+- 命令可写当前工作树、分支私有的 `TMPDIR=/tmp` 和 `HOME=/home/xg`。恢复快照后需重建临时文件和用户缓存。
+- 系统运行时、部分系统配置、证书与软件包数据库只读。请勿依赖宿主机的 `/opt`、个人主目录或外部虚拟环境。以 root 启动时，即使只读挂载也可能包含敏感数据。
+- 候选工作树没有 `.git`，请勿依赖 `git status`。每条命令退出时会回收其后台进程。
+- 已有运行的清理和用量恢复不要求 bubblewrap 仍然可用。
+
+### 验证
+
+在仓库根目录运行两个独立的 CI 作业。
+
+```sh
+tests/ci/worktree.sh regular
+tests/ci/worktree.sh bwrap
+```
+
+常规作业无需用户命名空间。隔离作业要求 Linux、可用的用户命名空间、bubblewrap、GCC 和系统 Python。该作业强制运行隔离、快照、归档及恢复测试，探测失败会使作业失败。
 
 ## 支持的功能
 

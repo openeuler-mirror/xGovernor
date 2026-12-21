@@ -2862,7 +2862,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
             quota::{InstanceManager, InstanceManagerConfig},
-            worktree::{WorktreeConfig, WorktreeProvider},
+            worktree::{WorktreeConfig, WorktreeIsolation, WorktreeProvider},
             SqliteProviderInstanceLedger,
         };
 
@@ -2908,10 +2908,14 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             "-qm",
             "root",
         ])?;
-        let provider = Arc::new(WorktreeProvider::open(WorktreeConfig {
-            state_dir: state.clone(),
-            source_repository: source.clone(),
-        })?);
+        let provider = Arc::new(WorktreeProvider::open(
+            WorktreeConfig {
+                state_dir: state.clone(),
+                source_repository: source.clone(),
+            },
+            WorktreeIsolation::None,
+            &[],
+        )?);
         let instances = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),

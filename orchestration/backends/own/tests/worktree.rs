@@ -17,7 +17,7 @@ use platform_contracts_agent::*;
 use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
 use platform_sandbox::{
     quota::{InstanceManager, InstanceManagerConfig},
-    worktree::{WorktreeConfig, WorktreeProvider},
+    worktree::{WorktreeConfig, WorktreeIsolation, WorktreeProvider},
     SqliteProviderInstanceLedger,
 };
 
@@ -305,14 +305,12 @@ fn assemble(
         state_dir: state_dir.into(),
         source_repository: source,
     };
-    let provider = Arc::new(
-        if bwrap {
-            WorktreeProvider::open_with_bwrap(config, &[])
-        } else {
-            WorktreeProvider::open(config)
-        }
-        .unwrap(),
-    );
+    let isolation = if bwrap {
+        WorktreeIsolation::Bwrap
+    } else {
+        WorktreeIsolation::None
+    };
+    let provider = Arc::new(WorktreeProvider::open(config, isolation, &[]).unwrap());
     let manager = Arc::new(InstanceManager::new(
         provider.clone(),
         provider.clone(),
