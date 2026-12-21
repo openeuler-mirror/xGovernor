@@ -1,5 +1,15 @@
 use super::*;
-use platform_contracts_operation::capability::exec::ExecRequest;
+use platform_contracts_operation::{
+    capability::{
+        exec::ExecRequest,
+        export::ExportFileRequest,
+        filesystem::{
+            ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesRequest, WriteMode,
+        },
+        search::{GlobRequest, GrepMode, GrepRequest},
+    },
+    BackendPath, ExecutionState, OperationError,
+};
 use std::fs;
 use std::process::Command;
 
@@ -258,6 +268,115 @@ async fn worktree_expands_checked_out_and_new_nested_repositories() {
 }
 
 #[tokio::test]
+async fn candidate_snapshot_ignores_nested_git_config_and_gitfiles() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let branch = workspace(&instance);
+    let nested = branch.join("nested");
+    git_at(&branch, &["init", "-q", "nested"]);
+    fs::write(nested.join(".git/config"), "[invalid config").unwrap();
+    fs::write(nested.join(".gitignore"), "build/\n").unwrap();
+    fs::create_dir(nested.join("build")).unwrap();
+    fs::write(nested.join("build/output"), "ignored").unwrap();
+    fs::write(nested.join("ordinary"), "content").unwrap();
+    fs::create_dir(nested.join("child")).unwrap();
+    fs::write(nested.join("child/.git"), "gitdir: ../../missing\n").unwrap();
+    fs::write(nested.join("child/data"), "more").unwrap();
+    symlink("ordinary", nested.join("link")).unwrap();
+    fs::remove_file(branch.join("removed.txt")).unwrap();
+    fs::write(branch.join(".gitignore"), "tracked.txt\nignored.txt\n").unwrap();
+    fs::write(branch.join("tracked.txt"), "still tracked").unwrap();
+    fs::write(nested.join("ignored.txt"), "ignored").unwrap();
+    fs::write(branch.join(":literal"), "colon").unwrap();
+
+    let snapshot = make_snapshot(&provider, &instance).await;
+    let restored = provider
+        .load(load_request(&snapshot, "copy"))
+        .await
+        .unwrap();
+    let copy = workspace(&restored);
+    for (path, content) in [
+        ("nested/ordinary", "content"),
+        ("nested/child/data", "more"),
+        ("tracked.txt", "still tracked"),
+        (":literal", "colon"),
+    ] {
+        assert_eq!(fs::read_to_string(copy.join(path)).unwrap(), content);
+    }
+    assert_eq!(
+        fs::read_link(copy.join("nested/link")).unwrap(),
+        Path::new("ordinary")
+    );
+    for path in [
+        "nested/.git",
+        "nested/child/.git",
+        "nested/build",
+        "nested/ignored.txt",
+        "removed.txt",
+    ] {
+        assert!(copy.join(path).symlink_metadata().is_err(), "{path}");
+    }
+    assert_eq!(
+        fs::read(nested.join(".git/config")).unwrap(),
+        b"[invalid config"
+    );
+}
+
+#[tokio::test]
+async fn candidate_snapshot_rejects_git_rule_links_and_fifos_without_blocking() {
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let branch = workspace(&instance);
+    let outside = fixture.config.source_repository.join("tracked.txt");
+    fs::remove_file(branch.join(".gitignore")).unwrap();
+    fs::create_dir(branch.join("nested")).unwrap();
+    fs::write(branch.join("nested/data"), "candidate").unwrap();
+
+    for name in [
+        ".gitignore",
+        ".gitattributes",
+        "nested/.gitignore",
+        "nested/.gitattributes",
+    ] {
+        for fifo in [false, true] {
+            let path = branch.join(name);
+            if fifo {
+                let status = Command::new("mkfifo").arg(&path).status().unwrap();
+                assert!(status.success());
+            } else {
+                symlink(&outside, &path).unwrap();
+            }
+            let capture = provider.checkpoint(ProviderCheckpointRequest {
+                backend_id: instance.backend_id.clone(),
+                instance_id: instance.instance_id.clone(),
+                reason: ProviderLifecycleReason::UserRequested,
+                correlation: Value::Null,
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), capture).await;
+            if fifo && result.is_err() {
+                // A timed-out blocking worker still needs EOF to let the runtime exit.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path);
+            }
+            fs::remove_file(&path).unwrap();
+            assert!(
+                matches!(result, Ok(Err(ProviderControlError::InvalidRequest { .. }))),
+                "{name} fifo={fifo}: {result:?}"
+            );
+        }
+    }
+    make_snapshot(&provider, &instance).await;
+}
+
+#[tokio::test]
 async fn branch_git_metadata_is_local_to_the_checkout() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -388,6 +507,169 @@ async fn open_host_rejects_offline_before_creating_a_worktree() {
 }
 
 #[tokio::test]
+async fn delayed_export_rechecks_links_and_excludes_commands_through_the_last_reader() {
+    use tokio::io::AsyncReadExt;
+
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let branch = workspace(&instance);
+    fs::create_dir(branch.join("dir")).unwrap();
+    fs::write(branch.join("dir/tracked.txt"), "inside").unwrap();
+    let path = BackendPath("dir/tracked.txt".into());
+    let handle = backend
+        .export()
+        .export_file(ExportFileRequest {
+            path: path.clone(),
+            preferred_name: None,
+        })
+        .await
+        .unwrap();
+    let exec = backend.exec();
+    let mut command = ExecRequest {
+        command: "/bin/pwd".into(),
+        ..Default::default()
+    };
+    let rejected = |result| {
+        matches!(
+            result,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            })
+        )
+    };
+    assert!(rejected(exec.exec(command.clone()).await));
+    let mut reader = handle.open_read().await.unwrap();
+    fs::rename(branch.join("dir"), branch.join("saved")).unwrap();
+    let outside = &fixture.config.source_repository;
+    std::os::unix::fs::symlink(outside, branch.join("dir")).unwrap();
+    assert!(matches!(
+        handle.open_read().await,
+        Err(OperationError::PermissionDenied { .. })
+    ));
+    drop(handle);
+    assert!(rejected(exec.exec(command.clone()).await));
+    let mut content = String::new();
+    reader.read_to_string(&mut content).await.unwrap();
+    assert_eq!(content, "inside");
+    drop(reader);
+    let write = WriteBytesRequest {
+        path,
+        content: vec![1],
+        mode: WriteMode::Overwrite,
+    };
+    assert!(matches!(
+        backend.files().write_bytes(write).await,
+        Err(OperationError::PermissionDenied { .. })
+    ));
+    assert_eq!(fs::read(outside.join("tracked.txt")).unwrap(), b"base");
+    fs::remove_file(branch.join("dir")).unwrap();
+    fs::rename(branch.join("saved"), branch.join("dir")).unwrap();
+    command.cwd = Some(BackendPath("dir".into()));
+    let result = exec.exec(command).await.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim_end(),
+        branch.join("dir").to_str().unwrap()
+    );
+}
+
+async fn assert_files_busy(backend: &dyn OperationBackend) {
+    let path = BackendPath("tracked.txt".into());
+    let root = backend.paths().workspace_root().clone();
+    let files = backend.files();
+    let read = ReadBytesRequest { path: path.clone() };
+    let write = WriteBytesRequest {
+        path: path.clone(),
+        content: vec![1],
+        mode: WriteMode::Overwrite,
+    };
+    let temp = TempPathRequest {
+        kind: TempPathKind::File,
+        preferred_parent: None,
+        prefix: None,
+        suffix: None,
+    };
+    let glob = GlobRequest {
+        pattern: "*".into(),
+        base_dir: None,
+        limit: None,
+    };
+    let grep = GrepRequest {
+        query: "base".into(),
+        base_dir: root,
+        include: None,
+        mode: GrepMode::Content,
+        head_limit: None,
+    };
+    let export = ExportFileRequest {
+        path: path.clone(),
+        preferred_name: None,
+    };
+    let errors = [
+        files.stat(&path).await.err(),
+        files.read_bytes(read).await.err(),
+        files.write_bytes(write).await.err(),
+        files.create_dir_all(&BackendPath("new".into())).await.err(),
+        files.temp_path(temp).await.err(),
+        backend.search().glob(glob).await.err(),
+        backend.search().grep(grep).await.err(),
+        backend.export().export_file(export).await.err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, Some(OperationError::ExecutionFailed { .. })),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn foreground_exit_reaps_detached_process_before_unlocking_files() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let result = backend
+        .exec()
+        .exec(ExecRequest {
+            command: "python3".into(),
+            args: vec![
+                "-c".into(),
+                "import subprocess
+child = subprocess.Popen(['sleep', '10'], start_new_session=True)
+print(child.pid)
+"
+                .into(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    let pid = String::from_utf8(result.stdout)
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    let file = backend
+        .files()
+        .read_bytes(ReadBytesRequest {
+            path: BackendPath("tracked.txt".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(file, b"base");
+}
+
+#[tokio::test]
 async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
     use crate::execution::OPERATION_CONTEXT;
     use platform_contracts_operation::OperationContext;
@@ -459,6 +741,8 @@ else:
     })
     .await
     .unwrap();
+    let other = fixture.provider().attach(&instance).await.unwrap();
+    assert_files_busy(other.as_ref()).await;
     let capture = provider
         .checkpoint(ProviderCheckpointRequest {
             backend_id: instance.backend_id.clone(),

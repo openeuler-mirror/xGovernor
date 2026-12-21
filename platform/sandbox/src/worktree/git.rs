@@ -235,9 +235,13 @@ impl Repository {
         from_source: bool,
     ) -> Result<(String, Vec<String>)> {
         let private_index = || self.index_command(workspace, index);
-        checked(private_index(), &["read-tree", parent])?;
         let mut missing = Vec::new();
-        let tree = self.collect(workspace, index, from_source, workspace, &mut missing)?;
+        let tree = if from_source {
+            checked(private_index(), &["read-tree", parent])?;
+            self.collect_source(workspace, index, workspace, &mut missing)?
+        } else {
+            self.collect_candidate(workspace, index, parent)?
+        };
         let commit = text(checked(
             private_index(),
             &[
@@ -266,22 +270,103 @@ impl Repository {
         git
     }
 
-    fn collect(
+    // Only the trusted source may supply repositories, indexes and Git config.
+    // Enumerate candidates ourselves so Git never discovers an embedded repo,
+    // even through a gitfile. The branch lease keeps the directory tree stable.
+    fn collect_candidate(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {
+        let git = || self.index_command(workspace, index);
+        let tree = checked(git(), &["ls-tree", "-r", "-t", "-z", parent])?;
+        let mut tracked = BTreeSet::new();
+        for (header, path) in staged_paths(&tree) {
+            if !header.starts_with(b"160000 ") {
+                tracked.insert((path, header.starts_with(b"040000 ")));
+            }
+        }
+        let mut directories = vec![PathBuf::new()];
+        let mut files = Vec::new();
+        while !directories.is_empty() {
+            // Batch ignore checks by depth so ignored build trees can be pruned.
+            let mut entries = Vec::new();
+            let mut untracked = Vec::new();
+            for directory in directories.drain(..) {
+                for entry in std::fs::read_dir(workspace.join(&directory)).map_err(io)? {
+                    let entry = entry.map_err(io)?;
+                    let name = entry.file_name();
+                    if name.as_bytes().eq_ignore_ascii_case(b".git") {
+                        continue;
+                    }
+                    // Git opens these implicitly, even when they are absent from stdin.
+                    let kind = if name.as_bytes().eq_ignore_ascii_case(b".gitignore")
+                        || name.as_bytes().eq_ignore_ascii_case(b".gitattributes")
+                    {
+                        let metadata = entry.path().symlink_metadata().map_err(io)?;
+                        if !metadata.is_file() && !metadata.is_dir() {
+                            return Err(invalid(format!(
+                                "{} must be a regular file or directory",
+                                directory.join(&name).display()
+                            )));
+                        }
+                        metadata.file_type()
+                    } else {
+                        entry.file_type().map_err(io)?
+                    };
+                    if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+                        continue;
+                    }
+                    let path = directory.join(name);
+                    if !tracked.contains(&(path.as_path(), kind.is_dir())) {
+                        // A leading colon would otherwise introduce pathspec magic.
+                        untracked.extend_from_slice(b"./");
+                        untracked.extend_from_slice(path.as_os_str().as_bytes());
+                        untracked.push(0);
+                    }
+                    entries.push((path, kind.is_dir()));
+                }
+            }
+            let ignored = if untracked.is_empty() {
+                Vec::new()
+            } else {
+                let result = output(
+                    self.with_input(git(), &untracked)?,
+                    &["check-ignore", "--no-index", "-z", "--stdin"],
+                )?;
+                match result.status.code() {
+                    Some(0 | 1) => result.stdout,
+                    _ => return Err(failure("could not check candidate ignore rules")),
+                }
+            };
+            let ignored: BTreeSet<_> = zpaths(&ignored)
+                .map(|path| path.strip_prefix(".").unwrap_or(path))
+                .collect();
+            for (path, directory) in entries {
+                if ignored.contains(path.as_path()) {
+                    continue;
+                }
+                if directory {
+                    directories.push(path);
+                } else {
+                    files.extend_from_slice(path.as_os_str().as_bytes());
+                    files.push(0);
+                }
+            }
+        }
+        checked(git(), &["read-tree", "--empty"])?;
+        checked(
+            self.with_input(git(), &files)?,
+            &["update-index", "--add", "-z", "--stdin"],
+        )?;
+        text(checked(git(), &["write-tree"])?)
+    }
+
+    fn collect_source(
         &self,
         workspace: &Path,
         index: &Path,
-        from_source: bool,
         root: &Path,
         missing: &mut Vec<String>,
     ) -> Result<String> {
         let private_index = || self.index_command(workspace, index);
-        let source = || {
-            if from_source {
-                source_command(workspace)
-            } else {
-                private_index()
-            }
-        };
+        let source = || source_command(workspace);
         let write_index = || {
             let mut git = source();
             git.env("GIT_OBJECT_DIRECTORY", self.directory.join("objects"))
@@ -325,27 +410,25 @@ impl Repository {
                 ],
             )?;
         }
-        if from_source {
-            let tracked_ignored = checked(
-                source(),
-                &[
-                    "ls-files",
-                    "--cached",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                ],
+        let tracked_ignored = checked(
+            source(),
+            &[
+                "ls-files",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+        )?;
+        let paths: Vec<_> = zpaths(&tracked_ignored)
+            .filter(|path| !nested.keys().any(|root| path.starts_with(root)))
+            .flat_map(|path| path.as_os_str().as_bytes().iter().copied().chain([0]))
+            .collect();
+        if !paths.is_empty() {
+            checked(
+                self.with_input(write_index(), &paths)?,
+                &["update-index", "--add", "--remove", "-z", "--stdin"],
             )?;
-            let paths: Vec<_> = zpaths(&tracked_ignored)
-                .filter(|path| !nested.keys().any(|root| path.starts_with(root)))
-                .flat_map(|path| path.as_os_str().as_bytes().iter().copied().chain([0]))
-                .collect();
-            if !paths.is_empty() {
-                checked(
-                    self.with_input(write_index(), &paths)?,
-                    &["update-index", "--add", "--remove", "-z", "--stdin"],
-                )?;
-            }
         }
         for (path, initialized) in nested {
             if !initialized {
@@ -374,7 +457,7 @@ impl Repository {
                 }
                 _ => return Err(failure("could not resolve nested repository HEAD")),
             }
-            let tree = self.collect(&child, &index, true, root, missing)?;
+            let tree = self.collect_source(&child, &index, root, missing)?;
             let mut prefix = OsString::from("--prefix=");
             prefix.push(path);
             prefix.push("/");
