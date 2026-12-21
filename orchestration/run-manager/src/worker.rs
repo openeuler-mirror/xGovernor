@@ -2527,11 +2527,50 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn stopped_adapter_turns_reach_search_and_require_a_scored_artifact() -> Result<()> {
-        let (_directory, run) =
-            run_worktree_plugin(include_str!("../tests/fixtures/stopped_turn_search.py")).await?;
+        let (_directory, run) = run_worktree_plugin(
+            include_str!("../tests/fixtures/stopped_turn_search.py"),
+            fixture_agent(),
+        )
+        .await?;
         let patch = std::fs::read_to_string(run.join("selected.patch"))?;
         assert!(patch.lines().any(|line| line == "+verified"));
         assert!(!patch.lines().any(|line| line == "+unverified"));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn rejected_acp_export_isolates_one_solver_and_allows_complete_cleanup() -> Result<()> {
+        use platform_agent_acp::AcpRuntime;
+        use platform_agent_xiaoo::XiaooRuntime;
+        use std::os::unix::fs::PermissionsExt;
+
+        let agent = tempfile::tempdir()?;
+        let executable = agent.path().join("xiaoo");
+        std::fs::write(
+            &executable,
+            include_str!("../tests/fixtures/reject_export.py"),
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let runtime = AcpRuntime::new(XiaooRuntime::with_executable(executable));
+        let (_directory, run) = run_worktree_plugin(
+            include_str!("../tests/fixtures/stopped_turn_search.py"),
+            Arc::new(runtime),
+        )
+        .await?;
+        let selection: Value = serde_json::from_slice(&std::fs::read(run.join("selection.json"))?)?;
+        assert_eq!(selection["selected_candidate_id"], "root/c1");
+        assert_eq!(selection["candidates"][0]["score"], 1.0);
+        assert!(selection["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                let reason = item.as_str().unwrap();
+                reason.contains("root/c0")
+                    && reason.contains("host.snapshot")
+                    && reason.contains("-32000")
+            }));
         Ok(())
     }
 
@@ -2575,19 +2614,17 @@ assert json.loads(done["params"]["output"]) == [True, False]
 send(method="plugin.completed", params=dict(**identity, sequence=1,
     result=dict(status="completed", summary="done", stop_reason="completed")))
 "#;
-        tokio::time::timeout(Duration::from_secs(30), run_worktree_plugin(plugin)).await??;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_worktree_plugin(plugin, fixture_agent()),
+        )
+        .await??;
         Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn run_worktree_plugin(script: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    fn fixture_agent() -> Arc<dyn platform_contracts_agent::AgentRuntime> {
         use platform_contracts_agent::*;
-        use platform_contracts_sandbox::ProviderKind;
-        use platform_sandbox::{
-            quota::{InstanceManager, InstanceManagerConfig},
-            worktree::{WorktreeConfig, WorktreeProvider},
-            SqliteProviderInstanceLedger,
-        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Default)]
@@ -2754,6 +2791,21 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             }
         }
 
+        Arc::new(FixtureAgent::default())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn run_worktree_plugin(
+        script: &str,
+        runtime: Arc<dyn platform_contracts_agent::AgentRuntime>,
+    ) -> Result<(tempfile::TempDir, PathBuf)> {
+        use platform_contracts_sandbox::ProviderKind;
+        use platform_sandbox::{
+            quota::{InstanceManager, InstanceManagerConfig},
+            worktree::{WorktreeConfig, WorktreeProvider},
+            SqliteProviderInstanceLedger,
+        };
+
         let directory = tempfile::tempdir()?;
         let plugin = directory.path().join("fixture");
         let source = directory.path().join("source");
@@ -2807,7 +2859,6 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             ProviderKind("worktree".into()),
             InstanceManagerConfig::new(8),
         ));
-        let runtime = Arc::new(FixtureAgent::default());
         let grants: BTreeSet<_> = [
             Capability::PrepareRoot,
             Capability::RenewRunLease,
@@ -2883,6 +2934,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             "{:?}",
             result.failure
         );
+        assert_eq!(result.run.cleanup, CleanupStatus::Complete);
         Ok((directory, manager.run_directory(&id)?))
     }
 

@@ -600,7 +600,7 @@ class ManagedSearchTests(unittest.TestCase):
                 if profile == "memory-merge":
                     self.assertNotIn("author-step", [data.get("profile") for _, data in host.calls])
 
-    def _run_candidate_rejections(self, rejected):
+    def _run_candidate_rejections(self, rejected, *, max_concurrent=1):
         class Host(_RunMockHost):
             def agent_turn(self, *args, **kwargs):
                 key = kwargs["idempotency_key"]
@@ -616,6 +616,12 @@ class ManagedSearchTests(unittest.TestCase):
             def diff(self, *args, **kwargs):
                 raise ProtocolError("host RPC host.diff failed: -32603 rejected operation")
 
+            def snapshot(self, *args, **kwargs):
+                key = kwargs["idempotency_key"]
+                if key.endswith(":solution") and rejected.get(key.split(":")[1]) == "host.snapshot":
+                    raise ProtocolError("host RPC host.snapshot failed: -32602 state export rejected")
+                return super().snapshot(*args, **kwargs)
+
             def fork(self, *args, **kwargs):
                 key = kwargs["idempotency_key"]
                 if key.endswith(":score-fork") and rejected.get(key.split(":")[1]) == "host.fork":
@@ -629,17 +635,24 @@ class ManagedSearchTests(unittest.TestCase):
             params["search"].update(max_iters=0, branching=2)
             strategy = BenchmarkStrategy(Task(Path(directory) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
-                              managed_parameters={"max_concurrent": 1})
+                              managed_parameters={"max_concurrent": max_concurrent})
             host = run.host = Host()
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
                 run.run()
             self.assertEqual(host.branches, {"branch-root"})
-            stages = {"host.agent_turn": "solving", "host.fork": "scoring", "host.diff": "pending_score"}
+            stages = {"host.agent_turn": "solving", "host.fork": "scoring",
+                      "host.diff": "pending_score", "host.snapshot": "snapshotting"}
             self.assertEqual(
                 {n.node_id: n.stage for n in run.coordinator.root.children if n.failed},
                 {node: stages[method] for node, method in rejected.items()},
             )
             return events[-1]
+
+    def test_pipeline_scores_sibling_after_solution_snapshot_rejection(self):
+        terminal, payload = self._run_candidate_rejections({"root/c0": "host.snapshot"}, max_concurrent=2)
+        self.assertEqual(terminal, "plugin.completed")
+        self.assertEqual(payload["result"]["selected_candidate_id"], "root/c1")
+        self.assertEqual(payload["result"]["candidates"][0]["score"], 1.0)
 
     def test_candidate_rpc_rejection_keeps_scored_siblings(self):
         for method, rejected, selected in (
