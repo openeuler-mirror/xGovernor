@@ -190,7 +190,7 @@ impl DockerBackend {
             "exec",
             "-i",
             "--user",
-            super::TOOL_USER,
+            &self.config.tool_user,
             &self.container,
             "/usr/local/bin/python3",
             "-I",
@@ -202,9 +202,9 @@ impl DockerBackend {
         let hello = self.call(json!({"op":"hello"})).await?;
         if hello["protocol"] != HELPER_PROTOCOL
             || hello["exec_stdin"] != true
-            || hello["uid"] != 10001
+            || hello["uid"] != self.config.tool_uid()
         {
-            return Err(failure("incompatible Docker helper; rebuild the tool image or reinstall the bootstrap package"));
+            return Err(failure("incompatible Docker helper; the container must run it as the configured tool user; rebuild the tool image or reinstall the bootstrap package"));
         }
         let stat = self.stat(&self.workspace).await?;
         if stat.exists && stat.kind == Some(PathKind::Directory) {

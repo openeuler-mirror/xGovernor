@@ -277,9 +277,59 @@ xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 | --- | --- | --- |
 | `worktree` | 无 | 沿用本机用户权限、主目录和网络，拒绝离线或更强的隔离要求。 |
 | `e2b` | `e2b` 对象，见[示例](#添加-e2b)和[字段表](#e2b-配置) | 只有 E2B 支持[上传本机仓库](#本机工作区上传)，使用 `base` 模板。 |
-| `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | Docker 暂缓支持。配置后仍可触发预检，不支持上传本机仓库。 |
+| `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | 支持 `--task generic` 任务引用，不支持上传本机仓库。 |
 
 升级前，若配置中有 `e2b.opencode_executable` 或 `docker.opencode_executable`，请删除这些字段，否则配置校验会失败。
+
+#### Docker generic 任务
+
+显式选择 Docker 或自动选中 Docker 时，`generic` 任务默认要求容器隔离（`container`，与宿主机共享内核）。若请求显式要求 `sandbox`，则拒绝受理，不降低隔离等级。
+
+Docker 使用宿主机配置的 `backends[].docker.image`，任务中的 `tasks.generic.image` 不会覆盖它。任务配置仍提供工作目录、网络策略、仓库地址和完整提交号。镜像需提供 Python 3.11+ 和 Git，工作目录需包含 Git 仓库。离线运行时，仓库中必须已有目标提交。
+
+#### Docker 工具用户和资源限额
+
+在 `config.json` 的 `backends` 数组中配置 Docker。以下是一项后端配置，镜像名需换成本机实际使用的名称。
+
+```json
+{
+  "kind": "docker",
+  "driver": "own",
+  "docker": {
+    "image": "your-image:latest",
+    "tool_user": "1000:1000",
+    "cpus": 4,
+    "memory_mb": 8192,
+    "pids": 1024,
+    "max_containers": 8,
+    "disk_bytes": 21474836480,
+    "snapshot_max_count": 64,
+    "snapshot_max_bytes": 53687091200
+  }
+}
+```
+
+工具用户和下表字段均可省略。每个字段优先使用 JSON 中的值，省略或填 `null` 时读取同名大写环境变量（加前缀 `XGOVERNOR_DOCKER_`），两处都没设置时使用默认值。例如文件只设置 `cpus`，仍可通过 `XGOVERNOR_DOCKER_MEMORY_MB` 设置内存。合并后统一校验，非法值会报错。数值请使用 JSON 正整数。
+
+| 字段 | 用途 | 默认值 |
+| --- | --- | --- |
+| `cpus`、`memory_mb`、`pids` | 单容器 CPU 核数、内存（MB）、进程数 | 1、1024、128 |
+| `max_containers` | 最大容器数量 | 2 |
+| `disk_bytes`、`reserve_bytes` | 可写层限额、磁盘预留空间（字节） | 2 GiB、5 GiB |
+| `monitor_ms` | 资源监控间隔（毫秒） | 5000 |
+| `resource_ttl_secs`、`snapshot_ttl_secs` | 资源、快照存活时间（秒） | 各 86400 |
+| `snapshot_max_count`、`snapshot_max_bytes` | 快照数量和容量上限（字节） | 16、8 GiB |
+| `snapshot_timeout_ms` | 快照超时（毫秒） | 未设置 |
+| `timeout_ms`、`max_timeout_ms` | 默认和最大命令超时（毫秒），前者不能超过后者 | 未设置 |
+| `tool_file_bytes`、`output_bytes`、`search_entries` | 工具文件字节数、命令输出字节数、搜索条数上限 | 未设置 |
+
+xg-go 仍会启用快照。`export_max_bytes` 是独立的顶层交付限制，不属于 Docker 资源配置。
+
+通过 `tool_user` 或环境变量 `XGOVERNOR_DOCKER_TOOL_USER` 设置工具用户。默认值为 `10001:10001`。UID 和 GID 分别使用 1 至 10 位 ASCII 十进制数字，范围为 1 至 2147483647。建议使用与镜像中源码属主匹配的非特权用户，例如 `1000:1000`。初始化仍会遍历工作区，但只修改属主或属组不匹配的条目。
+
+配置文件和环境变量均不允许 UID 或 GID 为 0。容器初始化由 Docker Provider 单独管理。
+
+恢复快照时，工具用户必须与快照镜像记录的用户一致。若配置已更改，请恢复原配置后重试，或使用新配置重新创建快照。
 
 ### 任务与网络
 
@@ -291,7 +341,7 @@ MCTS 只接受 `generic` 任务，默认允许联网。
 
 | 字段 | 默认值或要求 |
 | --- | --- |
-| `image`、`working_directory` | 必填。镜像名中的 `{reference}` 代表任务实例，工作目录指运行环境里的路径。 |
+| `image`、`working_directory` | 必填。Docker 使用后端镜像，其他后端的任务镜像名中的 `{reference}` 代表任务实例，工作目录指运行环境里的路径。 |
 | `default_network_policy` | 默认 `allow_internet`，可设为 `offline`。请求里的 `config.network_policy` 优先。 |
 | `instances` | 默认 `{}`。按实例名填写 `repository` 和 `commit`。 |
 

@@ -283,26 +283,86 @@ impl Default for DockerLimits {
     }
 }
 
+/// Per-backend overrides. Missing fields inherit the corresponding host setting.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockerLimitOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_max_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_containers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_file_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_entries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_ttl_secs: Option<u64>,
+}
+
 impl DockerLimits {
     pub fn from_env() -> Result<Self, String> {
+        Self::from_env_with_overrides(&DockerLimitOverrides::default())
+    }
+
+    pub fn from_env_with_overrides(settings: &DockerLimitOverrides) -> Result<Self, String> {
         let mut limits = Self::default();
-        macro_rules! load {
-            ($($field:ident => $name:literal),*) => {
-                $(if let Some(value) = optional_env_number(concat!("XGOVERNOR_DOCKER_", $name))? {
-                    limits.$field = value;
-                })*
+        // Resolve each value before validation so a shadowed environment variable
+        // cannot invalidate a file setting or a related timeout.
+        macro_rules! resolve {
+            ($field:ident, $suffix:literal) => {
+                match settings.$field {
+                    Some(value) => Some(value),
+                    None => optional_env_number(concat!("XGOVERNOR_DOCKER_", $suffix))?,
+                }
             };
         }
-        load!(cpus=>"CPUS", memory_mb=>"MEMORY_MB", pids=>"PIDS", max_containers=>"MAX_CONTAINERS",
-            disk_bytes=>"DISK_BYTES", reserve_bytes=>"RESERVE_BYTES", monitor_ms=>"MONITOR_MS",
-            resource_ttl_secs=>"RESOURCE_TTL_SECS", snapshot_ttl_secs=>"SNAPSHOT_TTL_SECS",
-            snapshot_max_count=>"SNAPSHOT_MAX_COUNT", snapshot_max_bytes=>"SNAPSHOT_MAX_BYTES");
-        limits.search_entries = optional_env_number("XGOVERNOR_DOCKER_SEARCH_ENTRIES")?;
-        limits.file_bytes = optional_env_number("XGOVERNOR_DOCKER_TOOL_FILE_BYTES")?;
-        limits.output_bytes = optional_env_number("XGOVERNOR_DOCKER_OUTPUT_BYTES")?;
-        limits.timeout_ms = positive_env_number("XGOVERNOR_DOCKER_TIMEOUT_MS")?;
-        limits.max_timeout_ms = positive_env_number("XGOVERNOR_DOCKER_MAX_TIMEOUT_MS")?;
-        limits.snapshot_timeout_ms = positive_env_number("XGOVERNOR_DOCKER_SNAPSHOT_TIMEOUT_MS")?;
+        limits.snapshot_max_count =
+            resolve!(snapshot_max_count, "SNAPSHOT_MAX_COUNT").unwrap_or(limits.snapshot_max_count);
+        limits.snapshot_max_bytes =
+            resolve!(snapshot_max_bytes, "SNAPSHOT_MAX_BYTES").unwrap_or(limits.snapshot_max_bytes);
+        limits.snapshot_timeout_ms = resolve!(snapshot_timeout_ms, "SNAPSHOT_TIMEOUT_MS");
+        limits.cpus = resolve!(cpus, "CPUS").unwrap_or(limits.cpus);
+        limits.memory_mb = resolve!(memory_mb, "MEMORY_MB").unwrap_or(limits.memory_mb);
+        limits.pids = resolve!(pids, "PIDS").unwrap_or(limits.pids);
+        limits.max_containers =
+            resolve!(max_containers, "MAX_CONTAINERS").unwrap_or(limits.max_containers);
+        limits.timeout_ms = resolve!(timeout_ms, "TIMEOUT_MS");
+        limits.max_timeout_ms = resolve!(max_timeout_ms, "MAX_TIMEOUT_MS");
+        limits.file_bytes = resolve!(tool_file_bytes, "TOOL_FILE_BYTES");
+        limits.output_bytes = resolve!(output_bytes, "OUTPUT_BYTES");
+        limits.search_entries = resolve!(search_entries, "SEARCH_ENTRIES");
+        limits.disk_bytes = resolve!(disk_bytes, "DISK_BYTES").unwrap_or(limits.disk_bytes);
+        limits.reserve_bytes =
+            resolve!(reserve_bytes, "RESERVE_BYTES").unwrap_or(limits.reserve_bytes);
+        limits.monitor_ms = resolve!(monitor_ms, "MONITOR_MS").unwrap_or(limits.monitor_ms);
+        limits.resource_ttl_secs =
+            resolve!(resource_ttl_secs, "RESOURCE_TTL_SECS").unwrap_or(limits.resource_ttl_secs);
+        limits.snapshot_ttl_secs =
+            resolve!(snapshot_ttl_secs, "SNAPSHOT_TTL_SECS").unwrap_or(limits.snapshot_ttl_secs);
         limits.cgroup_parent = std::env::var("XGOVERNOR_DOCKER_CGROUP_PARENT").ok();
         limits.snapshot_enabled = match std::env::var("XGOVERNOR_DOCKER_SNAPSHOT_ENABLED")
             .ok()

@@ -202,7 +202,7 @@ impl DockerProvider {
                 "--change".into(),
                 format!("LABEL {SNAPSHOT}={}", r.id),
                 "--change".into(),
-                format!("USER {TOOL_USER}"),
+                format!("USER {}", self.config.tool_user),
                 r.source.clone(),
                 self.snapshot_tag(&r.id),
             ];
@@ -342,13 +342,19 @@ impl DockerProvider {
                 image["Config"]["Labels"][SNAPSHOT_EXPIRY] != expiry.to_string()
             })
             || r.image.as_ref().is_some_and(|id| image["Id"] != *id)
-            || image["Config"]["User"] != "10001:10001"
             || image["Config"]["WorkingDir"] != r.workspace_root
             || image["Config"]["Volumes"]
                 .as_object()
                 .is_some_and(|v| !v.is_empty())
         {
             return Err(invalid("snapshot image identity or policy mismatch"));
+        }
+        let user = &image["Config"]["User"];
+        if user != self.config.tool_user.as_str() {
+            return Err(invalid(format!(
+                "snapshot tool user mismatch: image user {user}, configured tool_user={}; restore with the original user or create a new snapshot",
+                self.config.tool_user
+            )));
         }
         Ok(())
     }
@@ -593,7 +599,7 @@ impl DockerProvider {
                     "exec",
                     "-i",
                     "--user",
-                    TOOL_USER,
+                    &self.config.tool_user,
                     id,
                     "/usr/local/bin/python3",
                     "-I",
@@ -611,7 +617,7 @@ impl DockerProvider {
             || v["ok"] != true
             || v["value"]["protocol"] != super::HELPER_PROTOCOL
             || v["value"]["exec_stdin"] != true
-            || v["value"]["uid"] != 10001
+            || v["value"]["uid"] != self.config.tool_uid()
         {
             return Err(invalid("snapshot helper handshake failed"));
         }
@@ -889,6 +895,7 @@ mod tests {
             socket: "/var/run/docker.sock".into(),
             image: "test:v2".into(),
             deployment: "snapshot-unit".into(),
+            tool_user: DEFAULT_TOOL_USER.into(),
             state_dir: path.into(),
             limits: DockerLimits::default(),
         }
@@ -987,6 +994,24 @@ mod tests {
             bad["Config"][field] = value;
             assert!(p.validate_snapshot_image(&r, &bad).is_err());
         }
+        // A snapshot must carry whichever tool user the host configured.
+        let mut custom = config(dir.path());
+        custom.tool_user = "1000:1000".into();
+        let custom_provider = DockerProvider::new(custom).unwrap();
+        let message = custom_provider
+            .validate_snapshot_image(&r, &image)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "snapshot tool user mismatch",
+            "10001:10001",
+            "tool_user=1000:1000",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        let mut owned = image.clone();
+        owned["Config"]["User"] = json!("1000:1000");
+        assert!(custom_provider.validate_snapshot_image(&r, &owned).is_ok());
         let mut custom = r.clone();
         custom.workspace_root = "/testbed".into();
         assert!(p.validate_snapshot_image(&custom, &image).is_err());
@@ -1017,5 +1042,52 @@ mod tests {
         assert!(!p.commit_confirmed(&r).unwrap());
         std::fs::write(&path, r#"{"exit_code":0}"#).unwrap();
         assert!(p.commit_confirmed(&r).unwrap());
+    }
+
+    #[tokio::test]
+    async fn snapshot_helper_handshake_follows_the_configured_tool_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("docker");
+        std::fs::write(
+            &cli,
+            format!(
+                r#"#!/bin/sh
+set -eu
+shift 2
+case "$1" in
+  exec) request=$(cat)
+        case "$request" in
+          *'"op":"hello"'*) echo '{{"ok":true,"value":{{"protocol":{protocol},"uid":1000,"exec_stdin":true}}}}' ;;
+          *) exit 1 ;;
+        esac ;;
+  *) exit 1 ;;
+esac
+"#,
+                protocol = super::HELPER_PROTOCOL
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut configured = config(dir.path());
+        configured.executable = cli.to_string_lossy().into_owned();
+        configured.tool_user = "1000:1000".into();
+        DockerProvider::new(configured.clone())
+            .unwrap()
+            .snapshot_health("container")
+            .await
+            .unwrap();
+        // The same helper answer must not pass for the stock owner.
+        let mut stock = configured;
+        stock.tool_user = DEFAULT_TOOL_USER.into();
+        let error = DockerProvider::new(stock)
+            .unwrap()
+            .snapshot_health("container")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("snapshot helper handshake failed"));
     }
 }

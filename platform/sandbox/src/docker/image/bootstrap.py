@@ -21,6 +21,17 @@ workspace.mkdir(parents=True, exist_ok=True)
 if not workspace.is_dir():
     raise ValueError('workspace is not a directory')
 
+# Tool processes run as this uid:gid; the provider passes the configured user.
+# Images owned by another user keep that owner instead of being copied to 10001.
+spec = sys.argv[2] if len(sys.argv) > 2 else '10001:10001'
+parts = spec.split(':')
+if len(parts) != 2 or not all(
+    part.isascii() and part.isdigit() and len(part) <= 10 and 0 < int(part) <= 2147483647
+    for part in parts
+):
+    raise ValueError('tool user must be decimal uid:gid, each in 1..2147483647')
+tool_uid, tool_gid = int(parts[0]), int(parts[1])
+
 for name in ('helper.py', 'command_tree.py'):
     helper = Path('/usr/local/lib/xgovernor') / name
     helper.parent.mkdir(parents=True, exist_ok=True)
@@ -48,6 +59,6 @@ for root in (workspace, home):
         paths.extend(Path(directory) / name for name in dirs + files)
     for path in paths:
         info = path.lstat()
-        if info.st_uid != 10001 or info.st_gid != 10001:
-            os.chown(path, 10001, 10001, follow_symlinks=False)
+        if info.st_uid != tool_uid or info.st_gid != tool_gid:
+            os.chown(path, tool_uid, tool_gid, follow_symlinks=False)
 print('xgovernor bootstrap complete')
