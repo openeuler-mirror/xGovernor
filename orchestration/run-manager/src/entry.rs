@@ -485,37 +485,6 @@ print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
 assert not sys.stdin.readline()
 "#;
 
-    fn e2b_fixture(path: &Path, mode: &str) -> Result<(Service, Configuration, StartRequest)> {
-        let executable = path.join("xiaoo");
-        fs::write(&executable, ACP_PROBE.replace("MODE", mode))?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-        fs::create_dir_all(path.join("algorithms/mcts"))?;
-        fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
-        let runs = path.join("runs");
-        let config: Configuration = serde_json::from_value(json!({
-            "runs_dir": runs, "algorithms_dir": path.join("algorithms"), "agent":"xiaoo",
-            "backends": [{"kind":"e2b","driver":"own","e2b":{
-                "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
-                "credential_ref":"env:NOT_NEEDED","timeout_secs":60
-            }}]
-        }))?;
-        let service = Service {
-            manager: RunManager::open(&runs, vec![])?,
-            configuration: path.join("config.json"),
-            executable: path.join("xg-go"),
-        };
-        let request: StartRequest = serde_json::from_value(json!({
-            "start_key":"selected-solver","goal":"repair","content":"",
-            "code_source":{"kind":"snapshot","state_id":"root"},
-            "config":{"network_policy":"offline",
-                "backend":{"selection":"auto"},"requirements":{"capabilities":[],
-                    "isolation":"none","joint_snapshots":false,"independent_branches":false},
-                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
-            "approval":{}
-        }))?;
-        Ok((service, config, request))
-    }
-
     #[test]
     fn profile_entry_points_and_limits() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -609,6 +578,37 @@ assert not sys.stdin.readline()
         assert!(!serde_json::to_string(&manager.request(&id)?)?.contains("private-next"));
         assert!(normalized().is_err());
         Ok(())
+    }
+
+    fn e2b_fixture(path: &Path, mode: &str) -> Result<(Service, Configuration, StartRequest)> {
+        let executable = path.join("xiaoo");
+        fs::write(&executable, ACP_PROBE.replace("MODE", mode))?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(path.join("algorithms/mcts"))?;
+        fs::write(path.join("algorithms/mcts/__main__.py"), "")?;
+        let runs = path.join("runs");
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir": runs, "algorithms_dir": path.join("algorithms"), "agent":"xiaoo",
+            "backends": [{"kind":"e2b","driver":"own","e2b":{
+                "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",
+                "credential_ref":"env:NOT_NEEDED","timeout_secs":60
+            }}]
+        }))?;
+        let service = Service {
+            manager: RunManager::open(&runs, vec![])?,
+            configuration: path.join("config.json"),
+            executable: path.join("xg-go"),
+        };
+        let request: StartRequest = serde_json::from_value(json!({
+            "start_key":"selected-solver","goal":"repair","content":"",
+            "code_source":{"kind":"snapshot","state_id":"root"},
+            "config":{"network_policy":"offline",
+                "backend":{"selection":"auto"},"requirements":{"capabilities":[],
+                    "isolation":"none","joint_snapshots":false,"independent_branches":false},
+                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
+            "approval":{}
+        }))?;
+        Ok((service, config, request))
     }
 
     #[tokio::test]
