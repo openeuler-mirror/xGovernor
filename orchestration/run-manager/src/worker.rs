@@ -16,7 +16,7 @@ use orchestration_contract::run::*;
 use platform_deployment::credential::{resolve_credential_ref, CredentialPurpose};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::config::Configuration;
@@ -110,29 +110,6 @@ pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
     secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
     secrets.dedup();
     secrets
-}
-
-fn redact_result_text(result: &mut Value, secrets: &[String]) {
-    fn scrub(value: Option<&mut Value>, secrets: &[String]) {
-        if let Some(Value::String(text)) = value {
-            *text = redact_text(std::mem::take(text), secrets);
-        }
-    }
-    for key in ["answer", "summary"] {
-        scrub(result.get_mut(key), secrets);
-    }
-    for (list, field) in [("candidates", "summary"), ("evidence", "content")] {
-        if let Some(Value::Array(items)) = result.get_mut(list) {
-            for item in items {
-                scrub(item.get_mut(field), secrets);
-            }
-        }
-    }
-    if let Some(Value::Array(items)) = result.get_mut("limitations") {
-        for item in items {
-            scrub(Some(item), secrets);
-        }
-    }
 }
 
 use crate::redaction::text as redact_text;
@@ -284,74 +261,7 @@ impl fmt::Display for InitializationTimeout {
 
 impl std::error::Error for InitializationTimeout {}
 
-struct EventValidator {
-    child: Child,
-    diagnostic: tokio::task::JoinHandle<Option<String>>,
-    idle: Duration,
-    input: Writer<ChildStdin>,
-    output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-}
-
-impl EventValidator {
-    fn start(
-        python: &std::path::Path,
-        directory: &std::path::Path,
-        idle: Duration,
-    ) -> Result<Self> {
-        let mut child = Command::new(python)
-            .args(["-I", "-u", "-m", "xgovernor_mcts.bridge.event_validator"])
-            .current_dir(directory)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stderr = child.stderr.take().ok_or("validator stderr unavailable")?;
-        let python = python.to_owned();
-        let diagnostic = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            let mut reader = stderr.take(STDERR_TAIL_BYTES as u64);
-            reader.read_to_end(&mut bytes).await.ok()?;
-            let _ = tokio::io::copy(reader.get_mut(), &mut tokio::io::sink()).await;
-            dependency_error(std::str::from_utf8(&bytes).ok()?, &python)
-        });
-        let input = child.stdin.take().ok_or("validator stdin unavailable")?;
-        let output =
-            BufReader::new(child.stdout.take().ok_or("validator stdout unavailable")?).lines();
-        Ok(Self {
-            child,
-            diagnostic,
-            idle,
-            input: Writer::new(input, idle),
-            output,
-        })
-    }
-
-    async fn validate(&mut self, value: &Value) -> Result<()> {
-        let result: Result<String> = tokio::select! {
-            result = async {
-                self.input.send(value).await?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(self.output.next_line().await?)
-            } => result.and_then(|line| line.ok_or("event validator exited".into())),
-            status = self.child.wait() => Err(format!("event validator exited: {}", status?).into()),
-        };
-        if result.is_err() {
-            if let Ok(Ok(Some(detail))) =
-                tokio::time::timeout(self.idle, &mut self.diagnostic).await
-            {
-                return Err(detail.into());
-            }
-        }
-        let line = result?;
-        let response: Value = serde_json::from_str(&line)?;
-        if response["valid"] != true {
-            return Err("algorithm event does not match MCTS events schema".into());
-        }
-        Ok(())
-    }
-}
+mod delivery;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Resources {
@@ -363,14 +273,8 @@ struct Resources {
     turn_jobs: BTreeSet<String>,
 }
 
-#[derive(Default)]
-struct Solution {
-    state: Option<String>,
-    closed: bool,
-}
-
 struct Worker<'a> {
-    solutions: BTreeMap<String, Solution>,
+    candidates: BTreeMap<String, candidates::SnapshotBinding>,
     // Private candidate diffs must not enter the optional backend recording.
     capture_backend: Arc<dyn ExecutionBackend>,
     message_selection: Option<Value>,
@@ -570,7 +474,7 @@ impl<'a> Worker<'a> {
         directory: PathBuf,
     ) -> Self {
         Self {
-            solutions: BTreeMap::new(),
+            candidates: BTreeMap::new(),
             capture_backend: backend.clone(),
             message_selection: None,
             manager,
@@ -830,68 +734,6 @@ impl<'a> Worker<'a> {
         }
     }
 
-    async fn reconcile_turn_receipts(&mut self) -> Result<()> {
-        let pending: Vec<_> = self
-            .resources
-            .operations
-            .values()
-            .filter(|operation| operation.method == "host.agent_turn")
-            .cloned()
-            .collect();
-        for operation in pending {
-            let key = operation.idempotency_key.clone();
-            let mut context = self.context();
-            context.timeout_ms = Some(CALL_MS);
-            let resolution = tokio::time::timeout(
-                Duration::from_millis(CALL_MS),
-                self.backend.reconcile(context, operation),
-            )
-            .await;
-            match resolution {
-                Ok(Ok(OperationResolution::Succeeded(MutationResult::AgentTurn(receipt)))) => {
-                    self.resources
-                        .jobs
-                        .entry(receipt.job_id.clone())
-                        .or_insert(false);
-                    self.resources.turn_jobs.insert(receipt.job_id);
-                }
-                Ok(Ok(OperationResolution::Rejected { .. })) => {}
-                _ => continue,
-            }
-            self.resources
-                .operations
-                .remove(&format!("host.agent_turn:{key}"));
-            self.persist().await?;
-        }
-        Ok(())
-    }
-
-    async fn collect_job_usage(&mut self, turns_only: bool) -> Result<()> {
-        let pending: Vec<_> = self
-            .resources
-            .jobs
-            .iter()
-            .filter(|(id, done)| !**done && (!turns_only || self.resources.turn_jobs.contains(*id)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in pending {
-            // Interrupted usage reconciliation can recover usage from durable jobs.
-            // Only the owning worker can publish the in-memory trace.
-            let state = if turns_only {
-                self.poll_job(&id).await
-            } else {
-                self.poll_job_with_trace(&id).await
-            };
-            let usage = match state {
-                Ok(Some(JobState::Completed(value))) => value.usage,
-                Ok(Some(JobState::Failed(value))) => value.usage,
-                _ => continue,
-            };
-            self.account_job(&id, &usage).await?;
-        }
-        Ok(())
-    }
-
     async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
         if let Some(model) = &self.request.config.opencode_model {
             // The fresh session already selects this model, but ACP may report
@@ -1129,16 +971,7 @@ impl<'a> Worker<'a> {
         send(input, json!({"jsonrpc":"2.0","id":"manager-initialize","method":"plugin.initialize","params":InitializeParams {
             plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
-        let mut validator = if self.request.config.algorithm.namespace == "mcts" {
-            Some(EventValidator::start(
-                &self.config.python_executable,
-                &self.directory,
-                Duration::from_millis(self.config.lease_ttl_ms),
-            )?)
-        } else {
-            None
-        };
-        let secrets = self.manager.secrets.clone();
+        let mut event_schema = self.request.config.algorithm.schema.clone();
         let mut initialized = false;
         let mut started = false;
         let mut tick = tokio::time::interval(CONTROL_POLL_INTERVAL);
@@ -1183,7 +1016,7 @@ impl<'a> Worker<'a> {
                         }
                         None if stop.is_some() => return Ok((RunStatus::Cancelled, stopped_result("user_cancelled"))),
                         None => {
-                            self.startup_exit = !initialized && validator.is_some();
+                            self.startup_exit = !initialized;
                             return Err("algorithm exited without a confirmed terminal".into());
                         }
                     };
@@ -1199,11 +1032,13 @@ impl<'a> Worker<'a> {
                     } else if value["id"] == "manager-initialize" && value.get("method").is_none() {
                         let receipt: InitializeResult = serde_json::from_value(value["result"].clone())?;
                         if initialized || receipt.api_version != API_VERSION || !receipt.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
+                        if let Some(schema) = receipt.event_schema {
+                            event_schema = schema;
+                        }
                         let start = StartParams {
                             plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or_else(|| self.run_id.clone(), |s| s.session_id.clone()),
                             turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_else(|| self.run_id.clone()),
                             root_state_id: self.root.clone(), goal: self.request.goal.clone(), content: self.request.content.clone(),
-                            search: SearchSize::from_config(&self.request.config)?,
                             granted_capabilities: capabilities.clone(),
                         };
                         send(input, json!({"jsonrpc":"2.0","id":"manager-start","method":"plugin.start","params":start})).await?;
@@ -1255,62 +1090,11 @@ impl<'a> Worker<'a> {
                             }
                         }
                     } else if let Some(method) = value["method"].as_str() {
-                        if !method.starts_with("plugin.") { return Err("unsupported algorithm notification".into()); }
                         let event: AlgorithmEvent = serde_json::from_value(value["params"].clone())?;
-                        if event.run_id != self.run_id || event.plugin_id != self.context().plugin_id { return Err("algorithm notification ownership mismatch".into()); }
-                        let summary = event.payload.get("summary").and_then(Value::as_str).unwrap_or("");
-                        let structured = summary.strip_prefix("mcts.event.v1 ");
-                        macro_rules! validated {
-                            ($validator:expr, $payload:expr) => {{
-                                tokio::select! {
-                                    biased;
-                                    cancelled = wait_for_user_cancel(self.manager, &self.run_id) => {
-                                        cancelled?;
-                                        return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
-                                    }
-                                    status = child.wait() => return Err(format!("algorithm exited during event validation: {}", status?).into()),
-                                    _ = tokio::time::sleep_until(deadline.into()), if !started => return Err(initialization_timeout(child).into()),
-                                    result = $validator.validate($payload) => result?,
-                                }
-                            }};
-                        }
-                        let payload = if self.request.config.algorithm.namespace == "mcts" {
-                            if let Some(encoded) = structured {
-                                let raw: Value = serde_json::from_str(encoded)?;
-                                validated!(validator.as_mut().ok_or("event validator unavailable")?, &raw);
-                                let payload: EventPayload = serde_json::from_value(raw)?;
-                                if !matches!(payload, EventPayload::Node { .. } | EventPayload::Score { .. }
-                                    | EventPayload::Selection { .. } | EventPayload::Artifact { .. }
-                                    | EventPayload::Extension { .. }) {
-                                    return Err("algorithm cannot emit lifecycle or execution events".into());
-                                }
-                                payload
-                            } else {
-                                EventPayload::Extension {
-                                    namespace: self.request.config.algorithm.namespace.clone(), version: "1".into(),
-                                    schema: "urn:xgovernor:mcts:events:1".into(),
-                                    name: method.into(), data: lifecycle_fields(method, &event.payload)?,
-                                }
-                            }
-                        } else {
-                            EventPayload::Extension {
-                                namespace: self.request.config.algorithm.namespace.clone(), version: self.request.config.algorithm.version.clone(), schema: self.request.config.algorithm.schema.clone(),
-                                name: method.into(), data: lifecycle_fields(method, &event.payload)?,
-                            }
-                        };
-                        if structured.is_none() {
-                            if let Some(validator) = validator.as_mut() {
-                                let raw = serde_json::to_value(&payload)?;
-                                validated!(validator, &raw);
-                            }
-                        }
-                        self.algorithm_event(event.sequence, payload).await?;
+                        self.notification(method, event, &event_schema).await?;
                         match method {
                             "plugin.completed" if stop.is_none() => {
-                                let mut result = value["params"]["result"].clone();
-                                if self.request.config.algorithm.namespace == "mcts" {
-                                    redact_result_text(&mut result, &secrets);
-                                }
+                                let result = value["params"]["result"].clone();
                                 let run_id = self.run_id.clone();
                                 return tokio::select! {
                                     cancelled = wait_for_user_cancel(self.manager, &run_id) => {
@@ -1345,268 +1129,45 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn add_usage(total: &mut Usage, usage: &BTreeMap<String, u64>) {
-        total.tokens = total.tokens.saturating_add(
-            usage
-                .get("total_tokens")
-                .copied()
-                .or_else(|| usage.get("tokens").copied())
-                .or_else(|| usage.get("observed_total_tokens").copied())
-                .unwrap_or_else(|| {
-                    usage
-                        .get("input_tokens")
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(usage.get("output_tokens").copied().unwrap_or(0))
-                }),
-        );
-        total.cost_microunits = total
-            .cost_microunits
-            .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
-    }
-
-    async fn account_job(&mut self, job: &str, usage: &BTreeMap<String, u64>) -> Result<bool> {
-        let known = usage.contains_key("total_tokens")
-            || usage.contains_key("tokens")
-            || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens"));
-        let incomplete = usage.contains_key("observed_total_tokens")
-            || (!known && self.resources.turn_jobs.contains(job));
-        if self.resources.jobs.get(job) == Some(&true) {
-            return Ok(incomplete);
-        }
-        let mut delta = Usage {
-            token_usage_incomplete: incomplete,
-            ..Usage::default()
-        };
-        Self::add_usage(&mut delta, usage);
-        let job_id = job.to_owned();
-        self.usage = self
-            .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta))
-            .await?;
-        self.resources.jobs.insert(job.into(), true);
-        self.persist().await?;
-        Ok(incomplete)
-    }
-
-    async fn poll_job(&self, job: &str) -> Result<Option<JobState>> {
-        let mut context = self.context();
-        context.timeout_ms = Some(100);
-        match tokio::time::timeout(
-            Duration::from_millis(100),
-            self.backend.wait_job(context, job),
-        )
-        .await
-        {
-            Ok(result) => Ok(Some(result?)),
-            Err(_) => Ok(None),
-        }
-    }
-
-    async fn poll_job_with_trace(&self, job: &str) -> Result<Option<JobState>> {
-        let mut state = self.poll_job(job).await?;
-        if self.resources.turn_jobs.contains(job) {
-            let trace = match &mut state {
-                Some(JobState::Completed(result)) => result.trace.take(),
-                Some(JobState::Failed(result)) => result.trace.take(),
-                _ => return Ok(state),
-            };
-            let job = job.to_owned();
-            self.ledger(move |manager, id| manager.record_turn_trace(id, &job, trace))
-                .await?;
-        }
-        Ok(state)
-    }
-
-    async fn jobs(&mut self, input: &mut Writer<ChildStdin>) -> Result<()> {
-        let jobs: Vec<_> = self
-            .resources
-            .jobs
-            .iter()
-            .filter(|(_, done)| !**done)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for job in jobs {
-            if let Some(activity) = self.backend.take_turn_activity(&job) {
-                self.event(EventPayload::Extension {
-                    namespace: "agent".into(),
-                    name: "turn_activity".into(),
-                    version: "1".into(),
-                    schema: "urn:xgovernor:agent:turn-activity:1".into(),
-                    data: json!({"job_id": job, "model": activity.model, "tools": activity.tools}),
-                })
-                .await?;
-            }
-            let (method, payload, usage) = match self.poll_job_with_trace(&job).await? {
-                Some(JobState::Completed(value)) => (
-                    "host.job.completed",
-                    serde_json::to_value(&value)?,
-                    value.usage,
-                ),
-                Some(JobState::Failed(value)) => (
-                    "host.job.failed",
-                    serde_json::to_value(&value)?,
-                    value.usage,
-                ),
-                _ => continue,
-            };
-            let incomplete = self.account_job(&job, &usage).await?;
-            let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
-            if incomplete {
-                params.insert("token_usage_incomplete".into(), json!(true));
-            }
-            if params
-                .get("outcome")
-                .is_some_and(|outcome| outcome == "model_output_limit")
-            {
-                params.insert("truncated".into(), json!(true));
-            }
-            params.insert("run_id".into(), json!(self.run_id));
-            params.insert("job_id".into(), json!(job));
-            params.insert("sequence".into(), json!(2));
-            self.event(EventPayload::Execution {
-                method: method.into(),
-                branch_id: None,
-                job_id: Some(job),
-                status: "terminal".into(),
-            })
-            .await?;
-            send(
-                input,
-                json!({"jsonrpc":"2.0","method":method,"params":params}),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn algorithm_event(&mut self, sequence: u64, event: EventPayload) -> Result<()> {
-        let source = EventSource {
-            source: "algorithm".into(),
-            source_sequence: sequence,
-        };
-        let algorithm = &self.request.config.algorithm;
-        if algorithm.namespace != "mcts"
-            || !algorithm
-                .parameters
-                .get("task")
-                .is_some_and(|t| t["mode"] == "generic")
-        {
-            return self.record_event(source, event).await;
-        }
-        let key = |node: &str| format!("{}:{node}:solution", self.run_id);
-        if let EventPayload::Node {
-            node_id,
-            role,
-            status,
-            parents,
-        } = &event
-        {
-            if role == "solver"
-                && status == "running"
-                && !parents.is_empty()
-                && !matches!(node_id.as_str(), "" | "root" | "author")
-            {
-                self.solutions.entry(key(node_id)).or_default();
-            }
-        }
-        if let Some(node) = crate::store::scored_node(&event) {
-            self.solutions.entry(key(node)).or_default().closed = true;
-        }
-        let Some((node, state)) = crate::store::pending_identity(&event)? else {
-            return self.record_event(source, event).await;
-        };
-        if self
-            .ledger(move |m, id| m.has_algorithm_event(id, sequence))
-            .await?
-        {
-            // The normal append path still checks for a conflicting payload.
-            return self.record_event(source, event).await;
-        }
-        let solution = self
-            .solutions
-            .get_mut(&key(node))
-            .ok_or("unknown solver node")?;
-        if solution.closed
-            || state == self.root
-            || !self.resources.states.contains(state)
-            || solution.state.as_deref() != Some(state)
-        {
-            return Err("pending snapshot does not belong to this solver".into());
-        }
-        solution.closed = true;
-        let mut branch = None;
-        let id = self.run_id.clone();
-        let capture = if self.status().await? == RunStatus::Running {
-            tokio::select! {
-                cancelled = wait_for_user_cancel(self.manager, &id) =>
-                    cancelled.map(|_| PendingCapture::Omitted("cancelled")),
-                result = self.capture_pending(state, &mut branch) => result,
-            }
-        } else {
-            Ok(PendingCapture::Omitted("cancelled"))
-        };
-        let recorded = match capture {
-            Ok(capture) => {
-                self.ledger(move |m, id| m.record_pending(id, source, event, capture))
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Some(branch_id) = branch {
-            let mut context = self.mutation("pending-release");
-            context.call.timeout_ms = self.call_timeout("host.release");
-            let request = ReleaseRequest {
-                context: context.clone(),
-                branch_id: branch_id.clone(),
-            };
-            let backend = self.capture_backend.clone();
-            let released = self
-                .mutation_call("host.release", &context, &backend, backend.release(request))
-                .await?;
-            if released["released"] != true {
-                return Err("pending branch release not confirmed".into());
-            }
-            self.resources.branches.remove(&branch_id);
-            self.persist().await?;
-        }
-        recorded
-    }
-
-    async fn capture_pending(
+    async fn notification(
         &mut self,
-        state: &str,
-        branch: &mut Option<String>,
-    ) -> Result<PendingCapture> {
-        let mut context = self.mutation("pending");
-        context.call.timeout_ms = self.call_timeout("host.fork");
-        let backend = self.capture_backend.clone();
-        let inherit = !backend.capabilities().can_reset_history;
-        let request = self
-            .request
-            .config
-            .fork_request(context.clone(), state.into(), inherit);
-        let fork = match self
-            .mutation_call("host.fork", &context, &backend, backend.fork(request))
-            .await
+        method: &str,
+        event: AlgorithmEvent,
+        schema: &str,
+    ) -> Result<()> {
+        let algorithm = &self.request.config.algorithm;
+        if !method.starts_with("plugin.")
+            || event.run_id != self.run_id
+            || event.plugin_id != algorithm.namespace
         {
-            Ok(value) => serde_json::from_value::<Branch>(value)?,
-            Err(e) => match e.downcast_ref::<BackendError>() {
-                Some(BackendError::Rejected { .. }) => {
-                    return Ok(PendingCapture::Omitted("fork_failed"))
+            return Err("algorithm notification ownership mismatch".into());
+        }
+        let payload = match event.event {
+            Some(payload) => {
+                if method != "plugin.progress" || !event.payload.is_empty() {
+                    return Err("invalid structured progress".into());
                 }
-                _ => return Err(e),
+                match &payload {
+                    EventPayload::Lifecycle { .. } | EventPayload::Execution { .. } => {
+                        return Err("reserved run event".into());
+                    }
+                    EventPayload::Extension { namespace, .. } if namespace != &event.plugin_id => {
+                        return Err("extension namespace mismatch".into());
+                    }
+                    _ => payload,
+                }
+            }
+            None if event.candidate.is_some() => return Err("missing candidate event".into()),
+            None => EventPayload::Extension {
+                namespace: event.plugin_id,
+                version: algorithm.version.clone(),
+                schema: schema.into(),
+                name: method.into(),
+                data: lifecycle_fields(method, &event.payload)?,
             },
         };
-        let branch_id = branch.insert(fork.branch_id);
-        let timeout = self.call_timeout("host.diff");
-        let Ok(patch) = self
-            .product_patch(backend.as_ref(), branch_id, timeout)
+        self.algorithm_event(event.sequence, payload, event.candidate)
             .await
-        else {
-            return Ok(PendingCapture::Omitted("extraction_failed"));
-        };
-        let limit = self.config.export_max_bytes;
-        Ok(PendingCapture::check(patch, limit, &self.manager.secrets))
     }
 
     async fn dispatch(&mut self, value: &Value) -> Result<Value> {
@@ -1713,12 +1274,19 @@ impl<'a> Worker<'a> {
                     .await
             }
             "host.snapshot" => {
-                let snapshot = mutation!(SnapshotRequest, snapshot)?;
-                if let Some(solution) = params["idempotency_key"]
-                    .as_str()
-                    .and_then(|key| self.solutions.get_mut(key))
-                {
-                    solution.state = snapshot["state_id"].as_str().map(str::to_owned);
+                let HostSnapshotParams {
+                    request,
+                    candidate_id,
+                } = serde_json::from_value(params.clone())?;
+                let context = request.context.clone();
+                let snapshot = self
+                    .mutation_call(method, &context, &backend, backend.snapshot(request))
+                    .await?;
+                if let Some(id) = candidate_id {
+                    let state = snapshot["state_id"]
+                        .as_str()
+                        .ok_or("missing snapshot state")?;
+                    self.bind_snapshot(id, state)?;
                 }
                 Ok(snapshot)
             }
@@ -1741,10 +1309,12 @@ impl<'a> Worker<'a> {
                     return Err(format!("unknown field `{field}`").into());
                 }
                 let algorithm = &self.request.config.algorithm;
+                let roles = algorithm.parameters.get("roles").and_then(Value::as_object);
                 let options = params["profile"].as_str().and_then(|profile| {
-                    let roles = algorithm.parameters.get("roles")?;
-                    let selection = roles.get(profile).or(self.message_selection.as_ref());
-                    (algorithm.namespace == "mcts")
+                    let selection = roles
+                        .and_then(|r| r.get(profile))
+                        .or(self.message_selection.as_ref());
+                    (roles.is_some() || selection.is_some())
                         .then(|| json!({"profile":profile,"selection":selection}))
                 });
                 orchestration_backend_own::ROLE_OPTIONS
@@ -1782,243 +1352,358 @@ impl<'a> Worker<'a> {
         result
     }
 
-    async fn deliver(&mut self, mut value: Value) -> Result<(RunStatus, RunResult)> {
-        let mut result = RunResult {
-            changed_files: None,
-            summary: value["summary"]
-                .as_str()
-                .unwrap_or("algorithm completed")
-                .into(),
-            answer: value["answer"].as_str().unwrap_or("").into(),
-            stop_reason: value["stop_reason"].as_str().unwrap_or("completed").into(),
-            selected_candidate_id: value["selected_candidate_id"].as_str().map(Into::into),
-            artifacts: vec![
-                artifact("selection.json", "selection", "application/json"),
-                artifact("events.jsonl", "record", "application/x-ndjson"),
-            ],
-            continuation: None,
-            limitations: serde_json::from_value(value["limitations"].clone()).unwrap_or_default(),
-        };
-        let status = match self.deliver_artifacts(&value, &mut result).await {
-            Ok(()) => RunStatus::Completed,
-            Err(error) => {
-                let message = redact_text(
-                    format!("selected-result delivery failed: {error}"),
-                    &self.manager.secrets,
-                );
-                let failure = message.clone();
-                self.ledger(move |manager, id| manager.fail(id, failure))
-                    .await?;
-                result.limitations.push(message);
-                RunStatus::Failed
+}
+
+mod jobs {
+    use super::*;
+
+    impl Worker<'_> {
+        pub(super) async fn reconcile_turn_receipts(&mut self) -> Result<()> {
+            let pending: Vec<_> = self
+                .resources
+                .operations
+                .values()
+                .filter(|operation| operation.method == "host.agent_turn")
+                .cloned()
+                .collect();
+            for operation in pending {
+                let key = operation.idempotency_key.clone();
+                let mut context = self.context();
+                context.timeout_ms = Some(CALL_MS);
+                let resolution = tokio::time::timeout(
+                    Duration::from_millis(CALL_MS),
+                    self.backend.reconcile(context, operation),
+                )
+                .await;
+                match resolution {
+                    Ok(Ok(OperationResolution::Succeeded(MutationResult::AgentTurn(receipt)))) => {
+                        self.resources
+                            .jobs
+                            .entry(receipt.job_id.clone())
+                            .or_insert(false);
+                        self.resources.turn_jobs.insert(receipt.job_id);
+                    }
+                    Ok(Ok(OperationResolution::Rejected { .. })) => {}
+                    _ => continue,
+                }
+                self.resources
+                    .operations
+                    .remove(&format!("host.agent_turn:{key}"));
+                self.persist().await?;
             }
-        };
-        value["limitations"] = serde_json::to_value(&result.limitations)?;
-        self.write_json("selection.json", value).await?;
-        for reference in result.artifacts.clone() {
-            self.event(EventPayload::Artifact { reference }).await?;
+            Ok(())
         }
-        Ok((status, result))
+
+        pub(super) async fn collect_job_usage(&mut self, turns_only: bool) -> Result<()> {
+            let pending: Vec<_> = self
+                .resources
+                .jobs
+                .iter()
+                .filter(|(id, done)| {
+                    !**done && (!turns_only || self.resources.turn_jobs.contains(*id))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in pending {
+                // Interrupted usage reconciliation can recover usage from durable jobs.
+                // Only the owning worker can publish the in-memory trace.
+                let state = if turns_only {
+                    self.poll_job(&id).await
+                } else {
+                    self.poll_job_with_trace(&id).await
+                };
+                let usage = match state {
+                    Ok(Some(JobState::Completed(value))) => value.usage,
+                    Ok(Some(JobState::Failed(value))) => value.usage,
+                    _ => continue,
+                };
+                self.account_job(&id, &usage).await?;
+            }
+            Ok(())
+        }
+
+        fn add_usage(total: &mut Usage, usage: &BTreeMap<String, u64>) {
+            total.tokens = total.tokens.saturating_add(
+                usage
+                    .get("total_tokens")
+                    .copied()
+                    .or_else(|| usage.get("tokens").copied())
+                    .or_else(|| usage.get("observed_total_tokens").copied())
+                    .unwrap_or_else(|| {
+                        usage
+                            .get("input_tokens")
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(usage.get("output_tokens").copied().unwrap_or(0))
+                    }),
+            );
+            total.cost_microunits = total
+                .cost_microunits
+                .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
+        }
+
+        pub(super) async fn account_job(
+            &mut self,
+            job: &str,
+            usage: &BTreeMap<String, u64>,
+        ) -> Result<bool> {
+            let known = usage.contains_key("total_tokens")
+                || usage.contains_key("tokens")
+                || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens"));
+            let incomplete = usage.contains_key("observed_total_tokens")
+                || (!known && self.resources.turn_jobs.contains(job));
+            if self.resources.jobs.get(job) == Some(&true) {
+                return Ok(incomplete);
+            }
+            let mut delta = Usage {
+                token_usage_incomplete: incomplete,
+                ..Usage::default()
+            };
+            Self::add_usage(&mut delta, usage);
+            let job_id = job.to_owned();
+            self.usage = self
+                .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta))
+                .await?;
+            self.resources.jobs.insert(job.into(), true);
+            self.persist().await?;
+            Ok(incomplete)
+        }
+
+        async fn poll_job(&self, job: &str) -> Result<Option<JobState>> {
+            let mut context = self.context();
+            context.timeout_ms = Some(100);
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                self.backend.wait_job(context, job),
+            )
+            .await
+            {
+                Ok(result) => Ok(Some(result?)),
+                Err(_) => Ok(None),
+            }
+        }
+
+        async fn poll_job_with_trace(&self, job: &str) -> Result<Option<JobState>> {
+            let mut state = self.poll_job(job).await?;
+            if self.resources.turn_jobs.contains(job) {
+                let trace = match &mut state {
+                    Some(JobState::Completed(result)) => result.trace.take(),
+                    Some(JobState::Failed(result)) => result.trace.take(),
+                    _ => return Ok(state),
+                };
+                let job = job.to_owned();
+                self.ledger(move |manager, id| manager.record_turn_trace(id, &job, trace))
+                    .await?;
+            }
+            Ok(state)
+        }
+
+        pub(super) async fn jobs(&mut self, input: &mut Writer<ChildStdin>) -> Result<()> {
+            let jobs: Vec<_> = self
+                .resources
+                .jobs
+                .iter()
+                .filter(|(_, done)| !**done)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for job in jobs {
+                if let Some(activity) = self.backend.take_turn_activity(&job) {
+                    self.event(EventPayload::Extension {
+                        namespace: "agent".into(),
+                        name: "turn_activity".into(),
+                        version: "1".into(),
+                        schema: "urn:xgovernor:agent:turn-activity:1".into(),
+                        data: json!({"job_id": job, "model": activity.model, "tools": activity.tools}),
+                    })
+                    .await?;
+                }
+                let (method, payload, usage) = match self.poll_job_with_trace(&job).await? {
+                    Some(JobState::Completed(value)) => (
+                        "host.job.completed",
+                        serde_json::to_value(&value)?,
+                        value.usage,
+                    ),
+                    Some(JobState::Failed(value)) => (
+                        "host.job.failed",
+                        serde_json::to_value(&value)?,
+                        value.usage,
+                    ),
+                    _ => continue,
+                };
+                let incomplete = self.account_job(&job, &usage).await?;
+                let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
+                if incomplete {
+                    params.insert("token_usage_incomplete".into(), json!(true));
+                }
+                if params
+                    .get("outcome")
+                    .is_some_and(|outcome| outcome == "model_output_limit")
+                {
+                    params.insert("truncated".into(), json!(true));
+                }
+                params.insert("run_id".into(), json!(self.run_id));
+                params.insert("job_id".into(), json!(job));
+                params.insert("sequence".into(), json!(2));
+                self.event(EventPayload::Execution {
+                    method: method.into(),
+                    branch_id: None,
+                    job_id: Some(job),
+                    status: "terminal".into(),
+                })
+                .await?;
+                send(
+                    input,
+                    json!({"jsonrpc":"2.0","method":method,"params":params}),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+mod candidates {
+    use super::*;
+
+    pub(super) struct SnapshotBinding {
+        state: String,
+        submitted: bool,
     }
 
-    async fn deliver_artifacts(&mut self, value: &Value, result: &mut RunResult) -> Result<()> {
-        let branch = value["branch_id"]
-            .as_str()
-            .or_else(|| value["apply_plan"]["source_branch_id"].as_str());
-        let state = value["state_id"]
-            .as_str()
-            .or_else(|| value["apply_plan"]["state_id"].as_str());
-        let selected = if let Some(branch) = branch {
-            if !self.resources.branches.contains(branch) {
-                return Err("selected branch is not owned by run".into());
+    impl Worker<'_> {
+        pub(super) fn bind_snapshot(&mut self, id: String, state: &str) -> Result<()> {
+            if let Some(prior) = self.candidates.get(&id) {
+                return if prior.state == state {
+                    Ok(())
+                } else {
+                    Err("candidate already bound to another snapshot".into())
+                };
             }
-            Some(branch.to_owned())
-        } else if let Some(state) = state {
-            if !self.resources.states.contains(state) {
-                return Err("selected snapshot is not owned by run".into());
+            if id.is_empty()
+                || state.is_empty()
+                || state == self.root
+                || !self.resources.states.contains(state)
+                || self.candidates.values().any(|other| other.state == state)
+            {
+                return Err("invalid candidate snapshot".into());
             }
-            let context = self.mutation("selected");
+            self.candidates.insert(
+                id,
+                SnapshotBinding {
+                    state: state.into(),
+                    submitted: false,
+                },
+            );
+            Ok(())
+        }
+
+        pub(super) async fn algorithm_event(
+            &mut self,
+            sequence: u64,
+            event: EventPayload,
+            candidate: Option<CandidateUpdate>,
+        ) -> Result<()> {
+            let source = EventSource {
+                source: "algorithm".into(),
+                source_sequence: sequence,
+            };
+            let Some(update) = candidate else {
+                return self.record_event(source, event).await;
+            };
+            let binding = self
+                .candidates
+                .get_mut(&update.candidate_id)
+                .ok_or("unknown candidate")?;
+            if binding.state != update.state_ref {
+                return Err("candidate snapshot mismatch".into());
+            }
+            if update.status == CandidateStatus::Scored || binding.submitted {
+                // A retry must match both the event and its original candidate update.
+                return self
+                    .ledger(move |m, id| m.record_candidate(id, source, event, update, None))
+                    .await;
+            }
+            binding.submitted = true;
+            let state = &update.state_ref;
+            let mut branch = None;
+            let id = self.run_id.clone();
+            let capture = if self.status().await? == RunStatus::Running {
+                tokio::select! {
+                    cancelled = wait_for_user_cancel(self.manager, &id) =>
+                        cancelled.map(|_| PendingCapture::Omitted("cancelled")),
+                    result = self.capture_pending(state, &mut branch) => result,
+                }
+            } else {
+                Ok(PendingCapture::Omitted("cancelled"))
+            };
+            let recorded = match capture {
+                Ok(capture) => {
+                    self.ledger(move |m, id| {
+                        m.record_candidate(id, source, event, update, Some(capture))
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Some(branch_id) = branch {
+                let mut context = self.mutation("pending-release");
+                context.call.timeout_ms = self.call_timeout("host.release");
+                let request = ReleaseRequest {
+                    context: context.clone(),
+                    branch_id: branch_id.clone(),
+                };
+                let backend = self.capture_backend.clone();
+                let released = self
+                    .mutation_call("host.release", &context, &backend, backend.release(request))
+                    .await?;
+                if released["released"] != true {
+                    return Err("pending branch release not confirmed".into());
+                }
+                self.resources.branches.remove(&branch_id);
+                self.persist().await?;
+            }
+            recorded
+        }
+
+        async fn capture_pending(
+            &mut self,
+            state: &str,
+            branch: &mut Option<String>,
+        ) -> Result<PendingCapture> {
+            let mut context = self.mutation("pending");
+            context.call.timeout_ms = self.call_timeout("host.fork");
+            let backend = self.capture_backend.clone();
+            let inherit = !backend.capabilities().can_reset_history;
             let request = self
                 .request
                 .config
-                .fork_request(context.clone(), state.into(), true);
-            let backend = self.backend.clone();
-            let branch: Branch = serde_json::from_value(
-                self.mutation_call("host.fork", &context, &backend, backend.fork(request))
-                    .await?,
-            )?;
-            Some(branch.branch_id)
-        } else {
-            None
-        };
-        if let Some(branch_id) = selected {
-            let patch = self
-                .product_patch(self.backend.as_ref(), &branch_id, None)
-                .await?;
-            let path = self.directory.join("selected.patch");
-            let (changed_files, patch_complete) = self
-                .blocking(move || {
-                    let text = std::str::from_utf8(&patch)?;
-                    atomic_write(&path, &patch)?;
-                    let files = crate::application::statistics(&path);
-                    // Git numstat can silently skip a standalone Own Backend binary
-                    // summary in a mixed diff. Hunk content always has a prefix.
-                    let complete = text.is_empty()
-                        || (files.as_ref().is_some_and(|files| !files.is_empty())
-                            && !text.lines().any(|line| line.starts_with("Binary files ")));
-                    Ok((files, complete))
-                })
-                .await?;
-            result.changed_files = changed_files;
-            result
-                .artifacts
-                .push(artifact("selected.patch", "patch", "text/x-diff"));
-            let source = WorkspaceRef::Branch(branch_id);
-            let request = ExportWorkspaceRequest {
-                context: self.mutation("export"),
-                source,
-                run_directory: self.directory.to_string_lossy().into(),
-                path: "workspace.tar".into(),
-                max_bytes: self.config.export_max_bytes,
-                include_vcs_metadata: false,
-            };
-            let backend = self.backend.clone();
-            let exported = self
-                .mutation_call(
-                    "host.export_workspace",
-                    &request.context.clone(),
-                    &backend,
-                    backend.export_workspace(request),
-                )
-                .await;
-            match exported {
-                Ok(summary) => {
-                    self.write_json("workspace-summary.json", summary).await?;
-                    result.artifacts.push(artifact(
-                        "workspace.tar",
-                        "workspace",
-                        "application/x-tar",
-                    ));
-                }
-                Err(error) if export_too_large(error.as_ref()) => {
-                    if !patch_complete {
-                        return Err("workspace archive exceeds export_max_bytes and selected.patch cannot be verified as complete (binary summary or unparseable patch)".into());
+                .fork_request(context.clone(), state.into(), inherit);
+            let fork = match self
+                .mutation_call("host.fork", &context, &backend, backend.fork(request))
+                .await
+            {
+                Ok(value) => serde_json::from_value::<Branch>(value)?,
+                Err(e) => match e.downcast_ref::<BackendError>() {
+                    Some(BackendError::Rejected { .. }) => {
+                        return Ok(PendingCapture::Omitted("fork_failed"))
                     }
-                    result
-                        .limitations
-                        .push("workspace archive omitted: it exceeds export_max_bytes".into());
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    async fn product_patch(
-        &self,
-        backend: &dyn ExecutionBackend,
-        branch_id: &str,
-        timeout_ms: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        let patch = backend
-            .diff(DiffRequest {
-                context: CallContext {
-                    timeout_ms,
-                    ..self.context()
+                    _ => return Err(e),
                 },
-                branch_id: branch_id.into(),
-                base_state_id: self.root.clone(),
-            })
-            .await?;
-        self.filter_selected_patch(&patch.content).await
-    }
-
-    async fn filter_selected_patch(&self, patch: &str) -> Result<Vec<u8>> {
-        let algorithm = &self.request.config.algorithm;
-        let mode = if algorithm.namespace == "mcts" {
-            algorithm
-                .parameters
-                .get("task")
-                .and_then(|task| task.get("mode"))
-                .and_then(Value::as_str)
-        } else {
-            None
-        };
-        let mode = mode.or(match &self.request.code_source {
-            CodeSource::Task { task, .. } => Some(task.as_str()),
-            _ => None,
-        });
-        let mut command = Command::new(&self.config.python_executable);
-        command
-            .args(["-I", "-B", "-m", "xgovernor_tasks.common.patch_export"])
-            .args(mode)
-            .current_dir(&self.directory)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let mut input = child.stdin.take().ok_or("patch filter stdin unavailable")?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or("patch filter stderr unavailable")?;
-        let (write, output, stderr) = tokio::join!(
-            async move { input.write_all(patch.as_bytes()).await },
-            child.wait_with_output(),
-            async move {
-                let mut tail = StderrTail::default();
-                let mut chunk = [0; 4096];
-                loop {
-                    let size = stderr.read(&mut chunk).await?;
-                    if size == 0 {
-                        return Ok::<_, std::io::Error>(tail);
-                    }
-                    tail.push(&chunk[..size]);
-                }
-            },
-        );
-        let output = output?;
-        let stderr = stderr?;
-        if !output.status.success() {
-            let (tail, truncated) = stderr.diagnostic(&self.manager.secrets);
-            if let Some(detail) = dependency_error(&tail, &self.config.python_executable) {
-                return Err(std::io::Error::other(detail).into());
-            }
-            let mut detail = format!("task patch filter exited with {}", output.status);
-            if truncated {
-                detail.push_str(" (stderr truncated)");
-            }
-            if !tail.is_empty() {
-                detail.push_str("\n");
-                detail.push_str(&tail);
-            }
-            return Err(std::io::Error::other(detail).into());
+            };
+            let branch_id = branch.insert(fork.branch_id);
+            let timeout = self.call_timeout("host.diff");
+            let Ok(patch) = self
+                .product_patch(backend.as_ref(), branch_id, timeout)
+                .await
+            else {
+                return Ok(PendingCapture::Omitted("extraction_failed"));
+            };
+            let limit = self.config.export_max_bytes;
+            Ok(PendingCapture::check(patch, limit, &self.manager.secrets))
         }
-        write?;
-        Ok(output.stdout)
     }
 }
 
-fn artifact(id: &str, kind: &str, media_type: &str) -> ArtifactRef {
-    ArtifactRef {
-        artifact_id: id.into(),
-        kind: kind.into(),
-        media_type: media_type.into(),
-        expires_at: None,
-    }
-}
-fn export_too_large(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<BackendError>(),
-        Some(BackendError::Rejected {
-            code: ErrorCode::ExportTooLarge,
-            ..
-        })
-    )
-}
 async fn wait_for_user_cancel(manager: &RunManager, run_id: &str) -> Result<()> {
     let mut ticks = tokio::time::interval_at(
         tokio::time::Instant::now() + CONTROL_POLL_INTERVAL,
@@ -2072,6 +1757,7 @@ mod tests {
         pending_timeout: Option<u64>,
         pending_root: Option<Arc<tokio::sync::Notify>>,
         turn_recovery: Option<TurnRecovery>,
+        expected_role_options: Option<Value>,
         lease: Option<LeaseRenewals>,
         large_payloads: bool,
         archive_size: Option<u64>,
@@ -2105,10 +1791,13 @@ mod tests {
             BackendCapabilities {
                 capabilities: if self.lease.is_some() {
                     [Capability::RenewRunLease].into()
+                } else if self.expected_role_options.is_some() {
+                    [Capability::AgentTurn].into()
                 } else if self.large_payloads {
                     [
                         Capability::Fork,
                         Capability::FileRead,
+                        Capability::Snapshot,
                         Capability::FileWrite,
                         Capability::AgentTurn,
                     ]
@@ -2179,14 +1868,27 @@ mod tests {
         async fn fork(&self, request: ForkRequest) -> BackendResult<Branch> {
             if !self.large_payloads {
                 assert_eq!(request.context.call.timeout_ms, self.pending_timeout);
-                assert!(request.parent_state_id.ends_with(":solution"));
+                assert!(request.parent_state_id.starts_with("snapshot-"));
                 assert_eq!(request.network_policy, NetworkPolicy::Offline);
             }
             Ok(Branch {
-                branch_id: "fork".into(),
+                branch_id: if self.large_payloads && request.parent_state_id == "root" {
+                    "original".into()
+                } else {
+                    "fork".into()
+                },
             })
         }
         async fn agent_turn(&self, request: AgentTurnRequest) -> BackendResult<JobReceipt> {
+            if let Some(expected) = &self.expected_role_options {
+                orchestration_backend_own::ROLE_OPTIONS.with(|options| {
+                    assert_eq!(options.as_ref(), Some(expected));
+                });
+                return Ok(JobReceipt {
+                    job_id: "writer".into(),
+                    status: Accepted::Accepted,
+                });
+            }
             if self.large_payloads {
                 assert_eq!(
                     request.input,
@@ -2367,6 +2069,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile_without_roles_inherits_opencode_message_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let selection = json!({"model":"provider/model","reasoning":"high"});
+        let backend = Arc::new(TestBackend {
+            expected_role_options: Some(json!({"profile":"writer","selection":selection})),
+            ..Default::default()
+        });
+        let manager = RunManager::open(
+            root.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config = serde_json::from_value(json!({
+            "runs_dir":root.path(), "algorithms_dir":"unused",
+        }))?;
+        let id = manager.start_run(test_request("fixture"))?.run_id;
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            backend,
+            &id,
+            manager.run_directory(&id)?,
+        );
+        worker.message_selection = Some(selection);
+        worker.resources.branches.insert("work".into());
+        worker
+            .dispatch(&json!({"method":"host.agent_turn","params":{
+                "plugin_id":"fixture","run_id":id,"branch_id":"work","profile":"writer",
+                "input":"repair","idempotency_key":"write"
+            }}))
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_structured_notifications_are_rejected_before_persistence() -> Result<()> {
+        let (_dir, manager, config, id) = patch_fixture();
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            Arc::new(TestBackend::default()),
+            &id,
+            manager.run_directory(&id)?,
+        );
+        let progress = "plugin.progress";
+        let state = snapshot(&mut worker, "a", 1).await?;
+        let candidate = update("a", &state, CandidateStatus::Pending);
+        let node = json!({"type":"node","payload":{
+            "node_id":"a","parents":[],"role":"writer","status":"ready"
+        }});
+        let cases = [
+            (
+                progress,
+                json!({"event":{"type":"lifecycle","payload":{
+                    "status":"running","summary":"started","cleanup":"pending"
+                }}}),
+            ),
+            (
+                progress,
+                json!({"event":{"type":"execution","payload":{
+                    "method":"host.fork","status":"returned"
+                }}}),
+            ),
+            (
+                progress,
+                json!({"event":{"type":"extension","payload":{
+                    "namespace":"other","version":"1","schema":"v1","name":"step","data":{}
+                }}}),
+            ),
+            (progress, json!({"candidate":candidate})),
+            (progress, json!({"event":node,"summary":"ambiguous"})),
+            ("plugin.started", json!({"event":node})),
+        ];
+        for (index, (method, mut params)) in cases.into_iter().enumerate() {
+            let sequence = index as u64 + 1;
+            params["plugin_id"] = json!("mcts");
+            params["run_id"] = json!(id);
+            params["sequence"] = json!(sequence);
+            let event = serde_json::from_value(params.clone())?;
+            assert!(
+                worker.notification(method, event, "v1").await.is_err(),
+                "{method} {params}"
+            );
+            assert!(!manager.has_algorithm_event(&id, sequence)?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn missing_sqlite_reaches_the_run_failure_without_other_stderr() -> Result<()> {
         let root = tempfile::tempdir()?;
         let python = std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
@@ -2440,11 +2235,7 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
                 capabilities: backend.capabilities(),
             }],
         )?;
-        let mut request = test_request("fixture");
-        request.config.algorithm.parameters.extend([
-            ("max_iters".into(), json!(1)),
-            ("branching".into(), json!(1)),
-        ]);
+        let request = test_request("fixture");
         let id = manager.start_run(request)?.run_id;
         let config = serde_json::from_value(json!({
             "runs_dir":runs, "algorithms_dir":root.path(),
@@ -2475,18 +2266,14 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         Ok(())
     }
 
-    #[tokio::test]
-    async fn sdk_and_worker_deliver_large_messages_with_no_workload_limits() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let plugin = root.path().join("fixture");
+    async fn run_sdk_plugin(root: &Path, goal: String, body: &str) -> Result<(RunManager, String)> {
+        let plugin = root.join("fixture");
         std::fs::create_dir(&plugin)?;
         std::os::unix::fs::symlink(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
             plugin.join("xgovernor_sdk"),
         )?;
-        std::fs::write(
-            plugin.join("__main__.py"),
-            r#"
+        let start = r#"
 import json
 import os
 import sys
@@ -2501,12 +2288,89 @@ transport.send(result(init["id"], {"api_version": "mcts.rpc.v1", "plugin_version
     "required_host_capabilities": [], "optional_host_capabilities": []}, method="plugin.initialize"))
 start = transport.recv()
 params = start["params"]
-assert params["goal"] == "修" * 400_000
+assert "search" not in params
 assert json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())["request"]["goal"] == params["goal"]
 identity = {key: params[key] for key in ("plugin_id", "run_id")}
 transport.send(result(start["id"], {"run_id": params["run_id"], "status": "accepted"}, method="plugin.start"))
 host = RpcHostCapabilities(transport, **identity, granted=set(params["granted_capabilities"]))
 branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fork")["branch_id"]
+"#;
+        std::fs::write(plugin.join("__main__.py"), start.to_owned() + body)?;
+        let backend = Arc::new(TestBackend {
+            large_payloads: true,
+            ..Default::default()
+        });
+        let runs = root.join("runs");
+        let manager = RunManager::open(
+            &runs,
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let mut request = test_request("fixture");
+        request.goal = goal;
+        let id = manager.start_run(request)?.run_id;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":runs, "algorithms_dir":root,
+            "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
+        }))?;
+        execute(&manager, &config, backend, &id).await?;
+        let done = manager.result_run(ResultRequest { run_id: id.clone() })?;
+        assert_eq!(done.run.status, RunStatus::Completed, "{:?}", done.failure);
+        Ok((manager, id))
+    }
+
+    #[tokio::test]
+    async fn external_plugin_submits_candidates_without_search_parameters() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let body = r#"
+assert params["plugin_id"] == "fixture"
+for i, name in enumerate(["first", "second"]):
+    state = host.snapshot(branch, timeout_ms=None, idempotency_key=f"freeze-{i}", candidate_id=name)
+    candidate = {"candidate_id": name, "state_ref": state["state_id"], "status": "pending"}
+    transport.send(notification("plugin.progress", {**identity, "sequence": i+1, "candidate": candidate,
+        "event": {"type": "node", "payload": {"node_id": name, "role": "writer",
+                                              "parents": [], "status": "ready"}}}))
+transport.send(notification("plugin.progress", {**identity, "sequence": 3,
+    "candidate": {**candidate, "status": "scored"},
+    "event": {"type": "score", "payload": {"node_id": name, "metrics": {"cost": 2.5},
+                                           "evaluation_version": "cost-1"}}}))
+transport.send(notification("plugin.progress", {**identity, "sequence": 4,
+    "event": {"type": "selection", "payload": {"candidate_ids": [], "reason": "none eligible"}}}))
+transport.send(notification("plugin.progress", {**identity, "sequence": 5,
+    "event": {"type": "artifact", "payload": {"reference": {
+        "artifact_id": "report", "kind": "record", "media_type": "text/plain"}}}}))
+transport.send(notification("plugin.completed", {**identity, "sequence": 6, "result": {
+    "status": "completed", "answer": "token=private-answer", "summary": "password=private-answer", "stop_reason": "completed",
+    "selected_candidate_id": None, "candidates": [], "evidence": [], "apply_plan": None,
+    "limitations": [],
+}}))
+"#;
+        let (manager, id) = run_sdk_plugin(root.path(), "repair".into(), body).await?;
+        let directory = manager.run_directory(&id)?;
+        let events = std::fs::read_to_string(directory.join("events.jsonl"))?;
+        assert!(events.contains("none eligible"));
+        assert!(events.contains(r#""artifact_id":"report""#));
+        let selection = std::fs::read_to_string(directory.join("selection.json"))?;
+        assert!(selection.contains("password=[REDACTED]"));
+        assert!(!selection.contains("private-answer"));
+        assert!(!events.contains(r#""candidate":"#));
+        assert!(events.contains(r#""role":"writer""#));
+        assert!(events.contains(r#""cost":2.5"#));
+        let out = root.path().join("pending.json");
+        assert!(manager.export_pending(&id, "second", &out, None).is_err());
+        manager.export_pending(&id, "first", &out, None)?;
+        let saved: Value = serde_json::from_slice(&std::fs::read(out)?)?;
+        assert_eq!(saved["patch"], PRODUCT_PATCH);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sdk_and_worker_deliver_large_messages_with_no_workload_limits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let body = r#"
+assert params["goal"] == "修" * 400_000
 oracle = bytes([255]) * (800 * 1024)
 assert host.file_write(branch, "oracle", oracle, timeout_ms=None, idempotency_key="write-oracle") == len(oracle)
 assert host.file_read(branch, "oracle", timeout_ms=None) == oracle
@@ -2524,34 +2388,9 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
     "selected_candidate_id": None, "candidates": [], "evidence": [], "apply_plan": None,
     "limitations": [str(i) for i in range(10)],
 }}))
-"#,
-        )?;
-        let backend = Arc::new(TestBackend {
-            large_payloads: true,
-            ..Default::default()
-        });
-        let runs = root.path().join("runs");
-        let manager = RunManager::open(
-            &runs,
-            vec![BackendRegistration {
-                kind: BackendKind::E2b,
-                capabilities: backend.capabilities(),
-            }],
-        )?;
-        let mut request = test_request("fixture");
-        request.goal = "修".repeat(400_000);
-        request.config.algorithm.parameters.extend([
-            ("max_iters".into(), json!(1)),
-            ("branching".into(), json!(1)),
-        ]);
-        let id = manager.start_run(request)?.run_id;
-        let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":runs, "algorithms_dir":root.path(),
-            "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
-        }))?;
-        execute(&manager, &config, backend, &id).await?;
+"#;
+        let (manager, id) = run_sdk_plugin(root.path(), "修".repeat(400_000), body).await?;
         let done = manager.result_run(ResultRequest { run_id: id.clone() })?;
-        assert_eq!(done.run.status, RunStatus::Completed, "{:?}", done.failure);
         let result = done.result.unwrap();
         assert_eq!(result.answer, "答".repeat(400_000));
         assert_eq!(result.limitations.len(), 10);
@@ -3031,11 +2870,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 capabilities: backend.capabilities(),
             }],
         )?;
-        let mut request = test_request("fixture");
-        request.config.algorithm.parameters.extend([
-            ("max_iters".into(), json!(1)),
-            ("branching".into(), json!(1)),
-        ]);
+        let request = test_request("fixture");
         let id = manager.start_run(request)?.run_id;
         let config: Configuration = serde_json::from_value(json!({
             "runs_dir":runs, "algorithms_dir":root.path(), "record_execution":true
@@ -3115,7 +2950,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     #[test]
     fn long_runs_restore_the_projection_at_a_completed_page_boundary() -> Result<()> {
         use orchestration_contract::event::RunEvent;
-        use orchestration_mcp::{display::Settings, MAX_PAGE_SIZE};
+        use orchestration_query::{display::Settings, MAX_PAGE_SIZE};
 
         let root = tempfile::tempdir()?;
         let manager = RunManager::open(
@@ -3544,6 +3379,14 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         (directory, manager, config, run_id)
     }
 
+    fn update(node: &str, state: &str, status: CandidateStatus) -> CandidateUpdate {
+        CandidateUpdate {
+            candidate_id: node.into(),
+            state_ref: state.into(),
+            status,
+        }
+    }
+
     fn stage(node: &str, state: &str) -> EventPayload {
         EventPayload::Extension {
             namespace: "mcts".into(),
@@ -3555,18 +3398,12 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     }
 
     async fn snapshot(worker: &mut Worker<'_>, node: &str, seq: u64) -> Result<String> {
-        let event = EventPayload::Node {
-            node_id: node.into(),
-            role: "solver".into(),
-            status: "running".into(),
-            parents: vec!["root".into()],
-        };
-        worker.algorithm_event(seq, event).await?;
-        let key = format!("{}:{node}:solution", worker.run_id);
+        let key = format!("snapshot-{seq}");
         worker.resources.branches.insert(node.into());
         worker
             .dispatch(&json!({"method":"host.snapshot","params":{
-                "run_id":worker.run_id,"plugin_id":"mcts","branch_id":node,"idempotency_key":key
+                "run_id":worker.run_id,"plugin_id":"mcts","branch_id":node,"idempotency_key":key,
+                "candidate_id":node
             }}))
             .await?;
         Ok(key)
@@ -3588,7 +3425,13 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             );
             worker.root = "root".into();
             let state = snapshot(&mut worker, "root/c1", 1).await?;
-            worker.algorithm_event(2, stage("root/c1", &state)).await?;
+            worker
+                .algorithm_event(
+                    2,
+                    stage("root/c1", &state),
+                    Some(update("root/c1", &state, CandidateStatus::Pending)),
+                )
+                .await?;
             assert!(!worker.resources.branches.contains("fork"));
             assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
             unsafe { libc::raise(libc::SIGKILL) };
@@ -3634,13 +3477,52 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let a = snapshot(&mut w, "a", 1).await?;
         let b = snapshot(&mut w, "b", 2).await?;
         for node in ["root", "author", "b"] {
-            assert!(w.algorithm_event(3, stage(node, &a)).await.is_err());
+            assert!(w
+                .algorithm_event(
+                    3,
+                    stage(node, &a),
+                    Some(update(node, &a, CandidateStatus::Pending))
+                )
+                .await
+                .is_err());
         }
-        w.algorithm_event(3, stage("a", &a)).await?;
-        w.algorithm_event(4, stage("b", &b)).await?;
+        w.algorithm_event(
+            3,
+            stage("a", &a),
+            Some(update("a", &a, CandidateStatus::Pending)),
+        )
+        .await?;
+        w.algorithm_event(
+            4,
+            stage("b", &b),
+            Some(update("b", &b, CandidateStatus::Pending)),
+        )
+        .await?;
+        assert!(w
+            .algorithm_event(
+                3,
+                stage("a", &a),
+                Some(update("a", &a, CandidateStatus::Scored))
+            )
+            .await
+            .is_err());
+        assert!(w.bind_snapshot("a".into(), &b).is_err());
+        assert!(w.bind_snapshot("alias".into(), &b).is_err());
         let mutations = w.next_key;
-        w.algorithm_event(3, stage("a", &a)).await?;
-        assert!(w.algorithm_event(3, stage("b", &b)).await.is_err());
+        w.algorithm_event(
+            3,
+            stage("a", &a),
+            Some(update("a", &a, CandidateStatus::Pending)),
+        )
+        .await?;
+        assert!(w
+            .algorithm_event(
+                3,
+                stage("b", &b),
+                Some(update("b", &b, CandidateStatus::Pending))
+            )
+            .await
+            .is_err());
         let evaluation = EventPayload::Extension {
             namespace: "mcts".into(),
             version: "1".into(),
@@ -3648,8 +3530,18 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             name: "evaluation".into(),
             data: json!({"node_id":"a","purpose":"solver","score":0,"revision":0,"feedback":""}),
         };
-        w.algorithm_event(5, evaluation).await?;
-        w.algorithm_event(3, stage("a", &a)).await?;
+        w.algorithm_event(
+            5,
+            evaluation,
+            Some(update("a", &a, CandidateStatus::Scored)),
+        )
+        .await?;
+        w.algorithm_event(
+            3,
+            stage("a", &a),
+            Some(update("a", &a, CandidateStatus::Pending)),
+        )
+        .await?;
         assert_eq!(w.next_key, mutations);
         let db = rusqlite::Connection::open(dir.path().join("runs.sqlite"))?;
         let remaining: String = db.query_row(
@@ -3665,6 +3557,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 metrics: BTreeMap::new(),
                 evaluation_version: "v1".into(),
             },
+            Some(update("b", &b, CandidateStatus::Scored)),
         )
         .await?;
         manager.finish(&id, RunStatus::Failed, CleanupStatus::Complete, None)?;
@@ -3702,11 +3595,12 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             source_sequence: 1,
         };
         assert!(manager
-            .record_pending(
+            .record_candidate(
                 &id,
                 source,
                 stage("a", "s"),
-                PendingCapture::Omitted("empty")
+                update("a", "s", CandidateStatus::Pending),
+                Some(PendingCapture::Omitted("empty"))
             )
             .is_err());
         assert!(!manager.has_algorithm_event(&id, 1)?);

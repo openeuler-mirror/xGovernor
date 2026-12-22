@@ -1,4 +1,6 @@
 """Exercise MCTS with deterministic adapter and workspace scoring fixtures."""
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,9 +64,10 @@ def main():
         sequence += 1
         transport.send(notification(method, {**identity, "sequence": sequence, **payload}))
 
+    request = json.loads(Path(os.environ["XGOVERNOR_TASK_RUNTIME"]).read_text())["request"]
     executor = RunExecutor(
         params, transport, emit, strategy=Search(Task(), score, oracle=Path("unused-oracle")),
-        managed_parameters={"max_concurrent": 1},
+        managed_parameters={**request["config"]["algorithm"]["parameters"], "max_concurrent": 1},
     )
     executor.host.profile_prompt = lambda _: ""
     transport.send(result(start["id"], {

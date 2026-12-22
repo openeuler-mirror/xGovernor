@@ -8,7 +8,7 @@
       "namespace": "replay-sample",
       "version": "1",
       "schema": "urn:xgovernor:replay-sample:1",
-      "parameters": {"max_iters": 1, "branching": 1}
+      "parameters": {}
     },
     "backend": {"selection": "explicit", "backend": "e2b"},
     "network_policy": "offline",

@@ -118,10 +118,12 @@ def _branch_message(executor, job, node_id, *, query="", attempt=0, author_round
                        **({"stop_reason": reason} if (reason := _turn_stop(job)) else {}))
 
 
-def _evaluation(executor, task, node_id, purpose, revision, score, feedback):
+def _evaluation(executor, task, node_id, purpose, revision, score, feedback, *, candidate=None):
     checks = getattr(getattr(task, "spec", None), "evaluation_checks", None)
     executor.extension("evaluation", node_id=node_id, purpose=purpose, revision=revision,
-                       score=score, feedback=feedback, **({"checks": checks(feedback)} if checks else {}))
+                       score=score, feedback=feedback,
+                       **({"candidate": {**candidate, "status": "scored"}} if candidate else {}),
+                       **({"checks": checks(feedback)} if checks else {}))
 
 
 def _is_valid_python_source(data: bytes) -> bool:
@@ -954,14 +956,18 @@ class BenchmarkStrategy:
         # Snapshot the product immediately after the solver turn.  Destructive
         # benchmark evaluation happens on a fork of this immutable snapshot.
         child.stage = "snapshotting"
+        managed = getattr(executor, "managed_parameters", None) or {}
+        binding = {"candidate_id": child.node_id} if managed.get("task", {}).get("mode") == "generic" else {}
         with candidate_rpc("host.snapshot"):
             solution_snapshot = host.snapshot(
                 child.branch_id, timeout_ms=executor.operation_timeout_ms(),
-                idempotency_key=f"{executor.context.run_id}:{child.node_id}:solution",
+                idempotency_key=f"{executor.context.run_id}:{child.node_id}:solution", **binding,
             )
+        candidate = {**binding, "state_ref": solution_snapshot["state_id"]} if binding else None
         child.stage = "pending_score"
         executor.extension("node_stage", node_id=child.node_id, stage="pending_score",
-                           state_ref=solution_snapshot["state_id"])
+                           state_ref=solution_snapshot["state_id"],
+                           **({"candidate": {**candidate, "status": "pending"}} if candidate else {}))
         if child.stop_reason:
             with candidate_rpc("host.diff"):
                 patch = host.diff(
@@ -989,7 +995,8 @@ class BenchmarkStrategy:
             raise ValueError("benchmark scorer must return score in [0, 1]")
         executor.emit("plugin.progress", {"summary": f"Evaluated {child.node_id}: {score}"})
         passed = getattr(evaluation, "passed", None)
-        _evaluation(executor, self.task, child.node_id, "solver", current_version, float(score), str(evidence))
+        _evaluation(executor, self.task, child.node_id, "solver", current_version, float(score), str(evidence),
+                    candidate=candidate)
         if child.stop_reason and passed is not True:
             raise ExpansionFailed(f"Solver stopped with {child.stop_reason} and its deliverable did not pass evaluation")
         if not child.stop_reason and solver is None:
@@ -1019,6 +1026,8 @@ class RunExecutor:
         )
         self.strategy = strategy
         mp = DEFAULTS | (self.managed_parameters or {})
+        self.max_iters = mp["max_iters"]
+        self.branching = mp["branching"]
         self.max_concurrent = mp["max_concurrent"]
         self.search_policy = mp["search_policy"]
         self.scheduling_policy = str(mp.get("scheduling_policy", "auto"))
@@ -1201,15 +1210,17 @@ class RunExecutor:
     def emit(self, method, payload):
         self._emit(method, payload)
 
-    def event(self, kind, **payload):
+    def event(self, kind, *, candidate=None, **payload):
         if self.managed_parameters is not None:
-            self._emit("plugin.progress", {"summary": "mcts.event.v1 " + json.dumps(
-                {"type": kind, "payload": payload}, ensure_ascii=False, allow_nan=False)})
+            progress = {"event": {"type": kind, "payload": payload}}
+            if candidate is not None:
+                progress["candidate"] = candidate
+            self._emit("plugin.progress", progress)
 
-    def extension(self, name, **data):
+    def extension(self, name, *, candidate=None, **data):
         if name == "official_evaluation":
             data["tokens"] = self.tokens
-        self.event("extension", namespace="mcts", version="1",
+        self.event("extension", candidate=candidate, namespace=self.context.plugin_id, version="1",
                    schema="urn:xgovernor:mcts:events:1", name=name, data=data)
 
     def _official_target(self):
@@ -1502,8 +1513,8 @@ class RunExecutor:
             self.event("node", node_id="root", parents=[], role="root", status="prepared")
             self.coordinator = Coordinator(
                 root, host=self.host, run_context=self.context, step=self.step,
-                max_expansions=self.params["search"]["max_iters"] + 1,
-                branching=self.params["search"]["branching"],
+                max_expansions=self.max_iters + 1,
+                branching=self.branching,
                 max_concurrent=(self.max_concurrent
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.operation_timeout_ms(),

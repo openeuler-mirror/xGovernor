@@ -1,8 +1,172 @@
-//! Normalize command and tool inputs before calling the authorized run client.
-use crate::{encode, follow, result, RunAction, RunClient};
+//! Shared command, query and presentation models for run clients.
+pub mod display;
+pub mod follow;
+mod json;
+pub mod result;
+
+pub use self::json::UniqueJson;
+use async_trait::async_trait;
 use orchestration_contract::{execution::Failure, run::*};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunAction {
+    Command,
+    Follow,
+    Status,
+    Cancel,
+    Result,
+    List,
+}
+
+impl RunAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Command => "xg_go_command",
+            Self::Follow => "run_follow",
+            Self::Status => "run_status",
+            Self::Cancel => "run_cancel",
+            Self::Result => "run_result",
+            Self::List => "run_list",
+        }
+    }
+}
+
+/// The application owns admission, durable acceptance, cancellation and results.
+/// Start must return its receipt after acceptance, without waiting for execution.
+/// Errors must be safe for display to the invoking agent.
+#[async_trait]
+pub trait RunClient: Send + Sync {
+    /// Only local callers can use filesystem paths and the local result command.
+    fn local_runs_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+    async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, String> {
+        Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
+    }
+    async fn status(&self, request: StatusRequest) -> Result<StatusPage, String>;
+    async fn follow_checkpoint(
+        &self,
+        _run: &str,
+        _after: u64,
+        _layout: &display::Settings,
+    ) -> Result<Option<follow::Follow>, String> {
+        Ok(None)
+    }
+    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
+    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
+    async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
+        self.result(request).await.map(result_value)
+    }
+    async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
+}
+
+#[async_trait]
+pub trait Progress: Send {
+    async fn send(&mut self, message: String) -> Result<(), String>;
+}
+
+pub fn result_value(reply: ResultResponse) -> Value {
+    let mut value = encode(&reply);
+    if reply.result.is_some() && reply.failure.is_none() {
+        value["patch_message"] = follow::patch_line(&reply.run, &reply.patch_view, None).into();
+    }
+    value
+}
+
+fn encode<T: Serialize>(response: T) -> Value {
+    serde_json::to_value(response).expect("run responses serialize to JSON")
+}
+
+pub fn actions() -> [RunAction; 6] {
+    [
+        RunAction::Command,
+        RunAction::Status,
+        RunAction::Cancel,
+        RunAction::Result,
+        RunAction::List,
+        RunAction::Follow,
+    ]
+}
+
+pub fn start_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(build_start_schema)
+}
+
+fn build_start_schema() -> Value {
+    // Inline references because MCP clients differ in support for local $defs.
+    // Serde's tagged enums/defaults/options remain defined by the run contract.
+    let mut settings = schemars::gen::SchemaSettings::draft07();
+    settings.inline_subschemas = true;
+    let mut schema = serde_json::to_value(
+        settings
+            .into_generator()
+            .into_root_schema_for::<StartRequest>(),
+    )
+    .expect("run request schema serializes");
+    let config = &mut schema["properties"]["config"];
+    config["required"]
+        .as_array_mut()
+        .expect("run config schema lists required fields")
+        .retain(|field| {
+            !matches!(
+                field.as_str(),
+                Some("algorithm" | "backend" | "network_policy" | "requirements")
+            )
+        });
+    config["properties"]["algorithm"]["description"] =
+        json!("Full algorithm configuration. If supplied with --algorithm or algorithm_parameters, the corresponding values must agree.");
+    schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
+    schema["properties"]["prompt_profile"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Configured MCTS prompt profile name. Equivalent to --prompt-profile NAME; omit to use generic prompts."});
+    schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
+    fn close_objects(schema: &mut Value) {
+        if let Some(object) = schema.as_object_mut() {
+            if object.get("properties").is_some_and(Value::is_object) {
+                object.insert("additionalProperties".into(), json!(false));
+            }
+            object.values_mut().for_each(close_objects);
+        } else if let Some(items) = schema.as_array_mut() {
+            items.iter_mut().for_each(close_objects);
+        }
+    }
+    close_objects(&mut schema);
+    schema
+}
+
+pub fn validate_start_fields(request: &Value) -> Result<(), RunError> {
+    fn check(value: &Value, schema: &Value, path: &str) -> Result<(), RunError> {
+        if let Some(variants) = schema["oneOf"].as_array() {
+            if let Some(variant) = variants.iter().find(|variant| {
+                ["kind", "selection"].iter().any(|&tag| {
+                    variant["properties"][tag]["enum"]
+                        .as_array()
+                        .is_some_and(|options| options.contains(&value[tag]))
+                })
+            }) {
+                return check(value, variant, path);
+            }
+        }
+        if let (Some(object), Some(properties)) =
+            (value.as_object(), schema["properties"].as_object())
+        {
+            for (key, child) in object {
+                let field = format!("{path}.{key}");
+                let schema = properties.get(key).ok_or_else(|| {
+                    RunError::new(
+                        RunErrorCode::InvalidRequest,
+                        format!("unknown field {field}"),
+                    )
+                })?;
+                check(child, schema, &field)?;
+            }
+        }
+        Ok(())
+    }
+    check(request, start_schema(), "$")
+}
 
 pub const DEFAULT_LIMIT: u32 = 100;
 pub const MAX_PAGE_SIZE: u32 = 1000;
@@ -148,11 +312,11 @@ impl Query {
         self.execute_with_progress(client, wait, None).await
     }
 
-    pub(crate) async fn execute_with_progress(
+    pub async fn execute_with_progress(
         self,
         client: &impl RunClient,
         wait: bool,
-        progress: Option<crate::Progress>,
+        progress: Option<&mut dyn Progress>,
     ) -> Result<Value, RunError> {
         self.dispatch(client, wait, progress)
             .await
@@ -163,7 +327,7 @@ impl Query {
         self,
         client: &impl RunClient,
         wait: bool,
-        progress: Option<crate::Progress>,
+        progress: Option<&mut dyn Progress>,
     ) -> Result<Value, String> {
         match self {
             Self::Status(req, true) => follow::snapshot(client, req).await,

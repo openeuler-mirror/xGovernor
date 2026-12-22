@@ -280,6 +280,13 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
         source_sequence: 1,
     };
     manager.record_event(&id, source, event)?;
+    db.execute(
+        "UPDATE events SET event=json_set(event,'$.candidate',json(?1)) WHERE run_id=?2 AND source='algorithm'",
+        rusqlite::params![
+            json!({"candidate_id":"a","state_ref":"s","status":"pending"}).to_string(),
+            id
+        ],
+    )?;
     let hash = "63c3ee8ab0016400e29ceb296b0e255fb33bf11530835114f5fe6a306bde5687";
     db.execute(
         "INSERT INTO pending_candidates VALUES(?1,'a','s',1,11,?2,?3,NULL)",
@@ -328,8 +335,78 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
     );
     assert!(!export(11, "")?);
     fs::remove_file(&out)?;
+    db.execute("UPDATE pending_candidates SET state_ref='other'", [])?;
+    assert!(!export(11, "")?);
+    db.execute("UPDATE pending_candidates SET state_ref='s'", [])?;
     db.execute("UPDATE pending_candidates SET sha256='wrong'", [])?;
     assert!(!export(11, "")?);
     assert!(!out.exists());
+    Ok(())
+}
+
+#[test]
+fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_manager::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let root = tempfile::tempdir()?;
+    let (manager, id) = start(&root.path().join("runs"))?;
+    manager.finish(
+        &id,
+        RunStatus::Completed,
+        CleanupStatus::Complete,
+        Some(serde_json::from_value(json!({
+            "summary":"checked", "answer":"verified answer", "stop_reason":"completed",
+            "artifacts":[], "limitations":[],
+        }))?),
+    )?;
+    let config = root.path().join("config.json");
+    fs::write(
+        &config,
+        json!({"runs_dir":"runs","algorithms_dir":"unused"}).to_string(),
+    )?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_xg-go"));
+        cmd.arg("--config").arg(&config).env_remove("XG_GO_MCP_URL");
+        cmd
+    };
+    let mut server = command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut cursor = Value::Null;
+    let mut report = Value::Null;
+    for (index, verb) in ["status", "result", "follow"].into_iter().enumerate() {
+        writeln!(
+            server.stdin.as_mut().unwrap(),
+            "{}",
+            json!({
+                "jsonrpc":"2.0", "id":index, "method":"tools/call",
+                "params":{"name":format!("run_{verb}"),"arguments":{"run_id":id}}
+            })
+        )?;
+        let response: Value = serde_json::from_str(&replies.next().unwrap()?)?;
+        let reply = &response["result"];
+        assert_eq!(reply["isError"], false, "{reply}");
+        let value = &reply["structuredContent"]["result"];
+        if verb == "follow" {
+            assert_eq!(value["terminal"], true);
+            assert_eq!(value["next_sequence"], cursor);
+            assert_eq!(value["finished"], report);
+        } else {
+            let output = command().args([verb, &id, "--json"]).output()?;
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(&serde_json::from_slice::<Value>(&output.stdout)?, value);
+            if verb == "status" {
+                cursor = value["next_sequence"].clone();
+            } else {
+                report = reply["content"][0]["text"].clone();
+                assert!(report.as_str().unwrap().contains("verified answer"));
+            }
+        }
+    }
+    assert!(server.wait()?.success());
     Ok(())
 }

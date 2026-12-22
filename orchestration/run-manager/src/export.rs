@@ -62,14 +62,19 @@ pub(crate) fn pending(
         }
         .into());
     }
-    let event: orchestration_contract::event::RunEvent =
-        serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+    let stored: crate::store::StoredEvent = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+    let event = stored.event;
+    let binding = stored
+        .candidate
+        .ok_or("missing pending candidate binding")?;
     let state: String = row.get(0)?;
     let bytes: u64 = row.get(1)?;
     if event.run_id != run
         || event.source.source != "algorithm"
         || event.source.source_sequence != row.get::<_, u64>(6)?
-        || crate::store::pending_identity(&event.event)? != Some((node, &state))
+        || binding.candidate_id != node
+        || binding.state_ref != state
+        || binding.status != orchestration_contract::rpc::CandidateStatus::Pending
         || row.get::<_, u64>(2)? != bytes
         || bytes == 0
     {

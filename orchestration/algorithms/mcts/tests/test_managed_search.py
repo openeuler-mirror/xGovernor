@@ -148,11 +148,10 @@ class ManagedSearchTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             params = _params()
-            params["search"].update(max_iters=2, branching=2)
             params["granted_capabilities"].append("cancel_job")
             strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), score)
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
-                              managed_parameters={"max_concurrent": 4, "early_stop": True})
+                              managed_parameters={"max_iters": 2, "branching": 2, "max_concurrent": 4, "early_stop": True})
             host = run.host = Host()
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda r, t, f, **kw: f) as selector, \
                  patch.object(strategy, "ingest_memory", wraps=strategy.ingest_memory) as ingest:
@@ -180,9 +179,7 @@ class ManagedSearchTests(unittest.TestCase):
                 validator = load_validator()
                 extensions = []
                 for method, data in events:
-                    summary = data.get("summary", "")
-                    if summary.startswith("mcts.event.v1 "):
-                        event = json.loads(summary.removeprefix("mcts.event.v1 "))
+                    if event := data.get("event"):
                         validator.validate(event)
                         extensions.append(event["payload"])
                 stopped, = [p["data"] for p in extensions if p.get("name") == "search_stopped"]
@@ -233,7 +230,6 @@ class ManagedSearchTests(unittest.TestCase):
         params = _params()
         params["granted_capabilities"].append("diff")
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
-        params["search"].update(max_iters=max_iters, branching=branching)
         answer_file = "./answer.py"
         product = "answer = 42\n"
         solver_turns = 0
@@ -244,7 +240,7 @@ class ManagedSearchTests(unittest.TestCase):
             Path("config.json").write_text('{"goal":"[REDACTED]"}')
             Path("runtime.json").write_text(json.dumps({"request": {"config": {"algorithm": {
                 "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:run-config:1",
-                "parameters": {**params["search"], "max_concurrent": 1,
+                "parameters": {"max_iters": max_iters, "branching": branching, "max_concurrent": 1,
                                **options,
                                "task": {"mode": "generic", "arguments": {"goal": "match token=old"}}},
             }}}}))
@@ -273,8 +269,16 @@ class ManagedSearchTests(unittest.TestCase):
                     payload = message["params"]
                     if method == "plugin.failed":
                         self.fail(payload["failure"])
-                    if method == "plugin.progress" and payload["summary"].startswith("mcts.event.v1 "):
-                        event = json.loads(payload["summary"].removeprefix("mcts.event.v1 "))
+                    if method == "plugin.progress" and "event" in payload:
+                        event = payload["event"]
+                        detail = event["payload"]
+                        if detail.get("name") == "node_stage" and detail["data"]["stage"] == "pending_score":
+                            self.assertEqual(payload["candidate"], {
+                                "candidate_id": detail["data"]["node_id"],
+                                "state_ref": detail["data"]["state_ref"], "status": "pending",
+                            })
+                        if detail.get("name") == "evaluation" and detail["data"]["purpose"] == "solver":
+                            self.assertEqual(payload["candidate"]["status"], "scored")
                         if event["payload"].get("name") == "search_stopped":
                             schema = managed.SCHEMA_PATH.with_name("events-v1.schema.json")
                             jsonschema.validate(event, json.loads(schema.read_text()))
@@ -409,7 +413,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         def emit(method, data):
             events.append((method, data))
-            if '"stage": "fork_failed"' in data.get("summary", ""):
+            if data.get("event", {}).get("payload", {}).get("data", {}).get("stage") == "fork_failed":
                 first_rejection.set()
 
         def host_call(method, params, *, timeout):
@@ -431,11 +435,10 @@ class ManagedSearchTests(unittest.TestCase):
             return Expansion(float(child.node_id.endswith("2")), "checked", state_id=child.node_id)
 
         params = _params()
-        params["search"]["max_iters"] = 0
         strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
                                    oracle_ready=threading.Event(), expand=expand)
         run = RunExecutor(params, MockTransport(), emit, strategy=strategy,
-                          managed_parameters={"max_concurrent": max_concurrent})
+                          managed_parameters={"max_iters": 0, "max_concurrent": max_concurrent})
         with patch.object(run.host.peer, "call", side_effect=host_call):
             run.run()
         failed = {node.node_id for node in run.coordinator.root.children if node.failed}
@@ -450,7 +453,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         def emit(method, payload):
             events.append((method, payload))
-            if '"name": "turn_failed"' in payload.get("summary", ""):
+            if payload.get("event", {}).get("payload", {}).get("name") == "turn_failed":
                 first_failure.set()
 
         def expand(executor, parent, child, host):
@@ -461,10 +464,9 @@ class ManagedSearchTests(unittest.TestCase):
             raise HostJobFailed({"failure": {"code": "model", "message": f"{child.node_id} rejected\nprovider detail"}})
 
         params = _params()
-        params["search"]["max_iters"] = 0
         strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
                                    oracle_ready=threading.Event(), expand=expand)
-        run = RunExecutor(params, MockTransport(), emit, strategy=strategy, managed_parameters={})
+        run = RunExecutor(params, MockTransport(), emit, strategy=strategy, managed_parameters={"max_iters": 0})
         run.host = ScriptedHost()
         run.run()
 
@@ -557,10 +559,9 @@ class ManagedSearchTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             params = _params()
-            params["search"].update(max_iters=0, branching=1)
             strategy = BenchmarkStrategy(Task(Path(tmp) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
             run = RunExecutor(params, None, lambda m, d: events.append(m), strategy=strategy,
-                              managed_parameters={})
+                              managed_parameters={"max_iters": 0, "branching": 1})
             host = run.host = Host()
             # Keep the final batch open until the background job is running.
             record = run.record_completed
@@ -632,10 +633,9 @@ class ManagedSearchTests(unittest.TestCase):
             events = []
             params = _params()
             params["granted_capabilities"].append("diff")
-            params["search"].update(max_iters=0, branching=2)
             strategy = BenchmarkStrategy(Task(Path(directory) / "tests.py"), lambda *a, **kw: (1.0, "checked"))
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
-                              managed_parameters={"max_concurrent": max_concurrent})
+                              managed_parameters={"max_iters": 0, "branching": 2, "max_concurrent": max_concurrent})
             host = run.host = Host()
             with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
                 run.run()

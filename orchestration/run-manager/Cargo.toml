@@ -13,7 +13,7 @@ async-trait.workspace = true
 orchestration-contract = { path = "../contract" }
 orchestration-workspace-pack = { path = "../workspace-pack" }
 base64.workspace = true
-orchestration-mcp = { path = "../mcp" }
+orchestration-query = { path = "../contract/query" }
 orchestration-backend-own = { path = "../backends/own" }
 xg-opencode-acp = { path = "../../platform/agents/opencode-acp" }
 platform-agent-xiaoo = { path = "../../platform/agents/xiaoo" }

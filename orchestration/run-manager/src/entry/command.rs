@@ -6,10 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use orchestration_contract::run::*;
-use orchestration_mcp::{
-    query::{self, Query},
-    RunAction, RunClient,
-};
+use orchestration_query::{self as query, Query, RunAction, RunClient};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 

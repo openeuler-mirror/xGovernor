@@ -8,9 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
 use orchestration_contract::execution::{Capability, ForkRequest, ReclaimStatus, RunReclaimed};
-use orchestration_contract::rpc::HostForkParams;
+use orchestration_contract::rpc::{CandidateStatus, CandidateUpdate, HostForkParams};
 use orchestration_contract::run::*;
-use orchestration_mcp::{display::Settings, follow::Follow};
 use platform_contracts_agent::RuntimeTurnTrace;
 use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
@@ -23,12 +22,8 @@ use crate::config::{
 use crate::export::{self, PendingCapture};
 use crate::Result;
 
-const CHECKPOINT_INTERVAL: u64 = 1000;
+mod projection;
 const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
-
-fn read_follow(path: &Path) -> Result<Option<Follow>> {
-    Ok(export::read_optional_json(path)?.and_then(|value| serde_json::from_value(value).ok()))
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -603,81 +598,6 @@ impl RunManager {
         })
     }
 
-    pub fn follow_checkpoint(
-        &self,
-        run: &str,
-        after: u64,
-        layout: &Settings,
-    ) -> Result<Option<Follow>> {
-        self.read(run, |tx, record| {
-            let latest = after == u64::MAX;
-            let head: u64 = if latest {
-                tx.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
-                             [run], |row| row.get(0))?
-            } else {
-                after
-            };
-            let boundary = head - head % CHECKPOINT_INTERVAL;
-            let path = self.root.join(&record.summary.run_id).join(format!("follow-{boundary}.json"));
-            let (mut state, offset) = match read_follow(&path)? {
-                Some(state) => (state, boundary),
-                None if latest => (Follow::default(), 0),
-                None => return Ok(None),
-            };
-            if latest {
-                let mut forward = tx.prepare(
-                    "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence",
-                )?;
-                for row in forward.query_map(params![run, offset, head], |row| row.get::<_, String>(0))? {
-                    state.consume(crate::redaction::stored_event(&row?, &self.secrets)?);
-                }
-            }
-            let mut query = tx.prepare(
-                "SELECT event FROM events WHERE run_id=?1 AND sequence<=?2 ORDER BY sequence DESC",
-            )?;
-            for row in query.query_map(params![run, head], |row| row.get::<_, String>(0))? {
-                if state.prepend_history(
-                    crate::redaction::stored_event(&row?, &self.secrets)?,
-                    layout,
-                ) {
-                    break;
-                }
-            }
-            Ok(Some(state))
-        })
-    }
-
-    pub fn status_run(&self, request: StatusRequest) -> Result<StatusResponse> {
-        Ok(self.status_with_patch_limit(request, None)?.page)
-    }
-
-    pub fn status_with_patch_limit(
-        &self,
-        request: StatusRequest,
-        patch_limit: impl Into<Option<u64>>,
-    ) -> Result<orchestration_mcp::query::StatusPage> {
-        orchestration_mcp::validate_page_size(request.limit)?;
-        self.read(&request.run_id, |tx, record| {
-            let mut query = tx.prepare(
-                "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
-            )?;
-            let events = query.query_map(
-                params![request.run_id, request.after_sequence, u64::from(request.limit) + 1],
-                |row| row.get::<_, String>(0),
-            )?.map(|r| crate::redaction::stored_event(&r?, &self.secrets)).collect::<Result<Vec<_>>>()?;
-            let has_more = events.len() > request.limit as usize;
-            let events: Vec<_> = events.into_iter().take(request.limit as usize).collect();
-            let next_sequence = events.last().map_or(request.after_sequence, |event| event.sequence);
-            let patch_view = self.patch_metadata(record, patch_limit.into());
-            let run = orchestration_mcp::query::summary(&record.summary, record.failure.as_ref());
-            Ok(orchestration_mcp::query::StatusPage {
-                page: StatusResponse { run, patch_view, events, next_sequence, has_more },
-                algorithm: record.request.config.algorithm.namespace.clone(),
-                agent: record.solver_agent.as_ref().map(|a| a.kind.command().into()),
-            })
-        })
-    }
-
     pub fn cancel_with_config(
         &self,
         request: CancelRequest,
@@ -790,9 +710,7 @@ impl RunManager {
                         let patch = self.root.join(run_id).join("selected.patch");
                         let applied = crate::application::apply(path, &patch, &self.secrets);
                         if let Some(outcome) = &applied {
-                            result.summary.push('\n');
-                            let message = orchestration_mcp::follow::patch_message(outcome, None);
-                            result.summary.push_str(&message);
+                            projection::append_application(&mut result.summary, outcome);
                         }
                         record.summary.patch_application = applied;
                     } else {
@@ -1024,79 +942,6 @@ impl RunManager {
         export::write(output, &candidate)
     }
 
-    pub fn list_runs(&self, request: ListRequest) -> Result<ListResponse> {
-        self.list_runs_scoped(request, |_| Ok(true))
-    }
-
-    pub fn list_runs_scoped(
-        &self,
-        request: ListRequest,
-        allowed: impl FnMut(&RunSummary) -> Result<bool>,
-    ) -> Result<ListResponse> {
-        self.list_runs_ordered(request, allowed, false)
-    }
-
-    pub fn list_recent_runs(&self, request: ListRequest) -> Result<ListResponse> {
-        if request.cursor.is_some() {
-            let message = "--ids does not support --cursor";
-            return Err(RunError::new(RunErrorCode::InvalidRequest, message).into());
-        }
-        self.list_runs_ordered(request, |_| Ok(true), true)
-    }
-
-    fn list_runs_ordered(
-        &self,
-        request: ListRequest,
-        mut allowed: impl FnMut(&RunSummary) -> Result<bool>,
-        recent: bool,
-    ) -> Result<ListResponse> {
-        orchestration_mcp::validate_page_size(request.limit)?;
-        let Some(connection) = self.reader_if_present()? else {
-            return Ok(ListResponse {
-                runs: Vec::new(),
-                next_cursor: None,
-            });
-        };
-        let mut query = connection.prepare(if recent {
-            "SELECT id FROM runs WHERE id>?1 ORDER BY rowid DESC"
-        } else {
-            "SELECT id FROM runs WHERE id>?1 ORDER BY id"
-        })?;
-        let ids = query.query_map([request.cursor.as_deref().unwrap_or("")], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut runs = Vec::new();
-        let mut cursor = None;
-        for id in ids {
-            let run = self.read(&id?, |_, record| {
-                Ok(orchestration_mcp::query::summary(
-                    &record.summary,
-                    record.failure.as_ref(),
-                ))
-            })?;
-            if request.source_session_id.as_ref().is_some_and(|filter| {
-                run.source_session.as_ref().map(|s| &s.session_id) != Some(filter)
-            }) {
-                continue;
-            }
-            if !allowed(&run)? {
-                continue;
-            }
-            if runs.len() >= request.limit as usize {
-                cursor = runs.last().map(|r: &RunSummary| r.run_id.clone());
-                break;
-            }
-            runs.push(run);
-            if recent && runs.len() == request.limit as usize {
-                break;
-            }
-        }
-        Ok(ListResponse {
-            runs,
-            next_cursor: cursor,
-        })
-    }
-
     pub fn record_event(
         &self,
         run_id: &str,
@@ -1178,6 +1023,7 @@ impl RunManager {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn has_algorithm_event(&self, id: &str, sequence: u64) -> Result<bool> {
         self.read(id, |tx, _| Ok(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND source='algorithm' AND source_sequence=?2)",
@@ -1185,14 +1031,15 @@ impl RunManager {
         )?))
     }
 
-    pub(crate) fn record_pending(
+    pub(crate) fn record_candidate(
         &self,
         id: &str,
         source: EventSource,
         event: EventPayload,
-        capture: PendingCapture,
+        update: CandidateUpdate,
+        capture: Option<PendingCapture>,
     ) -> Result<()> {
-        self.record_worker_event(id, source, event, false, Some(capture))
+        self.record_worker_event(id, source, event, false, Some((update, capture)))
     }
 
     fn record_worker_event(
@@ -1201,7 +1048,7 @@ impl RunManager {
         source: EventSource,
         event: EventPayload,
         after_terminal: bool,
-        capture: Option<PendingCapture>,
+        candidate: Option<(CandidateUpdate, Option<PendingCapture>)>,
     ) -> Result<()> {
         let mut event = crate::redaction::payload(event, &self.secrets)?;
         crate::redaction::excerpt(&mut event);
@@ -1210,16 +1057,24 @@ impl RunManager {
             if terminal(record.summary.status) && !after_terminal {
                 return Err("run has terminated".into());
             }
-            let scored = scored_node(&event);
-            if source.source != "algorithm" || (capture.is_none() && scored.is_none()) {
+            let Some((update, capture)) = candidate else {
                 return append_event(tx, run_id, source, event).map(drop);
+            };
+            let node = &update.candidate_id;
+            let state = &update.state_ref;
+            if source.source != "algorithm"
+                || [node, state].iter().any(|id| {
+                    id.is_empty() || crate::redaction::text(id.to_string(), &self.secrets) != **id
+                })
+            {
+                return Err("invalid candidate identity".into());
             }
             // update commits lifecycle changes even if this callback fails.
             let pair = tx.savepoint()?;
-            if append_event(&pair, run_id, source.clone(), event.clone())? {
-                if let Some(capture) = capture {
-                    let (node, state) = pending_identity(&event)?.ok_or("invalid pending event")?;
-                    let seq = source.source_sequence;
+            let seq = source.source_sequence;
+            if append_with_candidate(&pair, run_id, source, event, Some(&update))? {
+                if update.status == CandidateStatus::Pending {
+                    let capture = capture.ok_or("missing candidate capture")?;
                     let (patch, digest, omission) = match capture {
                         PendingCapture::Patch(bytes, hash) => (Some(bytes), Some(hash), None),
                         PendingCapture::Omitted(reason) => (None, None, Some(reason)),
@@ -1230,11 +1085,11 @@ impl RunManager {
                          VALUES(?1,?2,?3,?4,length(?5),?6,?5,?7)",
                         params![run_id, node, state, seq, patch, digest, omission],
                     )?;
-                } else if let Some(node) = scored {
-                    pair.execute(
-                        "DELETE FROM pending_candidates WHERE run_id=?1 AND node_id=?2",
-                        params![run_id, node],
-                    )?;
+                } else if pair.execute(
+                    "DELETE FROM pending_candidates WHERE run_id=?1 AND node_id=?2 AND state_ref=?3",
+                    params![run_id, node, state],
+                )? != 1 {
+                    return Err("candidate snapshot is not pending".into());
                 }
             }
             pair.commit()?;
@@ -1394,105 +1249,6 @@ impl RunManager {
         self.project(&record.summary.run_id)?;
         outcome
     }
-
-    fn project(&self, id: &str) -> Result<()> {
-        let directory = self.root.join(id);
-        fs::create_dir_all(&directory)?;
-        let mut events = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(directory.join("events.jsonl"))?;
-        // Serialize publishers on the existing per-run event file. Load the
-        // snapshot after acquiring it so projections cannot move backwards.
-        loop {
-            if unsafe { libc::flock(events.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        let mut connection = self.reader_connection()?;
-        let tx = connection.transaction()?;
-        let mut record: Record = serde_json::from_str(&tx.query_row(
-            "SELECT record FROM runs WHERE id=?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        )?)?;
-        record.redact_diagnostics(&self.secrets);
-        let state_path = directory.join("state.json");
-        let previous = export::read_optional_json(&state_path)?.unwrap_or_default();
-        let projection = &previous["record"];
-        let config_path = directory.join("config.json");
-        if !config_path.is_file() {
-            let mut request = serde_json::to_value(&record.request)?;
-            crate::redaction::value(&mut request, &self.secrets);
-            atomic_json(&config_path, &request)?;
-        }
-        let usage = serde_json::to_value(&record.usage)?;
-        let result = serde_json::to_value(&record.result)?;
-        let failure = serde_json::to_value(&record.failure)?;
-        for (key, file, value) in [
-            ("usage", "usage.json", &usage),
-            ("result", "result.json", &result),
-            ("failure", "failure.json", &failure),
-        ] {
-            let path = directory.join(file);
-            if projection.get(key) != Some(value) || !path.is_file() {
-                atomic_json(&path, value)?;
-            }
-        }
-        let confirmed = projection["last_sequence"].as_u64().unwrap_or(0);
-        let last_sequence = project_events(&tx, &mut events, id, confirmed, &self.secrets)?;
-        let interval = CHECKPOINT_INTERVAL;
-        let boundary = last_sequence - last_sequence % interval;
-        if boundary != 0 {
-            let path = directory.join(format!("follow-{boundary}.json"));
-            if !path.exists() {
-                let previous = boundary - interval;
-                let checkpoint = read_follow(&directory.join(format!("follow-{previous}.json")))?;
-                let (mut state, offset) = match checkpoint {
-                    Some(state) => (state, previous),
-                    None => (Follow::default(), 0),
-                };
-                let mut recent = tx.prepare(
-                    "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence",
-                )?;
-                for row in recent
-                    .query_map(params![id, offset, boundary], |row| row.get::<_, String>(0))?
-                {
-                    let event = crate::redaction::stored_event(&row?, &self.secrets)?;
-                    let sequence = event.sequence;
-                    state.consume(event);
-                    if sequence % interval == 0 {
-                        atomic_json(&directory.join(format!("follow-{sequence}.json")), &state)?;
-                    }
-                }
-            }
-        }
-        let mut state = serde_json::to_value(&record.summary)?;
-        if let Some(mode) = record.worktree_isolation {
-            state["worktree_isolation"] = serde_json::to_value(mode)?;
-            state["worktree_read_only_paths"] =
-                serde_json::to_value(&record.worktree_read_only_paths)?;
-        }
-        state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
-        state["record"] = serde_json::json!({
-            "usage": record.usage.clone(),
-            "result": record.result,
-            "failure": record.failure,
-            "last_sequence": last_sequence,
-        });
-        if state != previous {
-            atomic_json(&state_path, &state)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
 }
 
 fn worker_vanished(record: &Record) -> bool {
@@ -1629,52 +1385,42 @@ fn append_lifecycle(tx: &Transaction<'_>, record: &Record) -> Result<()> {
     .map(drop)
 }
 
-fn mcts_data<'a>(event: &'a EventPayload, kind: &str) -> Option<&'a serde_json::Value> {
-    match event {
-        EventPayload::Extension {
-            namespace,
-            version,
-            name,
-            data,
-            ..
-        } if namespace == "mcts" && version == "1" && name == kind => Some(data),
-        _ => None,
-    }
-}
-
-pub(crate) fn pending_identity(event: &EventPayload) -> Result<Option<(&str, &str)>> {
-    let Some(data) = mcts_data(event, "node_stage").filter(|d| d["stage"] == "pending_score")
-    else {
-        return Ok(None);
-    };
-    let node = data["node_id"].as_str().ok_or("missing pending node")?;
-    let state = data["state_ref"]
-        .as_str()
-        .ok_or("missing pending snapshot")?;
-    Ok(Some((node, state)))
-}
-
-pub(crate) fn scored_node(event: &EventPayload) -> Option<&str> {
-    if let EventPayload::Score { node_id, .. } = event {
-        return Some(node_id);
-    }
-    let data = mcts_data(event, "evaluation").filter(|d| d["purpose"] == "solver")?;
-    data["node_id"].as_str()
-}
-
 fn append_event(
     tx: &Connection,
     id: &str,
     source: EventSource,
     payload: EventPayload,
 ) -> Result<bool> {
-    let prior: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-        "SELECT event FROM events WHERE run_id=?1 AND source=?2 AND source_sequence=?3",
-        params![id, source.source, source.source_sequence],
-        |r| r.get(0),
-    ))?;
+    append_with_candidate(tx, id, source, payload, None)
+}
+
+/// Keep candidate custody metadata private. Queries and file projections
+/// deserialize only the public RunEvent fields.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredEvent {
+    #[serde(flatten)]
+    pub event: RunEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateUpdate>,
+}
+
+fn append_with_candidate(
+    tx: &Connection,
+    id: &str,
+    source: EventSource,
+    payload: EventPayload,
+    candidate: Option<&CandidateUpdate>,
+) -> Result<bool> {
+    let prior: Option<String> = tx
+        .query_row(
+            "SELECT event FROM events WHERE run_id=?1 AND source=?2 AND source_sequence=?3",
+            params![id, source.source, source.source_sequence],
+            |r| r.get(0),
+        )
+        .optional()?;
     if let Some(json) = prior {
-        if serde_json::from_str::<RunEvent>(&json)?.event != payload {
+        let prior: StoredEvent = serde_json::from_str(&json)?;
+        if prior.candidate.as_ref() != candidate || prior.event.event != payload {
             return Err("event identity conflict".into());
         }
         return Ok(false);
@@ -1692,14 +1438,18 @@ fn append_event(
         timestamp,
         event: payload,
     };
+    let stored = StoredEvent {
+        event,
+        candidate: candidate.cloned(),
+    };
     tx.execute(
         "INSERT INTO events(run_id,sequence,source,source_sequence,event) VALUES(?1,?2,?3,?4,?5)",
         params![
             id,
             sequence,
-            event.source.source,
-            event.source.source_sequence,
-            serde_json::to_string(&event)?
+            stored.event.source.source,
+            stored.event.source.source_sequence,
+            serde_json::to_string(&stored)?
         ],
     )?;
     Ok(true)

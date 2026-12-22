@@ -52,8 +52,12 @@ class RpcHostCapabilities:
         validate_result(method, response["result"])
         return response["result"]
 
-    def snapshot(self, branch_id: str, *, timeout_ms: int | None, idempotency_key: str) -> dict[str, Any]:
-        return self._call("snapshot", "host.snapshot", {"timeout_ms": timeout_ms, "branch_id": branch_id, "idempotency_key": idempotency_key})
+    def snapshot(self, branch_id: str, *, timeout_ms: int | None, idempotency_key: str,
+                 candidate_id: str | None = None) -> dict[str, Any]:
+        params = {"timeout_ms": timeout_ms, "branch_id": branch_id, "idempotency_key": idempotency_key}
+        if candidate_id is not None:
+            params["candidate_id"] = candidate_id
+        return self._call("snapshot", "host.snapshot", params)
 
     def fork(
         self, parent_state_id: str, *, timeout_ms: int | None, idempotency_key: str,

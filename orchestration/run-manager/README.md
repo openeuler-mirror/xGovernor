@@ -99,13 +99,12 @@ preparation.
 The worker runs the algorithm in its
 private run directory, which contains the persisted startup configuration.
 
-MCTS structured events use the first-version `plugin.progress.summary` carrier:
-`mcts.event.v1 ` followed by a JSON event envelope. Before recording it, a
-run-owned validator process in the installed algorithm package strictly checks
-`resources/events-v1.schema.json`, including public payloads and MCTS extensions.
-Invalid envelopes fail execution before event persistence; they do not fall back
-to public events. Ordinary MCTS notifications are validated as extensions too.
-A dedicated event transport requires a future RPC protocol version.
+Plugins send either a text `summary` or a structured `event` in `plugin.progress`.
+The `event` field holds a `type` and a `payload` for a node, score, selection,
+artifact or plugin extension. The worker checks run and plugin ownership and
+rejects extensions outside the plugin's namespace. Lifecycle and execution
+events are reserved for the host. MCTS validates its events against its
+installed schema inside the plugin process before sending them.
 
 See [E2B settings](../../docs/configuration.md#e2b-配置) for image mappings.
 
@@ -132,10 +131,13 @@ See the [viewer format](../viewer/README.md#run-record).
 
 ## Unscored candidates
 
-For managed generic MCTS runs, the worker forks each pending solver snapshot
-to extract the cumulative product patch. This takes extra backend time and
-branch capacity. SQLite commits the patch or an omission reason with the
-`pending_score` event. A solver evaluation or score deletes the copy.
+To retain a candidate, supply `candidate_id` on `host.snapshot`. Send a
+`candidate` object alongside `plugin.progress.event` with the same
+`candidate_id`, the returned state ID as `state_ref`, and `status` set to
+`pending`. The worker forks the snapshot to extract the cumulative product
+patch. This takes extra backend time and branch capacity. SQLite commits the
+patch or an omission reason with the event. To remove the copy after scoring,
+send the same identity and snapshot with `status` set to `scored`.
 Unscored copies survive cancellation, interruption and backend reclamation
 until the run is deleted. Keep the database private.
 
