@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 mod operations;
 mod state;
 use operations::AcpOperations;
-pub use operations::TerminalLimits;
-pub use state::AcpStateTransfer;
+pub use operations::{TerminalLimits, ToolLimits};
+pub use state::{run_standalone, AcpStateTransfer, STANDALONE_TIMEOUT};
 
 pub type AcpCommand = Box<dyn Fn() -> Command + Send + Sync>;
 
@@ -133,7 +133,7 @@ impl Permissions for AcpPermissions {
 pub struct AcpRuntime<A> {
     defaults: OnceLock<Value>,
     agent: A,
-    limits: Result<TerminalLimits, RuntimeError>,
+    limits: Result<ToolLimits, RuntimeError>,
     redact: fn(String) -> String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
@@ -144,20 +144,20 @@ struct Session {
     options: Mutex<Vec<SessionConfigOption>>,
     redact: fn(String) -> String,
     reported_usage: fn(&PromptResponse) -> Option<(RuntimeUsage, bool)>,
+    stopping: AtomicBool,
+    process: Arc<crate::wire::Process>,
     client: Arc<Mutex<Client>>,
     operations: Arc<AcpOperations>,
 }
 
-impl<A> AcpRuntime<A> {
+impl<A: AcpAgent> AcpRuntime<A> {
     pub fn new(agent: A) -> Self {
-        Self::for_solver(agent, Ok(TerminalLimits::default()), |_| {
-            "[redacted]".into()
-        })
+        Self::for_solver(agent, Ok(ToolLimits::default()), |_| "[redacted]".into())
     }
 
     pub fn for_solver(
         agent: A,
-        limits: Result<TerminalLimits, RuntimeError>,
+        limits: Result<ToolLimits, RuntimeError>,
         redact: fn(String) -> String,
     ) -> Self {
         Self {
@@ -169,19 +169,45 @@ impl<A> AcpRuntime<A> {
         }
     }
 
+    fn restore(&self, state: &RuntimeStateSnapshot) -> Result<AcpStateTransfer, RuntimeError> {
+        let Some(transfer) = self.agent.state_transfer() else {
+            return Err(unsupported_state("state_import"));
+        };
+        state.validate(self.runtime_kind(), 1)?;
+        if state.state.is_null()
+            || matches!(transfer, AcpStateTransfer::Standalone) && !state.state.is_string()
+        {
+            return Err(state::invalid_state());
+        }
+        Ok(transfer)
+    }
+
     async fn session(&self, id: &str) -> Result<Arc<Session>, RuntimeError> {
-        self.sessions
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| RuntimeError::NotFound {
-                runtime_id: id.into(),
-            })
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(id).ok_or_else(|| RuntimeError::NotFound {
+            runtime_id: id.into(),
+        })?;
+        if session.stopping.load(Ordering::Acquire) {
+            return Err(unavailable("ACP process cleanup unconfirmed"));
+        }
+        Ok(session.clone())
     }
 }
 
 impl Session {
+    fn cancel(&self, id: Option<&str>) -> Result<(), RuntimeError> {
+        let active = self.operations.permissions.turn.lock().unwrap();
+        if let Some(turn) = active
+            .as_ref()
+            .filter(|turn| id.is_none_or(|id| id == turn.id))
+        {
+            let blocked = self.operations.backend.block_turn(&turn.id);
+            turn.cancel.cancel();
+            blocked.map_err(unavailable)?;
+        }
+        Ok(())
+    }
+
     async fn configure(&self, client: &mut Client, role: &Value) -> Result<(), RuntimeFailure> {
         use SessionConfigOptionCategory::{Model, ThoughtLevel};
         let mut options = self.options.lock().await;
@@ -267,20 +293,23 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         true
     }
 
+    async fn verify_restore_state(
+        &self,
+        _: &str,
+        state: &RuntimeStateSnapshot,
+        _: &DeploymentBinding,
+    ) -> Result<(), RuntimeError> {
+        self.restore(state).map(drop)
+    }
+
     async fn start(
         &self,
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
-        let state = if let Some(state) = &request.state {
-            let transfer = self
-                .agent
-                .state_transfer()
-                .ok_or_else(|| unsupported_state("state_import"))?;
-            state.validate(self.runtime_kind(), 1)?;
-            Some((transfer, &state.state))
-        } else {
-            None
+        let state = match &request.state {
+            Some(state) => Some((self.restore(state)?, &state.state)),
+            None => None,
         };
         let permissions = Arc::<AcpPermissions>::default();
         let operations = Arc::new(AcpOperations {
@@ -345,7 +374,11 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 (response.session_id, options)
             }
         };
-        self.sessions.lock().await.insert(
+        let mut sessions = self.sessions.lock().await;
+        if sessions.contains_key(&request.runtime_id) {
+            return Err(unavailable("ACP session already exists"));
+        }
+        sessions.insert(
             request.runtime_id,
             Arc::new(Session {
                 id,
@@ -353,6 +386,8 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 options: Mutex::new(options),
                 redact: self.redact,
                 reported_usage: A::reported_usage,
+                stopping: AtomicBool::new(false),
+                process: client.wire.process.clone(),
                 client: Arc::new(Mutex::new(client)),
                 operations,
             }),
@@ -373,21 +408,25 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         Ok(session
             .client
             .try_lock()
-            .map_or(true, |client| client.pid().is_some()))
+            .map_or(true, |mut client| client.alive()))
     }
 
     async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
-        self.cancel(RuntimeCancelRequest {
-            runtime_id: id.into(),
-            turn_id: None,
-        })
-        .await?;
-        let session = self.session(id).await?;
-        if !session.client.lock().await.terminate().await {
+        let Some(session) = self.sessions.lock().await.get(id).cloned() else {
+            return Err(RuntimeError::NotFound {
+                runtime_id: id.into(),
+            });
+        };
+        session.stopping.store(true, Ordering::Release);
+        let cancelled = session.cancel(None);
+        if !session.process.terminate().await {
             return Err(unavailable("ACP process cleanup unconfirmed"));
         }
-        self.sessions.lock().await.remove(id);
-        Ok(())
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+            sessions.remove(id);
+        }
+        cancelled
     }
 
     async fn submit_turn(
@@ -430,7 +469,16 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         let permissions = &session.operations.permissions;
         permissions.rejected.store(false, Ordering::Release);
         *permissions.turn.lock().unwrap() = Some(turn.clone());
-        let (events, receiver) = mpsc::channel(64);
+        // A slow event consumer must never stall ACP callbacks or cancellation.
+        let (events, mut pending) = mpsc::unbounded_channel();
+        let (output, receiver) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some(event) = pending.recv().await {
+                if output.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
         tokio::spawn(run_turn(session, client, turn, request.text, events));
         Ok(receiver)
     }
@@ -442,20 +490,9 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
     }
 
     async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
-        let session = self.session(&request.runtime_id).await?;
-        let active = session.operations.permissions.turn.lock().unwrap();
-        if let Some(turn) = active
-            .as_ref()
-            .filter(|turn| request.turn_id.as_ref().is_none_or(|id| id == &turn.id))
-        {
-            session
-                .operations
-                .backend
-                .block_turn(&turn.id)
-                .map_err(unavailable)?;
-            turn.cancel.cancel();
-        }
-        Ok(())
+        self.session(&request.runtime_id)
+            .await?
+            .cancel(request.turn_id.as_deref())
     }
 
     async fn export_state(&self, id: &str) -> Result<RuntimeStateSnapshot, RuntimeError> {
@@ -486,7 +523,7 @@ struct TurnUpdates {
 }
 
 impl TurnUpdates {
-    fn record(&mut self, update: SessionUpdate, events: &mpsc::Sender<RuntimeEvent>) {
+    fn record(&mut self, update: SessionUpdate, events: &mpsc::UnboundedSender<RuntimeEvent>) {
         use RuntimeToolActivityPhase::{Begin, End};
         use RuntimeToolActivityStatus::{Failed, Running, Succeeded};
         let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
@@ -509,7 +546,7 @@ impl TurnUpdates {
         let id = call.tool_call_id.to_string();
         let fields = call.fields;
         let publish = |phase, status, name| {
-            let _ = events.try_send(RuntimeEvent::ToolActivity {
+            let _ = events.send(RuntimeEvent::ToolActivity {
                 activity_id: id.clone(),
                 phase,
                 name,
@@ -550,7 +587,7 @@ async fn run_turn(
     mut client: OwnedMutexGuard<Client>,
     turn: ActiveTurn,
     input: String,
-    events: mpsc::Sender<RuntimeEvent>,
+    events: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     let mut updates = TurnUpdates::default();
     let reply = client
@@ -562,24 +599,26 @@ async fn run_turn(
         .await;
     let backend = &session.operations.backend;
     let cancelled = turn.cancel.is_cancelled();
+    let grace = client.cancel_grace;
+    let mut settled = true;
     if cancelled || reply.is_err() {
-        let _ = backend.cancel_turn(&turn.id).await;
+        let cancel = tokio::time::timeout(grace, backend.cancel_turn(&turn.id)).await;
+        settled = matches!(cancel, Ok(Ok(())));
     }
     session.operations.terminals.lock().await.clear();
-    let settled = backend.finish_turn(&turn.id).await.is_ok();
+    let finish = tokio::time::timeout(grace, backend.finish_turn(&turn.id)).await;
+    settled &= matches!(finish, Ok(Ok(())));
     let _ = session.operations.permissions.turn.lock().unwrap().take();
     if !settled {
         client.terminate().await;
     }
     let text = updates.text;
     if !text.is_empty() {
-        let _ = events
-            .send(RuntimeEvent::OutputDelta {
-                stream_id: "assistant".into(),
-                sequence: 1,
-                delta: text,
-            })
-            .await;
+        let _ = events.send(RuntimeEvent::OutputDelta {
+            stream_id: "assistant".into(),
+            sequence: 1,
+            delta: text,
+        });
     }
     let policy_rejected = settled
         && !cancelled
@@ -601,14 +640,12 @@ async fn run_turn(
         Err(_) => (Default::default(), Err("acp_prompt_failed")),
     };
     if !complete {
-        let _ = events
-            .send(RuntimeEvent::Extension {
-                namespace: "acp".into(),
-                payload: serde_json::json!({"kind":"usage_observation","status":"incomplete"}),
-            })
-            .await;
+        let _ = events.send(RuntimeEvent::Extension {
+            namespace: "acp".into(),
+            payload: serde_json::json!({"kind":"usage_observation","status":"incomplete"}),
+        });
     }
-    if !settled {
+    if !settled || (cancelled && reply.is_err()) {
         outcome = Err("operation_result_unknown");
     }
     let trace = Some(updates.trace.finish(outcome.is_ok()));
@@ -646,5 +683,8 @@ async fn run_turn(
             trace,
         },
     };
-    let _ = events.send(event).await;
+    let _ = events.send(event);
 }
+
+#[cfg(test)]
+mod tests;

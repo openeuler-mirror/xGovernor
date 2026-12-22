@@ -251,7 +251,11 @@ pub async fn verify_restore_request(
     state: Option<&RuntimeStateSnapshot>,
     binding: &platform_contracts_agent::DeploymentBinding,
 ) -> Result<(), RuntimeError> {
-    if let Some(state) = state.filter(|state| !state.state.is_null()) {
+    use platform_contracts_agent::RuntimeCapability::StateExport;
+    // Only stateless runtimes may use null to represent an empty history.
+    if let Some(state) =
+        state.filter(|s| !s.state.is_null() || runtime.capabilities().contains(&StateExport))
+    {
         runtime
             .verify_restore_state(runtime_id, state, binding)
             .await?;

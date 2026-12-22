@@ -13,7 +13,10 @@ use tokio_util::sync::CancellationToken;
 use wire::with_timeout;
 
 mod runtime;
-pub use runtime::{AcpAgent, AcpCommand, AcpRuntime, AcpStateTransfer, TerminalLimits};
+pub use runtime::{
+    run_standalone, AcpAgent, AcpCommand, AcpRuntime, AcpStateTransfer, TerminalLimits, ToolLimits,
+    STANDALONE_TIMEOUT,
+};
 mod receipt;
 mod wire;
 pub use receipt::{decode_prompt, prompt_outcome, TurnUsage};
@@ -82,6 +85,7 @@ type NotificationHandler = Box<dyn FnMut(&str, &str, &Value) + Send>;
 /// A client serializes session requests while servicing Agent operations and updates.
 pub struct Client {
     wire: Wire,
+    cancel_grace: Duration,
     operations: Arc<dyn Operations>,
     permissions: Arc<dyn Permissions>,
     capabilities: ClientCapabilities,
@@ -100,6 +104,7 @@ impl Client {
         wire.request_timeout = limits.request_timeout;
         Ok(Self {
             wire,
+            cancel_grace: Duration::from_secs(25),
             operations,
             permissions,
             capabilities: ClientCapabilities::default(),
@@ -109,6 +114,10 @@ impl Client {
 
     pub fn pid(&self) -> Option<u32> {
         self.wire.pid()
+    }
+
+    pub fn alive(&mut self) -> bool {
+        self.wire.alive()
     }
 
     pub async fn terminate(&mut self) -> bool {
@@ -233,11 +242,22 @@ impl Client {
         turn: Option<(&SessionId, &CancellationToken)>,
         update: impl FnMut(&Value) -> Result<(), Error>,
     ) -> Result<Value, Error> {
-        let result = with_timeout(
-            self.wire.request_timeout,
-            self.drive(method, params, turn, update),
-        )
-        .await;
+        let grace = self.cancel_grace;
+        let result = {
+            let request = with_timeout(
+                self.wire.request_timeout,
+                self.drive(method, params, turn, update),
+            );
+            tokio::pin!(request);
+            // Include blocked stdin writes, even the cancel notification itself.
+            tokio::select! {
+                biased;
+                _ = async { turn.unwrap().1.cancelled().await }, if turn.is_some() => {
+                    with_timeout(Some(grace), request).await
+                }
+                result = &mut request => result,
+            }
+        };
         self.wire.finish(result).await
     }
 

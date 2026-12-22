@@ -3,10 +3,22 @@ use crate::{
     schema::{LoadSessionRequest, NewSessionResponse, SessionConfigOption, SessionId},
     Client,
 };
+use platform_agent_support::{
+    process::{run_probe, ControlledChild, ProcessGroup},
+    redact::read_stderr,
+};
 use platform_contracts_agent::RuntimeError;
 use serde_json::{json, Value};
-use std::{io::Write, path::Path};
-use tokio::process::Command;
+use std::{
+    io::Write,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 pub enum AcpStateTransfer {
     Extension {
@@ -117,19 +129,66 @@ fn export_error(error: crate::Error) -> RuntimeError {
     }
 }
 
-async fn standalone(command: &mut Command) -> Result<String, RuntimeError> {
-    let output = command
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(unavailable)?;
-    if !output.status.success() {
-        return Err(unavailable("ACP standalone state transfer failed"));
+/// Fallback for standalone commands whose caller supplies no startup deadline.
+pub const STANDALONE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Drain pipes concurrently and confirm group cleanup before exposing the result.
+/// The caller must redact any diagnostics before reporting them.
+pub async fn run_standalone(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<(ExitStatus, Vec<u8>, String), RuntimeError> {
+    let timed_out = || RuntimeError::DeadlineExceeded {
+        message: "ACP standalone command timed out".into(),
+    };
+    if deadline <= Instant::now() {
+        return Err(timed_out());
     }
-    String::from_utf8(output.stdout).map_err(unavailable)
+    let stdin = input.map_or_else(Stdio::null, |_| Stdio::piped());
+    command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ControlledChild::spawn(command, ProcessGroup::Own).map_err(unavailable)?;
+    let mut output = Vec::new();
+    let mut stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdin = child.stdin.take();
+    let (status, _, _, diagnostic) = run_probe(
+        &mut child,
+        deadline,
+        async |child| {
+            tokio::try_join!(
+                child.wait(),
+                async {
+                    if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+                        pipe.write_all(bytes).await?;
+                    }
+                    Ok(())
+                },
+                stdout.read_to_end(&mut output),
+                read_stderr(stderr, &[]),
+            )
+        },
+        ControlledChild::reap_probe,
+    )
+    .await?
+    .map_err(|_| timed_out())?
+    .map_err(unavailable)?;
+    Ok((status, output, diagnostic))
 }
 
-fn invalid_state() -> RuntimeError {
+async fn standalone(command: &mut Command) -> Result<String, RuntimeError> {
+    let (status, output, _) =
+        run_standalone(command, None, Instant::now() + STANDALONE_TIMEOUT).await?;
+    if !status.success() {
+        return Err(unavailable("ACP standalone state transfer failed"));
+    }
+    String::from_utf8(output).map_err(unavailable)
+}
+
+pub(super) fn invalid_state() -> RuntimeError {
     RuntimeError::StateCorrupt {
         message: "invalid native ACP state".into(),
     }

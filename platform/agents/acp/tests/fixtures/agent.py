@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 
 
@@ -9,6 +10,12 @@ def send(**message):
 def update(session, text):
     send(method="session/update", params={"sessionId": session, "update": {
         "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+    }})
+
+
+def tool(call, status):
+    send(method="session/update", params={"sessionId": session, "update": {
+        "sessionUpdate": "tool_call", "toolCallId": str(call), "title": "read", "status": status,
     }})
 
 
@@ -27,6 +34,19 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert request["params"]["sessionId"] == session
+        if scenario == "ignore_cancel":
+            child = subprocess.Popen(["sleep", "60"])
+            tool(0, "in_progress")
+            continue
+        if scenario == "burst":
+            for i in range(128):
+                tool(i, "completed")
+            for line, marker in [(1, "read_lines=1"), (2, "tool_output_bytes=5")]:
+                send(id=line, method="fs/read_text_file",
+                     params={"sessionId": session, "path": "/input", "line": line, "limit": 10})
+                content = json.loads(sys.stdin.readline())["result"]["content"]
+                assert marker in content and "hidden" not in content
+                assert content.startswith("first\n" if line == 1 else "你\n")
         if scenario == "stream":
             for callback_id in ["first", 2]:
                 send(id=callback_id, method="fs/read_text_file",
@@ -51,6 +71,9 @@ for line in sys.stdin:
             continue
         result = {"stopReason": "end_turn"}
     elif method == "session/cancel":
+        if scenario == "ignore_cancel":
+            tool(0, "completed")
+            continue
         assert request["params"]["sessionId"] == "fixture" and pending is not None
         send(id=pending, result={"stopReason": "cancelled"})
         pending = None
@@ -59,3 +82,5 @@ for line in sys.stdin:
     else:
         raise AssertionError(method)
     send(id=request["id"], result=result)
+    if method == "session/new" and scenario == "exit":
+        sys.exit(1)

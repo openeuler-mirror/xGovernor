@@ -7,7 +7,7 @@ use std::{
 };
 
 use orchestration_contract::run::{RunError, RunErrorCode};
-use platform_agent_acp::{AcpRuntime, TerminalLimits};
+use platform_agent_acp::{AcpRuntime, TerminalLimits, ToolLimits};
 use platform_agent_xiaoo::XiaooRuntime;
 use platform_contracts_agent::{AgentRuntime, ExecutionFailureKind, RuntimeError};
 use platform_execution::{
@@ -152,11 +152,15 @@ pub(super) fn runtime(
     run: Option<&orchestration_contract::run::RunConfig>,
 ) -> Arc<dyn AgentRuntime> {
     let limits = limits.agent();
-    let terminal = limits
+    let tools = limits
         .with_tool_environment(|name| std::env::var_os(name))
-        .map(|limits| TerminalLimits {
-            timeout_ms: limits.command_timeout_ms(None),
-            output: limits.terminal_output_limit(),
+        .map(|limits| ToolLimits {
+            terminal: TerminalLimits {
+                timeout_ms: limits.command_timeout_ms(None),
+                output: limits.terminal_output_limit(),
+            },
+            read_lines: limits.read_lines,
+            tool_output_bytes: limits.tool_output_bytes,
         })
         .map_err(|message| RuntimeError::InvalidRequest {
             code: "invalid_tool_limits".into(),
@@ -180,11 +184,11 @@ pub(super) fn runtime(
                 Some(directory) => agent.with_run_directory(directory),
                 None => agent,
             };
-            Arc::new(AcpRuntime::for_solver(agent, terminal, agent_error))
+            Arc::new(AcpRuntime::for_solver(agent, tools, agent_error))
         }
         SolverAgentKind::Xiaoo => {
             let agent = XiaooRuntime::with_executable(&identity.executable).with_limits(limits);
-            Arc::new(AcpRuntime::for_solver(agent, terminal, agent_error))
+            Arc::new(AcpRuntime::for_solver(agent, tools, agent_error))
         }
     }
 }
