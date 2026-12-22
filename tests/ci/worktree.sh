@@ -19,6 +19,9 @@ case "${1:-}" in
             echo "The bwrap suite requires a Linux runner with user namespaces." >&2
             exit 1
         fi
+        # Exercise the installed toolchain directly, with no host Cargo cache in the sandbox.
+        export RUSTUP_HOME="$(rustup show home)"
+        test -d "$RUSTUP_HOME/toolchains"
         # The default admission test invokes the production probe and must succeed.
         cargo test --locked -p orchestration-run-manager --lib \
             -- --include-ignored bwrap_default_admission_and_recovery worktree_policy_is_pinned

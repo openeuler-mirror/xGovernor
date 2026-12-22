@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{ensure_directory, failure, invalid, io, overlaps, Result};
+use super::{ensure_directory, failure, invalid, io, overlaps, Result, WorktreeIsolation};
 
 pub(super) const PYTHON: &str = "/usr/bin/python3";
 pub(super) const HOST_PATH: &str = "/usr/bin:/bin";
@@ -24,6 +24,7 @@ const SYSTEM: &[&str] = &[
     "/etc/ld.so.conf.d",
     "/etc/pki/ca-trust",
     "/etc/pki/tls/certs",
+    "/etc/pki/tls/cert.pem",
     "/etc/pki/tls/openssl.cnf",
     "/etc/ssl/certs",
     "/etc/ssl/openssl.cnf",
@@ -38,7 +39,41 @@ const SYSTEM: &[&str] = &[
     "/var/lib/dpkg",
 ];
 
+impl WorktreeIsolation {
+    pub fn validate_read_only_paths(self, paths: &[PathBuf]) -> Result<()> {
+        if self == Self::None && !paths.is_empty() {
+            return Err(invalid("worktree.read_only_paths requires bwrap isolation"));
+        }
+        Ok(())
+    }
+
+    pub fn resolve_read_only_paths(self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        self.validate_read_only_paths(paths)?;
+        paths
+            .iter()
+            .map(|path| {
+                let expanded = match path.strip_prefix("~") {
+                    Ok(rest) => std::env::home_dir()
+                        .ok_or_else(|| invalid("read_only_paths: cannot resolve HOME"))?
+                        .join(rest),
+                    Err(_) => path.clone(),
+                };
+                if !expanded.is_absolute() {
+                    return Err(invalid(
+                        "read_only_paths requires absolute paths or ~/ paths",
+                    ));
+                }
+                expanded
+                    .canonicalize()
+                    .map_err(|e| invalid(format!("read_only_paths: {}: {e}", path.display())))
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Bwrap {
+    read_only: Vec<PathBuf>,
+    protected_dirs: Vec<PathBuf>,
     runs: PathBuf,
     pub(super) host_home: Option<PathBuf>,
     host_roots: Vec<PathBuf>,
@@ -51,6 +86,7 @@ enum Kind {
     PackageDatabase,
     Alias,
     Private,
+    External,
 }
 
 struct Mount {
@@ -124,21 +160,55 @@ fn existing_path(path: PathBuf) -> Result<Option<PathBuf>> {
     }
 }
 
+// A configured credential directory may not exist until its first use.
+// Resolve the existing prefix so its ancestors cannot be exposed in advance.
+fn protected_directory(path: &Path) -> Result<PathBuf> {
+    for parent in path.ancestors() {
+        if let Some(root) = existing_path(parent.into())? {
+            return Ok(root.join(path.strip_prefix(parent).unwrap()));
+        }
+    }
+    Err(invalid("missing protected directory root"))
+}
+
 impl Bwrap {
-    pub(super) fn new(runs: &Path, protected: &[PathBuf]) -> Result<Self> {
-        let mut paths = protected
-            .iter()
-            .map(|path| path.canonicalize().map_err(io))
-            .collect::<Result<Vec<_>>>()?;
+    pub(super) fn new(runs: &Path, protected: &[PathBuf], read_only: &[PathBuf]) -> Result<Self> {
+        let mut paths = Vec::new();
+        let mut protected_dirs = Vec::new();
+        for path in protected {
+            let resolved = existing_path(path.clone())?;
+            // Protect siblings of both a configured file and its symlink target.
+            if !read_only.is_empty() && !path.is_dir() {
+                for parent in [Some(path), resolved.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.parent())
+                {
+                    protected_dirs.push(protected_directory(parent)?);
+                }
+            }
+            paths.extend(resolved);
+        }
+        if !read_only.is_empty() {
+            if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+                protected_dirs.push(protected_directory(
+                    &std::path::absolute(cargo).map_err(io)?,
+                )?);
+            }
+        }
         let host_home = std::env::home_dir()
             .map(existing_path)
             .transpose()?
             .flatten();
         let mut host_roots = Vec::new();
         if let Some(home) = &host_home {
-            host_roots.push(home.clone());
+            if !read_only.is_empty() {
+                for name in [".cargo", ".local/share/opencode", ".netrc", ".docker"] {
+                    protected_dirs.push(protected_directory(&home.join(name))?);
+                }
+            }
             for name in [".xgovernor", ".config/xg-go"] {
-                host_roots.extend(existing_path(home.join(name))?);
+                host_roots.push(protected_directory(&home.join(name))?);
             }
             for name in [
                 ".config/xg-go/credentials",
@@ -148,14 +218,16 @@ impl Bwrap {
                 ".config/xiaoo",
                 ".config/opencode",
             ] {
-                paths.extend(existing_path(home.join(name))?);
+                paths.push(protected_directory(&home.join(name))?);
             }
         }
-        if let Some(data) = std::env::var_os("XGOVERNOR_DATA_DIR") {
-            host_roots.extend(existing_path(data.into())?);
+        if let Some(data) = std::env::var_os("XGOVERNOR_DATA_DIR").filter(|v| !v.is_empty()) {
+            host_roots.push(protected_directory(
+                &std::path::absolute(data).map_err(io)?,
+            )?);
         }
         let runs = runs.canonicalize().map_err(io)?;
-        if host_roots.contains(&runs) {
+        if host_roots.contains(&runs) || host_home.as_ref() == Some(&runs) {
             return Err(invalid(
                 "runs directory must be separate from host data and configuration roots",
             ));
@@ -163,6 +235,8 @@ impl Bwrap {
         Ok(Self {
             runs,
             protected: paths,
+            protected_dirs,
+            read_only: read_only.to_vec(),
             host_home,
             host_roots,
         })
@@ -247,6 +321,20 @@ impl Bwrap {
                 target: target.into(),
             });
         }
+        for path in &self.read_only {
+            // Recheck pinned names at exec as well as during the probe.
+            if path.canonicalize().map_err(io)? != *path || !(path.is_file() || path.is_dir()) {
+                return Err(invalid(format!(
+                    "invalid read_only_paths entry: {}",
+                    path.display()
+                )));
+            }
+            mounts.push(Mount {
+                kind: Kind::External,
+                source: path.clone(),
+                target: path.clone(),
+            });
+        }
         for (index, mount) in mounts.iter().enumerate() {
             let Mount {
                 source,
@@ -255,10 +343,20 @@ impl Bwrap {
             } = mount;
             let exposes_host = *kind != Kind::Private
                 && (overlaps(source, &self.runs)
-                    || self.host_roots.iter().any(|path| overlaps(source, path)));
+                    || self.host_roots.iter().any(|path| overlaps(source, path))
+                    || self.host_home.as_ref().is_some_and(|home| {
+                        home.starts_with(source)
+                            || (*kind != Kind::External && source.starts_with(home))
+                    }));
+            if *kind == Kind::External && self.protected_dirs.iter().any(|p| overlaps(source, p)) {
+                return Err(invalid(format!(
+                    "read_only_paths overlaps a configuration or credential directory: {}",
+                    source.display()
+                )));
+            }
             if exposes_host
                 || self.protected.iter().any(|path| overlaps(source, path))
-                || ["/dev", "/proc"]
+                || ["/dev", "/proc", "/sys"]
                     .iter()
                     .any(|p| overlaps(target, Path::new(p)))
             {
@@ -268,8 +366,9 @@ impl Bwrap {
                 )));
             }
             for other in &mounts[..index] {
-                let nested_tmp =
-                    other.target == Path::new(TMP) && target == root && target != Path::new(TMP);
+                let nested_tmp = other.target == Path::new(TMP)
+                    && (target == root || *kind == Kind::External)
+                    && target != Path::new(TMP);
                 if (overlaps(target, &other.target) && !nested_tmp)
                     || (*kind != Kind::Alias
                         && other.kind != Kind::Alias
@@ -284,11 +383,22 @@ impl Bwrap {
         }
         // A previous command can leave arbitrary entries in the private /tmp.
         // Check every component, including the bind point, under the branch lock.
-        if let Ok(relative) = root.strip_prefix(TMP) {
-            let mut dir = tmp;
-            for component in relative {
-                dir.push(component);
-                ensure_directory(&dir)?;
+        for path in std::iter::once(root).chain(self.read_only.iter().map(PathBuf::as_path)) {
+            if let Ok(relative) = path.strip_prefix(TMP) {
+                let mut dir = tmp.clone();
+                let target = tmp.join(relative);
+                for component in relative {
+                    dir.push(component);
+                    if dir == target && path.is_file() {
+                        match dir.symlink_metadata() {
+                            Ok(meta) if meta.is_file() => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => return Err(invalid("invalid private /tmp file mount point")),
+                        }
+                    } else {
+                        ensure_directory(&dir)?;
+                    }
+                }
             }
         }
         Ok(mounts)
@@ -308,7 +418,7 @@ impl Bwrap {
         ];
         for mount in self.mounts(root, scratch)? {
             let flag = match mount.kind {
-                Kind::ReadOnly => "--ro-bind",
+                Kind::ReadOnly | Kind::External => "--ro-bind",
                 Kind::PackageDatabase => "--ro-bind-try",
                 Kind::Alias => "--symlink",
                 Kind::Private => "--bind",

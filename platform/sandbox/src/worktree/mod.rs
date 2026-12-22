@@ -45,7 +45,8 @@ impl WorktreeIsolation {
     }
 
     /// Check the configured filesystem without creating a persistent runs directory.
-    pub fn check(self, runs: &Path, protected: &[PathBuf]) -> Result<()> {
+    pub fn check(self, runs: &Path, protected: &[PathBuf], read_only: &[PathBuf]) -> Result<()> {
+        let read_only = self.resolve_read_only_paths(read_only)?;
         if self == Self::None {
             return Ok(());
         }
@@ -57,7 +58,7 @@ impl WorktreeIsolation {
         }
         let probe = tempfile::tempdir_in(parent.canonicalize().map_err(io)?).map_err(io)?;
         let root = if parent == runs { runs } else { probe.path() };
-        self.prepare(root, probe.path(), protected)?;
+        self.prepare(root, probe.path(), protected, &read_only)?;
         Ok(())
     }
 
@@ -66,14 +67,16 @@ impl WorktreeIsolation {
         runs: &Path,
         state: &Path,
         protected: &[PathBuf],
+        read_only: &[PathBuf],
     ) -> Result<Option<Arc<isolation::Bwrap>>> {
+        self.validate_read_only_paths(read_only)?;
         if self == Self::None {
             return Ok(None);
         }
         if !cfg!(target_os = "linux") {
             return Err(unsupported("bubblewrap requires Linux"));
         }
-        let bwrap = isolation::Bwrap::new(runs, protected)?;
+        let bwrap = isolation::Bwrap::new(runs, protected, read_only)?;
         bwrap.probe(state)?;
         Ok(Some(Arc::new(bwrap)))
     }
@@ -131,9 +134,19 @@ impl WorktreeProvider {
     }
 
     pub fn open(
+        config: WorktreeConfig,
+        isolation: WorktreeIsolation,
+        protected: &[PathBuf],
+    ) -> Result<Self> {
+        Self::open_with_paths(config, isolation, protected, &[])
+    }
+
+    /// Bind the canonical read-only paths resolved for this run.
+    pub fn open_with_paths(
         mut config: WorktreeConfig,
         isolation: WorktreeIsolation,
         protected: &[PathBuf],
+        read_only: &[PathBuf],
     ) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(unsupported(
@@ -167,7 +180,7 @@ impl WorktreeProvider {
             .state_dir
             .parent()
             .ok_or_else(|| invalid("missing runs directory"))?;
-        let bwrap = isolation.prepare(runs, &config.state_dir, protected)?;
+        let bwrap = isolation.prepare(runs, &config.state_dir, protected, read_only)?;
         config.state_dir = config.state_dir.join("worktree");
         ensure_private_directory(&config.state_dir)?;
         let ledger = Ledger::open(&config.state_dir)?;

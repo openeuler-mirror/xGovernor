@@ -68,7 +68,7 @@ impl WorktreeOperations {
 
     // The supervisor and checkpoint take this same lock exclusively. Acquire it
     // before resolving any component and retain it through the final file access.
-    fn file_lease(&self, mode: libc::c_int) -> Result<File, OperationError> {
+    fn file_lease(&self, mode: libc::c_int) -> Result<HostLease, OperationError> {
         self.control.check_context()?;
         lock_branch(&self.scratch, mode).map_err(execution_error)
     }
@@ -99,11 +99,40 @@ impl WorktreeOperations {
     }
 }
 
-pub(super) fn branch_lease(scratch: &Path) -> super::Result<File> {
+// A concurrent fork can retain a descriptor until exec, even with CLOEXEC.
+// Release host-only locks explicitly. Command locks pass to the supervisor
+// and must remain locked when the parent closes its copy.
+pub(super) struct HostLease {
+    file: File,
+    handed_off: bool,
+}
+
+impl Drop for HostLease {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+pub(super) fn branch_lease(scratch: &Path) -> super::Result<HostLease> {
     lock_branch(scratch, libc::LOCK_EX)
 }
 
-fn lock_branch(scratch: &Path, mode: libc::c_int) -> super::Result<File> {
+#[test]
+fn host_lease_ends_even_with_a_forked_copy_of_the_descriptor() {
+    let scratch = tempfile::tempdir().unwrap();
+    let lease = branch_lease(scratch.path()).unwrap();
+    let inherited = lease.file.try_clone().unwrap();
+    assert!(branch_lease(scratch.path()).is_err());
+    drop(lease);
+    let next = branch_lease(scratch.path()).unwrap();
+    drop(inherited);
+    assert!(branch_lease(scratch.path()).is_err());
+    drop(next);
+}
+
+fn lock_branch(scratch: &Path, mode: libc::c_int) -> super::Result<HostLease> {
     let file = OpenOptions::new()
         .custom_flags(libc::O_NOFOLLOW)
         .read(true)
@@ -113,7 +142,10 @@ fn lock_branch(scratch: &Path, mode: libc::c_int) -> super::Result<File> {
         .open(scratch.join("execution.lock"))
         .map_err(io)?;
     if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
-        Ok(file)
+        Ok(HostLease {
+            file,
+            handed_off: false,
+        })
     } else {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -200,7 +232,7 @@ impl OperationExec for WorktreeOperations {
             #[cfg(target_os = "macos")]
             std::process::id().to_string(),
             if isolated {
-                lease.as_raw_fd().to_string()
+                lease.file.as_raw_fd().to_string()
             } else {
                 self.scratch
                     .join("execution.lock")
@@ -271,12 +303,13 @@ impl OperationExec for WorktreeOperations {
         // Pass the exclusive lock through exec so the validated private /tmp
         // cannot change before bwrap mounts it. Popen closes it in the child.
         let inherited = isolated.then_some(lease);
-        // SAFETY: the closure owns both descriptors and only uses
-        // async-signal-safe calls between fork and exec.
+        let lock_fd = inherited.as_ref().map(|lock| lock.file.as_raw_fd());
+        // SAFETY: inherited keeps lock_fd open through spawn. The closure
+        // owns directory and only uses async-signal-safe calls.
         unsafe {
             helper.pre_exec(move || {
-                if let Some(lock) = &inherited {
-                    if libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                if let Some(fd) = lock_fd {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -293,11 +326,15 @@ impl OperationExec for WorktreeOperations {
             let mut child = match helper.spawn() {
                 Ok(child) => child,
                 Err(error) => {
+                    drop(inherited);
                     control.complete(&flight, true);
                     return Err(not_started(error));
                 }
             };
             drop(helper);
+            if let Some(mut lease) = inherited {
+                lease.handed_off = true;
+            }
             let mut stdin = child.stdin.take().expect("piped worktree input");
             let result = async {
                 let feed = async move {
@@ -516,7 +553,7 @@ struct WorktreeExport {
     root: PathBuf,
     path: PathBuf,
     metadata: ExportedFileMeta,
-    lease: Arc<File>,
+    lease: Arc<HostLease>,
 }
 
 #[async_trait]
@@ -541,7 +578,7 @@ impl ExportedFileHandle for WorktreeExport {
 // Callers may drop the export handle before consuming the stream.
 struct WorktreeReader {
     file: tokio::fs::File,
-    _lease: Arc<File>,
+    _lease: Arc<HostLease>,
 }
 
 impl AsyncRead for WorktreeReader {

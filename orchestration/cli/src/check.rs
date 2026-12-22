@@ -62,8 +62,8 @@ fn git(path: &std::ffi::OsStr) -> Result<()> {
 pub async fn run(path: &Path) -> Result<()> {
     let mut errors = Vec::new();
     match Configuration::load(path) {
-        Err(_) => errors.push(format!(
-            "Cannot load {}. Check the configuration or pass --config.",
+        Err(e) => errors.push(format!(
+            "Cannot load {}: {e}. Check the configuration or pass --config.",
             path.display()
         )),
         Ok(config) => {
@@ -82,7 +82,7 @@ pub async fn run(path: &Path) -> Result<()> {
                         let mode = b.worktree_isolation().expect("worktree backend");
                         let (interpreter, search_path) = mode.python_environment();
                         python(Path::new(interpreter), "worktree", search_path, &mut errors);
-                        if let Err(e) = config.check_worktree(mode) {
+                        if let Err(e) = config.check_worktree(b) {
                             errors.push(e.to_string());
                         }
                     }

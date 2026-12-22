@@ -141,8 +141,37 @@ impl PromptProfile {
 impl Configuration {
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
-        let mut config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        Self::load_inner(path, false)
+    }
+
+    /// Load only for reap and usage settlement. A broken mount list must not strand a run.
+    pub fn load_for_recovery(path: &Path) -> Result<Self> {
+        Self::load_inner(path, true)
+    }
+
+    fn load_inner(path: &Path, recovery: bool) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let mut config: Self = if recovery {
+            let orchestration_mcp::UniqueJson(mut value) = serde_json::from_slice(&bytes)?;
+            if let Some(backends) = value.get_mut("backends").and_then(Value::as_array_mut) {
+                for backend in backends {
+                    if let Some(settings) =
+                        backend.get_mut("worktree").and_then(Value::as_object_mut)
+                    {
+                        settings.remove("read_only_paths");
+                    }
+                }
+            }
+            serde_json::from_value(value)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         for backend in &config.backends {
+            if let Some(policy) = &backend.worktree {
+                policy
+                    .isolation
+                    .validate_read_only_paths(&policy.read_only_paths)?;
+            }
             if backend.worktree.is_some() && backend.kind != BackendKind::Worktree {
                 return Err("worktree settings require a worktree backend".into());
             }
@@ -188,15 +217,22 @@ impl Configuration {
         Ok(config)
     }
 
-    pub fn check_worktree(&self, mode: WorktreeIsolation) -> Result<()> {
-        mode.check(&self.runs_dir, &self.worktree_protected_paths(mode)?)?;
+    pub fn check_worktree(&self, backend: &BackendDescriptor) -> Result<()> {
+        let mode = backend
+            .worktree_isolation()
+            .ok_or("missing worktree policy")?;
+        mode.check(
+            &self.runs_dir,
+            &self.worktree_protected_paths(mode),
+            backend.read_only_paths(),
+        )?;
         Ok(())
     }
 
-    pub(crate) fn worktree_protected_paths(&self, mode: WorktreeIsolation) -> Result<Vec<PathBuf>> {
+    pub(crate) fn worktree_protected_paths(&self, mode: WorktreeIsolation) -> Vec<PathBuf> {
         use platform_deployment::credential::{parse_credential_ref, CredentialRef};
         if mode == WorktreeIsolation::None {
-            return Ok(vec![]);
+            return vec![];
         }
         let mut paths: Vec<_> = self.config_file.iter().cloned().collect();
         let credentials = self
@@ -205,12 +241,10 @@ impl Configuration {
             .filter_map(|b| b.e2b.as_ref().map(|e| &e.credential_ref));
         for reference in self.workspace_approval_key_ref.iter().chain(credentials) {
             if let Ok(CredentialRef::File(path)) = parse_credential_ref(reference) {
-                if path.try_exists()? {
-                    paths.push(path.to_owned());
-                }
+                paths.push(path.to_owned());
             }
         }
-        Ok(paths)
+        paths
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -344,15 +378,41 @@ pub struct BackendDescriptor {
     pub worktree: Option<WorktreeDescriptor>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorktreeDescriptor {
     pub isolation: WorktreeIsolation,
+    pub read_only_paths: Vec<PathBuf>,
 }
 
 impl BackendDescriptor {
     pub fn worktree_isolation(&self) -> Option<WorktreeIsolation> {
-        (self.kind == BackendKind::Worktree).then(|| self.worktree.unwrap_or_default().isolation)
+        (self.kind == BackendKind::Worktree).then(|| {
+            self.worktree
+                .as_ref()
+                .map(|w| w.isolation)
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn read_only_paths(&self) -> &[PathBuf] {
+        self.worktree.as_ref().map_or(&[], |w| &w.read_only_paths)
+    }
+
+    pub(crate) fn with_resolved_worktree_paths(&self) -> Result<Self> {
+        let mut backend = self.clone();
+        if let Some(policy) = &mut backend.worktree {
+            policy.read_only_paths = policy
+                .isolation
+                .resolve_read_only_paths(&policy.read_only_paths)
+                .map_err(|e| {
+                    RunError::new(
+                        RunErrorCode::BackendUnavailable,
+                        format!("Worktree admission failed: {e}"),
+                    )
+                })?;
+        }
+        Ok(backend)
     }
 }
 
