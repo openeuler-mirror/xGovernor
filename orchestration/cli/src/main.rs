@@ -278,8 +278,13 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
                 .manager
                 .with_solver_override(command.solver_override(agent)?);
             let client = start::McpEntry { service, config };
-            let (value, auto_follow) =
+            let (mut value, auto_follow) =
                 start::command(&client, command, algorithm.as_deref(), true, !args.json).await?;
+            if let Some(serde_json::Value::String(warning)) =
+                value.as_object_mut().and_then(|v| v.remove("warning"))
+            {
+                eprintln!("{warning}");
+            }
             if human {
                 output::run(&value);
                 if let Some(run) = value["run_id"].as_str().filter(|_| auto_follow && !detach) {

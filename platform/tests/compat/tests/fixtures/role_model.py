@@ -34,7 +34,8 @@ def verify(agent, selection):
         algorithms = Path(__file__).resolve().parents[5] / "orchestration/algorithms"
         (home / "config.json").write_text(json.dumps({"runs_dir": "runs", "agent": agent,
             "algorithms_dir": str(algorithms),
-            "backends": [{"kind": "worktree", "driver": "own"}], "python_executable": env["XGOVERNOR_TEST_PYTHON"],
+            "backends": [{"kind": "worktree", "driver": "own", "worktree": {"isolation": "none"}}],
+            "python_executable": env["XGOVERNOR_TEST_PYTHON"],
             "algorithm_parameters": {"mcts": {"max_iters": 1, "branching": 1, "max_concurrent": 1,
                 "roles": {"solver-init": {"model": selection}}}}}))
         output = subprocess.check_output(["xg-go", "--config", home / "config.json", "run", "Change alpha.txt",

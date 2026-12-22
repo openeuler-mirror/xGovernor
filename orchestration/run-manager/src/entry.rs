@@ -11,7 +11,7 @@ pub(crate) use request::validate_start_request;
 pub use workspace::upload_errors;
 
 use crate::{
-    config::{configured_backend, BackendRegistration, Configuration},
+    config::{configured_backend, BackendRegistration, Configuration, WorktreeIsolation},
     service::Service,
     Result, RunManager, Usage,
 };
@@ -97,7 +97,11 @@ async fn admitted_service_on_path(
         .into());
     }
     let identity = solver::admit(service.manager.solver_override, config.agent, path).await?;
-    let probe = tempfile::tempdir()?;
+    let probe = if descriptor.kind == BackendKind::Worktree {
+        tempfile::tempdir_in(&config.runs_dir)?
+    } else {
+        tempfile::tempdir()?
+    };
     let backend = assembly::assemble(
         descriptor,
         &identity,
@@ -122,7 +126,7 @@ async fn admitted_service_on_path(
         }],
     )?
     .with_secrets(crate::worker::configured_secrets(config))
-    .with_admitted_solver(descriptor.kind, identity, &service.manager);
+    .with_admission(descriptor, identity, &service.manager);
     if let Some(profile) = request.config.algorithm.parameters.get("prompt_profile") {
         let name = profile["name"].as_str().ok_or("invalid prompt profile")?;
         manager.prompt_snapshot = Some(
@@ -200,6 +204,14 @@ fn checkout(path: &Path) -> Result<(PathBuf, String)> {
     })
 }
 
+fn receipt(manager: &RunManager, response: StartResponse) -> Result<Value> {
+    let mut value = serde_json::to_value(&response)?;
+    if manager.worktree_isolation(&response.run_id)? == Some(WorktreeIsolation::None) {
+        value["warning"] = json!("Warning: worktree.isolation is none. Commands can read, modify or delete host files with your permissions.");
+    }
+    Ok(value)
+}
+
 pub async fn start(
     service: &Service,
     config: &Configuration,
@@ -260,7 +272,7 @@ pub async fn start(
             .into());
         }
         let _ = service.spawn_accepted(existing.clone());
-        return Ok(serde_json::to_value(existing)?);
+        return receipt(&service.manager, existing);
     }
     if local.is_none() && !service.manager.local_entry && token.is_none() {
         return Ok(command::confirmation(&request, None));
@@ -282,7 +294,7 @@ pub async fn start(
         }
         let service = admitted_service(service, config, &request).await?;
         let accepted = service.manager.start_repository(request, &missing, true)?;
-        return Ok(serde_json::to_value(service.spawn_accepted(accepted)?)?);
+        return receipt(&service.manager, service.spawn_accepted(accepted)?);
     }
     let local_entry = service.manager.local_entry;
     let service = admitted_service(service, config, &request).await?;
@@ -402,7 +414,30 @@ pub async fn reconcile_usage(
     if summary.status != RunStatus::Interrupted {
         return Err("usage reconciliation requires an interrupted run".into());
     }
-    let _lock = lock_backend(&manager.run_directory(run_id)?)?;
+    let directory = manager.run_directory(run_id)?;
+    let lock = lock_backend(&directory)?;
+    if summary.backend == Some(BackendKind::Worktree) {
+        if !directory.join("execution.json").try_exists()? {
+            return manager.interrupted_usage(run_id);
+        }
+        let identity = manager
+            .solver_identity(run_id)?
+            .unwrap_or_else(solver::cleanup_identity);
+        let backend = orchestration_backend_own::OwnBackend::open_local_for_usage(
+            &directory,
+            run_id,
+            assembly::OWN_BACKEND_OWNER,
+            solver::runtime(&identity, None, &config.limits, None),
+            lock,
+        )?;
+        return crate::worker::reconcile_interrupted_usage(
+            manager,
+            config,
+            Arc::new(backend),
+            run_id,
+        )
+        .await;
+    }
     let request = manager.request(run_id)?;
     let provider = open_run_backend(
         manager,
@@ -432,11 +467,13 @@ async fn open_run_backend(
     workspace_upload: Option<&workspace::Upload>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     let selected = selected.ok_or("run has no selected backend")?;
-    let descriptor = config
-        .backends
-        .iter()
-        .find(|backend| backend.kind == selected)
-        .ok_or("recorded backend is no longer configured")?;
+    let descriptor = configured_backend(config, &BackendSelection::Explicit(selected))?;
+    if execute
+        && selected == BackendKind::Worktree
+        && manager.worktree_isolation(run_id)? != descriptor.worktree_isolation()
+    {
+        return Err("worktree isolation changed after admission. Submit a new run.".into());
+    }
     let identity = match manager.solver_identity(run_id)? {
         Some(identity) => identity,
         None if !execute => solver::cleanup_identity(),
@@ -820,6 +857,111 @@ if (cg / 'cgroup.controllers').exists():
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worktree_policy_is_pinned_and_recovery_skips_preflight() -> Result<()> {
+        worktree_recovery(false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn bwrap_default_admission_and_recovery() -> Result<()> {
+        worktree_recovery(true).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn worktree_recovery(isolated: bool) -> Result<()> {
+        use orchestration_contract::execution::NetworkPolicy;
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let (mut service, mut config, mut request) = e2b_fixture(path, "controlled-coding")?;
+        let repo = path.join("repo");
+        fs::create_dir(&repo)?;
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()?
+                .success());
+        }
+        let default = json!({"kind":"worktree","driver":"own"});
+        let none = json!({"kind":"worktree","driver":"own","worktree":{"isolation":"none"}});
+        config.backends = vec![serde_json::from_value(if isolated {
+            default.clone()
+        } else {
+            none.clone()
+        })?];
+        service.manager = service.manager.with_configuration(&config);
+        request.code_source = CodeSource::LocalRepository { path: repo };
+        request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+        request.config.network_policy = NetworkPolicy::AllowInternet;
+        let manager = admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+            .await?
+            .manager;
+        let accepted = manager.start_repository(request.clone(), &[], true)?;
+        let id = &accepted.run_id;
+        let kind = Some(BackendKind::Worktree);
+        let mut changed = config.clone();
+        changed.backends[0] =
+            serde_json::from_value(if isolated { none } else { default.clone() })?;
+        let error = open_run_backend(&manager, &changed, id, kind, &request, true, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("isolation changed"));
+        assert_eq!(
+            receipt(&service.manager, accepted.clone())?
+                .get("warning")
+                .is_none(),
+            isolated
+        );
+        let backend = open_run_backend(&manager, &config, id, kind, &request, true, None).await?;
+        drop(backend);
+        let dir = manager.run_directory(id)?;
+        let job = json!({"branch":"branch","agent":true,"turn_id":"turn",
+            "state":{"status":"completed","output":"","usage":{"total_tokens":37},"truncated":false}});
+        let lease = json!({"expires_at":"2000-01-01T00:00:00Z","reclaiming":false});
+        rusqlite::Connection::open(dir.join("backend.sqlite"))?.execute(
+            "INSERT INTO own_objects (kind,id,body) VALUES ('job','done',?1), ('lease','run',?2)",
+            [job.to_string(), lease.to_string()],
+        )?;
+        fs::write(dir.join("execution.json"), json!({
+            "states":[], "branches":[], "jobs":{"done":false}, "turn_jobs":["done"], "operations":{}
+        }).to_string())?;
+        manager.worker_exited(id)?;
+        // A protected input inside the system mount makes every new probe fail.
+        config.backends[0] = serde_json::from_value(default)?;
+        config.workspace_approval_key_ref = Some("file:/bin/sh".into());
+        let rejected =
+            admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+                .await
+                .err()
+                .unwrap();
+        assert!(public_error(rejected).contains("protected worktree mount"));
+        assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
+        let result = reap(&config).await?;
+        assert_eq!(
+            result["runs"][0]["cleanup"]["status"], "complete",
+            "{result}"
+        );
+        assert!(!dir.join("worktree/repository").exists());
+        assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn generic_task_admission_depends_on_selected_backend() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -830,7 +972,7 @@ if (cg / 'cgroup.controllers').exists():
             reference: "fixture".into(),
         };
         config.backends.push(serde_json::from_value(json!({
-            "kind":"worktree","driver":"own"
+            "kind":"worktree","driver":"own","worktree":{"isolation":"none"}
         }))?);
         config.backends.push(serde_json::from_value(json!({
             "kind":"docker","driver":"own","docker":{"image":"fixture"}

@@ -5,6 +5,7 @@
 ## 准备
 
 - Linux（x86_64 或 ARM64），已安装 Git。在线安装还需要 `curl`，使用本地发布目录（`--from`）时无需 `curl`。
+- 默认本机任务需要 `bubblewrap`（`/usr/bin/bwrap`）、`/usr/bin/python3` 和可用的用户命名空间。请以普通用户运行。
 - CPython 3.11–3.14，主次版本与安装包匹配。
 - 准备好 OpenCode 或 xiaoO，见[准备入口 Agent](#准备入口-agent)。
 
@@ -55,7 +56,7 @@
 
 ## 第一次运行
 
-`xg-go` 默认在本机另建一个临时工作目录（worktree）。Agent 仍能以你的权限运行命令和访问网络。请只用你信任的代码。
+`xg-go` 默认在本机另建一个临时工作目录（worktree）。请先运行 `xg-go check`。Linux 默认隔离委托命令的文件系统，Agent 进程仍在宿主机运行，命令可以联网。请只用你信任的代码。
 
 1. 把示例复制到新目录。目录已存在时，换个新名字。
 
@@ -120,6 +121,16 @@ Finished · Completed · Patch not applied: <原因>. Apply <补丁文件> manua
 ## 配置
 
 安装完成和 `xg-go setup` 结束时会检查当前配置对应的本机解题环境。缺少依赖时保留已安装的程序和插件，按提示修复后执行 `xg-go check` 复查。必需项缺失时该命令返回非零，查看器常驻和命令补全问题只提示。
+
+使用默认 worktree 时，检查会按实际挂载规则通过 `bwrap` 运行 `/bin/true`。检查失败时，新的本机任务也会被拒绝。请按提示处理后重新检查。
+
+| 提示 | 处理方法 |
+| --- | --- |
+| 找不到 `/usr/bin/bwrap` | 安装发行版提供的 `bubblewrap` 软件包。 |
+| 用户命名空间受限 | 请管理员核对 `user.max_user_namespaces`、`kernel.unprivileged_userns_clone` 和 AppArmor 的 userns 策略。 |
+| 不支持所需选项 | 升级 `bubblewrap`，需支持 `--die-with-parent`、`--share-net` 和 `--remount-ro` 等选项。 |
+
+如果本机无法提供隔离，可在允许上传代码时[配置并选择 E2B](configuration.md#添加-e2b)。仅在接受宿主文件读写风险时才[关闭命令隔离](configuration.md#worktree-命令隔离)。
 
 检查覆盖运行 Python、MCTS、Git、默认 Agent 和本机默认后端。同时配置 worktree 和 E2B 时优先检查 worktree。选择 E2B 时只核对本机上传凭据和工具，不连接远端。检查会显示 Git 路径和版本。目前尚未验证最低版本，检查通过不能保证旧版 Git 支持所有快照操作。
 

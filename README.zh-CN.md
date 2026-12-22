@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-Agent 能以你的权限运行命令和访问网络，请只用你信任的代码。
+Linux 上的 worktree 默认需要 `bubblewrap` 和用户命名空间。安装后用 `xg-go check` 检查。命令与宿主机共享网络，Agent 本身仍在宿主机运行。请用普通用户账号，只运行可信代码。macOS 上的命令没有文件系统隔离，详见 [worktree 命令隔离](docs/configuration.md#worktree-命令隔离)。
 
 1. [安装 `xg-go`](docs/install.md)，选择一个已配好模型的 Agent。
 2. [运行问候示例](docs/install.md#第一次运行)，让 Agent 给问候语补上感叹号。

@@ -17,7 +17,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{select_backend, BackendRegistration, SolverIdentity};
+use crate::config::{
+    select_backend, BackendDescriptor, BackendRegistration, SolverIdentity, WorktreeIsolation,
+};
 use crate::export::{self, PendingCapture};
 use crate::Result;
 
@@ -119,6 +121,8 @@ struct Record {
     summary: RunSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     solver_agent: Option<SolverIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_isolation: Option<WorktreeIsolation>,
     owner: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stdio_owner: Option<ProcessIdentity>,
@@ -174,6 +178,7 @@ pub struct RunManager {
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
     pub(crate) prompt_snapshot: Option<serde_json::Value>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
+    admitted_isolation: Option<WorktreeIsolation>,
     pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
@@ -213,6 +218,7 @@ impl RunManager {
             secrets: Default::default(),
             prompt_snapshot: None,
             admitted_solver: None,
+            admitted_isolation: None,
             solver_override: None,
             stdio_owner: None,
             local_entry: false,
@@ -246,13 +252,14 @@ impl RunManager {
         Ok(self.solver_identity(run_id)?.map(|identity| identity.kind))
     }
 
-    pub(crate) fn with_admitted_solver(
+    pub(crate) fn with_admission(
         mut self,
-        backend: BackendKind,
+        backend: &BackendDescriptor,
         solver: SolverIdentity,
         entry: &Self,
     ) -> Self {
-        self.admitted_solver = Some((backend, solver));
+        self.admitted_solver = Some((backend.kind, solver));
+        self.admitted_isolation = backend.worktree_isolation();
         self.stdio_owner = entry.stdio_owner.clone();
         self
     }
@@ -264,6 +271,10 @@ impl RunManager {
 
     pub(crate) fn solver_identity(&self, run_id: &str) -> Result<Option<SolverIdentity>> {
         self.read(run_id, |_, record| Ok(record.solver_agent.clone()))
+    }
+
+    pub(crate) fn worktree_isolation(&self, run_id: &str) -> Result<Option<WorktreeIsolation>> {
+        self.read(run_id, |_, record| Ok(record.worktree_isolation))
     }
 
     pub(crate) fn recorded_solver(
@@ -304,6 +315,7 @@ impl RunManager {
             secrets: Default::default(),
             prompt_snapshot: None,
             admitted_solver: None,
+            admitted_isolation: None,
             solver_override: None,
             stdio_owner: None,
             local_entry: false,
@@ -487,6 +499,7 @@ impl RunManager {
                 cleanup: CleanupStatus::Pending,
                 source_session: request.source_session.clone(),
             },
+            worktree_isolation: self.admitted_isolation,
             solver_agent: self
                 .admitted_solver
                 .as_ref()
@@ -1444,6 +1457,9 @@ impl RunManager {
             }
         }
         let mut state = serde_json::to_value(&record.summary)?;
+        if let Some(mode) = record.worktree_isolation {
+            state["worktree_isolation"] = serde_json::to_value(mode)?;
+        }
         state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
         state["record"] = serde_json::json!({
             "usage": record.usage.clone(),
@@ -1805,6 +1821,7 @@ mod tests {
                 result: None,
                 failure: None,
                 solver_agent: None,
+                worktree_isolation: None,
                 usage: Usage::default(),
                 accounted_jobs: Default::default(),
             };

@@ -81,7 +81,7 @@ impl Fixture {
     }
 
     fn provider(&self) -> WorktreeProvider {
-        WorktreeProvider::open(self.config.clone()).unwrap()
+        WorktreeProvider::open(self.config.clone(), WorktreeIsolation::None, &[]).unwrap()
     }
 
     fn create_request(&self) -> ProviderCreateRequest {
@@ -773,7 +773,7 @@ mod bwrap {
     use super::*;
 
     fn open(fixture: &Fixture) -> WorktreeProvider {
-        WorktreeProvider::open_with_bwrap(fixture.config.clone(), &[]).unwrap()
+        WorktreeProvider::open(fixture.config.clone(), WorktreeIsolation::Bwrap, &[]).unwrap()
     }
 
     #[tokio::test]
@@ -850,7 +850,7 @@ touch result /tmp/temp "$HOME/cache"
         assert!(isolation::Bwrap::new(&data, &[]).is_err());
         let rejects = |protected: &[PathBuf]| {
             matches!(
-                WorktreeProvider::open_with_bwrap(fixture.config.clone(), protected),
+                WorktreeProvider::open(fixture.config.clone(), WorktreeIsolation::Bwrap, protected),
                 Err(ProviderControlError::InvalidRequest { .. })
             )
         };
@@ -864,6 +864,55 @@ touch result /tmp/temp "$HOME/cache"
             symlink(&run, home.join(".ssh")).unwrap();
             assert!(rejects(&[]));
         }
+    }
+
+    #[tokio::test]
+    async fn default_probe_reports_failures_without_blocking_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(WorktreeIsolation::default(), WorktreeIsolation::Bwrap);
+        let fixture = Fixture::new();
+        let instance = fixture
+            .provider()
+            .create(fixture.create_request())
+            .await
+            .unwrap();
+        let run = &fixture.config.state_dir;
+        let probe = isolation::Bwrap::new(fixture._root.path(), &[]).unwrap();
+        let binary = run.join("bwrap");
+        let failure = || probe.probe_with(run, &binary).unwrap_err().to_string();
+        let missing = failure();
+        assert!(missing.contains("Install bubblewrap") && missing.contains("worktree.isolation"));
+        for (message, hint) in [
+            (
+                "Creating new namespace failed: Operation not permitted",
+                "user.max_user_namespaces",
+            ),
+            ("Unknown option --remount-ro", "Upgrade bubblewrap"),
+        ] {
+            fs::write(
+                &binary,
+                format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+            let error = failure();
+            assert!(error.contains(hint) && error.contains(message), "{error}");
+        }
+        fs::remove_file(&binary).unwrap();
+        let recovery = WorktreeProvider::open_for_recovery(run, "run-owner").unwrap();
+        assert!(recovery.attach(&instance).await.is_err());
+        let branch = workspace(&instance);
+        let deleted = recovery
+            .delete(ProviderDeleteRequest {
+                backend_id: instance.backend_id,
+                instance_id: Some(instance.instance_id),
+                snapshot_id: None,
+                reason: ProviderLifecycleReason::Release,
+                correlation: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(deleted.deleted && !branch.exists());
     }
 
     #[test]

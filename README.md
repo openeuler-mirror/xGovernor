@@ -7,7 +7,9 @@ It uses the bundled MCTS search algorithm to compare scores and pick a patch for
 
 ## Quick start
 
-Only run `xg-go` on code you trust. The agent can run commands with your permissions and access the network.
+Linux worktree runs require `bubblewrap` and user namespaces by default. Run `xg-go check` to verify your setup.
+Delegated commands share the host network. The agent itself runs on the host, so use a regular account and trusted code.
+On macOS, worktree commands run without filesystem isolation. See [worktree settings](docs/configuration.md#worktree-命令隔离).
 
 1. [Install `xg-go`](docs/install.md) and select an agent you've set up with a model.
 2. [Run the greeting example](docs/install.md#第一次运行) to have the agent add an exclamation point.

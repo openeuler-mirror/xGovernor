@@ -16,11 +16,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Result;
+pub use platform_sandbox::worktree::WorktreeIsolation;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub runs_dir: PathBuf,
+    #[serde(skip)]
+    config_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_profiles: BTreeMap<String, PromptProfile>,
     pub algorithms_dir: PathBuf,
@@ -139,7 +142,19 @@ impl Configuration {
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        let parent = std::fs::canonicalize(path)?
+        for backend in &config.backends {
+            if backend.worktree.is_some() && backend.kind != BackendKind::Worktree {
+                return Err("worktree settings require a worktree backend".into());
+            }
+            if backend.kind == BackendKind::Worktree
+                && (backend.driver != "own" || backend.e2b.is_some() || backend.docker.is_some())
+            {
+                return Err("worktree requires the own driver and matching settings".into());
+            }
+        }
+        let file = std::fs::canonicalize(path)?;
+        config.config_file = Some(file.clone());
+        let parent = file
             .parent()
             .ok_or("configuration has no parent")?
             .to_path_buf();
@@ -171,6 +186,31 @@ impl Configuration {
             return Err("lease ttl must be at least 300ms".into());
         }
         Ok(config)
+    }
+
+    pub fn check_worktree(&self, mode: WorktreeIsolation) -> Result<()> {
+        mode.check(&self.runs_dir, &self.worktree_protected_paths(mode)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn worktree_protected_paths(&self, mode: WorktreeIsolation) -> Result<Vec<PathBuf>> {
+        use platform_deployment::credential::{parse_credential_ref, CredentialRef};
+        if mode == WorktreeIsolation::None {
+            return Ok(vec![]);
+        }
+        let mut paths: Vec<_> = self.config_file.iter().cloned().collect();
+        let credentials = self
+            .backends
+            .iter()
+            .filter_map(|b| b.e2b.as_ref().map(|e| &e.credential_ref));
+        for reference in self.workspace_approval_key_ref.iter().chain(credentials) {
+            if let Ok(CredentialRef::File(path)) = parse_credential_ref(reference) {
+                if path.try_exists()? {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        Ok(paths)
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -300,6 +340,20 @@ pub struct BackendDescriptor {
     pub e2b: Option<E2bDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<DockerDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeDescriptor>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeDescriptor {
+    pub isolation: WorktreeIsolation,
+}
+
+impl BackendDescriptor {
+    pub fn worktree_isolation(&self) -> Option<WorktreeIsolation> {
+        (self.kind == BackendKind::Worktree).then(|| self.worktree.unwrap_or_default().isolation)
+    }
 }
 
 /// Connection settings for the own-backend assembly; contains no credential.

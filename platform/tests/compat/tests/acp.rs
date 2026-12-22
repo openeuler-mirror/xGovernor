@@ -10,7 +10,7 @@ use platform_execution::{
 use platform_sandbox::{
     local::local_backend,
     quota::{AcquiredInstance, InstanceManager, InstanceManagerConfig},
-    worktree::{WorktreeConfig, WorktreeProvider},
+    worktree::{WorktreeConfig, WorktreeIsolation, WorktreeProvider},
     SqliteProviderInstanceLedger,
 };
 use serde_json::json;
@@ -207,7 +207,8 @@ async fn with_source(
             state_dir: state,
             source_repository: source,
         };
-        let provider = Arc::new(WorktreeProvider::open(config).unwrap());
+        let provider =
+            Arc::new(WorktreeProvider::open(config, WorktreeIsolation::None, &[]).unwrap());
         let repository = BackendId("worktree".into());
         let manager = InstanceManager::new(
             provider.clone(),

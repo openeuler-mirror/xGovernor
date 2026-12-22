@@ -110,10 +110,25 @@ pub(super) async fn assemble(
         }
         (own, manager)
     } else if let Some(source) = local {
-        let provider = Arc::new(WorktreeProvider::open(WorktreeConfig {
-            state_dir: directory.into(),
-            source_repository: source.into(),
-        })?);
+        let mode = descriptor
+            .worktree_isolation()
+            .ok_or("missing worktree policy")?;
+        let provider = Arc::new(
+            WorktreeProvider::open(
+                WorktreeConfig {
+                    state_dir: directory.into(),
+                    source_repository: source.into(),
+                },
+                mode,
+                &config.worktree_protected_paths(mode)?,
+            )
+            .map_err(|e| {
+                RunError::new(
+                    RunErrorCode::BackendUnavailable,
+                    format!("Worktree admission failed: {e}"),
+                )
+            })?,
+        );
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
@@ -205,7 +220,7 @@ pub(super) async fn assemble(
     Ok(Arc::new(own))
 }
 
-const OWN_BACKEND_OWNER: &str = "mcts-local-user";
+pub(super) const OWN_BACKEND_OWNER: &str = "mcts-local-user";
 
 fn deployment_db() -> std::path::PathBuf {
     std::env::var("XGOVERNOR_DATA_DIR")

@@ -28,6 +28,7 @@ platform-contracts-operation = { path = "../../../platform/contracts/operation" 
 platform-contracts-sandbox = { path = "../../../platform/contracts/sandbox" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 platform-agent-acp = { path = "../../../platform/agents/acp" }
 orchestration-run-manager = { path = "../../run-manager" }
 xg-opencode-acp = { path = "../../../platform/agents/opencode-acp" }
