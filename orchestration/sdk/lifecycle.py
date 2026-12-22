@@ -38,6 +38,8 @@ class RunRegistry:
 
     def initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         validate_params("plugin.initialize", params)
+        if params["plugin_id"] != self.manifest.plugin_id:
+            raise ProtocolError("plugin_id does not match the plugin manifest")
         if PROTOCOL_VERSION not in params["supported_api_versions"]:
             raise ProtocolError("no compatible protocol version")
         required = set(self.manifest.required_capabilities)
@@ -49,6 +51,8 @@ class RunRegistry:
 
     def start(self, params: Mapping[str, Any]) -> dict[str, Any]:
         validate_params("plugin.start", params)
+        if params["plugin_id"] != self.manifest.plugin_id:
+            raise ProtocolError("plugin_id does not match the plugin manifest")
         if self.shutdown or not self.initialized:
             raise ProtocolError("plugin is not initialized")
         run_id = params["run_id"]

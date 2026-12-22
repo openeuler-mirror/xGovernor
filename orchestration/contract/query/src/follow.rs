@@ -763,7 +763,7 @@ impl Follow {
         run: &str,
         mut after: Option<u64>,
         limit: u32,
-        mut progress: Option<crate::Progress>,
+        mut progress: Option<&mut dyn crate::Progress>,
     ) -> Result<Update, String> {
         loop {
             let page = self.read_update(client, run, after, limit, None).await?;
@@ -871,9 +871,7 @@ impl Follow {
                 || after.is_some_and(|cursor| self.cursor > cursor)
             {
                 if after.is_some_and(|cursor| cursor > self.cursor) {
-                    return Err(
-                        crate::query::invalid("follow cursor is beyond the recorded run").json(),
-                    );
+                    return Err(crate::invalid("follow cursor is beyond the recorded run").json());
                 }
                 let prefix = EventPrefix::ElapsedSince(self.first);
                 return Ok(self.render(&page, after, details, &settings, prefix));
@@ -1029,7 +1027,7 @@ fn finish(page: &StatusResponse, selected: &[String]) -> String {
 #[test]
 fn retest_without_a_separate_score_supplies_the_current_best() {
     let events: Vec<RunEvent> =
-        serde_json::from_str(include_str!("../../viewer/tests/retest-events.json")).unwrap();
+        serde_json::from_str(include_str!("../../../viewer/tests/retest-events.json")).unwrap();
     let mut follow = Follow::default();
     for event in events {
         follow.consume(event);

@@ -1,16 +1,11 @@
 //! MCP stdio adapter for the run application's operations.
-pub mod display;
-pub mod follow;
-mod json;
-pub mod query;
-pub mod result;
-
-pub use self::json::UniqueJson;
 use async_trait::async_trait;
-use orchestration_contract::run::*;
-use serde::Serialize;
-use serde_json::{json, Map, Value};
-use std::sync::OnceLock;
+pub use orchestration_query::{
+    self as query, display, follow, result, result_value, validate_page_size, RunAction, RunClient,
+    UniqueJson, MAX_PAGE_SIZE,
+};
+use orchestration_query::{actions, start_schema};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -22,61 +17,7 @@ pub fn supports_protocol(version: &str) -> bool {
     )
 }
 
-pub use query::{validate_page_size, MAX_PAGE_SIZE};
-
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunAction {
-    Command,
-    Follow,
-    Status,
-    Cancel,
-    Result,
-    List,
-}
-
-impl RunAction {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Command => "xg_go_command",
-            Self::Follow => "run_follow",
-            Self::Status => "run_status",
-            Self::Cancel => "run_cancel",
-            Self::Result => "run_result",
-            Self::List => "run_list",
-        }
-    }
-}
-
-/// The application owns admission, durable acceptance, cancellation and results.
-/// Start must return its receipt after acceptance, without waiting for execution.
-/// Errors must be safe for display to the invoking agent.
-#[async_trait]
-pub trait RunClient: Send + Sync {
-    /// Only local callers can use filesystem paths and the local result command.
-    fn local_runs_dir(&self) -> Option<&std::path::Path> {
-        None
-    }
-    async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, String> {
-        Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
-    }
-    async fn status(&self, request: StatusRequest) -> Result<query::StatusPage, String>;
-    async fn follow_checkpoint(
-        &self,
-        _run: &str,
-        _after: u64,
-        _layout: &display::Settings,
-    ) -> Result<Option<follow::Follow>, String> {
-        Ok(None)
-    }
-    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
-    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
-    async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
-        self.result(request).await.map(result_value)
-    }
-    async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
-}
 
 pub struct Progress {
     token: Value,
@@ -94,6 +35,10 @@ impl Progress {
             && (token.is_string() || token.is_number())
     }
 
+}
+
+#[async_trait]
+impl query::Progress for Progress {
     async fn send(&mut self, message: String) -> Result<(), String> {
         self.count += 1;
         self.output
@@ -137,7 +82,7 @@ impl<C: RunClient> McpServer<C> {
         }
     }
 
-    async fn dispatch(&self, request: Value, progress: Option<Progress>) -> Option<Value> {
+    async fn dispatch(&self, request: Value, mut progress: Option<Progress>) -> Option<Value> {
         let id = request.get("id").cloned();
         if request.get("jsonrpc") != Some(&json!("2.0"))
             || !request.get("method").is_some_and(Value::is_string)
@@ -187,7 +132,11 @@ impl<C: RunClient> McpServer<C> {
                     }
                     action => match query::Query::parse(action, arguments) {
                         Ok(query) => query
-                            .execute_with_progress(&self.client, true, progress)
+                            .execute_with_progress(
+                                &self.client,
+                                true,
+                                progress.as_mut().map(|p| p as &mut dyn query::Progress),
+                            )
                             .await
                             .map_err(|e| e.json()),
                         Err(error) => Err(error.json()),
@@ -307,31 +256,8 @@ impl<C: RunClient> McpServer<C> {
     }
 }
 
-pub fn result_value(reply: ResultResponse) -> Value {
-    let mut value = encode(&reply);
-    if reply.result.is_some() && reply.failure.is_none() {
-        value["patch_message"] = follow::patch_line(&reply.run, &reply.patch_view, None).into();
-    }
-    value
-}
-
-fn encode<T: Serialize>(response: T) -> Value {
-    serde_json::to_value(response).expect("run responses serialize to JSON")
-}
-
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-}
-
-fn actions() -> [RunAction; 6] {
-    [
-        RunAction::Command,
-        RunAction::Status,
-        RunAction::Cancel,
-        RunAction::Result,
-        RunAction::List,
-        RunAction::Follow,
-    ]
 }
 
 fn tools() -> Vec<Value> {
@@ -357,51 +283,6 @@ fn tools() -> Vec<Value> {
     }).collect()
 }
 
-fn start_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(build_start_schema)
-}
-
-fn build_start_schema() -> Value {
-    // Inline references because MCP clients differ in support for local $defs.
-    // Serde's tagged enums/defaults/options remain defined by the run contract.
-    let mut settings = schemars::gen::SchemaSettings::draft07();
-    settings.inline_subschemas = true;
-    let mut schema = serde_json::to_value(
-        settings
-            .into_generator()
-            .into_root_schema_for::<StartRequest>(),
-    )
-    .expect("run request schema serializes");
-    let config = &mut schema["properties"]["config"];
-    config["required"]
-        .as_array_mut()
-        .expect("run config schema lists required fields")
-        .retain(|field| {
-            !matches!(
-                field.as_str(),
-                Some("algorithm" | "backend" | "network_policy" | "requirements")
-            )
-        });
-    config["properties"]["algorithm"]["description"] =
-        json!("Full algorithm configuration. If supplied with --algorithm or algorithm_parameters, the corresponding values must agree.");
-    schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
-    schema["properties"]["prompt_profile"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Configured MCTS prompt profile name. Equivalent to --prompt-profile NAME; omit to use generic prompts."});
-    schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
-    fn close_objects(schema: &mut Value) {
-        if let Some(object) = schema.as_object_mut() {
-            if object.get("properties").is_some_and(Value::is_object) {
-                object.insert("additionalProperties".into(), json!(false));
-            }
-            object.values_mut().for_each(close_objects);
-        } else if let Some(items) = schema.as_array_mut() {
-            items.iter_mut().for_each(close_objects);
-        }
-    }
-    close_objects(&mut schema);
-    schema
-}
-
 fn command_schema() -> Value {
     let mut schema = start_schema().clone();
     let sources = &mut schema["properties"]["code_source"];
@@ -422,36 +303,4 @@ fn command_schema() -> Value {
     schema["required"] = json!(["command"]);
     schema["title"] = json!("Command");
     schema
-}
-
-pub fn validate_start_fields(request: &Value) -> Result<(), RunError> {
-    fn check(value: &Value, schema: &Value, path: &str) -> Result<(), RunError> {
-        if let Some(variants) = schema["oneOf"].as_array() {
-            if let Some(variant) = variants.iter().find(|variant| {
-                ["kind", "selection"].iter().any(|&tag| {
-                    variant["properties"][tag]["enum"]
-                        .as_array()
-                        .is_some_and(|options| options.contains(&value[tag]))
-                })
-            }) {
-                return check(value, variant, path);
-            }
-        }
-        if let (Some(object), Some(properties)) =
-            (value.as_object(), schema["properties"].as_object())
-        {
-            for (key, child) in object {
-                let field = format!("{path}.{key}");
-                let schema = properties.get(key).ok_or_else(|| {
-                    RunError::new(
-                        RunErrorCode::InvalidRequest,
-                        format!("unknown field {field}"),
-                    )
-                })?;
-                check(child, schema, &field)?;
-            }
-        }
-        Ok(())
-    }
-    check(request, start_schema(), "$")
 }

@@ -1,0 +1,16 @@
+[package]
+name = "orchestration-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = "0.4"
+unicode-width = "0.2"
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+orchestration-contract = { path = "..", features = ["json-schema"] }
+schemars = "0.8.22"
+tokio = { workspace = true, features = ["time"] }

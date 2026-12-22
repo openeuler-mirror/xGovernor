@@ -26,7 +26,7 @@ pub async fn query(client: &impl RunClient, request: ResultRequest) -> Result<Va
     let mut entry = client.result_entry(request).await?;
     let mut reply: ResultResponse =
         serde::Deserialize::deserialize(&entry).map_err(|e: serde_json::Error| e.to_string())?;
-    reply.run = crate::query::summary(&reply.run, reply.failure.as_ref());
+    reply.run = crate::summary(&reply.run, reply.failure.as_ref());
     entry["run"]["summary"] = reply.run.summary.clone().into();
     entry["display"] = handoff(&reply, client, &entry["writeback"]).into();
     Ok(entry)

@@ -115,7 +115,7 @@ class LifecycleServerMockTests(unittest.TestCase):
         caps = init_params()['available_capabilities']
         init = server.handle(request(1, 'plugin.initialize', {**init_params()}))
         self.assertEqual(init['result']['api_version'], 'mcts.rpc.v1')
-        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','search':{'max_iters':5,'branching':3},'granted_capabilities':caps}
+        start_params = {'plugin_id':'mcts','run_id':'r1','session_id':'s','turn_id':'t','root_state_id':'state-root','goal':'g','content':'','granted_capabilities':caps}
         self.assertIsNone(server.handle(request(2,'plugin.start',start_params)))
         start_reply = None
         deadline = time.monotonic() + 2.0

@@ -157,6 +157,16 @@ impl From<CancelJobResponse> for WireCancelJobResponse {
     }
 }
 
+/// Candidate identity stays in the run manager. Backend snapshots do not
+/// interpret algorithm metadata or derive identity from the mutation key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSnapshotParams {
+    #[serde(flatten)]
+    pub request: SnapshotRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+}
+
 /// Algorithm wire input. Network policy comes from the persisted run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,7 +204,7 @@ impl HostForkParams {
 #[serde(tag = "method", content = "params")]
 pub enum HostCall {
     #[serde(rename = "host.snapshot")]
-    Snapshot(SnapshotRequest),
+    Snapshot(HostSnapshotParams),
     #[serde(rename = "host.fork")]
     Fork(HostForkParams),
     #[serde(rename = "host.agent_turn")]
@@ -318,30 +328,14 @@ pub struct InitializeResult {
     pub plugin_version: String,
     pub required_host_capabilities: BTreeSet<WireCapability>,
     pub optional_host_capabilities: BTreeSet<WireCapability>,
+    /// Schema for ordinary lifecycle notifications published as extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_schema: Option<String>,
 }
 
+/// Execution settings are read from the admitted runtime configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SearchSize {
-    pub max_iters: std::num::NonZeroU64,
-    pub branching: std::num::NonZeroU64,
-}
-
-impl SearchSize {
-    pub fn from_config(config: &RunConfig) -> Result<Self, serde_json::Error> {
-        let mut values = BTreeMap::new();
-        for key in ["max_iters", "branching"] {
-            if let Some(value) = config.algorithm.parameters.get(key) {
-                values.insert(key.to_owned(), value.clone());
-            }
-        }
-        serde_json::from_value(serde_json::to_value(values)?)
-    }
-}
-
-/// Preserve the existing lifecycle payload. Session IDs describe optional
-/// caller provenance only; execution is scoped by run_id and root_state_id.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartParams {
     pub plugin_id: String,
     pub run_id: String,
@@ -350,7 +344,6 @@ pub struct StartParams {
     pub root_state_id: String,
     pub goal: String,
     pub content: String,
-    pub search: SearchSize,
     pub granted_capabilities: BTreeSet<WireCapability>,
 }
 
@@ -471,13 +464,32 @@ pub struct AlgorithmStatus {
     pub required_input: Option<String>,
 }
 
+/// Bind a candidate to a run-owned host.snapshot result. Publish the update
+/// atomically with its progress event, independently of the event's meaning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateUpdate {
+    pub candidate_id: String,
+    pub state_ref: String,
+    pub status: CandidateStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateStatus {
+    Pending,
+    Scored,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlgorithmEvent {
     pub plugin_id: String,
     pub run_id: String,
     pub sequence: u64,
-    /// Existing progress/completion/failure fields, interpreted by the selected
-    /// algorithm bridge. Common persisted events use event::RunEvent instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<crate::event::EventPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateUpdate>,
     #[serde(flatten)]
     pub payload: BTreeMap<String, Value>,
 }

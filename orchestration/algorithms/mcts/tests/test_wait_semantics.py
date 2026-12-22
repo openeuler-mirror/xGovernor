@@ -35,7 +35,6 @@ def start_params(run_id="r1"):
         "root_state_id": "state-root",
         "goal": "fix",
         "content": "ctx",
-        "search": {"max_iters": 5, "branching": 3},
         "granted_capabilities": ["snapshot", "fork", "agent_turn"],
     }
 
@@ -45,6 +44,26 @@ class WaitSemanticsTests(unittest.TestCase):
         self.registry = RunRegistry()
         self.registry.initialize(init_params())
         self.registry.start(start_params())
+
+    def test_start_binds_plugin_and_rejects_algorithm_settings(self):
+        from xgovernor_sdk.protocol import ProtocolError
+        for extra in ({"plugin_id": "other"}, {"search": {"max_iters": 1, "branching": 1}}):
+            with self.assertRaises(ProtocolError):
+                self.registry.start(start_params("other") | extra)
+
+    def test_structured_progress_requires_a_public_event_and_complete_candidate(self):
+        from xgovernor_sdk.protocol import ProtocolError
+        header = {"plugin_id": "mcts", "run_id": "r1", "sequence": 1}
+        event = {"type": "selection", "payload": {"candidate_ids": ["one"], "reason": "best"}}
+        for fields in ({"event": {"type": "lifecycle", "payload": {}}},
+                       {"event": {"type": "score", "payload": {}}},
+                       {"event": event, "summary": "ambiguous"},
+                       {"event": event, "candidate": {"status": "pending"}}):
+            with self.subTest(fields=fields), self.assertRaises(ProtocolError):
+                self.registry.emit("plugin.progress", header | fields)
+        self.assertEqual(self.registry.runs["r1"].sequence, 0)
+        self.registry.emit("plugin.progress", header | {"event": event})
+        self.assertEqual(self.registry.runs["r1"].sequence, 1)
 
     def test_long_report_crosses_stdio_without_splitting_business_events(self):
         stream = io.BytesIO()

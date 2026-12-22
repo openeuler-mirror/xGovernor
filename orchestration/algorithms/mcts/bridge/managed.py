@@ -27,11 +27,14 @@ DEFAULTS = {key: spec["default"] for key, spec in SCHEMA["properties"].items() i
 
 def validate_parameters(parameters):
     jsonschema.validate(parameters, SCHEMA)
-    # JSON Schema accepts integral numbers such as 2.0. The RPC uses integers.
+    # JSON Schema also accepts integral numbers such as 2.0. Normalize before scheduling.
     effective = DEFAULTS | parameters
     for key, spec in SCHEMA["properties"].items():
         if spec.get("type") == "integer" and key in effective:
             effective[key] = int(effective[key])
+    for key in ("max_iters", "branching"):
+        if effective[key] > 2**64 - 1:
+            raise ValueError(f"{key} exceeds the unsigned 64-bit range")
     return effective
 
 
@@ -61,6 +64,7 @@ def validate_admission(payload):
 
 def main():
     with dependency_imports():
+        from xgovernor_mcts.bridge.event_validator import load_validator
         from xgovernor_mcts.bridge.lifecycle import RunRegistry
         from xgovernor_mcts.bridge.server import LifecycleServer
         from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
@@ -100,7 +104,25 @@ def main():
     def executor_factory(params, transport, emit, *, strategy):
         return RunExecutor(params, transport, emit, strategy=strategy, managed_parameters=parameters)
 
-    LifecycleServer(StdioTransport(), RunRegistry(), executor_factory=executor_factory,
+    validator = load_validator()
+
+    class ManagedRegistry(RunRegistry):
+        def initialize(self, params):
+            return {**super().initialize(params), "event_schema": validator.schema["$id"]}
+
+        def emit(self, method, params):
+            event = params.get("event")
+            if event is None:
+                data = {k: v for k, v in params.items()
+                        if k not in ("run_id", "plugin_id", "sequence", "result")}
+                event = {"type": "extension", "payload": {
+                    "namespace": self.manifest.plugin_id, "version": algorithm["version"],
+                    "schema": validator.schema["$id"], "name": method, "data": data,
+                }}
+            validator.validate(event)
+            return super().emit(method, params)
+
+    LifecycleServer(StdioTransport(), ManagedRegistry(), executor_factory=executor_factory,
                     strategy_factory=strategy_factory).serve_forever()
 
 

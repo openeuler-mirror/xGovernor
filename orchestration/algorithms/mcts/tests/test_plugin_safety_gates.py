@@ -55,7 +55,6 @@ def _params():
         "run_id": "r1",
         "root_state_id": "state-root",
         "granted_capabilities": ["snapshot", "fork", "agent_turn", "exec", "file_read", "file_write", "release"],
-        "search": {"max_iters": 5, "branching": 3},
     }
 
 

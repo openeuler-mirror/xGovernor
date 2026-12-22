@@ -55,7 +55,7 @@ pub fn normalize_start_request(
     options: Option<Map<String, Value>>,
     deployment: Option<&Configuration>,
 ) -> Result<StartRequest, RunError> {
-    orchestration_mcp::validate_start_fields(&value)?;
+    orchestration_query::validate_start_fields(&value)?;
     let fields = value
         .as_object_mut()
         .ok_or_else(|| invalid_start("start request must be an object"))?;
@@ -318,6 +318,9 @@ mod tests {
         for (parameters, key) in [
             (json!({"roles":{"solver-init":{"model":" "}}}), "model"),
             (json!({"branching":0}), "branching"),
+            (json!({"max_iters":0}), "max_iters"),
+            (json!({"max_iters":true}), "max_iters"),
+            (json!({"branching":"3"}), "branching"),
         ] {
             request["algorithm_parameters"] = parameters;
             let error = normalize_start_request(request.clone(), None, None, None).unwrap_err();

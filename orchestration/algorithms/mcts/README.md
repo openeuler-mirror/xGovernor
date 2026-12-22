@@ -65,7 +65,9 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 
 使用 `pre_write` 时，宿主会拒绝求解者的首次文件写入。该回合结束后，每个兄弟节点都会从同一快照恢复并独立写入。如果角色允许执行命令，命令本身仍可能修改文件。如果求解者在结束时未请求任何写入，其余兄弟节点将从根节点启动。
 
-首个 stdio 版本在现有进度摘要中传输结构化事件，格式为前缀 `mcts.event.v1 ` 后接 JSON 契约事件载荷；专用事件传输通道留待后续协议版本。持久化之前，运行管理器会按已安装的事件 schema 严格校验整个信封；无效或未知载荷会导致运行失败，且绝不会写入公开事件流。管理器使用通用契约类型持久化节点、评分、选择和产物事件；MCTS 扩展、Oracle 修订和停止详情使用第 1 版 [MCTS 事件扩展 schema](resources/events-v1.schema.json)。旧版进度通知保留为带命名空间的扩展。生命周期事件由管理器负责，产物引用由管理器在导出后发布。
+托管运行通过 `plugin.progress.event` 直接发送节点、评分、选择、产物和 MCTS 扩展事件。普通进度使用 `summary`，与 `event` 互斥。MCTS 在插件进程内按 [MCTS 事件 schema](resources/events-v1.schema.json) 校验事件后再发送。运行管理器核对运行和插件归属，保留普通进度为带命名空间的扩展，并负责发布生命周期和执行事件。
+
+通用任务的求解者在 `host.snapshot` 中用 `candidate_id` 绑定候选。进入 `pending_score` 时，MCTS 随结构化事件提交同级的 `candidate` 对象，其中包含 `candidate_id`、快照标识 `state_ref` 和状态 `pending`。运行管理器保存候选补丁或记录无法保存的原因。求解者完成评分时，MCTS 随评测事件提交同一候选和快照，状态改为 `scored`，运行管理器据此删除待评分副本。
 
 失败的求解者路径会被排除在扩展和最终选择之外，其他路径继续执行（包括宿主拒绝某次搜索分支分叉的情况）。如果发布初始 Oracle 失败，搜索会停止并取消所有活跃的求解者作业。
 

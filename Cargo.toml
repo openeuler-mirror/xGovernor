@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "orchestration/mcp",
+    "orchestration/contract/query",
     "orchestration/workspace-pack",
     "orchestration/run-manager",
     "orchestration/cli",
