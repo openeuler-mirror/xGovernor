@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Operation, Operations};
-use platform_agent_support::with_operation_context;
+use platform_agent_support::{tool_output, with_operation_context};
 use platform_contracts_operation::{
     capability::{
         exec::ExecRequest,
@@ -10,6 +10,13 @@ use platform_contracts_operation::{
 };
 use serde_json::json;
 use tokio::{sync::watch, task::JoinHandle};
+
+#[derive(Clone, Copy, Default)]
+pub struct ToolLimits {
+    pub terminal: TerminalLimits,
+    pub read_lines: Option<usize>,
+    pub tool_output_bytes: Option<usize>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct TerminalLimits {
@@ -28,7 +35,7 @@ impl TerminalLimits {
         let result = backend.exec().exec(request).await?;
         let mut bytes = result.stdout;
         bytes.extend(result.stderr);
-        let (mut output, mut truncated) = platform_agent_support::tool_output::bytes(
+        let (mut output, mut truncated) = tool_output::bytes(
             String::from_utf8_lossy(&bytes).into_owned(),
             self.output.1,
             self.output.0,
@@ -49,7 +56,7 @@ impl TerminalLimits {
 }
 
 pub(super) struct AcpOperations {
-    pub limits: TerminalLimits,
+    pub limits: ToolLimits,
     pub backend: Arc<dyn OperationBackend>,
     pub permissions: Arc<AcpPermissions>,
     pub terminals: Mutex<HashMap<TerminalId, Terminal>>,
@@ -108,11 +115,16 @@ impl Operations for AcpOperations {
                 .await
                 .map_err(|_| Error::internal_error())?;
                 let text = String::from_utf8(bytes).map_err(|_| Error::invalid_params())?;
-                let content: String = text
-                    .split_inclusive('\n')
-                    .skip(request.line.unwrap_or(1).saturating_sub(1) as usize)
-                    .take(request.limit.map_or(usize::MAX, |limit| limit as usize))
-                    .collect();
+                let offset = request.line.unwrap_or(1).saturating_sub(1) as usize;
+                let requested = request.limit.map(|n| n as usize);
+                let bytes = self.limits.tool_output_bytes;
+                let content = if let Some(lines) = self.limits.read_lines {
+                    tool_output::text_lines(&text, offset, requested, Some(lines), bytes)
+                } else {
+                    let page = text.split_inclusive('\n').skip(offset);
+                    let page = page.take(requested.unwrap_or(usize::MAX)).collect();
+                    tool_output::bytes(page, bytes, "tool_output_bytes", false).0
+                };
                 Ok(json!({"content":content}))
             }
             Operation::WriteFile(request) => {
@@ -132,7 +144,7 @@ impl Operations for AcpOperations {
                 let id = TerminalId::new(context.operation_id.clone());
                 let backend = self.backend.clone();
                 let (sender, result) = watch::channel(None);
-                let limits = self.limits;
+                let limits = self.limits.terminal;
                 let exec = ExecRequest {
                     command: request.command,
                     args: request.args,

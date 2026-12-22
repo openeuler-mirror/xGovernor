@@ -1,10 +1,7 @@
 use async_trait::async_trait;
-use platform_agent_support::{
-    process::{
-        create_private_dir, isolated_command, private_tempdir, run_probe, ControlledChild,
-        ProcessGroup,
-    },
-    redact::read_stderr,
+use platform_agent_acp::{run_standalone, STANDALONE_TIMEOUT};
+use platform_agent_support::process::{
+    create_private_dir, isolated_command, private_tempdir, run_probe, ControlledChild, ProcessGroup,
 };
 use platform_contracts_agent::{ExecutableIdentity, ExecutableProbe, RuntimeError};
 use platform_deployment::paths::xg_go_data_dir;
@@ -20,7 +17,7 @@ use std::{
     time::Instant,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
 
@@ -115,26 +112,19 @@ async fn lock_user_opencode(data_dir: &Path) -> Result<File, RuntimeError> {
     .map_err(|_| lock_error())
 }
 
-async fn export_login(mut command: Command, provider: &str) -> Result<Vec<Value>, RuntimeError> {
+async fn export_login(
+    mut command: Command,
+    provider: &str,
+    deadline: Instant,
+) -> Result<Vec<Value>, RuntimeError> {
     let message = format!("Cannot read OpenCode credentials for provider {provider}");
     let export_error = || failure(&message);
-    let mut child = ControlledChild::spawn(
-        command
-            .args(["auth", "export", provider, "--standalone"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-        ProcessGroup::Own,
+    let (status, output, stderr) = run_standalone(
+        command.args(["auth", "export", provider, "--standalone"]),
+        None,
+        deadline,
     )
-    .map_err(|_| export_error())?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let mut output = Vec::new();
-    let (status, _, stderr) = tokio::try_join!(
-        child.wait(),
-        stdout.read_to_end(&mut output),
-        read_stderr(stderr, &[]),
-    )
-    .map_err(|_| export_error())?;
+    .await?;
     if !status.success() {
         let line = stderr.lines().next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -179,23 +169,23 @@ async fn import_credentials(
             .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_STATE_HOME", root.join("state"))
-            .env("TMPDIR", root.join("tmp"))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .env("TMPDIR", root.join("tmp"));
         command
     };
     // Standalone reads share the user's OpenCode state across branches and xg-go workers.
     let account_lock = lock_user_opencode(data_dir).await?;
-    let config = user_command()
-        .args(["api", "GET", "/api/config", "--standalone"])
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .ok_or_else(|| failure("Cannot read OpenCode global configuration"))?;
-    let sources: Vec<Value> = serde_json::from_slice(&config.stdout)
-        .map_err(|_| failure("Cannot read OpenCode global configuration"))?;
+    let deadline = Instant::now() + STANDALONE_TIMEOUT;
+    let (status, config, _) = run_standalone(
+        user_command().args(["api", "GET", "/api/config", "--standalone"]),
+        None,
+        deadline,
+    )
+    .await?;
+    let config_error = || failure("Cannot read OpenCode global configuration");
+    if !status.success() {
+        return Err(config_error());
+    }
+    let sources: Vec<Value> = serde_json::from_slice(&config).map_err(|_| config_error())?;
     let default_model = sources.iter().rev().find_map(|source| {
         Some((
             PathBuf::from(source["path"].as_str()?),
@@ -223,7 +213,7 @@ async fn import_credentials(
         if provider.is_empty() || provider.starts_with('-') {
             return Err(invalid("Invalid OpenCode provider"));
         }
-        let login = export_login(user_command(), provider).await?;
+        let login = export_login(user_command(), provider, deadline).await?;
         if !login.is_empty() {
             credentials.extend(login);
             continue;
@@ -243,29 +233,16 @@ async fn import_credentials(
     drop(account_lock);
     let payload = Value::Array(credentials).to_string();
 
-    let transfer_error = || {
-        failure(&format!(
-            "Cannot import OpenCode credentials for provider {provider}"
-        ))
-    };
-    let mut import = ControlledChild::spawn(
-        private_opencode_command(executable, root)
-            .args(["auth", "import", "--standalone"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-        ProcessGroup::Own,
+    let (status, _, _) = run_standalone(
+        private_opencode_command(executable, root).args(["auth", "import", "--standalone"]),
+        Some(payload.as_bytes()),
+        deadline,
     )
-    .map_err(|_| transfer_error())?;
-    import
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|_| transfer_error())?;
-    if !import.wait().await.is_ok_and(|status| status.success()) {
-        return Err(transfer_error());
+    .await?;
+    if !status.success() {
+        return Err(failure(&format!(
+            "Cannot import OpenCode credentials for provider {provider}"
+        )));
     }
     Ok(config)
 }

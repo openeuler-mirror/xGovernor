@@ -63,7 +63,9 @@ pub trait AgentRuntime: Send + Sync {
         _snapshot: &RuntimeStateSnapshot,
         _binding: &crate::DeploymentBinding,
     ) -> Result<(), RuntimeError> {
-        Ok(())
+        Err(RuntimeError::UnsupportedCapability {
+            capability: "verify_restore_state".into(),
+        })
     }
 
     async fn start(

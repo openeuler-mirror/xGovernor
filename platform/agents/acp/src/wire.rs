@@ -1,14 +1,17 @@
 use crate::{schema, Error};
 use platform_agent_support::{
     process::{ControlledChild, ProcessGroup},
+    process_group::process_group_exists,
     redact::StreamingRedactor,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
+    future::{poll_fn, Future},
     process::Stdio,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -18,9 +21,47 @@ use tokio::{
     time::timeout,
 };
 
+pub(crate) struct Process {
+    child: tokio::sync::Mutex<ControlledChild>,
+    pub(crate) pgid: i32,
+    confirmed: std::sync::OnceLock<()>,
+}
+
+impl Process {
+    pub async fn terminate(&self) -> bool {
+        let mut child = self.child.lock().await;
+        if self.confirmed.get().is_some() {
+            return true;
+        }
+        // reap_group clears its pgid on the first signal. After the leader
+        // is reaped the number can be reused, so only probe the original group.
+        #[cfg(unix)]
+        if child.pgid() == 0 && child.id().is_some() {
+            platform_agent_support::process_group::send_sigkill_to_group(self.pgid);
+        }
+        if !child.reap_group().await || process_group_exists(self.pgid) {
+            return false;
+        }
+        self.confirmed.set(()).is_ok()
+    }
+
+    async fn wait(&self) {
+        // Child::wait is cancel-safe. Never retain its guard across a pending
+        // read, even if the caller stops polling the entire RPC.
+        poll_fn(|cx| {
+            let Ok(mut child) = self.child.try_lock() else {
+                return Poll::Ready(()); // termination owns the child
+            };
+            let status = std::pin::pin!(child.wait()).poll(cx);
+            status.map(drop)
+        })
+        .await
+    }
+}
+
 /// A single ACP connection. Drive one request at a time through this transport.
 pub struct Wire {
-    child: ControlledChild,
+    pub(crate) process: Arc<Process>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: Option<Stderr>,
@@ -73,7 +114,11 @@ impl Wire {
             )
         });
         Ok(Self {
-            child,
+            process: Arc::new(Process {
+                pgid: child.pgid(),
+                child: tokio::sync::Mutex::new(child),
+                confirmed: Default::default(),
+            }),
             stdin,
             stdout: BufReader::new(stdout),
             stderr,
@@ -87,19 +132,23 @@ impl Wire {
     }
 
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.process
+            .child
+            .try_lock()
+            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.process.child.try_lock().ok()?.id()
     }
 
     pub fn process(&mut self) -> &mut ControlledChild {
-        &mut self.child
+        // Only Client shares the process with a session. Its Wire is private.
+        Arc::get_mut(&mut self.process).unwrap().child.get_mut()
     }
 
     pub async fn terminate(&mut self) -> bool {
-        let confirmed = self.child.reap_group().await;
+        let confirmed = self.process.terminate().await;
         if let Some(stderr) = &mut self.stderr {
             stderr.task.abort();
         }
@@ -164,7 +213,7 @@ impl Wire {
         tokio::select! {
             biased;
             frame = Self::read_message(&mut self.stdout, &mut self.partial) => return frame,
-            _ = self.child.wait() => {}
+            _ = self.process.wait() => {}
         }
         tokio::select! {
             biased;
