@@ -24,7 +24,7 @@ use crate::export::PendingCapture;
 use crate::lease::Heartbeat;
 use crate::recording::RecordingBackend;
 use crate::stdio::{receive, Writer};
-use crate::store::{atomic_write, cleanup_status, redacted_json};
+use crate::store::{atomic_write, cleanup_status, redacted_json, ExecutionOutcome};
 use crate::{Result, RunManager, Usage};
 
 fn terminate_algorithm_group(pid: Option<u32>) {
@@ -343,8 +343,7 @@ pub(crate) async fn execute_claimed(
                 let (manager, run_id) = (manager.clone(), run_id.to_owned());
                 let message = format!("cannot open execution recording: {error}");
                 tokio::task::spawn_blocking(move || {
-                    manager.fail(&run_id, message)?;
-                    manager.finish(&run_id, RunStatus::Failed, CleanupStatus::Complete, None)
+                    manager.fail_initialization(&run_id, "execution_failed", message)
                 })
                 .await??;
                 return Err(error);
@@ -355,24 +354,14 @@ pub(crate) async fn execute_claimed(
     };
     let mut worker = Worker::new(&manager, config, request, backend, run_id, directory);
     worker.capture_backend = capture_backend;
-    let outcome = worker.run(root).await;
-    let mut result = None;
-    let mut status = RunStatus::Failed;
     let mut diagnostic = Ok(());
-    match outcome {
-        Ok((state, value)) => {
-            status = state;
-            result = Some(value);
-        }
+    let outcome = match worker.run(root).await {
+        Ok(outcome) => outcome,
         Err(error) => {
             let reason = match error.downcast_ref::<BackendError>() {
                 Some(BackendError::Rejected { message, .. }) => message.clone(),
                 _ => error.to_string(),
             };
-            let message = redact_text(reason, &manager.secrets);
-            worker
-                .ledger(move |manager, id| manager.fail(id, message))
-                .await?;
             if let Some(timeout) = error.downcast_ref::<InitializationTimeout>() {
                 diagnostic = worker
                     .event(EventPayload::Extension {
@@ -384,24 +373,17 @@ pub(crate) async fn execute_claimed(
                     })
                     .await;
             }
+            ExecutionOutcome::Failed {
+                message: reason,
+                result: None,
+            }
         }
-    }
-    // The algorithm process group has been stopped. Backend reclamation is the
-    // authority for job stop and resource release, including unknown mutations.
+    };
+    // Reclamation confirms job stop and resource release, including unknown mutations.
     let cleanup = worker.cleanup().await;
-    if worker.status().await? == RunStatus::Cancelling {
-        if result.is_none() {
-            result = Some(stopped_result("user_cancelled"));
-        }
-        status = if cleanup == CleanupStatus::Complete {
-            RunStatus::Cancelled
-        } else {
-            RunStatus::Failed
-        };
-    }
     let finished = worker
         .ledger(move |manager, id| {
-            manager.finish(id, status, cleanup, result)?;
+            manager.finish_execution(id, outcome, cleanup)?;
             if let Some(recording) = recording {
                 recording.finish(
                     manager
@@ -461,6 +443,7 @@ pub async fn reconcile_interrupted_usage(
     }
     worker.reconcile_turn_receipts().await?;
     worker.collect_job_usage(true).await?;
+    worker.check_usage_completeness().await?;
     Ok(worker.usage)
 }
 
@@ -682,23 +665,7 @@ impl<'a> Worker<'a> {
             .await;
         let _ = self.reconcile_turn_receipts().await;
         let _ = self.collect_job_usage(false).await;
-        if self
-            .resources
-            .turn_jobs
-            .iter()
-            .any(|job| self.resources.jobs.get(job) == Some(&false))
-            || self
-                .resources
-                .operations
-                .values()
-                .any(|operation| operation.method == "host.agent_turn")
-        {
-            self.usage.token_usage_incomplete = true;
-            let usage = self.usage.clone();
-            let _ = self
-                .ledger(move |manager, id| manager.account_usage(id, usage))
-                .await;
-        }
+        let _ = self.check_usage_completeness().await;
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
                 let status = cleanup_status(&reclaimed);
@@ -734,7 +701,7 @@ impl<'a> Worker<'a> {
         }
     }
 
-    async fn run(&mut self, root: Option<RootDescription>) -> Result<(RunStatus, RunResult)> {
+    async fn run(&mut self, root: Option<RootDescription>) -> Result<ExecutionOutcome> {
         if let Some(model) = &self.request.config.opencode_model {
             // The fresh session already selects this model, but ACP may report
             // the default thought level even for an explicit variant.
@@ -784,7 +751,7 @@ impl<'a> Worker<'a> {
         &mut self,
         root: Option<RootDescription>,
         heartbeat: impl std::future::Future<Output = Box<dyn std::error::Error + Send + Sync>>,
-    ) -> Result<(RunStatus, RunResult)> {
+    ) -> Result<ExecutionOutcome> {
         tokio::pin!(heartbeat);
         let mut root = PrepareRootRequest {
             context: self.mutation("root"),
@@ -802,7 +769,7 @@ impl<'a> Worker<'a> {
             error = &mut heartbeat => return Err(error),
             cancelled = wait_for_user_cancel(self.manager, &run_id) => {
                 cancelled?;
-                return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
+                return Ok(ExecutionOutcome::Cancelled);
             }
             result = self.mutation_call("host.prepare_root", &context, &backend, backend.prepare_root(root)) => result?,
         };
@@ -871,7 +838,7 @@ impl<'a> Worker<'a> {
         &mut self,
         child: &mut Child,
         launched_at: Instant,
-    ) -> Result<(RunStatus, RunResult)> {
+    ) -> Result<ExecutionOutcome> {
         let idle = Duration::from_millis(self.config.lease_ttl_ms);
         let mut input = Writer::new(
             child.stdin.take().ok_or("algorithm stdin unavailable")?,
@@ -960,7 +927,7 @@ impl<'a> Worker<'a> {
         receiver: &mut tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
         child: &mut Child,
         initialization_timeout: impl FnOnce(&mut Child) -> InitializationTimeout,
-    ) -> Result<(RunStatus, RunResult)> {
+    ) -> Result<ExecutionOutcome> {
         let capabilities: BTreeSet<_> = self
             .backend
             .capabilities()
@@ -1014,7 +981,7 @@ impl<'a> Worker<'a> {
                             serde_json::from_slice(&bytes).map_err(|error|
                                 format!("invalid algorithm message ({} encoded bytes): {error}", bytes.len()))?
                         }
-                        None if stop.is_some() => return Ok((RunStatus::Cancelled, stopped_result("user_cancelled"))),
+                        None if stop.is_some() => return Ok(ExecutionOutcome::Cancelled),
                         None => {
                             self.startup_exit = !initialized;
                             return Err("algorithm exited without a confirmed terminal".into());
@@ -1068,7 +1035,7 @@ impl<'a> Worker<'a> {
                                     tokio::time::sleep_until((since + CANCELLATION_GRACE).into()).await;
                                 }
                             }, if stop.is_some() => {
-                                return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
+                                return Ok(ExecutionOutcome::Cancelled);
                             }
                             result = platform_execution::PERMISSION_BROKER.scope(
                                 Some(permission_broker.clone()), self.dispatch(&value)
@@ -1099,12 +1066,12 @@ impl<'a> Worker<'a> {
                                 return tokio::select! {
                                     cancelled = wait_for_user_cancel(self.manager, &run_id) => {
                                         cancelled?;
-                                        Ok((RunStatus::Cancelled, stopped_result("user_cancelled")))
+                                        Ok(ExecutionOutcome::Cancelled)
                                     }
                                     delivery = self.deliver(result) => delivery,
                                 };
                             }
-                            "plugin.cancelled" => return Ok((RunStatus::Cancelled, stopped_result(if stop.is_some() { "user_cancelled" } else { "algorithm_cancelled" }))),
+                            "plugin.cancelled" => return Ok(ExecutionOutcome::Cancelled),
                             "plugin.failed" => return Err(format!("algorithm failed: {}", value["params"]["failure"]).into()),
                             _ => {}
                         }
@@ -1120,7 +1087,7 @@ impl<'a> Worker<'a> {
                         send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id:self.run_id.clone(),reason:reason.into()}})).await?;
                     }
                     if stop.is_some_and(|since| since.elapsed() >= CANCELLATION_GRACE) {
-                        return Ok((RunStatus::Cancelled, stopped_result("user_cancelled")));
+                        return Ok(ExecutionOutcome::Cancelled);
                     }
                     self.jobs(input).await?;
                     if !started && Instant::now() > deadline { return Err(initialization_timeout(child).into()); }
@@ -1418,6 +1385,23 @@ mod jobs {
                     _ => continue,
                 };
                 self.account_job(&id, &usage).await?;
+            }
+            Ok(())
+        }
+
+        pub(super) async fn check_usage_completeness(&mut self) -> Result<()> {
+            let pending = self
+                .resources
+                .turn_jobs
+                .iter()
+                .any(|job| self.resources.jobs.get(job) != Some(&true))
+                || self
+                    .resources
+                    .operations
+                    .values()
+                    .any(|operation| operation.method == "host.agent_turn");
+            if pending {
+                self.usage = self.ledger(RunManager::mark_usage_incomplete).await?;
             }
             Ok(())
         }
@@ -1730,18 +1714,6 @@ fn lifecycle_fields(method: &str, payload: &impl Serialize) -> Result<Value> {
     Ok(value)
 }
 
-fn stopped_result(reason: &str) -> RunResult {
-    RunResult {
-        changed_files: None,
-        summary: reason.into(),
-        answer: String::new(),
-        stop_reason: reason.into(),
-        selected_candidate_id: None,
-        artifacts: vec![],
-        continuation: None,
-        limitations: vec![],
-    }
-}
 async fn send(input: &mut Writer<ChildStdin>, value: Value) -> Result<()> {
     input.send(&value).await
 }
@@ -1961,6 +1933,9 @@ mod tests {
                     truncated: true,
                     outcome: Some(AgentTurnOutcome::ModelOutputLimit),
                 }));
+            }
+            if job == "pending" {
+                return Ok(JobState::Running);
             }
             assert!(self.turn_recovery.as_ref().unwrap().recover_receipt);
             assert_eq!(job, "recovered-job");
@@ -3001,6 +2976,68 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         Ok(())
     }
 
+    #[test]
+    fn cancellation_and_failure_follow_terminal_commit_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = RunManager::open(
+            dir.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::Docker,
+                capabilities: TestBackend::default().capabilities(),
+            }],
+        )?;
+        for (key, cleanup) in [
+            ("before-claim", CleanupStatus::Complete),
+            ("before-commit", CleanupStatus::Complete),
+            ("initialization", CleanupStatus::Complete),
+            ("unconfirmed", CleanupStatus::Unknown),
+            ("after-commit", CleanupStatus::Complete),
+        ] {
+            let mut request = test_request("test");
+            request.start_key = key.into();
+            let run_id = manager.start_run(request)?.run_id;
+            let cancel = || {
+                manager.cancel_run(CancelRequest {
+                    run_id: run_id.clone(),
+                    reason: "stop now".into(),
+                })
+            };
+            if key == "before-claim" {
+                cancel()?;
+            }
+            manager.claim(&run_id)?;
+            if key != "after-commit" {
+                cancel()?;
+            }
+            if key == "initialization" {
+                manager.fail_initialization(&run_id, "init", "startup failed".into())?;
+            } else {
+                let outcome = ExecutionOutcome::Failed {
+                    message: "execution failed".into(),
+                    result: None,
+                };
+                manager.finish_execution(&run_id, outcome, cleanup.clone())?;
+            }
+            let reply = cancel()?;
+            let terminal = manager.result_run(ResultRequest { run_id })?;
+            assert_eq!(reply.status, terminal.run.status);
+            assert_eq!(terminal.run.cleanup, cleanup);
+            if key == "after-commit" || cleanup != CleanupStatus::Complete {
+                assert_eq!(reply.status, RunStatus::Failed);
+                assert_eq!(terminal.failure.unwrap().message, "execution failed");
+            } else {
+                assert!(reply.effective);
+                assert_eq!(reply.status, RunStatus::Cancelled);
+                assert_eq!(terminal.run.summary, "stop now");
+                assert!(terminal.failure.is_none());
+                let result = terminal.result.unwrap();
+                assert_eq!(result.summary, terminal.run.summary);
+                assert_eq!(result.stop_reason, "user_cancelled");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cancellation_reclaims_a_run_during_unbounded_host_work() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3214,6 +3251,65 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         holder.await??;
         let usage: Usage = serde_json::from_slice(&std::fs::read(directory.join("usage.json"))?)?;
         assert_eq!(usage.tokens, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsettled_turns_mark_usage_partial_on_cleanup_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            dir.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::Docker,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config = serde_json::from_value(json!({
+            "runs_dir": dir.path(), "algorithms_dir": "unused",
+        }))?;
+        for operation in [false, true] {
+            for interrupted in [false, true] {
+                let mut request = test_request("test");
+                request.start_key = format!("turn-{operation}-{interrupted}");
+                let id = manager.start_run(request.clone())?.run_id;
+                let directory = manager.run_directory(&id)?;
+                let mut worker = Worker::new(
+                    &manager,
+                    &config,
+                    request,
+                    backend.clone(),
+                    &id,
+                    directory.clone(),
+                );
+                if operation {
+                    worker.resources.operations.insert(
+                        "host.agent_turn:pending".into(),
+                        OperationIdentity {
+                            run_id: id.clone(),
+                            method: "host.agent_turn".into(),
+                            idempotency_key: "pending".into(),
+                        },
+                    );
+                } else {
+                    worker.resources.jobs.insert("pending".into(), false);
+                    worker.resources.turn_jobs.insert("pending".into());
+                }
+                worker.persist().await?;
+                let usage = if interrupted {
+                    manager.worker_exited(&id)?;
+                    reconcile_interrupted_usage(&manager, &config, backend.clone(), &id).await?
+                } else {
+                    manager.claim(&id)?;
+                    assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
+                    worker.usage
+                };
+                assert!(usage.token_usage_incomplete);
+                let saved: Usage =
+                    serde_json::from_slice(&std::fs::read(directory.join("usage.json"))?)?;
+                assert_eq!(saved, usage);
+            }
+        }
         Ok(())
     }
 
@@ -3629,9 +3725,9 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         worker.resources.branches.insert("selected".into());
         let selection = json!({"summary":"selected", "answer":"answer", "stop_reason":"node_budget",
             "selected_candidate_id":"node", "branch_id":"selected", "official_report":{"resolved":true}});
-        let (status, result) = worker.deliver(selection.clone()).await.unwrap();
+        let outcome = worker.deliver(selection.clone()).await.unwrap();
         manager
-            .finish(&run_id, status, CleanupStatus::Unknown, Some(result))
+            .finish_execution(&run_id, outcome, CleanupStatus::Unknown)
             .unwrap();
         let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
         assert_eq!(terminal.run.status, RunStatus::Failed);
@@ -3734,14 +3830,9 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             worker.resources.branches.insert("selected".into());
             let selection = json!({"summary":"selected","answer":"answer","stop_reason":"node_budget",
                 "selected_candidate_id":"node","branch_id":"selected","limitations":["prior"]});
-            let (status, result) = worker.deliver(selection).await.unwrap();
-            assert_eq!(
-                status, expected_status,
-                "{product_diff:?}: {:?}",
-                result.limitations
-            );
+            let outcome = worker.deliver(selection).await.unwrap();
             manager
-                .finish(&run_id, status, CleanupStatus::Unknown, Some(result))
+                .finish_execution(&run_id, outcome, CleanupStatus::Unknown)
                 .unwrap();
             let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
             assert_eq!(terminal.run.status, expected_status);

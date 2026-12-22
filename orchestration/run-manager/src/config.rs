@@ -151,8 +151,8 @@ impl Configuration {
 
     fn load_inner(path: &Path, recovery: bool) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        let mut config: Self = if recovery {
-            let orchestration_query::UniqueJson(mut value) = serde_json::from_slice(&bytes)?;
+        let orchestration_query::UniqueJson(mut value) = serde_json::from_slice(&bytes)?;
+        if recovery {
             if let Some(backends) = value.get_mut("backends").and_then(Value::as_array_mut) {
                 for backend in backends {
                     if let Some(settings) =
@@ -162,10 +162,8 @@ impl Configuration {
                     }
                 }
             }
-            serde_json::from_value(value)?
-        } else {
-            serde_json::from_slice(&bytes)?
-        };
+        }
+        let mut config: Self = serde_json::from_value(value)?;
         for backend in &config.backends {
             if let Some(policy) = &backend.worktree {
                 policy

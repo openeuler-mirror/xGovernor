@@ -205,6 +205,19 @@ fn checkout(path: &Path) -> Result<(PathBuf, String)> {
     })
 }
 
+fn worktree_root(path: &Path, request: &StartRequest) -> Result<RootDescription> {
+    let (_, commit) = checkout(path)?;
+    Ok(RootDescription {
+        environment: EnvironmentRef::Template("worktree".into()),
+        workspace: WorkspaceSource::Git {
+            repository: path.to_str().ok_or("worktree path must be UTF-8")?.into(),
+            commit,
+        },
+        working_directory: crate::config::PACKAGE_ROOT.into(),
+        network_policy: request.config.network_policy,
+    })
+}
+
 fn receipt(manager: &RunManager, response: StartResponse) -> Result<Value> {
     let mut value = serde_json::to_value(&response)?;
     if manager.worktree_isolation(&response.run_id)? == Some(WorktreeIsolation::None) {
@@ -339,19 +352,7 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
     };
     let initialized = async {
         let (upload, local_root) = if let Some(path) = worktree_path(&request) {
-            let (_, commit) = checkout(path)?;
-            (
-                None,
-                Some(RootDescription {
-                    environment: EnvironmentRef::Template("worktree".into()),
-                    workspace: WorkspaceSource::Git {
-                        repository: path.to_str().ok_or("worktree path must be UTF-8")?.into(),
-                        commit,
-                    },
-                    working_directory: crate::config::PACKAGE_ROOT.into(),
-                    network_policy: request.config.network_policy,
-                }),
-            )
+            (None, Some(worktree_root(path, &request)?))
         } else {
             (workspace::worker_upload(config, &request)?, None)
         };
@@ -426,6 +427,7 @@ pub async fn reconcile_usage(
             .unwrap_or_else(solver::cleanup_identity);
         let backend = orchestration_backend_own::OwnBackend::open_local_for_usage(
             &directory,
+            &assembly::deployment_db(),
             run_id,
             assembly::OWN_BACKEND_OWNER,
             solver::runtime(&identity, None, &config.limits, None),
@@ -711,20 +713,7 @@ assert not sys.stdin.readline()
         Ok(())
     }
 
-    #[tokio::test]
-    // XGOVERNOR_DOCKER_IMAGE must have Python 3.11+, Git and a repository at
-    // /testbed. XG_TEST_COMMIT must contain readme.txt with one line: Docker generic.
-    // For source builds set XGOVERNOR_DOCKER_BOOTSTRAP_DIR to the absolute
-    // platform/sandbox/src/docker/image directory.
-    #[ignore = "requires Docker and an offline Git fixture (XGOVERNOR_DOCKER_IMAGE, XG_TEST_COMMIT)"]
-    async fn docker_admits_generic_task_reference() -> Result<()> {
-        use orchestration_contract::execution::{
-            ForkRequest, Isolation, MutationContext, PrepareRootRequest, ReclaimRunRequest,
-            RenewRunLeaseRequest,
-        };
-        let temp = tempfile::tempdir()?;
-        let path = temp.path();
-        let (service, mut config, _) = e2b_fixture(path, "controlled-coding")?;
+    fn install_session_fixture(path: &Path) -> Result<()> {
         // The normal admission probe exits after initialize. Keep the fixture
         // alive for creation and export of the root session and its fork.
         let solver = ACP_PROBE.replace("MODE", "controlled-coding").replace(
@@ -741,6 +730,24 @@ assert not sys.stdin.readline()
     print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)"#,
         );
         fs::write(path.join("xiaoo"), solver)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    // XGOVERNOR_DOCKER_IMAGE must have Python 3.11+, Git and a repository at
+    // /testbed. XG_TEST_COMMIT must contain readme.txt with one line: Docker generic.
+    // For source builds set XGOVERNOR_DOCKER_BOOTSTRAP_DIR to the absolute
+    // platform/sandbox/src/docker/image directory.
+    #[ignore = "requires Docker and an offline Git fixture (XGOVERNOR_DOCKER_IMAGE, XG_TEST_COMMIT)"]
+    async fn docker_admits_generic_task_reference() -> Result<()> {
+        use orchestration_contract::execution::{
+            ForkRequest, Isolation, MutationContext, PrepareRootRequest, ReclaimRunRequest,
+            RenewRunLeaseRequest,
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let (service, mut config, _) = e2b_fixture(path, "controlled-coding")?;
+        install_session_fixture(path)?;
         let image = std::env::var("XGOVERNOR_DOCKER_IMAGE")?;
         config.backends = vec![serde_json::from_value(json!({
             "kind":"docker","driver":"own",
@@ -865,22 +872,43 @@ if (cg / 'cgroup.controllers').exists():
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn worktree_policy_is_pinned_and_recovery_skips_preflight() -> Result<()> {
-        worktree_recovery(false).await
+        worktree_recovery(
+            false,
+            "entry::tests::worktree_policy_is_pinned_and_recovery_skips_preflight",
+        )
+        .await
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires bubblewrap and Linux namespaces"]
     async fn bwrap_default_admission_and_recovery() -> Result<()> {
-        worktree_recovery(true).await
+        worktree_recovery(true, "entry::tests::bwrap_default_admission_and_recovery").await
     }
 
     #[cfg(target_os = "linux")]
-    async fn worktree_recovery(isolated: bool) -> Result<()> {
-        use orchestration_contract::execution::NetworkPolicy;
+    async fn worktree_recovery(isolated: bool, test_name: &str) -> Result<()> {
+        use orchestration_contract::execution::{
+            MutationContext, NetworkPolicy, PrepareRootRequest, RenewRunLeaseRequest,
+        };
+        use platform_contracts_sandbox::ProviderKind;
+        use platform_sandbox::SqliteProviderInstanceLedger;
         let root = tempfile::tempdir()?;
+        // Exercise deployment path resolution without reserving capacity in the user's ledger.
+        if std::env::var_os("XG_TEST_WORKTREE_RECOVERY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--include-ignored", "--nocapture", test_name])
+                .env("XG_TEST_WORKTREE_RECOVERY", "1")
+                .env("XGOVERNOR_DATA_DIR", root.path())
+                .status()?;
+            assert!(status.success());
+            assert!(root.path().join("xgovernor.db").is_file());
+            return Ok(());
+        }
+        let deployment = PathBuf::from(std::env::var_os("XGOVERNOR_DATA_DIR").unwrap());
         let path = root.path();
         let (mut service, mut config, mut request) = e2b_fixture(path, "controlled-coding")?;
+        install_session_fixture(path)?;
         let repo = path.join("repo");
         fs::create_dir(&repo)?;
         for args in [
@@ -956,14 +984,53 @@ if (cg / 'cgroup.controllers').exists():
             std::os::unix::fs::symlink(&input, &alias)?;
         }
         let backend = open_run_backend(&manager, &config, id, kind, &request, true, None).await?;
+        let context = |key: &str| MutationContext {
+            call: CallContext {
+                run_id: id.clone(),
+                plugin_id: request.config.algorithm.namespace.clone(),
+                timeout_ms: None,
+            },
+            idempotency_key: key.into(),
+        };
+        backend
+            .renew_run_lease(RenewRunLeaseRequest {
+                context: context("lease"),
+                ttl_ms: 60_000,
+            })
+            .await?;
+        let snapshot = backend
+            .prepare_root(PrepareRootRequest {
+                context: context("root"),
+                root: worktree_root(worktree_path(&request).unwrap(), &request)?,
+            })
+            .await?;
+        backend
+            .fork(
+                request
+                    .config
+                    .fork_request(context("fork"), snapshot.state_id, false),
+            )
+            .await?;
         drop(backend);
         let dir = manager.run_directory(id)?;
+        let ledger = SqliteProviderInstanceLedger::open_with_deployment_quota(
+            &dir.join("platform.sqlite"),
+            &deployment.join("xgovernor.db"),
+            id,
+        )?;
+        let reservations = || ledger.run_capacity_reservations(ProviderKind("worktree".into()));
+        assert!(!reservations().await?.is_empty());
         let job = json!({"branch":"branch","agent":true,"turn_id":"turn",
             "state":{"status":"completed","output":"","usage":{"total_tokens":37},"truncated":false}});
-        let lease = json!({"expires_at":"2000-01-01T00:00:00Z","reclaiming":false});
-        rusqlite::Connection::open(dir.join("backend.sqlite"))?.execute(
-            "INSERT INTO own_objects (kind,id,body) VALUES ('job','done',?1), ('lease','run',?2)",
-            [job.to_string(), lease.to_string()],
+        let db = rusqlite::Connection::open(dir.join("backend.sqlite"))?;
+        db.execute(
+            "UPDATE own_objects SET body=json_set(body,'$.expires_at','2000-01-01T00:00:00Z')
+             WHERE kind='lease' AND id='run'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO own_objects (kind,id,body) VALUES ('job','done',?1)",
+            [job.to_string()],
         )?;
         fs::write(dir.join("execution.json"), json!({
             "states":[], "branches":[], "jobs":{"done":false}, "turn_jobs":["done"], "operations":{}
@@ -992,6 +1059,8 @@ if (cg / 'cgroup.controllers').exists():
             result["runs"][0]["cleanup"]["status"], "complete",
             "{result}"
         );
+        assert!(reservations().await?.is_empty());
+        assert!(!dir.join("quota.sqlite").exists());
         assert!(!dir.join("worktree/repository").exists());
         assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
         Ok(())

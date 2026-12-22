@@ -223,7 +223,7 @@ pub(super) async fn assemble(
 
 pub(super) const OWN_BACKEND_OWNER: &str = "mcts-local-user";
 
-fn deployment_db() -> std::path::PathBuf {
+pub(super) fn deployment_db() -> std::path::PathBuf {
     std::env::var("XGOVERNOR_DATA_DIR")
         .ok()
         .map(std::path::PathBuf::from)
@@ -265,6 +265,7 @@ fn e2b_recovery_descriptor(e2b: &E2bDescriptor) -> serde_json::Value {
 
 /// Reconcile interrupted runs and expired backend resources without launching an Agent.
 pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
+    let db = deployment_db();
     let e2b = config
         .backends
         .iter()
@@ -274,7 +275,6 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
             let options = e2b_provider_options(settings, true, None)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 Arc::new(E2bProvider::new().with_cleanup_options(options)),
-                deployment_db(),
                 e2b_recovery_descriptor(settings),
             ))
         });
@@ -331,6 +331,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 .unwrap_or_else(solver::cleanup_identity);
             match OwnBackend::reap_local_run(
                 &path,
+                &db,
                 id,
                 OWN_BACKEND_OWNER,
                 solver::runtime(&local_solver, Some(&path), &config.limits, None),
@@ -359,13 +360,13 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     }
                 }
             }
-            if let Some(Ok((provider, db, descriptor))) = &e2b {
+            if let Some(Ok((provider, descriptor))) = &e2b {
                 if matches!(recorded, Some((Some(kind), _)) if kind != BackendKind::E2b) {
                     continue;
                 }
                 match OwnBackend::reap_expired_e2b(
                     &path,
-                    db,
+                    &db,
                     id,
                     OWN_BACKEND_OWNER,
                     descriptor,

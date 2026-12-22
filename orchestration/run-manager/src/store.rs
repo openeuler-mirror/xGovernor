@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
-use orchestration_contract::execution::{Capability, ForkRequest, ReclaimStatus, RunReclaimed};
+use orchestration_contract::execution::{
+    Capability, Failure, ForkRequest, ReclaimStatus, RunReclaimed,
+};
 use orchestration_contract::rpc::{CandidateStatus, CandidateUpdate, HostForkParams};
 use orchestration_contract::run::*;
 use platform_contracts_agent::RuntimeTurnTrace;
@@ -24,6 +26,28 @@ use crate::Result;
 
 mod projection;
 const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
+
+pub(crate) enum ExecutionOutcome {
+    Completed(RunResult),
+    Cancelled,
+    Failed {
+        message: String,
+        result: Option<RunResult>,
+    },
+}
+
+fn stopped_result(reason: &str) -> RunResult {
+    RunResult {
+        changed_files: None,
+        summary: reason.into(),
+        answer: String::new(),
+        stop_reason: reason.into(),
+        selected_candidate_id: None,
+        artifacts: vec![],
+        continuation: None,
+        limitations: vec![],
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -591,9 +615,9 @@ impl RunManager {
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
             if record.summary.status != RunStatus::Cancelling {
                 record.summary.status = RunStatus::Running;
+                record.summary.summary = "worker running".into();
+                append_lifecycle(tx, record)?;
             }
-            record.summary.summary = "worker running".into();
-            append_lifecycle(tx, record)?;
             Ok(Some(record.request.clone()))
         })
     }
@@ -672,6 +696,56 @@ impl RunManager {
         if !terminal(status) || status == RunStatus::Interrupted {
             return Err("invalid worker terminal".into());
         }
+        self.commit_terminal(run_id, status, cleanup, result, None)
+    }
+
+    pub(crate) fn finish_execution(
+        &self,
+        run_id: &str,
+        outcome: ExecutionOutcome,
+        cleanup: CleanupStatus,
+    ) -> Result<()> {
+        let (status, result, failure) = match outcome {
+            ExecutionOutcome::Completed(result) => (RunStatus::Completed, Some(result), None),
+            ExecutionOutcome::Cancelled => (RunStatus::Cancelled, None, None),
+            ExecutionOutcome::Failed { message, result } => (
+                RunStatus::Failed,
+                result,
+                Some(Failure {
+                    code: "execution_failed".into(),
+                    message,
+                }),
+            ),
+        };
+        self.commit_terminal(run_id, status, cleanup, result, failure)
+    }
+
+    pub(crate) fn fail_initialization(
+        &self,
+        run_id: &str,
+        code: &str,
+        message: String,
+    ) -> Result<()> {
+        self.commit_terminal(
+            run_id,
+            RunStatus::Failed,
+            CleanupStatus::Complete,
+            None,
+            Some(Failure {
+                code: code.into(),
+                message,
+            }),
+        )
+    }
+
+    fn commit_terminal(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        cleanup: CleanupStatus,
+        mut result: Option<RunResult>,
+        failure: Option<Failure>,
+    ) -> Result<()> {
         self.update(run_id, |tx, record| {
             require_owner(record)?;
             if terminal(record.summary.status) {
@@ -680,25 +754,31 @@ impl RunManager {
             if record.stdio_owner_exited() {
                 cancel_for_stdio_exit(tx, record)?;
             }
-            let stdio_exit = record.cancelling_for_stdio_exit();
-            let status = if record.summary.status == RunStatus::Cancelling
-                && (status == RunStatus::Completed || stdio_exit)
-            {
+            let cancelling = record.summary.status == RunStatus::Cancelling;
+            let status = if cancelling {
+                let stopped = result.get_or_insert_with(|| stopped_result("user_cancelled"));
+                stopped.stop_reason = "user_cancelled".into();
+                stopped.summary.clone_from(&record.summary.summary);
                 if cleanup == CleanupStatus::Complete {
                     RunStatus::Cancelled
                 } else {
                     RunStatus::Failed
                 }
             } else {
+                if status == RunStatus::Cancelled && result.is_none() {
+                    result = Some(stopped_result("algorithm_cancelled"));
+                }
                 status
             };
-            let cancelled =
-                status == RunStatus::Cancelled && record.summary.status == RunStatus::Cancelling;
-            let result = result.map(|mut result| {
-                if cancelled {
-                    result.stop_reason = "user_cancelled".into();
-                    result.summary.clone_from(&record.summary.summary);
+            if status == RunStatus::Failed {
+                if let Some(mut failure) = failure {
+                    failure.message = crate::redaction::text(failure.message, &self.secrets);
+                    record.failure = Some(failure);
                 }
+            } else {
+                record.failure = None;
+            }
+            let result = result.map(|mut result| {
                 if result
                     .artifacts
                     .iter()
@@ -729,11 +809,12 @@ impl RunManager {
                 result
             });
             record.summary.cleanup = cleanup;
-            if !cancelled && !stdio_exit {
-                record.summary.summary = result
-                    .as_ref()
-                    .map_or_else(|| format!("{status:?}"), |r| r.summary.clone());
-            }
+            record.summary.summary = record
+                .failure
+                .as_ref()
+                .map(|failure| failure.message.clone())
+                .or_else(|| result.as_ref().map(|result| result.summary.clone()))
+                .unwrap_or_else(|| format!("{status:?}"));
             record.summary.status = status;
             record.result = result;
             append_lifecycle(tx, record)
@@ -1121,6 +1202,14 @@ impl RunManager {
         })
     }
 
+    pub(crate) fn mark_usage_incomplete(&self, run_id: &str) -> Result<Usage> {
+        self.update(run_id, |_, record| {
+            require_accountant(record)?;
+            record.usage.token_usage_incomplete = true;
+            Ok(record.usage.clone())
+        })
+    }
+
     pub fn account_usage(&self, run_id: &str, usage: Usage) -> Result<()> {
         self.update(run_id, |_, record| {
             require_owner(record)?;
@@ -1178,41 +1267,13 @@ impl RunManager {
         Ok(self.root.join(run_id))
     }
 
-    pub(crate) fn fail_initialization(
-        &self,
-        run_id: &str,
-        code: &str,
-        message: String,
-    ) -> Result<()> {
-        self.update(run_id, |tx, record| {
+    pub fn fail(&self, run_id: &str, message: String) -> Result<()> {
+        self.update(run_id, |_, record| {
             require_owner(record)?;
             if terminal(record.summary.status) {
                 return Ok(());
             }
-            if record.stdio_owner_exited() {
-                cancel_for_stdio_exit(tx, record)?;
-            }
-            if record.cancelling_for_stdio_exit() {
-                record.summary.status = RunStatus::Cancelled;
-                record.summary.cleanup = CleanupStatus::Complete;
-                return append_lifecycle(tx, record);
-            }
-            record.summary.status = RunStatus::Failed;
-            record.summary.cleanup = CleanupStatus::Complete;
-            let message = crate::redaction::text(message, &self.secrets);
-            record.summary.summary = message.clone();
-            record.failure = Some(orchestration_contract::execution::Failure {
-                code: code.into(),
-                message,
-            });
-            append_lifecycle(tx, record)
-        })
-    }
-
-    pub fn fail(&self, run_id: &str, message: String) -> Result<()> {
-        self.update(run_id, |_, record| {
-            require_owner(record)?;
-            record.failure = Some(orchestration_contract::execution::Failure {
+            record.failure = Some(Failure {
                 code: "execution_failed".into(),
                 message: crate::redaction::text(message, &self.secrets),
             });
