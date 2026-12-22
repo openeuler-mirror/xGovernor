@@ -112,7 +112,11 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         return check::run(&path).await;
     }
     let config_path = std::fs::canonicalize(&path)?;
-    let config = Configuration::load(&config_path);
+    let config = if matches!(args.action, Action::Reap | Action::ReconcileUsage { .. }) {
+        Configuration::load_for_recovery(&config_path)
+    } else {
+        Configuration::load(&config_path)
+    };
     if matches!(args.action, Action::Algorithms) {
         let config = config.map_err(|error| {
             format!("{} is not valid for this version: {error}", path.display())

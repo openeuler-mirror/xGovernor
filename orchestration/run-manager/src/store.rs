@@ -123,6 +123,8 @@ struct Record {
     solver_agent: Option<SolverIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree_isolation: Option<WorktreeIsolation>,
+    #[serde(default)]
+    worktree_read_only_paths: Vec<PathBuf>,
     owner: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stdio_owner: Option<ProcessIdentity>,
@@ -179,6 +181,7 @@ pub struct RunManager {
     pub(crate) prompt_snapshot: Option<serde_json::Value>,
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
     admitted_isolation: Option<WorktreeIsolation>,
+    admitted_read_only_paths: Vec<PathBuf>,
     pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
@@ -219,6 +222,7 @@ impl RunManager {
             prompt_snapshot: None,
             admitted_solver: None,
             admitted_isolation: None,
+            admitted_read_only_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
             local_entry: false,
@@ -260,6 +264,7 @@ impl RunManager {
     ) -> Self {
         self.admitted_solver = Some((backend.kind, solver));
         self.admitted_isolation = backend.worktree_isolation();
+        self.admitted_read_only_paths = backend.read_only_paths().to_vec();
         self.stdio_owner = entry.stdio_owner.clone();
         self
     }
@@ -275,6 +280,17 @@ impl RunManager {
 
     pub(crate) fn worktree_isolation(&self, run_id: &str) -> Result<Option<WorktreeIsolation>> {
         self.read(run_id, |_, record| Ok(record.worktree_isolation))
+    }
+
+    pub(crate) fn matches_worktree_policy(
+        &self,
+        run_id: &str,
+        backend: &BackendDescriptor,
+    ) -> Result<bool> {
+        self.read(run_id, |_, record| {
+            Ok(record.worktree_isolation == backend.worktree_isolation()
+                && record.worktree_read_only_paths == backend.read_only_paths())
+        })
     }
 
     pub(crate) fn recorded_solver(
@@ -316,6 +332,7 @@ impl RunManager {
             prompt_snapshot: None,
             admitted_solver: None,
             admitted_isolation: None,
+            admitted_read_only_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
             local_entry: false,
@@ -500,6 +517,7 @@ impl RunManager {
                 source_session: request.source_session.clone(),
             },
             worktree_isolation: self.admitted_isolation,
+            worktree_read_only_paths: self.admitted_read_only_paths.clone(),
             solver_agent: self
                 .admitted_solver
                 .as_ref()
@@ -1459,6 +1477,8 @@ impl RunManager {
         let mut state = serde_json::to_value(&record.summary)?;
         if let Some(mode) = record.worktree_isolation {
             state["worktree_isolation"] = serde_json::to_value(mode)?;
+            state["worktree_read_only_paths"] =
+                serde_json::to_value(&record.worktree_read_only_paths)?;
         }
         state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
         state["record"] = serde_json::json!({
@@ -1822,6 +1842,7 @@ mod tests {
                 failure: None,
                 solver_agent: None,
                 worktree_isolation: None,
+                worktree_read_only_paths: Vec::new(),
                 usage: Usage::default(),
                 accounted_jobs: Default::default(),
             };

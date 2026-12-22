@@ -847,7 +847,7 @@ touch result /tmp/temp "$HOME/cache"
         );
         assert!(workspace(&instance).join("result").is_file());
 
-        assert!(isolation::Bwrap::new(&data, &[]).is_err());
+        assert!(isolation::Bwrap::new(&data, &[], &[]).is_err());
         let rejects = |protected: &[PathBuf]| {
             matches!(
                 WorktreeProvider::open(fixture.config.clone(), WorktreeIsolation::Bwrap, protected),
@@ -857,6 +857,18 @@ touch result /tmp/temp "$HOME/cache"
         assert!(rejects(&[data]));
         let home = std::env::home_dir().unwrap();
         if home.exists() {
+            fs::create_dir(home.join(".rustup")).unwrap();
+            let paths = WorktreeIsolation::Bwrap
+                .resolve_read_only_paths(&["~/.rustup".into()])
+                .unwrap();
+            assert_eq!(paths, [home.join(".rustup")]);
+            WorktreeProvider::open_with_paths(
+                fixture.config.clone(),
+                WorktreeIsolation::Bwrap,
+                &[],
+                &paths,
+            )
+            .unwrap();
             fs::create_dir(home.join(".config")).unwrap();
             symlink("/usr", home.join(".config/xg-go")).unwrap();
             assert!(rejects(&[]));
@@ -877,7 +889,7 @@ touch result /tmp/temp "$HOME/cache"
             .await
             .unwrap();
         let run = &fixture.config.state_dir;
-        let probe = isolation::Bwrap::new(fixture._root.path(), &[]).unwrap();
+        let probe = isolation::Bwrap::new(fixture._root.path(), &[], &[]).unwrap();
         let binary = run.join("bwrap");
         let failure = || probe.probe_with(run, &binary).unwrap_err().to_string();
         let missing = failure();
@@ -929,11 +941,11 @@ touch result /tmp/temp "$HOME/cache"
         }
         let alias = runs.join("credentials");
         symlink(&workspace, &alias).unwrap();
-        let plan = isolation::Bwrap::new(runs, &[alias]).unwrap();
+        let plan = isolation::Bwrap::new(runs, &[alias], &[]).unwrap();
         assert!(plan
             .arguments(&workspace, scratch, &workspace, vec![])
             .is_err());
-        let plan = isolation::Bwrap::new(runs, &[]).unwrap();
+        let plan = isolation::Bwrap::new(runs, &[], &[]).unwrap();
         let args = plan
             .arguments(&workspace, scratch, &workspace, vec![])
             .unwrap();
@@ -947,6 +959,213 @@ touch result /tmp/temp "$HOME/cache"
         assert!(plan
             .arguments(&workspace, scratch, &workspace, vec![])
             .is_err());
+    }
+
+    #[test]
+    fn read_only_paths_reject_conflicts_and_redirection() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        let base = base.path();
+        let runs = base.join("runs");
+        let scratch = runs.join("id/scratch");
+        let workspace = runs.join("id/worktrees/current");
+        let tmp = scratch.join("tmp");
+        let input = base.join("input");
+        let key = base.join("credentials/key");
+        let alias = base.join("alias");
+        for dir in [
+            &workspace,
+            &tmp,
+            &scratch.join("home"),
+            &input,
+            &base.join("credentials/sub"),
+            &runs.join("sibling"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let file = input.join("file");
+        fs::write(&file, "text").unwrap();
+        fs::write(&key, "private").unwrap();
+        symlink(&input, &alias).unwrap();
+        symlink(&key, base.join("linked-key")).unwrap();
+        symlink(&runs, base.join("linked-runs")).unwrap();
+        symlink("cycle", base.join("cycle")).unwrap();
+
+        let mode = WorktreeIsolation::Bwrap;
+        let plan = |paths: &[PathBuf]| {
+            let paths = mode.resolve_read_only_paths(paths)?;
+            isolation::Bwrap::new(&runs, std::slice::from_ref(&key), &paths)?.arguments(
+                &workspace,
+                &scratch,
+                &workspace,
+                vec![],
+            )
+        };
+        for path in [
+            "".into(),
+            ".".into(),
+            "relative".into(),
+            "~other".into(),
+            "~".into(),
+            "/".into(),
+            "/usr/bin".into(),
+            "/proc".into(),
+            "/tmp".into(),
+            base.to_owned(),
+            base.join("missing"),
+            base.join("cycle"),
+            base.join("linked-key"),
+            base.join("credentials"),
+            base.join("credentials/sub"),
+            base.join("linked-runs/sibling"),
+            runs.clone(),
+            runs.join("sibling"),
+            scratch.clone(),
+            tmp.clone(),
+            workspace.clone(),
+        ] {
+            assert!(
+                plan(std::slice::from_ref(&path)).is_err(),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(plan(&[input.clone(), input.clone()]).is_err());
+        assert!(plan(&[input.clone(), alias.clone()]).is_err());
+        assert!(plan(&[file.clone(), input.clone()]).is_err());
+        assert!(plan(&[alias]).is_ok());
+        let target = tmp.join(input.strip_prefix("/tmp").unwrap());
+        fs::remove_dir(&target).unwrap();
+        symlink(&workspace, &target).unwrap();
+        assert!(plan(&[input.clone()]).is_err());
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        symlink(&workspace, target.join("file")).unwrap();
+        assert!(plan(&[file]).is_err());
+
+        let future_key = input.join("credentials/token");
+        let future =
+            isolation::Bwrap::new(&runs, &[future_key], std::slice::from_ref(&input)).unwrap();
+        assert!(future
+            .arguments(&workspace, &scratch, &workspace, vec![])
+            .is_err());
+
+        let pinned = isolation::Bwrap::new(&runs, &[], std::slice::from_ref(&input)).unwrap();
+        fs::rename(&input, base.join("original")).unwrap();
+        symlink(&runs, &input).unwrap();
+        assert!(pinned
+            .arguments(&workspace, &scratch, &workspace, vec![])
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap, Python venv, rustup, RPM and HTTPS"]
+    async fn external_inputs_and_toolchains() {
+        let fixture = Fixture::in_directory(tempfile::tempdir_in("/tmp").unwrap());
+        let inputs = tempfile::tempdir_in("/tmp").unwrap();
+        let patches = inputs.path().join("patches");
+        let venv = inputs.path().join("venv");
+        let spec = inputs.path().join("check.spec");
+        fs::create_dir(&patches).unwrap();
+        fs::write(
+            patches.join("change.patch"),
+            "--- a/sample\n+++ b/sample\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        fs::write(&spec, "Name: check\nVersion: 1\nRelease: 1\nLicense: MIT\nSummary: test\nBuildRequires: rpm\n%description\ntest\n%prep\ntouch %{_topdir}/prepared\n").unwrap();
+        assert!(Command::new(isolation::PYTHON)
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(venv.join("bin/python"))
+            .args(["-c", "import site, pathlib; (pathlib.Path(site.getsitepackages()[0]) / 'external.py').write_text('value = 42')"])
+            .status().unwrap().success());
+        let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap())
+            .canonicalize()
+            .unwrap();
+        let cargo = Command::new("rustup")
+            .args(["which", "cargo"])
+            .output()
+            .unwrap();
+        assert!(cargo.status.success());
+        let cargo = PathBuf::from(String::from_utf8(cargo.stdout).unwrap().trim())
+            .canonicalize()
+            .unwrap();
+        assert!(cargo.starts_with(&rustup));
+        let paths = [patches, venv, spec, rustup];
+        let provider = WorktreeProvider::open_with_paths(
+            fixture.config.clone(),
+            WorktreeIsolation::Bwrap,
+            &[],
+            &paths,
+        )
+        .unwrap();
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let backend = provider.attach(&instance).await.unwrap();
+        let script = r#"
+printf 'old\n' > sample
+patch -p1 < "$1/change.patch"
+grep -qx new sample
+"$2/bin/python" -I - "$@" <<'PYTHON'
+import errno, external, os, pathlib, sys
+assert sys.prefix == sys.argv[2] and external.value == 42
+for name in sys.argv[1:5]:
+    path = pathlib.Path(name)
+    assert os.statvfs(path).f_flag & os.ST_RDONLY, name
+    if name == sys.argv[4]:
+        continue  # Only attempt writes against disposable inputs.
+    if path.is_dir():
+        path /= "unexpected-write"
+    try:
+        path.open("ab")
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, exc
+    else:
+        raise AssertionError(path)
+PYTHON
+export RUSTUP_HOME="$4" CARGO_HOME="$HOME/.cargo" PATH="$5:$PATH"
+test "$(command -v cargo)" = "$5/cargo"
+mkdir -p "$CARGO_HOME" src
+printf '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n' > Cargo.toml
+echo 'fn main() {}' > src/main.rs
+cargo build --offline
+./target/debug/sample
+rpm -q --whatprovides rpm
+rpmbuild --define "_tmppath $TMPDIR" --define "_topdir $HOME/build" -bp "$3"
+test -f "$HOME/build/prepared"
+python3 -I - <<'PYTHON'
+import http.client, socket, ssl
+host = "repo.openeuler.org"
+assert socket.getaddrinfo(host, 443)
+context = ssl.create_default_context()
+assert context.get_ca_certs()
+conn = http.client.HTTPSConnection(host, timeout=15, context=context)
+conn.request("HEAD", "/")
+assert conn.getresponse().status < 500
+PYTHON
+"#;
+        let mut args = vec!["-ec".into(), script.into(), "check".into()];
+        args.extend(paths.iter().map(|p| p.display().to_string()));
+        args.push(cargo.parent().unwrap().display().to_string());
+        let result = backend
+            .exec()
+            .exec(ExecRequest {
+                command: "/bin/sh".into(),
+                args,
+                timeout_ms: Some(90000),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[tokio::test]

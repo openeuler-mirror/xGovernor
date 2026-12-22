@@ -275,7 +275,7 @@ xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 
 | `kind` | 同一项里还要填什么 | 使用条件 |
 | --- | --- | --- |
-| `worktree` | 可选 `worktree.isolation` | Linux 默认 `bwrap`，macOS 仅支持 `none`。共享网络，拒绝离线或强于 `workspace` 的隔离要求。 |
+| `worktree` | 可选 `worktree.isolation`、`worktree.read_only_paths` | Linux 默认 `bwrap`，macOS 仅支持 `none`。共享网络，拒绝离线或强于 `workspace` 的隔离要求。 |
 | `e2b` | `e2b` 对象，见[示例](#添加-e2b)和[字段表](#e2b-配置) | 只有 E2B 支持[上传本机仓库](#本机工作区上传)，使用 `base` 模板。 |
 | `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | 支持 `--task generic` 任务引用，不支持上传本机仓库。 |
 
@@ -289,13 +289,24 @@ Linux 上省略 `worktree` 或 `isolation` 时，默认值为 `bwrap`。在 `con
 {
   "kind": "worktree",
   "driver": "own",
-  "worktree": { "isolation": "bwrap" }
+  "worktree": {
+    "isolation": "bwrap",
+    "read_only_paths": []
+  }
 }
 ```
 
-执行 `xg-go check` 可[检查本机环境](install.md#配置)。隔离不可用时，新任务会报错，系统不会自动关闭隔离或改用其他后端。任务受理后，若后台进程读到的模式发生变化，运行会失败。请确认配置后重新提交。运行目录的 `state.json` 中可查看 `worktree_isolation`。
+执行 `xg-go check` 可[检查本机环境](install.md#配置)。隔离不可用时，新任务会报错，系统不会自动关闭隔离或改用其他后端。运行目录的 `state.json` 记录受理时的 `worktree_isolation` 和 `worktree_read_only_paths`。后台进程启动时会核对模式和规范化后的路径列表。若路径消失、符号链接改指其他位置或策略改变，请检查配置并重新提交。清理和用量恢复不要求这些输入仍然存在。
 
-**关闭隔离会允许命令以你的权限读写和删除工作树外的宿主文件。** 只在完全信任代码且能接受该风险时，将上例的 `"bwrap"` 改为 `"none"`。macOS 默认且仅支持 `none`。
+`read_only_paths` 默认为空数组。仅在 `bwrap` 模式下可添加外置文件或目录。每条命令都能读取这些内容，目录授权包括其子目录。请只提供必要的输入，检查目录中有无密钥、令牌等敏感数据。运行锁定的是路径，宿主机对文件内容的更新仍会生效。
+
+- 使用已有的绝对路径或 `~/` 开头的路径。`~` 按启动用户的宿主主目录展开。符号链接会解析到实际位置，命令内请使用解析后的绝对路径。相对路径、断链和循环链接会报错。
+- 不允许挂载 `/`、整个宿主主目录，或与 `runs_dir`（含所有候选工作树和临时目录）、xGovernor 数据目录、配置文件所在目录或凭据目录重叠的路径。重叠包括目录本身、上级目录和子路径。请将外置输入放在这些目录以外。
+- 请勿重复列出同一路径、同时列出目录及其子路径，或覆盖系统挂载和 `/home/xg`。可以单独授权 `/tmp` 下的文件或目录。其他宿主临时文件仍不可见。
+
+见[使用外置输入和工具链](usage.md#使用外置输入和工具链)。
+
+**关闭隔离会允许命令以你的权限读写和删除工作树外的宿主文件。** 只在完全信任代码且能接受该风险时，将上例的 `"bwrap"` 改为 `"none"`，并保持 `read_only_paths` 为空。macOS 默认且仅支持 `none`。
 
 使用 `none` 时，命令行会在受理任务时向标准错误输出告警。`--json` 的标准输出仍是 JSON。stdio MCP 在文本和 `structuredContent.result.warning` 中返回告警，OpenCode 和 xiaoO 插件沿用该结果。
 

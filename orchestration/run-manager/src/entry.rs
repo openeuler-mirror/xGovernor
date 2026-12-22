@@ -78,7 +78,8 @@ async fn admitted_service_on_path(
         )
         .into());
     }
-    let descriptor = configured_backend(config, &request.config.backend)?;
+    let descriptor =
+        &configured_backend(config, &request.config.backend)?.with_resolved_worktree_paths()?;
     if descriptor.kind != BackendKind::Docker
         && matches!(&request.code_source, CodeSource::Task { task, .. } if task == "generic")
     {
@@ -468,12 +469,16 @@ async fn open_run_backend(
 ) -> Result<Arc<dyn ExecutionBackend>> {
     let selected = selected.ok_or("run has no selected backend")?;
     let descriptor = configured_backend(config, &BackendSelection::Explicit(selected))?;
-    if execute
-        && selected == BackendKind::Worktree
-        && manager.worktree_isolation(run_id)? != descriptor.worktree_isolation()
-    {
-        return Err("worktree isolation changed after admission. Submit a new run.".into());
-    }
+    let resolved;
+    let descriptor = if execute && selected == BackendKind::Worktree {
+        resolved = descriptor.with_resolved_worktree_paths()?;
+        if !manager.matches_worktree_policy(run_id, &resolved)? {
+            return Err("worktree isolation changed after admission. Submit a new run.".into());
+        }
+        &resolved
+    } else {
+        descriptor
+    };
     let identity = match manager.solver_identity(run_id)? {
         Some(identity) => identity,
         None if !execute => solver::cleanup_identity(),
@@ -897,7 +902,12 @@ if (cg / 'cgroup.controllers').exists():
                 .status()?
                 .success());
         }
-        let default = json!({"kind":"worktree","driver":"own"});
+        let input = path.join("patches");
+        let alias = path.join("current");
+        fs::create_dir(&input)?;
+        std::os::unix::fs::symlink(&input, &alias)?;
+        let default =
+            json!({"kind":"worktree","driver":"own", "worktree":{"read_only_paths":[alias]}});
         let none = json!({"kind":"worktree","driver":"own","worktree":{"isolation":"none"}});
         config.backends = vec![serde_json::from_value(if isolated {
             default.clone()
@@ -928,6 +938,23 @@ if (cg / 'cgroup.controllers').exists():
                 .is_none(),
             isolated
         );
+        if isolated {
+            let state: Value =
+                serde_json::from_slice(&fs::read(manager.run_directory(id)?.join("state.json"))?)?;
+            assert_eq!(
+                state["worktree_read_only_paths"],
+                json!([input.canonicalize()?])
+            );
+            fs::remove_file(&alias)?;
+            std::os::unix::fs::symlink(path.join("algorithms"), &alias)?;
+            let drift = open_run_backend(&manager, &config, id, kind, &request, true, None)
+                .await
+                .err()
+                .unwrap();
+            assert!(drift.to_string().contains("isolation changed"));
+            fs::remove_file(&alias)?;
+            std::os::unix::fs::symlink(&input, &alias)?;
+        }
         let backend = open_run_backend(&manager, &config, id, kind, &request, true, None).await?;
         drop(backend);
         let dir = manager.run_directory(id)?;
@@ -951,6 +978,14 @@ if (cg / 'cgroup.controllers').exists():
                 .err()
                 .unwrap();
         assert!(public_error(rejected).contains("protected worktree mount"));
+        config.workspace_approval_key_ref = None;
+        fs::remove_dir(input)?;
+        let rejected =
+            admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
+                .await
+                .err()
+                .unwrap();
+        assert!(public_error(rejected).contains("read_only_paths"));
         assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
         let result = reap(&config).await?;
         assert_eq!(

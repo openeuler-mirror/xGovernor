@@ -11,9 +11,9 @@
 ### Linux 默认模式
 
 - 命令可写当前工作树、分支私有的 `TMPDIR=/tmp` 和 `HOME=/home/xg`。恢复快照后需重建临时文件和用户缓存。
-- 系统运行时、部分系统配置、证书与软件包数据库只读。请勿依赖宿主机的 `/opt`、个人主目录或外部虚拟环境。以 root 启动时，即使只读挂载也可能包含敏感数据。
+- 系统运行时、部分系统配置、证书与软件包数据库只读。外置补丁、完整 venv 和 rustup 工具链需通过 [`read_only_paths`](../../../../docs/usage.md#使用外置输入和工具链) 授权。以 root 启动时，即使只读挂载也可能包含敏感数据。
 - 候选工作树没有 `.git`，请勿依赖 `git status`。每条命令退出时会回收其后台进程。
-- 已有运行的清理和用量恢复不要求 bubblewrap 仍然可用。
+- 准入、后台装配和 `xg-go check` 共用挂载规划。每次命令执行前，在分支锁内重新检查规范路径和私有 `/tmp` 内的挂载点。清理和用量恢复无需 bubblewrap 或外置输入。
 
 ### 验证
 
@@ -24,7 +24,7 @@ tests/ci/worktree.sh regular
 tests/ci/worktree.sh bwrap
 ```
 
-常规作业无需用户命名空间。隔离作业要求 Linux、可用的用户命名空间、bubblewrap、GCC 和系统 Python。该作业强制运行隔离、快照、归档及恢复测试，探测失败会使作业失败。
+常规作业无需用户命名空间。隔离作业要求 Linux、可用的用户命名空间、bubblewrap、GCC、patch、带 venv 的系统 Python、rustup 管理的 Rust 工具链、RPM 数据库和 rpmbuild。需能解析并通过 HTTPS 访问 `repo.openeuler.org`。该作业强制运行隔离、快照、归档、恢复及工具链测试，探测失败会使作业失败。
 
 ## 支持的功能
 

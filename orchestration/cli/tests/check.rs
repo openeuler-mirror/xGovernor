@@ -118,3 +118,72 @@ fn check_rejects_default_worktree_mount_conflicts_before_launch() {
     assert!(errors.contains("protected worktree mount"), "{errors}");
     assert!(!dir.path().join("runs").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_rejects_invalid_inputs_and_reap_ignores_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("config/config.json");
+    let key = root.join("keys/token");
+    for sub in ["config/sub", "keys/sub", ".ssh", ".config/xg-go"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    fs::write(&key, "private").unwrap();
+    let write = |policy| {
+        fs::write(
+            &path,
+            json!({
+                "runs_dir":"../runs", "algorithms_dir":"../algorithms",
+                "backends":[{"kind":"worktree","driver":"own","worktree":policy}],
+                "workspace_approval_key_ref":format!("file:{}", key.display())
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let invoke = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&path)
+            .arg(action)
+            .env("HOME", root)
+            .env("PATH", root)
+            .output()
+            .unwrap()
+    };
+    for input in [
+        root.join("config/sub"),
+        root.join("keys/sub"),
+        root.join("missing"),
+        "relative".into(),
+        "~/.ssh".into(),
+        "~/.config/xg-go".into(),
+    ] {
+        write(json!({"read_only_paths":[input]}));
+        let output = invoke("check");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            errors.contains("read_only_paths") || errors.contains("protected worktree mount"),
+            "{errors}"
+        );
+        assert!(!root.join("runs").exists());
+    }
+    write(json!({"isolation":"none"}));
+    let duplicate = fs::read_to_string(&path)
+        .unwrap()
+        .replacen('{', r#"{"runs_dir":"other","#, 1);
+    fs::write(&path, duplicate).unwrap();
+    assert!(!invoke("reap").status.success());
+    for paths in [json!(["/"]), json!(false)] {
+        write(json!({"isolation":"none","read_only_paths":paths}));
+        assert!(!invoke("check").status.success());
+        let output = invoke("reap");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

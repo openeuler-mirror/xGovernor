@@ -20,11 +20,47 @@
 
 `xg-go` 默认在本机的临时工作目录（worktree）里尝试修改。它会带上未提交的改动和未被 Git 忽略的新文件。
 
-Linux 默认启用 [worktree 命令隔离](configuration.md#worktree-命令隔离)。把评分脚本依赖的输入放在工作树内。命令看不到宿主机的临时文件、个人工具链或其他候选目录。分支私有的 `/tmp` 和 `/home/xg` 不进快照。命令结束后后台进程会被回收，需要的服务应在同一次命令内启动和使用。
+Linux 默认启用 [worktree 命令隔离](configuration.md#worktree-命令隔离)。评分脚本可读取工作树和[显式授权的外置输入](#使用外置输入和工具链)。默认看不到宿主机的临时文件、个人工具链或其他候选目录。分支私有的 `/tmp` 和 `/home/xg` 不进快照。命令结束后后台进程会被回收，需要的服务应在同一次命令内启动和使用。
 
 如果终端列出还没检出的路径，先[处理子模块](#处理子模块)。
 
 如果启动或任务加载失败并提示缺少 Python 模块，先核对报错中的解释器路径，再用同一配置执行 `xg-go check`。例如缺少 `_sqlite3` 时，请换用支持 SQLite 的 Python 并重新安装 xg-go。已取得运行 ID 时，可用 `xg-go result RUN_ID` 查看失败原因。
+
+### 使用外置输入和工具链
+
+在 `config.json` 的 [worktree 配置](configuration.md#worktree-命令隔离)中填写需要只读访问的路径。下面是 `backends` 数组中的一项。按需删减，把路径换成本机实际位置，再运行 `xg-go check`。
+
+```json
+{
+  "kind": "worktree",
+  "driver": "own",
+  "worktree": {
+    "read_only_paths": ["/opt/patches", "/opt/project-venv", "~/.rustup"]
+  }
+}
+```
+
+在工作树的验证脚本中可以直接读取补丁、运行虚拟环境中的程序。请挂载完整的 venv 根目录，确保其依赖的解释器也可见。安装和升级依赖请在宿主机上完成。
+
+```sh
+patch -p1 < /opt/patches/fix.patch
+/opt/project-venv/bin/python -m pytest
+```
+
+在宿主机执行 `rustup show home` 和 `rustup which cargo`，确认 rustup 根目录及已安装的工具链。把下例中的路径换成实际值，在验证脚本里直接使用工具链的 `bin`。命令的 `HOME` 是分支私有的 `/home/xg`，因此不能用 `~/.rustup` 指代宿主路径。
+
+```sh
+export RUSTUP_HOME=/home/lin/.rustup
+export PATH="$RUSTUP_HOME/toolchains/stable-aarch64-unknown-linux-gnu/bin:$PATH"
+export CARGO_HOME="$HOME/.cargo"
+cargo build
+```
+
+RPM 数据库可供 `rpm -q` 和 `rpmbuild` 查询依赖。若系统默认使用 `/var/tmp`，把临时文件和构建产物放到分支可写目录。
+
+```sh
+rpmbuild --define "_tmppath $TMPDIR" --define "_topdir $HOME/build" -bp package.spec
+```
 
 ## 实时跟随
 

@@ -114,13 +114,14 @@ pub(super) async fn assemble(
             .worktree_isolation()
             .ok_or("missing worktree policy")?;
         let provider = Arc::new(
-            WorktreeProvider::open(
+            WorktreeProvider::open_with_paths(
                 WorktreeConfig {
                     state_dir: directory.into(),
                     source_repository: source.into(),
                 },
                 mode,
-                &config.worktree_protected_paths(mode)?,
+                &config.worktree_protected_paths(mode),
+                descriptor.read_only_paths(),
             )
             .map_err(|e| {
                 RunError::new(
