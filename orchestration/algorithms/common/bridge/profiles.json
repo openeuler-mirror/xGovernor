@@ -1,0 +1,36 @@
+{
+  "resource_root": ".",
+  "modes": {
+    "generic": {
+      "task_plugin_root": "tasks/generic",
+      "profiles": {
+        "author-init": {
+          "role": "author_initial",
+          "owner": "xgovernor",
+          "source": "roles/tasks/generic/prompt_author_init.txt"
+        },
+        "author-step": {
+          "role": "author_step",
+          "owner": "xgovernor",
+          "source": "roles/tasks/generic/prompt_author_step.txt"
+        },
+        "solver-init": {
+          "role": "solver_initial",
+          "owner": "xgovernor",
+          "source": "roles/tasks/generic/prompt_solver_init.txt"
+        },
+        "solver-step": {
+          "role": "solver_step",
+          "owner": "xgovernor",
+          "source": "roles/tasks/generic/prompt_solver_step.txt"
+        },
+        "submission-selector": {
+          "role": "submission_selector",
+          "owner": "xgovernor",
+          "source": "roles/tasks/generic/prompt_submission_selector.txt",
+          "output_mode": "final_text"
+        }
+      }
+    }
+  }
+}

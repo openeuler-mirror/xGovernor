@@ -8,32 +8,27 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from xgovernor_mcts import limits
-from xgovernor_mcts.engine.branch_release import BranchReleaseFailed, release_branch
 from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key
 from xgovernor_tasks.common.patch_export import task_patch
 
+from .. import limits
+from .branch_release import BranchReleaseFailed, release_branch
+from .candidate import Candidate
+
 
 PROFILE_ID = "submission-selector"
-MAX_CANDIDATES = 10
 
 
 @dataclass(frozen=True)
-class Candidate:
+class ReviewMaterial:
     label: str
-    node: Any
+    node: Candidate
     artifact: str
 
 
-def _iter_tree(node: Any):
-    yield node
-    for child in node.children:
-        yield from _iter_tree(child)
-
-
-def _node_score(node: Any) -> float:
+def _node_score(node: Candidate) -> float:
     return float(node.score)
 
 
@@ -53,11 +48,11 @@ def _read_artifact(node, task, host, base_state_id, *, emit=None, check=None) ->
         return task_patch(task.spec, patch)
 
 
-def candidate_rank(node: Any) -> tuple[int, bool, int]:
-    return node.depth, not node.children, node.progress_sequence
+def candidate_rank(node: Candidate) -> tuple[int, bool, int]:
+    return node.depth, node.is_leaf, node.progress_sequence
 
 
-def candidate_eligible(node: Any, required_revision: int | None = None) -> bool:
+def candidate_eligible(node: Candidate, required_revision: int | None = None) -> bool:
     if getattr(node, "failed", False):
         return False
     failures = getattr(node, "retest_failures", {})
@@ -74,20 +69,18 @@ def candidate_eligible(node: Any, required_revision: int | None = None) -> bool:
 
 
 def collect_candidates(
-    root: Any, task: Any, *, min_score: float = 1.0, host=None, wait_job=None,
+    nodes: list[Candidate], task: Any, *, base_state_id: str, max_candidates: int | None = None,
+    min_score: float = 1.0, host=None,
     on_exclusion=None, required_revision: int | None = None, emit=None, check=None,
-) -> list[Candidate]:
+) -> list[ReviewMaterial]:
     report = on_exclusion or (lambda _: None)
-    unique: dict[str, Candidate] = {}
-    for node in _iter_tree(root):
-        if (node is root or not node.state_id or not candidate_eligible(node, required_revision)
+    unique: dict[str, ReviewMaterial] = {}
+    for node in nodes:
+        if (not node.state_id or not candidate_eligible(node, required_revision)
                 or _node_score(node) < min_score):
             continue
-        if len(unique) >= MAX_CANDIDATES:
-            report(f"Candidate {node.node_id}: candidate count reached ({MAX_CANDIDATES})")
-            continue
         try:
-            artifact = _read_artifact(node, task, host, root.state_id, emit=emit, check=check)
+            artifact = _read_artifact(node, task, host, base_state_id, emit=emit, check=check)
         except BranchReleaseFailed:
             raise
         except Exception as exc:
@@ -96,16 +89,20 @@ def collect_candidates(
         digest = hashlib.sha256(artifact.encode()).hexdigest()
         previous = unique.get(digest)
         if previous is None:
-            unique[digest] = Candidate(f"candidate_{len(unique) + 1:02d}", node, artifact)
+            unique[digest] = ReviewMaterial(f"candidate_{len(unique) + 1:02d}", node, artifact)
         elif (_node_score(node), candidate_rank(node)) > (_node_score(previous.node), candidate_rank(previous.node)):
             report(f"Candidate {previous.node.node_id} duplicates {node.node_id}")
-            unique[digest] = Candidate(previous.label, node, artifact)
+            unique[digest] = ReviewMaterial(previous.label, node, artifact)
         else:
             report(f"Candidate {node.node_id} duplicates {previous.node.node_id}")
-    return list(unique.values())
+    candidates = list(unique.values())
+    if max_candidates is not None:
+        for candidate in candidates[max_candidates:]:
+            report(f"Candidate {candidate.node.node_id}: candidate count reached ({max_candidates})")
+    return candidates[:max_candidates]
 
 
-def _build_prompt(task: Any, candidates: list[Candidate]) -> str:
+def _build_prompt(task: Any, candidates: list[ReviewMaterial]) -> str:
     # The host prepends the submission-selector profile exactly once.
     parts = ["[TASK]\n" + task_ops.describe(task)]
     remaining = limits.selection_material_chars()
@@ -158,10 +155,12 @@ def _review_branch(host, branch_id, state_id, prompt, inherit_history, on_event,
 
 
 def select_node(
-    root: Any,
+    nodes: list[Candidate],
     task: Any,
-    fallback: Any,
+    fallback: Candidate,
     *,
+    base_state_id: str,
+    max_candidates: int | None = None,
     min_score: float | None = None,
     host=None,
     wait_job=None,
@@ -172,14 +171,15 @@ def select_node(
     selector_branch_id: str | None = None,
     required_revision: int | None = None,
     check=None,
-) -> Any:
+) -> Candidate:
     """Choose from verified material, with the passed deterministic fallback."""
     if host is None or wait_job is None:
         return fallback
     gate = 1.0 if min_score is None else min_score
     notes = []
     candidates = collect_candidates(
-        root, task, min_score=gate, host=host, wait_job=wait_job, on_exclusion=notes.append,
+        nodes, task, base_state_id=base_state_id, max_candidates=max_candidates,
+        min_score=gate, host=host, on_exclusion=notes.append,
         required_revision=required_revision, emit=on_event, check=check,
     )
     if on_exclusion:

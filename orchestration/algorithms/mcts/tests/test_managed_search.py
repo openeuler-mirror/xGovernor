@@ -15,7 +15,8 @@ import jsonschema
 
 from xgovernor_mcts.bridge import managed
 from xgovernor_mcts.bridge.event_validator import load_validator
-from xgovernor_mcts.engine.executor import BenchmarkStrategy, HostJobFailed, RunExecutor
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed
 from xgovernor_mcts.engine.mcts_coordinator import Expansion, ExpansionStopped
 from test_memory_integration import _dedup_complete, _query
 from test_plugin_safety_gates import _params
@@ -81,6 +82,14 @@ class ManagedSearchTests(unittest.TestCase):
         completion, turns, stopped = self._run_managed_search()
         self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))
         self.assertEqual(stopped["reason"], "node_budget")
+
+    def test_selection_limit_only_restricts_review_material(self):
+        for options, excluded in (({}, 0), ({"selection_max_candidates": 3}, 9)):
+            with self.subTest(options=options):
+                result, turns, _ = self._run_managed_search(max_iters=3, branching=3, **options)
+                self.assertEqual(turns, 12)
+                self.assertEqual(len(result["limitations"]), excluded)
+                self.assertEqual(result["selected_candidate_id"], "root/c0")
 
     def test_early_stop_returns_selected_artifact_and_reports_saved_budget(self):
         for concurrency in (1, 3):
@@ -153,7 +162,7 @@ class ManagedSearchTests(unittest.TestCase):
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
                               managed_parameters={"max_iters": 2, "branching": 2, "max_concurrent": 4, "early_stop": True})
             host = run.host = Host()
-            with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda r, t, f, **kw: f) as selector, \
+            with patch("xgovernor_algorithm_common.engine.executor.select_node", side_effect=lambda r, t, f, **kw: f) as selector, \
                  patch.object(strategy, "ingest_memory", wraps=strategy.ingest_memory) as ingest:
                 run.thread.start()
                 try:
@@ -297,7 +306,9 @@ class ManagedSearchTests(unittest.TestCase):
                         self.assertEqual(prompt.count("You are the final submission reviewer"), 1)
                         self.assertEqual(prompt.count("SELECTED: candidate_XX"), 1)
                         if payload["idempotency_key"].startswith("selector:turn:"):
-                            self.assertEqual(prompt.count("diff --git a/answer.py b/answer.py"), solver_turns)
+                            limit = options.get("selection_max_candidates", solver_turns)
+                            self.assertEqual(prompt.count("diff --git a/answer.py b/answer.py"),
+                                             min(limit, solver_turns))
                             self.assertNotIn(".xgovernor/verify.sh", prompt)
                             self.assertNotIn("### ./", prompt)
                     if method == "host.agent_turn" and payload["idempotency_key"].endswith(":author:init"):
@@ -578,7 +589,7 @@ class ManagedSearchTests(unittest.TestCase):
                 self.assertEqual(host.branches, {"branch-root", author})
                 return fallback
 
-            with patch("xgovernor_mcts.engine.executor.select_node", side_effect=select) as selector:
+            with patch("xgovernor_algorithm_common.engine.executor.select_node", side_effect=select) as selector:
                 run.thread.start()
                 try:
                     self.assertTrue(started.wait(5))
@@ -607,7 +618,7 @@ class ManagedSearchTests(unittest.TestCase):
                 key = kwargs["idempotency_key"]
                 rejection = rejected.get(key.split(":")[1]) if key.endswith(":solve") else None
                 if rejection == "host.agent_turn":
-                    raise ProtocolError("host RPC host.agent_turn failed: -32603 rejected operation")
+                    raise ProtocolError("rejected operation", method="host.agent_turn", code=-32603)
                 receipt = super().agent_turn(*args, **kwargs)
                 job = self.stub.wait_job(receipt)
                 if rejection == "host.diff":
@@ -615,18 +626,18 @@ class ManagedSearchTests(unittest.TestCase):
                 return receipt
 
             def diff(self, *args, **kwargs):
-                raise ProtocolError("host RPC host.diff failed: -32603 rejected operation")
+                raise ProtocolError("rejected operation", method="host.diff", code=-32603)
 
             def snapshot(self, *args, **kwargs):
                 key = kwargs["idempotency_key"]
                 if key.endswith(":solution") and rejected.get(key.split(":")[1]) == "host.snapshot":
-                    raise ProtocolError("host RPC host.snapshot failed: -32602 state export rejected")
+                    raise ProtocolError("state export rejected", method="host.snapshot", code=-32602)
                 return super().snapshot(*args, **kwargs)
 
             def fork(self, *args, **kwargs):
                 key = kwargs["idempotency_key"]
                 if key.endswith(":score-fork") and rejected.get(key.split(":")[1]) == "host.fork":
-                    raise ProtocolError("host RPC host.fork failed: -32603 rejected operation")
+                    raise ProtocolError("rejected operation", method="host.fork", code=-32603)
                 return super().fork(*args, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -637,7 +648,7 @@ class ManagedSearchTests(unittest.TestCase):
             run = RunExecutor(params, None, lambda m, d: events.append((m, d)), strategy=strategy,
                               managed_parameters={"max_iters": 0, "branching": 2, "max_concurrent": max_concurrent})
             host = run.host = Host()
-            with patch("xgovernor_mcts.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
+            with patch("xgovernor_algorithm_common.engine.executor.select_node", side_effect=lambda root, task, fallback, **kw: fallback):
                 run.run()
             self.assertEqual(host.branches, {"branch-root"})
             stages = {"host.agent_turn": "solving", "host.fork": "scoring",

@@ -93,7 +93,7 @@ if __name__ == "__main__": unittest.main()
 
 class LifecycleServerMockTests(unittest.TestCase):
     def test_stdio_lifecycle_dispatch(self):
-        from xgovernor_mcts.bridge.server import LifecycleServer
+        from xgovernor_algorithm_common.bridge.server import LifecycleServer
         from xgovernor_sdk.protocol import request
 
         class StubExecutor:
@@ -111,7 +111,8 @@ class LifecycleServerMockTests(unittest.TestCase):
                 return None
 
         transport = MockTransport()
-        server = LifecycleServer(transport, executor_factory=StubExecutor)
+        from xgovernor_mcts.bridge.lifecycle import RunRegistry
+        server = LifecycleServer(transport, RunRegistry(), executor_factory=StubExecutor)
         caps = init_params()['available_capabilities']
         init = server.handle(request(1, 'plugin.initialize', {**init_params()}))
         self.assertEqual(init['result']['api_version'], 'mcts.rpc.v1')

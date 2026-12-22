@@ -5,8 +5,8 @@ from math import ceil
 
 from xgovernor_sdk.host_api import SystemClock
 
-from xgovernor_mcts import limits
-from .mcts_protocol import host_rpc_rejected
+from xgovernor_algorithm_common import limits
+from xgovernor_sdk.protocol import RpcErrorCode, host_rpc_rejected
 
 
 class BranchReleaseFailed(RuntimeError):
@@ -62,7 +62,7 @@ def _release(host, branch_id, timeout_ms, key, emit, check, clock):
         try:
             host.release(branch_id, timeout_ms=timeout_ms, idempotency_key=release_key)
         except Exception as exc:
-            if not host_rpc_rejected(exc, "host.release", code=-32009):
+            if not host_rpc_rejected(exc, "host.release", code=RpcErrorCode.BRANCH_BUSY):
                 raise
             if first_busy is None:
                 first_busy = exc

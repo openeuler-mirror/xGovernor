@@ -7,7 +7,7 @@ from __future__ import annotations
 import argparse
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_sdk.stdio_transport import StdioTransport
-from xgovernor_mcts.bridge.server import LifecycleServer
+from xgovernor_algorithm_common.bridge.server import LifecycleServer
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
 from xgovernor_tasks.common.mode import MODES
 

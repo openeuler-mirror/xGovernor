@@ -1,4 +1,4 @@
-"""Host-operation and material limits used by the MCTS runtime."""
+"""Host-operation and material limits used by algorithm runtimes."""
 
 import os
 

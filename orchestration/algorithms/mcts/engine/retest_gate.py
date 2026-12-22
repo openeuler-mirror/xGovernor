@@ -10,21 +10,9 @@ cached so a later iteration may retest again with fresh evidence.
 
 from __future__ import annotations
 
-import os
 import threading
 from concurrent.futures import Future
 from typing import Callable
-
-
-def retest_gate_enabled() -> bool:
-    """Whether concurrent siblings should share one parent retest.
-
-    Reads ``XIAOO_RETEST_CACHE`` once per call so tests can patch the
-    environment.  Defaults to enabled.
-    """
-
-    raw = os.environ.get("XIAOO_RETEST_CACHE", "1").strip()
-    return raw.lower() not in {"0", "false", "no", "off"}
 
 
 class RetestGate:

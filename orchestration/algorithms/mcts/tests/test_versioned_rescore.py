@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, ExpansionFailed, Node
-from xgovernor_mcts.engine.submission_selector import candidate_eligible, collect_candidates
+from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible, collect_candidates
 
 
 def make_coord(**overrides):
@@ -47,8 +47,8 @@ class DrainEpochTests(unittest.TestCase):
         self.assertEqual(target, 1)
         self.assertFalse(candidate_eligible(stale, target))
         self.assertFalse(candidate_eligible(untested, target))
-        with patch("xgovernor_mcts.engine.submission_selector._read_artifact", return_value="patch") as read:
-            candidates = collect_candidates(root, None, min_score=0.5, required_revision=target)
+        with patch("xgovernor_algorithm_common.engine.submission_selector._read_artifact", return_value="patch") as read:
+            candidates = collect_candidates(root.children, None, base_state_id=root.state_id, min_score=0.5, required_revision=target)
         self.assertEqual([candidate.node.node_id for candidate in candidates], [scored.node_id])
         read.assert_called_once()
         self.assertEqual(stale.retest_failures, {1: "scoring execution rejected"})

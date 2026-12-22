@@ -1,18 +1,10 @@
-"""Validate managed event envelopes against the installed MCTS schema."""
-from __future__ import annotations
-
-import json
+"""Validate events using the installed MCTS schema."""
+from functools import cache
 from pathlib import Path
 
-from xgovernor_tasks.common.imports import dependency_imports
-
-with dependency_imports():
-    import jsonschema
+from xgovernor_algorithm_common.bridge import managed
 
 
+@cache
 def load_validator():
-    schema = json.loads((Path(__file__).resolve().parents[1] /
-                         "resources" / "events-v1.schema.json").read_text())
-    validator = jsonschema.Draft202012Validator(schema)
-    validator.check_schema(schema)
-    return validator
+    return managed.load_validator(Path(__file__).resolve().parents[1] / "resources/events-v1.schema.json")

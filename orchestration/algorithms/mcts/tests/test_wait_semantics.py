@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from xgovernor_mcts.bridge.server import LifecycleServer
+from xgovernor_algorithm_common.bridge.server import LifecycleServer
 from xgovernor_sdk.stdio_transport import FRAME_BYTES, StdioTransport
 
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
@@ -67,7 +67,7 @@ class WaitSemanticsTests(unittest.TestCase):
 
     def test_long_report_crosses_stdio_without_splitting_business_events(self):
         stream = io.BytesIO()
-        server = LifecycleServer(StdioTransport(writer=stream), registry=self.registry)
+        server = LifecycleServer(StdioTransport(writer=stream), registry=self.registry, executor_factory=None)
         summary = "Authorization: Bearer secret-fixture\n" + "详情\n" * 200_000
         server._emit("r1", "plugin.progress", {"summary": summary})
         self.assertTrue(all(len(line) <= FRAME_BYTES for line in stream.getvalue().splitlines(keepends=True)))

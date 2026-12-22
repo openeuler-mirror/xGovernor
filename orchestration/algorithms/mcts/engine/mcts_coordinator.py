@@ -1,38 +1,19 @@
 """Portable MCTS tree policy; execution is supplied by HostCapabilities."""
 from __future__ import annotations
-import os
 import math
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
 from queue import SimpleQueue, Empty
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable
 from xgovernor_sdk.host_api import Clock, HostCapabilities, RunContext, SystemClock
-from .branch_release import RecoveredBranchBusy, release_branch
 from .fork_policy import ForkContext, ForkDecision
-from .mcts_protocol import host_rpc_rejected
-from .submission_selector import candidate_eligible
-
-class ExpansionFailed(RuntimeError):
-    """A failed evaluation path, excluded from candidates and future expansion."""
-
-
-class ExpansionStopped(RuntimeError):
-    """A path that could not finish after an incomplete Agent turn."""
-
-
-@contextmanager
-def candidate_rpc(*methods: str):
-    """A rejected operation confined to a private candidate branch."""
-    try:
-        yield
-    except Exception as exc:
-        if isinstance(exc, RecoveredBranchBusy) or any(host_rpc_rejected(exc, method) for method in methods):
-            raise ExpansionFailed(str(exc)) from exc
-        raise
+from xgovernor_algorithm_common.engine.candidate import (
+    Candidate, Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc, private_attempt,
+)
+from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
 
 
 @dataclass(frozen=True)
@@ -45,62 +26,23 @@ class SolverInput:
 
 
 @dataclass
-class Node:
-    node_id: str
+class Node(Candidate):
     parent: 'Node | None' = None
     children: list['Node'] = field(default_factory=list)
-    depth: int = 0
     value: float = 0.0
     visits: int = 0
-    solution: str = ''
-    feedback: str = ''
-    reflection: str = ''
-    pytest_output: str = ''
-    query: str = ''
-    state_id: str | None = None
-    branch_id: str | None = None
-    job_id: str | None = None
-    oracle_version: int | None = None
     batch_id: int | None = None
-    score: float = 0.0
     pending_children: int = 0
     solver_input: SolverInput | None = None
     solver_running: bool = False
     turn_id: int = 0
     fork_source: str | None = None
     search_round: int | None = None
-    progress_sequence: int = 0
     visible_text: str = ''
-    failed: bool = False
-    stop_reason: str | None = None
-    stage: str = "preparing"
-    evaluations: dict[int, tuple[float, str, bool | None]] = field(default_factory=dict)
-    retest_failures: dict[int, str] = field(default_factory=dict)
 
-    def record_evaluation(self, version: int | None, score: float, feedback: str,
-                          passed: bool | None) -> None:
-        if version is None:
-            self.score, self.feedback = score, feedback
-        else:
-            self.retest_failures.pop(version, None)
-            self.evaluations[version] = (score, feedback, passed)
-            self.use_latest_evaluation()
-
-    def use_latest_evaluation(self, version: int | None = None) -> None:
-        if self.evaluations:
-            if version is None:
-                version = max(self.evaluations)
-            score, feedback, _ = self.evaluations[version]
-            self.oracle_version, self.score, self.feedback = version, score, feedback
-            self.pytest_output = feedback
-
-    def record_retest_failure(self, revision: int, error: ExpansionFailed, purpose: str, observe) -> None:
-        lines = str(error).strip().splitlines()
-        reason = lines[0] if lines else type(error).__name__
-        self.retest_failures[revision] = reason
-        if observe:
-            observe("evaluation_failed", node_id=self.node_id, revision=revision,
-                    purpose=purpose, reason=reason)
+    @property
+    def is_leaf(self):
+        return not self.children
 
     def uct(self, c: float = 1.0) -> float:
         if self.visits == 0: return float('inf')
@@ -133,40 +75,6 @@ def iter_tree(node: Node):
 def count_tree(root: Node) -> int: return sum(1 for _ in iter_tree(root))
 def best_node(root: Node) -> Node:
     return max(iter_tree(root), key=lambda n: (n.value / n.visits if n.visits else float('-inf'), n.visits))
-
-@dataclass(frozen=True)
-class Expansion:
-    score: float
-    feedback: str
-    output: str = ''
-    query: str = ''
-    state_id: str | None = None
-    oracle_version: int | None = None
-    passed: bool | None = None
-
-
-def max_concurrent_from_env() -> int:
-    """Maximum concurrent expansion workers for plugin runs.
-
-    Defaults to 3 to match the pre-plugin ``MAX_CONCURRENT = 3`` coordinator
-    behaviour; set it to 1 only for an explicit serial regression comparison.
-    """
-    raw = os.environ.get("XIAOO_MCTS_MAX_CONCURRENT", "3").strip()
-    if not raw:
-        return 3
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            "XIAOO_MCTS_MAX_CONCURRENT must be a positive integer, got "
-            f"{raw!r}"
-        ) from exc
-    if value <= 0:
-        raise RuntimeError(
-            "XIAOO_MCTS_MAX_CONCURRENT must be a positive integer, got "
-            f"{raw!r}"
-        )
-    return value
 
 
 @dataclass
@@ -394,33 +302,6 @@ class Coordinator:
                 futures[future] = queue.popleft()
             self._schedule_event("dispatched", queue, futures, node_id=job.child.node_id,
                                  batch_id=job.child.batch_id, round=job.child.search_round)
-
-    def _fork_child(self, child, state_id):
-        if self._stop_requested() or self.solver_stop.is_set():
-            raise ExpansionStopped("search stopped before forking")
-        edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
-        if child.search_round is not None:
-            edge["round"] = child.search_round
-        if self.pipelined and child.batch_id is not None:
-            edge["batch_id"] = child.batch_id
-        if child.fork_source:
-            edge["fork_source"] = child.fork_source
-        if self.observe:
-            self.observe("node_stage", stage="forking", **edge)
-        try:
-            return self.host.fork(state_id, timeout_ms=self.timeout_ms,
-                                  idempotency_key=f"{self.run_context.run_id}:{child.node_id}:fork")
-        except Exception as exc:
-            message = str(exc)
-            failure = ExpansionFailed(message) if host_rpc_rejected(exc, "host.fork") else None
-            if failure is not None:
-                self.record_node_failure(child, failure)
-            if self.observe:
-                self.observe("node_stage", stage="fork_failed", error_class=type(exc).__name__,
-                             reason=message, **edge)
-            if failure is not None:
-                raise failure from exc
-            raise
 
     def _run_serial(self) -> Node:
         for _ in range(self.max_expansions):
@@ -692,43 +573,29 @@ class Coordinator:
 
     def _execute_job(self, job: _Job):
         parent, child = job.parent, job.child
-        try:
-            branch = self._fork_child(child, child.solver_input.state_id if child.solver_input else parent.state_id)
-            child.branch_id = branch['branch_id']
-            with release_branch(
-                self.host, child.branch_id, timeout_ms=self.timeout_ms,
-                idempotency_key=f'{self.run_context.run_id}:{child.node_id}:release',
-                emit=self.emit, check=self.check, clock=self.clock, discard_on_busy=True,
-            ):
-                try:
-                    self.check_solver_stop()
-                    exp = self.step(parent, child, self.host)
-                    if self.solver_stop.is_set():
-                        return job, exp, None
-                    if isinstance(exp, SolverInput):
-                        return exp
-                    snap = {'state_id': exp.state_id} if exp.state_id else self._snapshot_child(child)
-                except (ExpansionFailed, ExpansionStopped):
-                    raise
-                except BaseException as exc:
-                    self.record_error(exc)
-                    raise
-            return job, exp, snap
-        except RecoveredBranchBusy as exc:
-            failure = ExpansionFailed(str(exc))
-            self.record_node_failure(child, failure)
-            if self.observe:
-                self.observe("node_stage", node_id=child.node_id, stage="failed",
-                             failed_stage="releasing", reason=str(exc), error_class=type(exc).__name__)
-            raise failure from exc
-        except ExpansionFailed as exc:
-            self.record_node_failure(child, exc)
-            raise
-        except ExpansionStopped:
-            raise
-        except BaseException as exc:
-            self.record_error(exc)
-            raise
+        state_id = child.solver_input.state_id if child.solver_input else parent.state_id
+        if self._stop_requested() or self.solver_stop.is_set():
+            raise ExpansionStopped("search stopped before forking")
+        edge = {"node_id": child.node_id, "parent_id": child.parent.node_id, "state_ref": state_id}
+        if child.search_round is not None:
+            edge["round"] = child.search_round
+        if self.pipelined and child.batch_id is not None:
+            edge["batch_id"] = child.batch_id
+        if child.fork_source:
+            edge["fork_source"] = child.fork_source
+        with private_attempt(
+            self.host, self.run_context.run_id, child, edge, timeout_ms=self.timeout_ms,
+            emit=self.emit, check=self.check, clock=self.clock, observe=self.observe,
+            record_error=self.record_error, record_node_failure=self.record_node_failure,
+        ):
+            self.check_solver_stop()
+            exp = self.step(parent, child, self.host)
+            if self.solver_stop.is_set():
+                return job, exp, None
+            if isinstance(exp, SolverInput):
+                return exp
+            snap = {'state_id': exp.state_id} if exp.state_id else self._snapshot_child(child)
+        return job, exp, snap
 
     def _snapshot_child(self, child: Node):
         try:

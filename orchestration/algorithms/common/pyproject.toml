@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xgovernor-algorithm-common"
+version = "0.1.1"
+requires-python = ">=3.11"
+dependencies = ["xgovernor-sdk==0.1.1", "jsonschema>=4.18,<5", "xgovernor-tasks==0.1.1"]
+
+[tool.setuptools]
+packages = ["xgovernor_algorithm_common", "xgovernor_algorithm_common.engine", "xgovernor_algorithm_common.bridge", "xgovernor_algorithm_common.roles"]
+package-dir = {xgovernor_algorithm_common = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+xgovernor_algorithm_common = ["**/*.txt", "**/*.json"]
