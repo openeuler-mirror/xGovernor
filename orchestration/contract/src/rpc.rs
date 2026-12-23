@@ -167,6 +167,59 @@ pub struct HostSnapshotParams {
     pub candidate_id: Option<String>,
 }
 
+impl HostSnapshotParams {
+    /// Built-in task materializers publish one approved search baseline.
+    pub fn is_clean_root(&self) -> bool {
+        let ctx = &self.request.context;
+        crate::algorithm(&ctx.call.plugin_id).is_some()
+            && ctx.idempotency_key == format!("{}:task-root-clean", ctx.call.run_id)
+    }
+
+    /// External plugins bind snapshots explicitly without a prescribed key.
+    pub fn valid_solution_key(&self) -> bool {
+        let ctx = &self.request.context;
+        self.candidate_id
+            .as_ref()
+            .is_some_and(|id| ctx.idempotency_key == format!("{}:{id}:solution", ctx.call.run_id))
+    }
+}
+
+/// Strict wire input. Backend context is assembled only after validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAgentTurnParams {
+    pub plugin_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    pub idempotency_key: String,
+    pub branch_id: String,
+    pub input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<platform_contracts_agent::ToolPolicy>,
+}
+
+impl From<HostAgentTurnParams> for AgentTurnRequest {
+    fn from(p: HostAgentTurnParams) -> Self {
+        Self {
+            context: MutationContext {
+                call: CallContext {
+                    plugin_id: p.plugin_id,
+                    run_id: p.run_id,
+                    timeout_ms: p.timeout_ms,
+                },
+                idempotency_key: p.idempotency_key,
+            },
+            branch_id: p.branch_id,
+            input: p.input,
+            profile: p.profile,
+            tool_policy: p.tool_policy,
+        }
+    }
+}
+
 /// Algorithm wire input. Network policy comes from the persisted run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -208,7 +261,7 @@ pub enum HostCall {
     #[serde(rename = "host.fork")]
     Fork(HostForkParams),
     #[serde(rename = "host.agent_turn")]
-    AgentTurn(AgentTurnRequest),
+    AgentTurn(HostAgentTurnParams),
     #[serde(rename = "host.cancel_job")]
     CancelJob(CancelJobRequest),
     #[serde(rename = "host.inspect")]
@@ -242,6 +295,8 @@ pub enum HostResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobEvent<T> {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_usage_incomplete: bool,
     pub run_id: String,
     pub job_id: String,
     pub sequence: u64,

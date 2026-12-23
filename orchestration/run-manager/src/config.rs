@@ -55,6 +55,8 @@ pub struct Configuration {
     pub limits: crate::limits::Limits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_archive_max_bytes: Option<u64>,
     /// Distribution root containing plugins/opencode and skills/xg-go.
     pub package_directory: Option<PathBuf>,
 }
@@ -218,6 +220,9 @@ impl Configuration {
             }
         }
         config.limits.apply_environment()?;
+        if config.candidate_archive_max_bytes == Some(0) {
+            return Err("candidate_archive_max_bytes must be positive when configured".into());
+        }
         if config.export_max_bytes == Some(0) {
             return Err("export_max_bytes=0 must be positive when configured".into());
         }

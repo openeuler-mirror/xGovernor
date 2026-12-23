@@ -4,7 +4,7 @@ _xg_go_complete() {
     local -a config=()
     for ((i = 1; i < COMP_CWORD; i++)); do
         case ${COMP_WORDS[i]} in
-            --config|--after-sequence|--after|--limit|--reason|--output|--pending)
+            --config|--after-sequence|--after|--limit|--reason|--output|--pending|--candidate)
                 ((++i < COMP_CWORD)) || { action=; break; }
                 [[ ${COMP_WORDS[i-1]} != --config ]] || config=(--config "${COMP_WORDS[i]}")
                 ;;

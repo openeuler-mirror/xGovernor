@@ -215,12 +215,15 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
     if let Action::Export {
         run_id,
         pending,
+        candidate,
         output,
     } = args.action
     {
         let manager = RunManager::open_read_only(&config.runs_dir)?
             .with_run_configuration(&config, &run_id)?;
-        if let Some(node) = pending {
+        if let Some(node) = candidate {
+            manager.export_candidate(&run_id, &node, &output, config.export_max_bytes)?;
+        } else if let Some(node) = pending {
             manager.export_pending(&run_id, &node, &output, config.export_max_bytes)?;
         } else {
             manager.export_run(&run_id, &output, config.export_max_bytes)?;

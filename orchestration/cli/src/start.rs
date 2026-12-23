@@ -95,8 +95,8 @@ mod tests {
         assert_eq!(restored, run);
         let (other, _) = request(json!({"providerID":"two","id":"beta"})).unwrap();
         assert_ne!(
-            confirmation(&run, None)["confirm_token"],
-            confirmation(&other, None)["confirm_token"]
+            confirmation(&run, None, None)["confirm_token"],
+            confirmation(&other, None, None)["confirm_token"]
         );
         assert!(request(json!({"providerID":"--help","id":"beta"})).is_err());
         assert!(request(json!({"providerID":"*","id":"beta"})).is_err());
@@ -116,7 +116,7 @@ mod tests {
             .unwrap()
             .request(&config, None)
             .unwrap();
-        let mut preview = confirmation(&request, None);
+        let mut preview = confirmation(&request, None, None);
         preview["goal"] = json!("repair db_password=fictional-preview");
         let text = serde_json::to_string_pretty(&confirmation_view(
             &preview,

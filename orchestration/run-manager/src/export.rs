@@ -14,6 +14,7 @@ use crate::Result;
 
 pub(crate) enum PendingCapture {
     Patch(Vec<u8>, String),
+    Oversize(u64, String),
     Omitted(&'static str),
 }
 
@@ -22,16 +23,26 @@ impl PendingCapture {
         if patch.is_empty() {
             return Self::Omitted("empty");
         }
-        if limit.is_some_and(|max| patch.len() as u64 > max) {
-            return Self::Omitted("size_limit");
-        }
         let Ok(text) = std::str::from_utf8(&patch) else {
             return Self::Omitted("invalid_utf8");
         };
         if crate::redaction::text(text.to_owned(), secrets) != text {
             return Self::Omitted("sensitive");
         }
+        if text.lines().any(|line| line.starts_with("Binary files ")) {
+            return Self::Omitted("binary_summary");
+        }
+        let parsed = tempfile::NamedTempFile::new().ok().and_then(|mut file| {
+            file.write_all(&patch).ok()?;
+            crate::application::statistics(file.path())
+        });
+        if parsed.is_none_or(|files| files.is_empty()) {
+            return Self::Omitted("unparseable");
+        }
         let hash = format!("{:x}", Sha256::digest(&patch));
+        if limit.is_some_and(|max| patch.len() as u64 > max) {
+            return Self::Oversize(patch.len() as u64, hash);
+        }
         Self::Patch(patch, hash)
     }
 }
@@ -42,6 +53,8 @@ pub(crate) fn pending(
     node: &str,
     limit: Option<u64>,
     secrets: &[String],
+    scored: bool,
+    winner: Option<&str>,
 ) -> Result<Value> {
     let mut query = tx.prepare(
         "SELECT p.state_ref,p.bytes,length(p.patch),p.sha256,e.event,p.omission,p.source_sequence
@@ -50,13 +63,28 @@ pub(crate) fn pending(
          WHERE p.run_id=?1 AND p.node_id=?2",
     )?;
     let mut rows = query.query([run, node])?;
-    let row = rows
-        .next()?
-        .ok_or("no pending candidate for this run and node")?;
+    let Some(row) = rows.next()? else {
+        use rusqlite::OptionalExtension;
+        let reason:Option<String> = tx.query_row(
+            "SELECT coalesce(json_extract(event,'$.payload.data.reason'),json_extract(event,'$.payload.data.status'))
+             FROM events WHERE run_id=?1 AND source IN ('candidate_artifact','candidate_retention')
+             AND json_extract(event,'$.payload.data.node_id')=?2
+             ORDER BY sequence DESC LIMIT 1",[run,node],|row|row.get(0)).optional()?.flatten();
+        return Err(match reason.as_deref() {
+            Some("disabled" | "capacity" | "unavailable") if !scored => "candidate already scored",
+            Some("capacity") => "scored archive capacity exceeded",
+            Some("disabled") => "scored archive disabled",
+            Some("retained") => "damaged candidate archive",
+            _ => "candidate not captured or unavailable",
+        }
+        .into());
+    };
     if let Some(reason) = row.get::<_, Option<String>>(5)? {
         return Err(match reason.as_str() {
             "size_limit" => "pending patch exceeded export_max_bytes",
             "sensitive" => "pending patch contained sensitive data",
+            "cancelled" => "pending capture was cancelled",
+            "binary_summary" | "unparseable" => "incomplete product patch",
             "empty" => "pending patch was empty",
             _ => "pending patch could not be captured",
         }
@@ -72,6 +100,7 @@ pub(crate) fn pending(
     if event.run_id != run
         || event.source.source != "algorithm"
         || event.source.source_sequence != row.get::<_, u64>(6)?
+        || !event.event.matches_candidate(&binding)
         || binding.candidate_id != node
         || binding.state_ref != state
         || binding.status != orchestration_contract::rpc::CandidateStatus::Pending
@@ -79,6 +108,102 @@ pub(crate) fn pending(
         || bytes == 0
     {
         return Err("damaged pending candidate".into());
+    }
+    let pending = event.source.source_sequence;
+    let mut history = tx.prepare("SELECT event,source,source_sequence,sequence FROM events WHERE run_id=?1 AND
+        (source='algorithm' OR (source IN ('candidate_retention','candidate_artifact') AND source_sequence=?2))
+        ORDER BY sequence")?;
+    let mut first = None;
+    let mut retained = false;
+    let mut artifact = false;
+    let mut selected = false;
+    let mut events = history.query(rusqlite::params![run, pending])?;
+    while let Some(raw) = events.next()? {
+        let stored: crate::store::StoredEvent = serde_json::from_str(raw.get_ref(0)?.as_str()?)?;
+        let item = stored.event;
+        let source = item.source;
+        if item.run_id != run
+            || source.source != raw.get_ref(1)?.as_str()?
+            || source.source_sequence != raw.get::<_, u64>(2)?
+            || item.sequence != raw.get::<_, u64>(3)?
+        {
+            return Err("candidate run mismatch".into());
+        }
+        if source.source == "algorithm" {
+            if let orchestration_contract::event::EventPayload::Selection {
+                candidate_ids, ..
+            } = &item.event
+            {
+                if (scored && first.is_none())
+                    || candidate_ids.iter().any(|id| id == node)
+                    || (scored
+                        && (candidate_ids.len() != 1
+                            || candidate_ids.first().map(String::as_str) != winner))
+                {
+                    return Err("conflicting final selection".into());
+                }
+                selected = true;
+            }
+            if item.event.scored_node() == Some(node)
+                || stored.candidate.as_ref().is_some_and(|c| {
+                    c.candidate_id == node
+                        && c.status == orchestration_contract::rpc::CandidateStatus::Scored
+                })
+            {
+                if item.sequence <= event.sequence
+                    || item.event.scored_node() != Some(node)
+                    || !stored.candidate.is_some_and(|c| {
+                        item.event.matches_candidate(&c)
+                            && c.candidate_id == node
+                            && c.state_ref == state
+                            && c.status == orchestration_contract::rpc::CandidateStatus::Scored
+                    })
+                {
+                    return Err("candidate score mismatch".into());
+                }
+                first.get_or_insert(source.source_sequence);
+            }
+            continue;
+        }
+        let orchestration_contract::event::EventPayload::Extension {
+            namespace,
+            name,
+            data,
+            ..
+        } = item.event
+        else {
+            return Err("invalid custody event".into());
+        };
+        if namespace != "run-manager"
+            || source.source != name
+            || source.source_sequence != pending
+            || data["node_id"] != node
+            || data["state_ref"] != state
+            || data["pending_source_sequence"] != pending
+            || data["bytes"] != bytes
+        {
+            return Err("candidate custody mismatch".into());
+        }
+        match name.as_str() {
+            "candidate_artifact"
+                if data["sha256"] == row.get::<_, String>(3)?
+                    && data["complete"] == true
+                    && data["pending_sequence"] == event.sequence =>
+            {
+                artifact = true
+            }
+            "candidate_retention"
+                if data["status"] == "retained"
+                    && first.is_some()
+                    && data["score_source_sequence"].as_u64() == first =>
+            {
+                retained = true
+            }
+            _ => return Err("candidate retention mismatch".into()),
+        }
+    }
+    if (scored && !selected) || !artifact || first.is_some() != scored || retained != scored {
+        return Err("candidate scoring status mismatch".into());
     }
     if limit.is_some_and(|max| bytes > max) {
         return Err("pending patch exceeds export_max_bytes".into());
@@ -95,7 +220,7 @@ pub(crate) fn pending(
         return Err("damaged pending patch".into());
     }
     Ok(
-        serde_json::json!({"run_id":run, "node_id":node, "status":"unscored", "selected":false,
+        serde_json::json!({"run_id":run, "node_id":node, "status":if scored {"scored"} else {"unscored"}, "selected":false,
         "bytes":bytes, "sha256":sha256, "patch":String::from_utf8(patch)?}),
     )
 }

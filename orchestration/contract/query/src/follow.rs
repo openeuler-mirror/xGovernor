@@ -155,6 +155,18 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             "Progress [REDACTED]".into()
         }
         name if name.starts_with("plugin.") => return None,
+        "selection_review" => format!(
+            "{} shortlisted · {}",
+            data["shortlisted"],
+            data["method"].as_str().unwrap_or("—")
+        ),
+        "selection_decision" => format!(
+            "{node} · {}",
+            data["reason"]
+                .as_str()
+                .or_else(|| data["label"].as_str())
+                .unwrap_or("—")
+        ),
         "expansion" => format!("{node} forked from {parent}"),
         "parent_choice" => format!("Round {}: expanding {node}", data["round"]),
         "author_round" => {
@@ -335,7 +347,17 @@ impl Follow {
             .map(|time| time.timestamp_millis());
         if let Some(timestamp) = timestamp_ms {
             self.first.get_or_insert(timestamp);
-            self.last = Some(timestamp);
+            if !matches!(
+                self.phase,
+                Some(
+                    RunStatus::Completed
+                        | RunStatus::Cancelled
+                        | RunStatus::Failed
+                        | RunStatus::Interrupted
+                )
+            ) {
+                self.last = Some(timestamp);
+            }
         }
         let failed = matches!(
             &row.event,
@@ -411,6 +433,15 @@ impl Follow {
                 let version = score_version(&evaluation_version);
                 format!("{node_id} scored {display} ({version})")
             }
+            EventPayload::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if namespace == "agent" && name == "job_usage" => {
+                self.tokens = data["run_usage"]["tokens"].as_u64();
+                return None;
+            }
             EventPayload::Selection { candidate_ids, .. } => {
                 self.selected = candidate_ids;
                 terminal_text = TerminalText::InResult;
@@ -422,9 +453,6 @@ impl Follow {
                 data,
                 ..
             } if orchestration_contract::algorithm(&namespace).is_some() => {
-                if let Some(tokens) = data["tokens"].as_u64() {
-                    self.tokens = Some(self.tokens.unwrap_or(0).max(tokens));
-                }
                 if name == "parent_choice" {
                     self.round = data["round"].as_i64();
                 }
@@ -474,6 +502,19 @@ impl Follow {
                 }
                 extension(&name, &data)?
             }
+            EventPayload::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if namespace == "run-manager" && name.starts_with("candidate_") => format!(
+                "{} · {name} · {}",
+                data["node_id"].as_str().unwrap_or("—"),
+                data["status"]
+                    .as_str()
+                    .or_else(|| data["reason"].as_str())
+                    .unwrap_or("captured")
+            ),
             EventPayload::Artifact { .. } | EventPayload::Execution { .. } => return None,
             EventPayload::Extension { name, .. } if !name.starts_with("plugin.") => name,
             _ => return None,
@@ -617,7 +658,7 @@ impl Follow {
             self.round
                 .map(|r| r.to_string())
                 .unwrap_or_else(|| "—".into()),
-            self.tokens
+            if page.has_more { self.tokens } else { Some(page.usage.tokens) }
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "—".into())
         )

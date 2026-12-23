@@ -29,6 +29,7 @@ const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exite
 
 pub(crate) enum ExecutionOutcome {
     Completed(RunResult),
+    AlgorithmFailed(Failure),
     Cancelled,
     Failed {
         message: String,
@@ -49,13 +50,7 @@ fn stopped_result(reason: &str) -> RunResult {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    pub tokens: u64,
-    pub cost_microunits: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub token_usage_incomplete: bool,
-}
+pub use orchestration_contract::run::Usage;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ProcessIdentity {
@@ -135,6 +130,7 @@ impl ProcessIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
+    candidate_archive_max_bytes: Option<u64>,
     auto_apply: bool,
     request: StartRequest,
     summary: RunSummary,
@@ -194,6 +190,7 @@ fn run_not_found() -> RunError {
 /// repair them. Transactions serialize multiple entry processes and worker writes.
 #[derive(Clone)]
 pub struct RunManager {
+    pub(crate) candidate_archive_max_bytes: Option<u64>,
     root: PathBuf,
     backends: Vec<BackendRegistration>,
     pub(crate) secrets: std::sync::Arc<Vec<String>>,
@@ -209,6 +206,7 @@ pub struct RunManager {
 impl RunManager {
     pub fn with_configuration(&self, config: &crate::config::Configuration) -> Self {
         Self {
+            candidate_archive_max_bytes: config.candidate_archive_max_bytes,
             local_entry: true,
             ..self.with_secrets(crate::worker::configured_secrets(config))
         }
@@ -244,6 +242,7 @@ impl RunManager {
             admitted_read_only_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
+            candidate_archive_max_bytes: None,
             local_entry: false,
         };
         manager.connection()?.execute_batch(
@@ -354,6 +353,7 @@ impl RunManager {
             admitted_read_only_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
+            candidate_archive_max_bytes: None,
             local_entry: false,
         };
         manager.reader_if_present()?;
@@ -525,6 +525,7 @@ impl RunManager {
             summary = crate::redaction::text(summary, &self.secrets);
         }
         let record = Record {
+            candidate_archive_max_bytes: self.candidate_archive_max_bytes,
             auto_apply,
             summary: RunSummary {
                 patch_application: None,
@@ -707,6 +708,7 @@ impl RunManager {
     ) -> Result<()> {
         let (status, result, failure) = match outcome {
             ExecutionOutcome::Completed(result) => (RunStatus::Completed, Some(result), None),
+            ExecutionOutcome::AlgorithmFailed(f) => (RunStatus::Failed, None, Some(f)),
             ExecutionOutcome::Cancelled => (RunStatus::Cancelled, None, None),
             ExecutionOutcome::Failed { message, result } => (
                 RunStatus::Failed,
@@ -772,6 +774,7 @@ impl RunManager {
             };
             if status == RunStatus::Failed {
                 if let Some(mut failure) = failure {
+                    failure.code = crate::redaction::text(failure.code, &self.secrets);
                     failure.message = crate::redaction::text(failure.message, &self.secrets);
                     record.failure = Some(failure);
                 }
@@ -876,13 +879,14 @@ impl RunManager {
     ) -> Result<ResultResponse> {
         let (result, verification) = self.result_payload(record)?;
         Ok(ResultResponse {
+            usage: record.usage.clone(),
             goal: crate::redaction::text(record.request.goal.clone(), &self.secrets),
             next_sequence: tx.query_row(
                 "SELECT COALESCE(MAX(sequence),0) FROM events WHERE run_id=?1",
                 [&record.summary.run_id],
                 |row| row.get(0),
             )?,
-            run: record.summary.clone(),
+            run: orchestration_query::summary(&record.summary, record.failure.as_ref()),
             patch_view,
             result,
             verification,
@@ -976,19 +980,20 @@ impl RunManager {
                 .map(|row| crate::redaction::stored_event(&row?, &self.secrets))
                 .collect::<Result<Vec<_>>>()?;
             let (patch_view, patch) = self.patch(record, max_patch_bytes.into());
-            let omitted = export::omissions(&directory, &patch_view)?;
+            let view = self.response(tx, record, patch_view)?;
+            let omitted = export::omissions(&directory, &view.patch_view)?;
             Ok(serde_json::json!({
                 "format": "urn:xgovernor:run-record:1",
                 "exported_at": utc_timestamp(tx)?,
-                "run": record.summary,
+                "run": view.run,
                 "request": self.public_request(record)?,
-                "usage": record.usage.clone(),
-                "result": self.result_payload(record)?.0,
-                "failure": record.failure,
+                "usage": view.usage,
+                "result": view.result,
+                "failure": view.failure,
                 "events": events,
                 "selection": export::read_optional_json(&directory.join("selection.json"))?,
                 "patch": patch,
-                "patch_view": patch_view,
+                "patch_view": view.patch_view,
                 "cleanup": export::read_optional_json(&directory.join("cleanup.json"))?,
                 "omitted": omitted,
             }))
@@ -1006,19 +1011,43 @@ impl RunManager {
         output: &Path,
         max_patch_bytes: Option<u64>,
     ) -> Result<()> {
+        self.export_single(run_id, node_id, output, max_patch_bytes, false)
+    }
+
+    pub fn export_candidate(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        output: &Path,
+        limit: Option<u64>,
+    ) -> Result<()> {
+        self.export_single(run_id, node_id, output, limit, true)
+    }
+
+    fn export_single(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        output: &Path,
+        limit: Option<u64>,
+        scored: bool,
+    ) -> Result<()> {
         let candidate = self.read(run_id, |tx, record| {
             if !terminal(record.summary.status) {
-                return Err("pending patches require a terminal run".into());
+                return Err("candidate patches require a terminal run".into());
             }
-            if record
+            let winner = record
                 .result
                 .as_ref()
-                .and_then(|r| r.selected_candidate_id.as_deref())
-                == Some(node_id)
+                .and_then(|r| r.selected_candidate_id.as_deref());
+            if winner == Some(node_id)
+                || (scored
+                    && (winner.is_none_or(str::is_empty)
+                        || record.candidate_archive_max_bytes.is_none()))
             {
-                return Err("candidate was selected".into());
+                return Err("not a confirmed non-winning candidate".into());
             }
-            export::pending(tx, run_id, node_id, max_patch_bytes, &self.secrets)
+            export::pending(tx, run_id, node_id, limit, &self.secrets, scored, winner)
         })?;
         export::write(output, &candidate)
     }
@@ -1118,7 +1147,7 @@ impl RunManager {
         source: EventSource,
         event: EventPayload,
         update: CandidateUpdate,
-        capture: Option<PendingCapture>,
+        capture: Option<(PendingCapture, String)>,
     ) -> Result<()> {
         self.record_worker_event(id, source, event, false, Some((update, capture)))
     }
@@ -1129,7 +1158,7 @@ impl RunManager {
         source: EventSource,
         event: EventPayload,
         after_terminal: bool,
-        candidate: Option<(CandidateUpdate, Option<PendingCapture>)>,
+        candidate: Option<(CandidateUpdate, Option<(PendingCapture, String)>)>,
     ) -> Result<()> {
         let mut event = crate::redaction::payload(event, &self.secrets)?;
         crate::redaction::excerpt(&mut event);
@@ -1150,15 +1179,23 @@ impl RunManager {
             {
                 return Err("invalid candidate identity".into());
             }
+            let managed = orchestration_contract::algorithm(&record.request.config.algorithm.namespace).is_some();
+            if !event.matches_candidate(&update)
+                || (managed && update.status == CandidateStatus::Scored && event.scored_node() != Some(node))
+            {
+                return Err("candidate score binding mismatch".into());
+            }
             // update commits lifecycle changes even if this callback fails.
             let pair = tx.savepoint()?;
             let seq = source.source_sequence;
             if append_with_candidate(&pair, run_id, source, event, Some(&update))? {
                 if update.status == CandidateStatus::Pending {
-                    let capture = capture.ok_or("missing candidate capture")?;
-                    let (patch, digest, omission) = match capture {
-                        PendingCapture::Patch(bytes, hash) => (Some(bytes), Some(hash), None),
-                        PendingCapture::Omitted(reason) => (None, None, Some(reason)),
+                    let (capture, base) = capture.ok_or("missing candidate capture")?;
+                    let base = crate::redaction::text(base, &self.secrets);
+                    let (size, patch, digest, omission) = match capture {
+                        PendingCapture::Patch(bytes, hash) => (Some(bytes.len() as u64), Some(bytes), Some(hash), None),
+                        PendingCapture::Oversize(size, hash) => (Some(size), None, Some(hash), Some("size_limit")),
+                        PendingCapture::Omitted(reason) => (None, None, None, Some(reason)),
                     };
                     pair.execute(
                         "INSERT INTO pending_candidates
@@ -1166,11 +1203,17 @@ impl RunManager {
                          VALUES(?1,?2,?3,?4,length(?5),?6,?5,?7)",
                         params![run_id, node, state, seq, patch, digest, omission],
                     )?;
-                } else if pair.execute(
-                    "DELETE FROM pending_candidates WHERE run_id=?1 AND node_id=?2 AND state_ref=?3",
-                    params![run_id, node, state],
-                )? != 1 {
-                    return Err("candidate snapshot is not pending".into());
+                    let sequence: u64 = pair.query_row(
+                        "SELECT sequence FROM events WHERE run_id=?1 AND source='algorithm' AND source_sequence=?2",
+                        params![run_id, seq], |r| r.get(0))?;
+                    custody(&pair, run_id, "candidate_artifact", seq, serde_json::json!({
+                        "node_id":node, "state_ref":state, "base_state_id":base,
+                        "pending_sequence":sequence,"pending_source_sequence":seq,
+                        "bytes":size,"complete":digest.is_some(),
+                        "sha256":digest,"reason":omission
+                    }))?;
+                } else {
+                    settle_candidate(&pair, record, &update, seq)?;
                 }
             }
             pair.commit()?;
@@ -1187,16 +1230,33 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn account_job_usage(&self, run_id: &str, job: &str, delta: Usage) -> Result<Usage> {
-        self.update(run_id, |_, record| {
+    pub(crate) fn account_job_usage(
+        &self,
+        run_id: &str,
+        job: &str,
+        delta: Usage,
+        mut data: serde_json::Value,
+    ) -> Result<Usage> {
+        self.update(run_id, |tx, record| {
             require_accountant(record)?;
-            if record.accounted_jobs.insert(job.into()) {
-                record.usage.token_usage_incomplete |= delta.token_usage_incomplete;
-                record.usage.tokens = record.usage.tokens.saturating_add(delta.tokens);
-                record.usage.cost_microunits = record
-                    .usage
-                    .cost_microunits
-                    .saturating_add(delta.cost_microunits);
+            if !record.accounted_jobs.contains(job) {
+                let mut total = record.usage.clone();
+                total.token_usage_incomplete |= delta.token_usage_incomplete;
+                total.tokens = total.tokens.saturating_add(delta.tokens);
+                total.cost_microunits = total.cost_microunits.saturating_add(delta.cost_microunits);
+                data["run_usage"] = serde_json::to_value(&total)?;
+                crate::redaction::value(&mut data, &self.secrets);
+                append_event(
+                    tx,
+                    run_id,
+                    EventSource {
+                        source: "agent.job_usage".into(),
+                        source_sequence: record.accounted_jobs.len() as u64 + 1,
+                    },
+                    EventPayload::observation("agent", "job_usage", data),
+                )?;
+                record.accounted_jobs.insert(job.into());
+                record.usage = total;
             }
             Ok(record.usage.clone())
         })
@@ -1410,7 +1470,7 @@ fn cancel_for_stdio_exit(tx: &Transaction<'_>, record: &mut Record) -> Result<()
     Ok(())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1444,6 +1504,87 @@ fn append_lifecycle(tx: &Transaction<'_>, record: &Record) -> Result<()> {
         },
     )
     .map(drop)
+}
+
+fn custody(
+    tx: &Connection,
+    id: &str,
+    name: &str,
+    pending: u64,
+    data: serde_json::Value,
+) -> Result<()> {
+    append_event(
+        tx,
+        id,
+        EventSource {
+            source: name.into(),
+            source_sequence: pending,
+        },
+        EventPayload::observation("run-manager", name, data),
+    )
+    .map(drop)
+}
+
+fn settle_candidate(
+    tx: &Connection,
+    record: &Record,
+    update: &CandidateUpdate,
+    score: u64,
+) -> Result<()> {
+    let id = &record.summary.run_id;
+    let node = &update.candidate_id;
+    let state = &update.state_ref;
+    let (pending, size, missing): (u64, u64, Option<String>) = tx
+        .query_row(
+            "SELECT source_sequence,coalesce(bytes,0),omission FROM pending_candidates
+         WHERE run_id=?1 AND node_id=?2 AND state_ref=?3",
+            params![id, node, state],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let prior: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1
+        AND source='candidate_retention' AND json_extract(event,'$.payload.data.node_id')=?2
+        AND json_extract(event,'$.payload.data.state_ref')=?3)",
+        params![id, node, state],
+        |r| r.get(0),
+    )?;
+    if prior {
+        return Ok(());
+    }
+    if size == 0 && missing.is_none() {
+        return Err("candidate snapshot is not pending".into());
+    }
+    let used: u64 = tx.query_row(
+        "SELECT coalesce(sum(json_extract(event,'$.payload.data.bytes')),0)
+        FROM events WHERE run_id=?1 AND source='candidate_retention'",
+        [id],
+        |r| r.get(0),
+    )?;
+    let status = match record.candidate_archive_max_bytes {
+        _ if missing.is_some() => "unavailable",
+        None => "disabled",
+        Some(cap) if size > cap.saturating_sub(used) => "capacity",
+        Some(_) => "retained",
+    };
+    let keep = status == "retained";
+    if !keep {
+        tx.execute(
+            "DELETE FROM pending_candidates WHERE run_id=?1 AND source_sequence=?2",
+            params![id, pending],
+        )?;
+    }
+    custody(
+        tx,
+        id,
+        "candidate_retention",
+        pending,
+        serde_json::json!({
+            "node_id":node,"state_ref":state,"status":status,"bytes":if keep {size} else {0},
+            "pending_source_sequence":pending,"score_source_sequence":score
+        }),
+    )
 }
 
 fn append_event(
@@ -1635,6 +1776,7 @@ mod tests {
                 None,
             )?;
             let record = Record {
+                candidate_archive_max_bytes: None,
                 auto_apply: false,
                 summary: RunSummary {
                     patch_application: None,

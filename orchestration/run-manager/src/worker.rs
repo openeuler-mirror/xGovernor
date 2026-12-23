@@ -274,6 +274,8 @@ struct Resources {
 }
 
 struct Worker<'a> {
+    solvers: BTreeSet<String>,
+    clean_root: Option<String>,
     candidates: BTreeMap<String, candidates::SnapshotBinding>,
     // Private candidate diffs must not enter the optional backend recording.
     capture_backend: Arc<dyn ExecutionBackend>,
@@ -457,6 +459,8 @@ impl<'a> Worker<'a> {
         directory: PathBuf,
     ) -> Self {
         Self {
+            solvers: BTreeSet::new(),
+            clean_root: None,
             candidates: BTreeMap::new(),
             capture_backend: backend.clone(),
             message_selection: None,
@@ -1075,7 +1079,7 @@ impl<'a> Worker<'a> {
                                 };
                             }
                             "plugin.cancelled" => return Ok(ExecutionOutcome::Cancelled),
-                            "plugin.failed" => return Err(format!("algorithm failed: {}", value["params"]["failure"]).into()),
+                            "plugin.failed" => return Ok(ExecutionOutcome::AlgorithmFailed(serde_json::from_value(value["params"]["failure"].clone())?)),
                             _ => {}
                         }
                     } else if value.get("error").is_some() { return Err(format!("algorithm lifecycle rejected: {}", value["error"]).into()); }
@@ -1254,14 +1258,37 @@ impl<'a> Worker<'a> {
                     .await
             }
             "host.snapshot" => {
+                let input: HostSnapshotParams = serde_json::from_value(params.clone())?;
+                let clean = input.is_clean_root();
+                if let Some(id) = &input.candidate_id {
+                    if orchestration_contract::algorithm(&context.plugin_id).is_some()
+                        && (!input.valid_solution_key()
+                            || self.clean_root.is_none()
+                            || !self.solvers.contains(id))
+                    {
+                        return Err("expected running solver and clean task root".into());
+                    }
+                }
                 let HostSnapshotParams {
                     request,
                     candidate_id,
-                } = serde_json::from_value(params.clone())?;
+                } = input;
                 let context = request.context.clone();
                 let snapshot = self
                     .mutation_call(method, &context, &backend, backend.snapshot(request))
                     .await?;
+                if clean {
+                    let state = snapshot["state_id"].as_str().ok_or("missing clean root")?;
+                    if candidate_id.is_some()
+                        || state.is_empty()
+                        || state == self.root
+                        || self.clean_root.as_deref().is_some_and(|old| old != state)
+                        || self.candidates.values().any(|c| c.state == state)
+                    {
+                        return Err("conflicting clean root".into());
+                    }
+                    self.clean_root = Some(state.into());
+                }
                 if let Some(id) = candidate_id {
                     let state = snapshot["state_id"]
                         .as_str()
@@ -1271,37 +1298,45 @@ impl<'a> Worker<'a> {
                 Ok(snapshot)
             }
             "host.agent_turn" => {
-                let allowed = [
-                    "plugin_id",
-                    "run_id",
-                    "timeout_ms",
-                    "idempotency_key",
-                    "branch_id",
-                    "input",
-                    "profile",
-                    "tool_policy",
-                ];
-                if let Some(field) = params.as_object().and_then(|params| {
-                    params
-                        .keys()
-                        .find(|field| !allowed.contains(&field.as_str()))
-                }) {
-                    return Err(format!("unknown field `{field}`").into());
-                }
+                let request: AgentTurnRequest =
+                    serde_json::from_value::<HostAgentTurnParams>(params.clone())?.into();
+                let profile = request.profile.clone();
                 let algorithm = &self.request.config.algorithm;
                 let roles = orchestration_contract::algorithm(&algorithm.namespace)
                     .and_then(|_| algorithm.parameters.get("roles"))
                     .and_then(Value::as_object);
-                let options = params["profile"].as_str().and_then(|profile| {
+                let options = profile.as_deref().and_then(|profile| {
                     let selection = roles
                         .and_then(|r| r.get(profile))
                         .or(self.message_selection.as_ref());
                     (roles.is_some() || selection.is_some())
                         .then(|| json!({"profile":profile,"selection":selection}))
                 });
-                orchestration_backend_own::ROLE_OPTIONS
-                    .scope(options, async { mutation!(AgentTurnRequest, agent_turn) })
-                    .await
+                let model = options
+                    .as_ref()
+                    .and_then(|v| v["selection"]["model"].as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.request
+                            .config
+                            .opencode_model
+                            .as_ref()
+                            .map(|m| format!("{}/{}", m.provider_id, m.id))
+                    });
+                let context = request.context.clone();
+                let started = crate::store::now_ms();
+                let receipt = orchestration_backend_own::ROLE_OPTIONS
+                    .scope(
+                        options,
+                        self.mutation_call(method, &context, &backend, backend.agent_turn(request)),
+                    )
+                    .await?;
+                let job: JobReceipt = serde_json::from_value(receipt.clone())?;
+                if !self.notified_jobs.contains(&job.job_id) {
+                    self.event(EventPayload::observation("agent","job_started",
+                        json!({"job_id":job.job_id,"profile":profile,"model":model,"started_ms":started}))).await?;
+                }
+                Ok(receipt)
             }
             "host.cancel_job" => {
                 let value = mutation!(CancelJobRequest, cancel_job)?;
@@ -1393,12 +1428,12 @@ mod jobs {
                 } else {
                     self.poll_job_with_trace(&id).await
                 };
-                let usage = match state {
-                    Ok(Some(JobState::Completed(value))) => value.usage,
-                    Ok(Some(JobState::Failed(value))) => value.usage,
+                let (status, usage) = match state {
+                    Ok(Some(JobState::Completed(value))) => ("completed", value.usage),
+                    Ok(Some(JobState::Failed(value))) => ("failed", value.usage),
                     _ => continue,
                 };
-                self.account_job(&id, &usage).await?;
+                self.account_job(&id, &usage, status).await?;
             }
             Ok(())
         }
@@ -1444,6 +1479,7 @@ mod jobs {
             &mut self,
             job: &str,
             usage: &BTreeMap<String, u64>,
+            status: &str,
         ) -> Result<bool> {
             let known = usage.contains_key("total_tokens")
                 || usage.contains_key("tokens")
@@ -1458,9 +1494,16 @@ mod jobs {
                 ..Usage::default()
             };
             Self::add_usage(&mut delta, usage);
+            let data = json!({"job_id":job, "status":status,
+                "kind":if self.resources.turn_jobs.contains(job) {"agent"} else {"exec"},
+                "input_tokens":usage.get("input_tokens"),"output_tokens":usage.get("output_tokens"),
+                "total_tokens":(!usage.is_empty()).then_some(delta.tokens),"token_usage_incomplete":incomplete,
+                "observed_total_tokens":usage.get("observed_total_tokens"),
+                "cached_tokens":usage.get("cached_tokens").or(usage.get("cache_read_input_tokens")),
+                "cost_microunits":usage.get("cost_microunits")});
             let job_id = job.to_owned();
             self.usage = self
-                .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta))
+                .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta, data))
                 .await?;
             self.resources.jobs.insert(job.into(), true);
             self.persist().await?;
@@ -1515,33 +1558,37 @@ mod jobs {
                     })
                     .await?;
                 }
-                let (method, payload, usage) = match self.poll_job_with_trace(&job).await? {
-                    Some(JobState::Completed(value)) => (
-                        "host.job.completed",
-                        serde_json::to_value(&value)?,
-                        value.usage,
-                    ),
-                    Some(JobState::Failed(value)) => (
-                        "host.job.failed",
-                        serde_json::to_value(&value)?,
-                        value.usage,
-                    ),
+                let (method, call) = match self.poll_job_with_trace(&job).await? {
+                    Some(JobState::Completed(mut value)) => {
+                        let incomplete = self.account_job(&job, &value.usage, "completed").await?;
+                        value.truncated |=
+                            value.outcome == Some(AgentTurnOutcome::ModelOutputLimit);
+                        (
+                            "host.job.completed",
+                            JobNotification::Completed(JobEvent {
+                                run_id: self.run_id.clone(),
+                                job_id: job.clone(),
+                                sequence: 2,
+                                token_usage_incomplete: incomplete,
+                                payload: value,
+                            }),
+                        )
+                    }
+                    Some(JobState::Failed(value)) => {
+                        let incomplete = self.account_job(&job, &value.usage, "failed").await?;
+                        (
+                            "host.job.failed",
+                            JobNotification::Failed(JobEvent {
+                                run_id: self.run_id.clone(),
+                                job_id: job.clone(),
+                                sequence: 2,
+                                token_usage_incomplete: incomplete,
+                                payload: value,
+                            }),
+                        )
+                    }
                     _ => continue,
                 };
-                let incomplete = self.account_job(&job, &usage).await?;
-                let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
-                if incomplete {
-                    params.insert("token_usage_incomplete".into(), json!(true));
-                }
-                if params
-                    .get("outcome")
-                    .is_some_and(|outcome| outcome == "model_output_limit")
-                {
-                    params.insert("truncated".into(), json!(true));
-                }
-                params.insert("run_id".into(), json!(self.run_id));
-                params.insert("job_id".into(), json!(job));
-                params.insert("sequence".into(), json!(2));
                 self.event(EventPayload::Execution {
                     method: method.into(),
                     branch_id: None,
@@ -1551,7 +1598,10 @@ mod jobs {
                 .await?;
                 send(
                     input,
-                    json!({"jsonrpc":"2.0","method":method,"params":params}),
+                    json!(Notification {
+                        jsonrpc: "2.0".into(),
+                        call
+                    }),
                 )
                 .await?;
             }
@@ -1564,7 +1614,8 @@ mod candidates {
     use super::*;
 
     pub(super) struct SnapshotBinding {
-        state: String,
+        pub(super) state: String,
+        pub(super) digest: Option<String>,
         submitted: bool,
     }
 
@@ -1579,6 +1630,7 @@ mod candidates {
             }
             if id.is_empty()
                 || state.is_empty()
+                || self.clean_root.as_deref() == Some(state)
                 || state == self.root
                 || !self.resources.states.contains(state)
                 || self.candidates.values().any(|other| other.state == state)
@@ -1590,6 +1642,7 @@ mod candidates {
                 SnapshotBinding {
                     state: state.into(),
                     submitted: false,
+                    digest: None,
                 },
             );
             Ok(())
@@ -1605,6 +1658,26 @@ mod candidates {
                 source: "algorithm".into(),
                 source_sequence: sequence,
             };
+            if let EventPayload::Node {
+                node_id,
+                role,
+                status,
+                ..
+            } = &event
+            {
+                if role == "solver" && status == "running" && node_id != "root" {
+                    self.solvers.insert(node_id.clone());
+                }
+            }
+            let candidate = candidate.or_else(|| {
+                let node = event.scored_node()?;
+                let binding = self.candidates.get(node)?;
+                binding.submitted.then(|| CandidateUpdate {
+                    candidate_id: node.into(),
+                    state_ref: binding.state.clone(),
+                    status: CandidateStatus::Scored,
+                })
+            });
             let Some(update) = candidate else {
                 return self.record_event(source, event).await;
             };
@@ -1612,7 +1685,7 @@ mod candidates {
                 .candidates
                 .get_mut(&update.candidate_id)
                 .ok_or("unknown candidate")?;
-            if binding.state != update.state_ref {
+            if binding.state != update.state_ref || !event.matches_candidate(&update) {
                 return Err("candidate snapshot mismatch".into());
             }
             if update.status == CandidateStatus::Scored || binding.submitted {
@@ -1636,8 +1709,17 @@ mod candidates {
             };
             let recorded = match capture {
                 Ok(capture) => {
+                    let base = self.clean_root.clone().unwrap_or_else(|| self.root.clone());
+                    if let PendingCapture::Patch(_, hash) | PendingCapture::Oversize(_, hash) =
+                        &capture
+                    {
+                        self.candidates
+                            .get_mut(&update.candidate_id)
+                            .unwrap()
+                            .digest = Some(hash.clone());
+                    }
                     self.ledger(move |m, id| {
-                        m.record_candidate(id, source, event, update, Some(capture))
+                        m.record_candidate(id, source, event, update, Some((capture, base)))
                     })
                     .await
                 }
@@ -1691,13 +1773,20 @@ mod candidates {
             let branch_id = branch.insert(fork.branch_id);
             let timeout = self.call_timeout("host.diff");
             let Ok(patch) = self
-                .product_patch(backend.as_ref(), branch_id, timeout)
+                .product_patch(
+                    backend.as_ref(),
+                    branch_id,
+                    self.clean_root.as_deref().unwrap_or(&self.root),
+                    timeout,
+                )
                 .await
             else {
                 return Ok(PendingCapture::Omitted("extraction_failed"));
             };
             let limit = self.config.export_max_bytes;
-            Ok(PendingCapture::check(patch, limit, &self.manager.secrets))
+            let secrets = self.manager.secrets.clone();
+            self.blocking(move || Ok(PendingCapture::check(patch, limit, &secrets)))
+                .await
         }
     }
 }
@@ -1854,7 +1943,10 @@ mod tests {
         async fn fork(&self, request: ForkRequest) -> BackendResult<Branch> {
             if !self.large_payloads {
                 assert_eq!(request.context.call.timeout_ms, self.pending_timeout);
-                assert!(request.parent_state_id.starts_with("snapshot-"));
+                assert!(
+                    request.parent_state_id.starts_with("snapshot-")
+                        || request.parent_state_id.ends_with(":solution")
+                );
                 assert_eq!(request.network_policy, NetworkPolicy::Offline);
             }
             Ok(Branch {
@@ -1986,6 +2078,9 @@ mod tests {
         }
         async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
             assert_eq!(r.context.timeout_ms, self.pending_timeout);
+            if self.pending_timeout.is_some() {
+                assert!(r.base_state_id.ends_with(":task-root-clean"));
+            }
             if let Some(diff) = self.product_diff {
                 return Ok(Content {
                     content: diff.into(),
@@ -2136,7 +2231,7 @@ mod tests {
             ("plugin.started", json!({"event":node})),
         ];
         for (index, (method, mut params)) in cases.into_iter().enumerate() {
-            let sequence = index as u64 + 1;
+            let sequence = index as u64 + 2;
             params["plugin_id"] = json!("mcts");
             params["run_id"] = json!(id);
             params["sequence"] = json!(sequence);
@@ -3115,18 +3210,44 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             &run_id,
             manager.run_directory(&run_id)?,
         );
-        assert!(!worker.account_job("command", &BTreeMap::new()).await?);
+        assert!(
+            !worker
+                .account_job("command", &BTreeMap::new(), "completed")
+                .await?
+        );
         assert!(!worker.usage.token_usage_incomplete);
         worker
             .resources
             .turn_jobs
             .extend(["partial".into(), "missing".into()]);
         let observed = [("observed_total_tokens".into(), 17)].into();
-        assert!(worker.account_job("partial", &observed).await?);
-        assert!(worker.account_job("partial", &observed).await?);
-        assert!(worker.account_job("missing", &BTreeMap::new()).await?);
+        assert!(
+            worker
+                .account_job("partial", &observed, "completed")
+                .await?
+        );
+        assert!(
+            worker
+                .account_job("partial", &observed, "completed")
+                .await?
+        );
+        assert!(
+            worker
+                .account_job("missing", &BTreeMap::new(), "completed")
+                .await?
+        );
         assert_eq!(worker.usage.tokens, 17);
         assert!(worker.usage.token_usage_incomplete);
+        let jobs: Vec<Value> = std::fs::read_to_string(worker.directory.join("events.jsonl"))?
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
+            .filter(|event| event["name"] == "job_usage")
+            .map(|event| event["data"].clone())
+            .collect();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[1]["total_tokens"], 17);
+        assert!(jobs[1]["cost_microunits"].is_null());
+        assert_eq!(jobs[2]["run_usage"], json!(worker.usage));
         Ok(())
     }
 
@@ -3224,7 +3345,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
 
         // Usage accounting must yield while the writer still holds the lock.
         let writes = worker.writes.clone();
-        let mut account = std::pin::pin!(worker.account_job("candidate", &observed));
+        let mut account = std::pin::pin!(worker.account_job("candidate", &observed, "completed"));
         poll_fn(|cx| {
             assert!(account.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -3430,7 +3551,11 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             );
             assert_eq!(read_usage(), usage);
         }
-        let summary = manager.result_run(ResultRequest { run_id })?.run;
+        let record = manager.result_run(ResultRequest { run_id })?;
+        assert_eq!(record.usage, read_usage());
+        let events = std::fs::read_to_string(directory.join("events.jsonl"))?;
+        assert_eq!(events.matches(r#""name":"job_usage""#).count(), 1);
+        let summary = record.run;
         assert_eq!(summary.status, RunStatus::Interrupted);
         assert_eq!(summary.cleanup, CleanupStatus::Unknown);
         Ok(())
@@ -3508,8 +3633,28 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     }
 
     async fn snapshot(worker: &mut Worker<'_>, node: &str, seq: u64) -> Result<String> {
-        let key = format!("snapshot-{seq}");
+        let key = format!("{}:{node}:solution", worker.run_id);
         worker.resources.branches.insert(node.into());
+        if worker.clean_root.is_none() {
+            worker
+                .dispatch(&json!({"method":"host.snapshot","params":{
+                    "run_id":worker.run_id,"plugin_id":"mcts","branch_id":node,
+                    "idempotency_key":format!("{}:task-root-clean",worker.run_id)
+                }}))
+                .await?;
+        }
+        worker
+            .algorithm_event(
+                seq,
+                EventPayload::Node {
+                    node_id: node.into(),
+                    role: "solver".into(),
+                    status: "running".into(),
+                    parents: vec!["root".into()],
+                },
+                None,
+            )
+            .await?;
         worker
             .dispatch(&json!({"method":"host.snapshot","params":{
                 "run_id":worker.run_id,"plugin_id":"mcts","branch_id":node,"idempotency_key":key,
@@ -3638,7 +3783,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             version: "1".into(),
             schema: "urn:xgovernor:mcts:events:1".into(),
             name: "evaluation".into(),
-            data: json!({"node_id":"a","purpose":"solver","score":0,"revision":0,"feedback":""}),
+            data: json!({"node_id":"a","state_ref":a,"purpose":"solver","score":0,"revision":0,"feedback":""}),
         };
         w.algorithm_event(
             5,
@@ -3672,19 +3817,138 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         .await?;
         manager.finish(&id, RunStatus::Failed, CleanupStatus::Complete, None)?;
         for node in ["a", "b"] {
-            assert!(manager
+            let error = manager
                 .export_pending(&id, node, &dir.path().join(node), None)
-                .is_err());
+                .unwrap_err();
+            assert!(error.to_string().contains("already scored"), "{error}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scored_archive_is_frozen_bounded_and_verified() -> Result<()> {
+        let (dir, mut manager, config, original) = patch_fixture();
+        let mut request = manager.request(&original)?;
+        request.start_key = "archive".into();
+        manager.candidate_archive_max_bytes = Some(PRODUCT_PATCH.len() as u64);
+        let id = manager.start_run(request)?.run_id;
+        manager.candidate_archive_max_bytes = None;
+        let mut w = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            Arc::new(TestBackend::default()),
+            &id,
+            manager.run_directory(&id)?,
+        );
+        let out = dir.path().join("review.json");
+        for (i, node) in ["pending", "other", "winner"].into_iter().enumerate() {
+            let seq = 10 * i as u64 + 1;
+            let state = snapshot(&mut w, node, seq).await?;
+            w.algorithm_event(
+                seq + 1,
+                stage(node, &state),
+                Some(update(node, &state, CandidateStatus::Pending)),
+            )
+            .await?;
+            if i == 0 {
+                continue;
+            }
+            let evaluation = EventPayload::Extension {
+                namespace: "mcts".into(),
+                version: "1".into(),
+                schema: "urn:xgovernor:mcts:events:1".into(),
+                name: "evaluation".into(),
+                data: json!({"node_id":node,"state_ref":state,"purpose":"solver","score":0}),
+            };
+            for _ in 0..2 {
+                w.algorithm_event(
+                    seq + 2,
+                    evaluation.clone(),
+                    Some(update(node, &state, CandidateStatus::Scored)),
+                )
+                .await?;
+            }
+            w.algorithm_event(
+                seq + 3,
+                EventPayload::Score {
+                    node_id: node.into(),
+                    metrics: BTreeMap::new(),
+                    evaluation_version: "v0".into(),
+                },
+                None,
+            )
+            .await?;
+        }
+        assert!(manager.export_candidate(&id, "other", &out, None).is_err());
+        w.algorithm_event(
+            40,
+            EventPayload::Selection {
+                candidate_ids: vec!["winner".into()],
+                reason: "best".into(),
+            },
+            None,
+        )
+        .await?;
+        manager.finish(&id,RunStatus::Completed,CleanupStatus::Complete,Some(serde_json::from_value(json!({
+            "summary":"done","answer":"","stop_reason":"completed","selected_candidate_id":"winner",
+            "artifacts":[],"limitations":[]
+        }))?))?;
+        let record = dir.path().join("record.json");
+        manager.export_run(&id, &record, None)?;
+        let text = std::fs::read_to_string(record)?;
+        assert!(!text.contains(PRODUCT_PATCH.lines().next().unwrap()));
+        let exported: Value = serde_json::from_str(&text)?;
+        let statuses: Vec<_> = exported["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["payload"]["name"] == "candidate_retention")
+            .map(|e| e["payload"]["data"]["status"].clone())
+            .collect();
+        assert_eq!(statuses, vec![json!("retained"), json!("capacity")]);
+        assert!(manager.export_pending(&id, "other", &out, None).is_err());
+        assert!(manager
+            .export_candidate(&id, "pending", &out, None)
+            .is_err());
+        assert!(manager.export_candidate(&id, "winner", &out, None).is_err());
+        assert!(manager
+            .export_candidate(&id, "other", &out, Some(1))
+            .is_err());
+        manager.export_pending(&id, "pending", &dir.path().join("pending.json"), None)?;
+        manager.export_candidate(&id, "other", &out, None)?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&out)?)?["patch"],
+            PRODUCT_PATCH
+        );
+        assert!(manager.export_candidate(&id, "other", &out, None).is_err());
+        let db = rusqlite::Connection::open(dir.path().join("runs.sqlite"))?;
+        db.execute(
+            "UPDATE events SET event=json_set(event,'$.payload.data.score_source_sequence',14)
+            WHERE source='candidate_retention' AND source_sequence=12",
+            [],
+        )?;
+        assert!(manager
+            .export_candidate(&id, "other", &dir.path().join("damaged"), None)
+            .is_err());
         Ok(())
     }
 
     #[test]
     fn pending_capture_rejects_unusable_patches_without_rewriting_them() {
+        assert!(
+            matches!(PendingCapture::check(PRODUCT_PATCH.as_bytes().to_vec(), Some(6), &[]),
+            PendingCapture::Oversize(size,_) if size==PRODUCT_PATCH.len() as u64)
+        );
         for (text, limit, reason) in [
             ("", None, "empty"),
             ("+password=example", None, "sensitive"),
-            ("+change", Some(6), "size_limit"),
+            (
+                "Binary files a/file and b/file differ",
+                None,
+                "binary_summary",
+            ),
+            ("not a patch", None, "unparseable"),
         ] {
             let capture = PendingCapture::check(text.as_bytes().to_vec(), limit, &[]);
             assert!(matches!(capture, PendingCapture::Omitted(r) if r == reason));
@@ -3710,7 +3974,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 source,
                 stage("a", "s"),
                 update("a", "s", CandidateStatus::Pending),
-                Some(PendingCapture::Omitted("empty"))
+                Some((PendingCapture::Omitted("empty"), "root".into()))
             )
             .is_err());
         assert!(!manager.has_algorithm_event(&id, 1)?);

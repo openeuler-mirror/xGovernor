@@ -23,6 +23,8 @@ class SolverInput:
     text: str
     profile: str | None
     oracle_version: int | None
+    parent_revision: int | None = None
+    feedback_sha256: str | None = None
 
 
 @dataclass
@@ -104,6 +106,7 @@ class Coordinator:
         if max_concurrent <= 0:
             raise ValueError("max_concurrent must be positive")
         self.max_concurrent = max_concurrent
+        self.dispatch_count = 0
         self.expansion_count = 0
         self.first_node_failure: tuple[str, ExpansionFailed] | None = None
         self._node_failure_lock = threading.Lock()
@@ -242,9 +245,24 @@ class Coordinator:
                      free_slots=self.max_concurrent - len(futures),
                      remaining_expansions=self.max_expansions - self.expansion_count, **details)
 
+    def _dispatch(self, job, action):
+        child = job.child
+        if action == "reserved":
+            self.dispatch_count += 1
+            child.dispatch_index = self.dispatch_count
+        if self.observe:
+            self.observe("dispatch", action=action, node_id=child.node_id, parent_id=job.parent.node_id,
+                         depth=child.depth, dispatch_index=child.dispatch_index,
+                         batch_id=child.batch_id, round=child.search_round)
+        return job
+
+    def _discard(self, job):
+        job.parent.pending_children -= 1
+        self._dispatch(job, "discarded")
+
     def _discard_queue(self, queue):
         while queue:
-            queue.popleft().parent.pending_children -= 1
+            self._discard(queue.popleft())
 
     def _fill_pipeline(self, pool, queue, futures):
         while not self._stop_requested():
@@ -296,8 +314,9 @@ class Coordinator:
                 job = queue[0]
                 if (job.parent is not self.root and self.search_policy == "versioned"
                         and not candidate_eligible(job.parent, self.required_revision)):
-                    queue.popleft().parent.pending_children -= 1
+                    self._discard(queue.popleft())
                     continue
+                self._dispatch(job, "submitted")
                 future = pool.submit(self._execute_job, job)
                 futures[future] = queue.popleft()
             self._schedule_event("dispatched", queue, futures, node_id=job.child.node_id,
@@ -312,13 +331,16 @@ class Coordinator:
                 if self._stop_requested(): break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
                 child.search_round = self.expansion_count + 1
+                job = self._dispatch(_Job(parent, child), "reserved")
                 try:
-                    job = _Job(parent, child)
+                    self._dispatch(job, "submitted")
                     self._attach_completed(job, self._execute_job(job))
                 except ExpansionStopped:
                     pass
                 except ExpansionFailed:
                     parent.children.append(child)
+                finally:
+                    self._dispatch(job, "finished")
             self.expansion_count += 1
         return best_node(self.root)
 
@@ -355,6 +377,7 @@ class Coordinator:
                 wait(tuple(futures), timeout=timeout, return_when=FIRST_COMPLETED)
                 for future in [f for f in futures if f.done()]:
                     job = futures.pop(future)
+                    self._dispatch(job, "discarded" if self.solver_stop.is_set() else "finished")
                     job.parent.pending_children -= 1
                     try:
                         result = future.result()
@@ -389,7 +412,7 @@ class Coordinator:
                             sibling.solver_input = continuation
                             sibling.search_round = job.child.search_round
                             sibling.batch_id = job.child.batch_id
-                            queue.append(_Job(job.parent, sibling))
+                            queue.append(self._dispatch(_Job(job.parent, sibling), "reserved"))
                             job.parent.pending_children += 1
             if self.solver_stop.is_set():
                 self._schedule_event("drained", queue, futures)
@@ -399,7 +422,7 @@ class Coordinator:
             self._discard_queue(queue)
             pool.shutdown(wait=True, cancel_futures=True)
             for job in futures.values():
-                job.parent.pending_children -= 1
+                self._discard(job)
         if self.first_error is not None:
             raise self.first_error
         return best_node(self.root)
@@ -427,7 +450,7 @@ class Coordinator:
             child = self._new_child(parent)
             child.batch_id = batch_id
             child.search_round = self.expansion_count + 1
-            queue.append(_Job(parent, child))
+            queue.append(self._dispatch(_Job(parent, child), "reserved"))
         self.expansion_count += 1
         return True
 
@@ -557,7 +580,7 @@ class Coordinator:
             child.search_round = source.search_round
             child.solver_input = source.solver_input
             parent.pending_children += 1
-            queue.append(_Job(parent, child))
+            queue.append(self._dispatch(_Job(parent, child), "reserved"))
             self.dynamic_fork_count += 1
             self._path_counts[parent.node_id] += 1
 
@@ -569,6 +592,7 @@ class Coordinator:
     ) -> None:
         while len(futures) < self.max_concurrent and queue and not self._stop_requested():
             job = queue.popleft()
+            self._dispatch(job, "submitted")
             futures[pool.submit(self._execute_job, job)] = job
 
     def _execute_job(self, job: _Job):

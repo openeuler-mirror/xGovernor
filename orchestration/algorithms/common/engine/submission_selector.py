@@ -71,7 +71,7 @@ def candidate_eligible(node: Candidate, required_revision: int | None = None) ->
 def collect_candidates(
     nodes: list[Candidate], task: Any, *, base_state_id: str, max_candidates: int | None = None,
     min_score: float = 1.0, host=None,
-    on_exclusion=None, required_revision: int | None = None, emit=None, check=None,
+    on_exclusion=None, required_revision: int | None = None, emit=None, check=None, decisions=None,
 ) -> list[ReviewMaterial]:
     report = on_exclusion or (lambda _: None)
     unique: dict[str, ReviewMaterial] = {}
@@ -84,9 +84,15 @@ def collect_candidates(
         except BranchReleaseFailed:
             raise
         except Exception as exc:
+            if decisions is not None:
+                decisions[node.node_id]["reason"] = "unreadable"
             report(f"Candidate {node.node_id} excluded: artifact {exc}")
             continue
         digest = hashlib.sha256(artifact.encode()).hexdigest()
+        if decisions is not None:
+            binary = any(line.startswith("Binary files ") for line in artifact.splitlines())
+            decisions[node.node_id].update(group=digest, material_chars=len(artifact),
+                                           material_issue="empty" if not artifact else "binary_summary" if binary else None)
         previous = unique.get(digest)
         if previous is None:
             unique[digest] = ReviewMaterial(f"candidate_{len(unique) + 1:02d}", node, artifact)
@@ -99,10 +105,24 @@ def collect_candidates(
     if max_candidates is not None:
         for candidate in candidates[max_candidates:]:
             report(f"Candidate {candidate.node.node_id}: candidate count reached ({max_candidates})")
-    return candidates[:max_candidates]
+    admitted = candidates[:max_candidates]
+    if decisions is not None:
+        included = {item.node.node_id for item in admitted}
+        for node in nodes:
+            row = decisions[node.node_id]
+            if row.get("group"):
+                rep = unique[row["group"]]
+                row["representative"] = rep.node.node_id
+                if rep.node is not node:
+                    row["reason"] = "duplicate"
+                elif node.node_id not in included:
+                    row["reason"] = "count_limit"
+                else:
+                    row.update(label=rep.label, reason=None)
+    return admitted
 
 
-def _build_prompt(task: Any, candidates: list[ReviewMaterial]) -> str:
+def _build_prompt(task: Any, candidates: list[ReviewMaterial], decisions=None) -> str:
     # The host prepends the submission-selector profile exactly once.
     parts = ["[TASK]\n" + task_ops.describe(task)]
     remaining = limits.selection_material_chars()
@@ -113,6 +133,11 @@ def _build_prompt(task: Any, candidates: list[ReviewMaterial]) -> str:
                 suffix = "\n... (material limit reached)"
                 artifact = (artifact[:max(0, remaining - len(suffix))] + suffix)[:remaining]
             remaining -= len(artifact)
+        if decisions is not None:
+            truncated = len(candidate.artifact) > len(artifact)
+            decisions[candidate.node.node_id].update(
+                submitted_chars=len(artifact), truncated=truncated,
+                truncation_reason="material_limit" if truncated else None)
         if not artifact:
             artifact = "(diff omitted: material limit reached)" if candidate.artifact else "(no product changes)"
         parts.append(f"[{candidate.label}]\n{artifact}")
@@ -170,21 +195,24 @@ def select_node(
     selector_inherit_history: bool | None = None,
     selector_branch_id: str | None = None,
     required_revision: int | None = None,
-    check=None,
+    check=None, decisions=None, review=None, observe=None,
 ) -> Candidate:
     """Choose from verified material, with the passed deterministic fallback."""
     if host is None or wait_job is None:
         return fallback
+    if review is None:
+        review = {}
     gate = 1.0 if min_score is None else min_score
     notes = []
     candidates = collect_candidates(
         nodes, task, base_state_id=base_state_id, max_candidates=max_candidates,
         min_score=gate, host=host, on_exclusion=notes.append,
-        required_revision=required_revision, emit=on_event, check=check,
+        required_revision=required_revision, emit=on_event, check=check, decisions=decisions,
     )
     if on_exclusion:
         for note in notes:
             on_exclusion(note)
+    review.update(shortlisted=len(candidates), method="single" if len(candidates) == 1 else "fallback")
     if not candidates:
         raise RuntimeError("No eligible candidate material could be read: " + "; ".join(notes))
     if len(candidates) == 1:
@@ -203,7 +231,8 @@ def select_node(
         material_size = sum(len(candidate.artifact) for candidate in candidates)
         if on_exclusion and material_limit is not None and material_size > material_limit:
             on_exclusion(f"selection_max_chars={material_limit}, actual={material_size}")
-        prompt = _build_prompt(task, candidates)
+        lengths = {c.node.node_id: {} for c in candidates}
+        prompt = _build_prompt(task, candidates, lengths)
         labels = {c.label for c in candidates}
         fork_state_id = selector_parent_state_id or getattr(fallback, "state_id", None)
         if selector_branch_id is None and not fork_state_id:
@@ -212,6 +241,11 @@ def select_node(
                             selector_inherit_history, on_event, check) as branch_id:
             receipt = host.agent_turn(branch_id, prompt, profile=PROFILE_ID,
                                       timeout_ms=limits.selection_model_ms(), idempotency_key=operation_key(branch_id, "selector:turn", prompt))
+            if decisions is not None:
+                for node_id, fields in lengths.items():
+                    decisions[node_id].update(fields)
+            if observe:
+                observe("turn_binding", node_id="selector", job_id=receipt["job_id"], attempt=0)
             completed = wait_job(receipt)
             outcome = completed.get("outcome") if isinstance(completed, dict) else getattr(completed, "outcome", None)
             if outcome in INCOMPLETE_TURN_OUTCOMES:
@@ -232,9 +266,13 @@ def select_node(
                     timeout_ms=limits.selection_model_ms(),
                     idempotency_key=operation_key(branch_id, "selector:repair", repair_prompt),
                 )
+                review["repair"] = True
+                if observe:
+                    observe("turn_binding", node_id="selector", job_id=receipt["job_id"], attempt=1)
                 completed = wait_job(receipt)
                 raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
                 winner = _parse_selection(raw, labels, task=task)
+        review["method"] = "selector"
         selected = next(c for c in candidates if c.label == winner).node
         if on_event:
             on_event("plugin.progress", {

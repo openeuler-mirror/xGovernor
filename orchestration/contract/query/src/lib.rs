@@ -217,16 +217,7 @@ pub fn summary(run: &RunSummary, failure: Option<&Failure>) -> RunSummary {
             .map(|f| f.message.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&run.summary);
-        let payload = detail
-            .strip_prefix("algorithm failed: ")
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .filter(|p| p["code"] == "NoCandidates");
-        run.summary = payload
-            .as_ref()
-            .and_then(|p| p["message"].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(detail)
-            .to_owned();
+        run.summary = detail.to_owned();
     }
     run
 }

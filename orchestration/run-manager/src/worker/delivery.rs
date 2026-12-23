@@ -101,8 +101,22 @@ impl Worker<'_> {
         };
         if let Some(branch_id) = selected {
             let patch = self
-                .product_patch(self.backend.as_ref(), &branch_id, None)
+                .product_patch(self.backend.as_ref(), &branch_id, &self.root, None)
                 .await?;
+            if let Some(node) = result.selected_candidate_id.as_ref() {
+                use sha2::{Digest, Sha256};
+                let digest = format!("{:x}", Sha256::digest(&patch));
+                let comparable = self.candidates.get(node).is_some_and(|c| {
+                    Some(c.state.as_str()) == state && c.digest.as_ref() == Some(&digest)
+                });
+                self.event(EventPayload::observation(
+                    "run-manager",
+                    "selected_artifact",
+                    json!({"node_id":node, "base_state_id": self.root, "sha256": digest,
+                           "state_ref":state, "comparable":comparable}),
+                ))
+                .await?;
+            }
             let path = self.directory.join("selected.patch");
             let (changed_files, patch_complete) = self
                 .blocking(move || {
@@ -166,6 +180,7 @@ impl Worker<'_> {
         &self,
         backend: &dyn ExecutionBackend,
         branch_id: &str,
+        base: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<u8>> {
         let patch = backend
@@ -175,7 +190,7 @@ impl Worker<'_> {
                     ..self.context()
                 },
                 branch_id: branch_id.into(),
-                base_state_id: self.root.clone(),
+                base_state_id: base.into(),
             })
             .await?;
         self.filter_selected_patch(&patch.content).await

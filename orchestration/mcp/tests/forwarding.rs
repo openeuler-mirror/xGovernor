@@ -22,8 +22,8 @@ enum Reply {
 
 fn failure() -> Failure {
     Failure {
-        code: "execution_failed".into(),
-        message: r#"algorithm failed: {"code":"NoCandidates","message":"OpenCode has no default model configured"}"#.into(),
+        code: "NoCandidates".into(),
+        message: "OpenCode has no default model configured".into(),
     }
 }
 
@@ -89,6 +89,7 @@ impl RunClient for &LocalClient {
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
             Reply::StatusAfterPolls(r) | Reply::FailedStatus(r) => Ok(ResultResponse {
+                usage: Default::default(),
                 goal: "fix greeting".into(),
                 next_sequence: r.next_sequence,
                 verification: None,
@@ -197,6 +198,7 @@ async fn result_preserves_summary_and_artifact_references() {
             run_id: "run-1".into(),
         },
         Reply::Result(ResultResponse {
+            usage: Default::default(),
             goal: "test".into(),
             next_sequence: 1,
             verification: None,
@@ -231,6 +233,7 @@ async fn failed_run_reports_the_reason_and_preserves_the_saved_patch_location() 
     let mut run = summary(RunStatus::Failed);
     run.patch_application = Some(PatchApplication::NotAttempted);
     let reply = Reply::FailedStatus(StatusResponse {
+        usage: Default::default(),
         run,
         patch_view: PatchView::Delivered { bytes: 42 },
         events: vec![],
@@ -260,6 +263,7 @@ async fn explicit_zero_cursor_requests_the_first_hundred_events() {
         event.sequence = index as u64 + 1;
     }
     let reply = Reply::FailedStatus(StatusResponse {
+        usage: Default::default(),
         patch_view: PatchView::Unregistered,
         run: summary(RunStatus::Failed),
         events,
@@ -280,6 +284,7 @@ fn follow_client() -> (LocalClient, u64) {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
         response: Ok(Reply::FailedStatus(StatusResponse {
+            usage: Default::default(),
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Failed),
             events,
@@ -324,6 +329,7 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
         response: Ok(Reply::StatusAfterPolls(StatusResponse {
+            usage: Default::default(),
             run: summary(RunStatus::Completed),
             patch_view: PatchView::Unregistered,
             next_sequence: 8,

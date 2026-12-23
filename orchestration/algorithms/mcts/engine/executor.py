@@ -13,7 +13,7 @@ from xgovernor_algorithm_common.engine.branch_release import BranchReleaseFailed
 from xgovernor_algorithm_common.engine.candidate import Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
 from xgovernor_algorithm_common.engine.executor import RunExecutor as BaseExecutor, SearchOutcome
 from xgovernor_algorithm_common.engine.strategy import (
-    BenchmarkStrategy as BaseStrategy, SearchAborted, _branch_message, _evaluation,
+    BenchmarkStrategy as BaseStrategy, SearchAborted, _branch_message, digest,
     _job_field, _oracle_is_valid, _turn_binding, _turn_stop,
 )
 from xgovernor_sdk.protocol import host_rpc_rejected
@@ -128,7 +128,7 @@ class BenchmarkStrategy(BaseStrategy):
                 wait_job=executor.wait_job,
                 run_id=executor.context.run_id,
                 author_state_id=lambda: self.author_state_id,
-                profile="memory-merge",
+                profile="memory-merge", observe=executor.extension,
                 timeout_ms=executor.operation_timeout_ms,
                 emit=executor.emit,
                 check=executor.check,
@@ -232,12 +232,11 @@ class BenchmarkStrategy(BaseStrategy):
                 if self.author_state_id is not None:
                     revision = self.oracle_version
                 scoring_oracle = self.oracle
-            result = self._score_candidate(
-                executor, executor.host, node.state_id,
-                f"{executor.context.run_id}:{node.node_id}:v{revision}:epoch-rescore", scoring_oracle,
+            result = self.measure(
+                executor, executor.host, node, node.state_id,
+                f"{executor.context.run_id}:{node.node_id}:v{revision}:epoch-rescore", scoring_oracle, purpose, revision,
             )
         score, feedback = float(result[0]), str(result[1])
-        _evaluation(executor, self.task, node.node_id, purpose, revision, score, feedback)
         return score, feedback, getattr(result, "passed", None), revision
 
     def _challenge_evidence(self, executor: "RunExecutor", root: Node) -> str:
@@ -340,26 +339,28 @@ class BenchmarkStrategy(BaseStrategy):
         )
         event_driven = coordinator is not None and coordinator.should_fork is not None
         snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
+        def build_prompt():
+            blind = parent.parent is None and not parent.solution
+            return (self._prompt(parent), None if blind else parent.oracle_version,
+                    None if blind else digest((parent.pytest_output or parent.feedback).encode()))
+
         replay = child.solver_input
         if replay is None:
             current_version, oracle_bytes, _ = self._published_oracle
             with self._parent_lock:
                 needs_retest = parent.parent is not None and parent.state_id and parent.oracle_version != current_version
                 if not needs_retest:
-                    prompt = self._prompt(parent)
+                    prompt, parent_revision, feedback_hash = build_prompt()
             if needs_retest:
                 child.stage = "parent_retest"
 
                 def retest_parent():
-                    result = self._score_candidate(
-                        executor, host, parent.state_id,
+                    return self.measure(
+                        executor, host, parent, parent.state_id,
                         f"{executor.context.run_id}:{child.node_id}:parent-retest",
                         oracle_bytes if snapshot_oracle else self.task.oracle_host_path,
-                        solver=solver,
+                        "parent_retest", current_version, solver=solver,
                     )
-                    _evaluation(executor, self.task, parent.node_id, "parent_retest", current_version,
-                                float(result[0]), str(result[1]))
-                    return result
 
                 gate = self._retest_gate
                 try:
@@ -371,7 +372,7 @@ class BenchmarkStrategy(BaseStrategy):
                 score, evidence = result[:2]
                 with self._parent_lock:
                     parent.record_evaluation(current_version, float(score), str(evidence), getattr(result, "passed", None))
-                    prompt = self._prompt(parent)
+                    prompt, parent_revision, feedback_hash = build_prompt()
             # Keep the checker out of Solver worktrees and replay snapshots.
             # The scorer installs it on a separate fork of the solution.
             solver_profile = (
@@ -384,9 +385,12 @@ class BenchmarkStrategy(BaseStrategy):
                 with candidate_rpc("host.snapshot"):
                     head = host.snapshot(child.branch_id, timeout_ms=executor.operation_timeout_ms(),
                                          idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")
-                child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version)
+                child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version, parent_revision, feedback_hash)
         else:
             prompt, solver_profile, current_version = replay.text, replay.profile, replay.oracle_version
+            parent_revision, feedback_hash = replay.parent_revision, replay.feedback_sha256
+        executor.extension("solver_input", node_id=child.node_id, parent_revision=parent_revision,
+                           feedback_sha256=feedback_hash)
         executor.check()
         if solver is not None:
             executor.check_solver_stop()
@@ -417,7 +421,7 @@ class BenchmarkStrategy(BaseStrategy):
             return SolverInput(head["state_id"], "Continue from the previous reads. Writes are now allowed.",
                                solver_profile, current_version)
         return self.finish_solver(executor, child, host, job, current_version, solver=solver,
-                                  feedback=self.ingest_memory if solver is None else None)
+                                  feedback=self.ingest_memory if solver is None and self.initial_policy is None else None)
 
 
 class RunExecutor(BaseExecutor):
@@ -466,7 +470,7 @@ class RunExecutor(BaseExecutor):
         client = HostMergeClient(
             host=self.host, wait_job=self.wait_job, run_id=self.context.run_id,
             author_state_id=lambda: context.head_state_id,
-            profile="fork-judge", timeout_ms=self.operation_timeout_ms,
+            profile="fork-judge", observe=self.extension, timeout_ms=self.operation_timeout_ms,
             emit=self.emit, check=self.check, on_release_failure=self._record_release_failure,
         )
         return client.complete([{"role": "user", "content": prompt}])
@@ -504,7 +508,7 @@ class RunExecutor(BaseExecutor):
     def record_completed(self, parent, child, expansion):
         # In the pipeline only committed results may contribute Author findings.
         if (self.coordinator.pipelined and not child.stop_reason and expansion.query
-                and isinstance(self.strategy, BenchmarkStrategy)):
+                and isinstance(self.strategy, BenchmarkStrategy) and self.strategy.initial_policy is None):
             self.strategy.ingest_memory(self, expansion.query, child.node_id)
         super().record_completed(parent, child, expansion)
         if self.managed_parameters is None:

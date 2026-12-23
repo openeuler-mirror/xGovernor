@@ -85,6 +85,18 @@ class Sampler(RunExecutor):
         count = self.managed_parameters["n"]
         width = min(count, self.managed_parameters["max_concurrent"])
         pending = set()
+
+        def dispatch(child, action):
+            self.extension("dispatch", action=action, node_id=child.node_id, parent_id=self.root.node_id,
+                           depth=1, dispatch_index=child.dispatch_index, sample=child.dispatch_index,
+                           budget=count)
+
+        def attempt(child):
+            try:
+                self.attempt(child)
+            finally:
+                dispatch(child, "finished")
+
         # Keep dispatch order independent of completion order. A future owns
         # its slot through the last release acknowledgement.
         with ThreadPoolExecutor(max_workers=width) as pool:
@@ -95,7 +107,10 @@ class Sampler(RunExecutor):
                         raise self.strategy.author_error
                     child = Candidate(f"root/c{len(self.candidates)}", depth=1)
                     self.candidates.append(child)
-                    pending.add(pool.submit(self.attempt, child))
+                    child.dispatch_index = len(self.candidates)
+                    dispatch(child, "reserved")
+                    dispatch(child, "submitted")
+                    pending.add(pool.submit(attempt, child))
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     future.result()

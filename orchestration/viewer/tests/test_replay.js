@@ -158,3 +158,36 @@ test("opening a portable file clears the server selection and stops polling", as
   assert.equal(select.selectedIndex, -1);
   assert.equal(ui.record.format, header.format);
 });
+
+test("candidate identity follows the first pending sequence independently of depth and selection", () => {
+  sequence = 0;
+  const host = (name, data) => ev("extension", { namespace: "run-manager", name, data });
+  const sha256 = "a".repeat(64);
+  const rows = [ev("lifecycle", { status: "accepted" })];
+  for (const [node_id, depth] of [["early", 3], ["shallow", 1], ["winner", 2]]) {
+    rows.push(mcts("dispatch", { node_id, parent_id: "root", depth, action: "submitted" }));
+    rows.push(mcts("node_stage", { node_id, stage: "pending_score" }));
+    rows.push(host("candidate_artifact", { node_id, sha256, complete: true, bytes: 7,
+      pending_sequence: sequence, state_ref: node_id, base_state_id: "clean" }));
+    rows.push(mcts("node_stage", { node_id, stage: "scoring" }));
+    rows.push(mcts("evaluation", { node_id, state_ref: node_id, revision: 0, passed: true, oracle_sha256: node_id }));
+  }
+  rows.push(mcts("selection_decision", { node_id: "winner", representative: "winner", group: sha256 }));
+  rows.push(ev("selection", { candidate_ids: ["winner"] }));
+  rows.push(ev("lifecycle", { status: "failed" }));
+  rows.push(ev("extension", { namespace: "agent", name: "job_usage", data: { job_id: "j", run_usage: { tokens: 4 } } }));
+  const input = { events: rows, failure: { code: "NoCandidates", message: "failed to finish" } };
+  const state = R.project(input);
+  const group = state.nodes.get("early").product;
+  assert.deepEqual(group.first, { node: "early", depth: 3, sequence: 3 });
+  assert.equal(group.shallowest, 1);
+  assert.equal(group.representative, "winner");
+  assert.equal(group.winner, "winner");
+  assert.equal(state.products.size, 1);
+  assert.equal(R.summarize(input, state, false).usage.tokens, 4);
+  const summary = R.summarize(input, state, true);
+  assert.equal(summary.failureReason, "failed to finish");
+  assert.equal(summary.scorable, "4 秒");
+  assert.equal(summary.qualified, "5 秒");
+  assert.equal(summary.duration, "18 秒");
+});

@@ -9,6 +9,44 @@
   },
   "if": {"properties": {"type": {"const": "extension"}}},
   "then": {"properties": {"payload": {
+    "allOf": [
+        {
+          "if": {"properties": {"name": {"const": "dispatch"}}},
+          "then": {"properties": {"data": {
+            "required": ["action","node_id","parent_id","depth","dispatch_index"],
+            "properties": {"action": {"enum":["reserved","submitted","discarded","finished"]},
+                           "dispatch_index": {"type":"integer","minimum":1}}
+          }}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "selection_decision"}}},
+          "then": {"properties": {"data": {"required":["node_id","eligible","reason","submitted_chars","group","representative","label"]}}}
+        },
+        {
+          "if": {"properties": {"name": {"const": "evaluation"}}},
+          "then": {"properties": {"data": {
+            "required":["node_id","oracle_sha256","scorer_version","state_ref","purpose","revision","score","passed","elapsed_ms"],
+            "properties": {"oracle_sha256":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
+                           "passed":{"type":["boolean","null"]},"elapsed_ms":{"type":"integer","minimum":0}}
+          }}}
+        },
+        {
+          "if": {"properties":{"name":{"const":"solver_input"}}},
+          "then": {"properties":{"data":{"required":["node_id","parent_revision","feedback_sha256"]}}}
+        },
+        {
+          "if": {"properties":{"name":{"const":"paired"}}},
+          "then": {"properties":{"data":{"required":["pair_id","source","policy","oracle_sha256","input_sha256"]}}}
+        },
+        {
+          "if": {"properties":{"name":{"const":"selection_review"}}},
+          "then": {"properties":{"data":{"required":["winner","method","shortlisted","repair"]}}}
+        },
+        {
+          "if": {"properties":{"name":{"const":"scoring_exec"}}},
+          "then": {"properties":{"data":{"required":["job_id","state_ref","elapsed_ms"]}}}
+        }
+    ],
     "required": ["namespace", "version", "schema", "name", "data"],
     "properties": {
       "namespace": {"const": "bon"}, "version": {"const": "1"},

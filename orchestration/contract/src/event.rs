@@ -25,6 +25,62 @@ pub struct RunEvent {
     pub event: EventPayload,
 }
 
+impl EventPayload {
+    pub fn observation(namespace: &str, name: &str, data: Value) -> Self {
+        Self::Extension {
+            namespace: namespace.into(),
+            version: "1".into(),
+            schema: format!("urn:xgovernor:{namespace}:{name}:1"),
+            name: name.into(),
+            data,
+        }
+    }
+
+    pub fn matches_candidate(&self, update: &crate::rpc::CandidateUpdate) -> bool {
+        use crate::rpc::CandidateStatus;
+        let scored = update.status == CandidateStatus::Scored;
+        match self {
+            Self::Score { node_id, .. } => scored && node_id == &update.candidate_id,
+            Self::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if crate::algorithm(namespace).is_some() => {
+                data["node_id"] == update.candidate_id
+                    && data["state_ref"] == update.state_ref
+                    && if scored {
+                        self.scored_node().is_some()
+                    } else {
+                        name == "node_stage" && data["stage"] == "pending_score"
+                    }
+            }
+            Self::Node { node_id, .. } => node_id == &update.candidate_id,
+            _ => true, // External plugins own the meaning of their progress events.
+        }
+    }
+
+    /// The first solver measurement settles custody. Retests never replace it.
+    pub fn scored_node(&self) -> Option<&str> {
+        match self {
+            Self::Score { node_id, .. } => Some(node_id),
+            Self::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if crate::algorithm(namespace).is_some()
+                && name == "evaluation"
+                && data["purpose"] == "solver"
+                && data["score"].is_number() =>
+            {
+                data["node_id"].as_str()
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Common payloads allow multiple parents, arbitrary roles and versioned scores.
 /// Lifecycle events are emitted only by run management, the terminal authority.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

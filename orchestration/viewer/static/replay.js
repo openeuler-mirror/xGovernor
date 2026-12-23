@@ -120,14 +120,6 @@
       cleanup: parseJson(files["cleanup.json"], true),
       omitted,
     };
-    const { result, selection } = record;
-    if (selection && Array.isArray(result?.artifacts) && result.artifacts.some((item) => item?.artifact_id === "selection.json")) {
-      if (!result.answer && typeof selection.answer === "string") result.answer = selection.answer;
-      const limits = selection.limitations;
-      if (!result.limitations?.length && Array.isArray(limits) && limits.every((item) => typeof item === "string")) {
-        result.limitations = limits;
-      }
-    }
     return normalize(record);
   }
 
@@ -232,6 +224,8 @@
   }
 
   const detailLabels = {
+    dispatch: "调度", solver_input: "求解输入", selection_decision: "终选依据",
+    candidate_artifact: "候选补丁", candidate_retention: "补丁留存", selected_artifact: "交付核对",
     author_round: "出题轮次", branch_message: "分支对话", parent_choice: "选父",
     node_stage: "阶段", retry: "重试", evaluation: "评分反馈", evaluation_failed: "复评失败", official_evaluation: "官方评测",
   };
@@ -252,6 +246,12 @@
 
   function detailText(name, d) {
     switch (name) {
+      case "dispatch": return `#${d.dispatch_index} · ${d.action} · 深度 ${d.depth}`;
+      case "solver_input": return d.parent_revision == null ? "独立求解" : `父反馈 v${d.parent_revision}`;
+      case "selection_decision": return [d.reason || d.label, `送审 ${d.submitted_chars} 字`, d.truncated && "已截断"].filter(Boolean).join(" · ");
+      case "candidate_artifact": return d.reason || `${d.bytes} 字节 · ${d.sha256}`;
+      case "candidate_retention": return `${d.status} · ${d.bytes} 字节`;
+      case "selected_artifact": return d.comparable ? "摘要一致" : "无法确认与候选一致";
       case "author_round": {
         const retained = d.revision ?? d.base_revision;
         const status = d.phase === "failed" && retained != null ? failedAuthorRound(retained)
@@ -309,6 +309,18 @@
     const name = event.payload.name;
     const id = typeof data.node_id === "string" ? data.node_id : null;
     const at = { sequence, timestamp: event.timestamp || null };
+    if (name === "selection_review" || name === "paired") {
+      state[name] = data;
+      return true;
+    }
+    if (name === "scoring_exec") {
+      state.jobs.set(data.job_id, { ...state.jobs.get(data.job_id), ...data });
+      return true;
+    }
+    if (name === "turn_binding") {
+      state.bindings.set(data.job_id, data);
+      return true;
+    }
     if (name === "epoch") {
       state.epochs.push(Object.assign({ revision: data.revision ?? null, nodes: data.node_count ?? null, ms: data.rescore_ms ?? null }, at));
       return true;
@@ -332,7 +344,28 @@
       const node = nodeOf(state, id, sequence);
       node.details.push(event);
       node.sequences.push(sequence);
-      if (name === "author_round") {
+      if (name === "dispatch") {
+        node.depth = data.depth;
+        addParents(node, [data.parent_id]);
+      } else if (name === "candidate_artifact") {
+        node.artifact = data;
+        if (data.complete && data.bytes > 0 && /^[0-9a-f]{64}$/.test(data.sha256)) {
+          const key = JSON.stringify([event.run_id, data.base_state_id, data.sha256]);
+          const group = state.products.get(key) || { sources: [], shallowest: Infinity };
+          group.sources.push(id);
+          if (!group.first || group.first.sequence > data.pending_sequence)
+            group.first = { node: id, depth: node.depth, sequence: data.pending_sequence };
+          group.shallowest = Math.min(group.shallowest, node.depth ?? Infinity);
+          node.product = group;
+          state.products.set(key, group);
+        }
+      } else if (name === "candidate_retention") node.retention = data.status;
+      else if (name === "selected_artifact") node.comparable = data.comparable;
+      else if (name === "selection_decision") {
+        node.decision = data;
+        if (node.product && data.group === node.artifact.sha256 && data.representative)
+          node.product.representative = data.representative;
+      } else if (name === "author_round") {
         recordRound(state, event, data);
         node.role = "author";
         if (data.base_revision == null) node.status = data.phase === "started" ? "running" : data.phase;
@@ -342,6 +375,7 @@
         if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
         if (data.error_class) node.failure = data.error_class;
         if (typeof data.fork_source === "string") node.forkSource = data.fork_source;
+        if (data.stage === "scoring") state.scorableAt ??= event.timestamp;
         node.stages.push(Object.assign({ stage: data.stage, stateRef: data.state_ref ?? null, error: data.error_class ?? null }, at));
         node.status = data.stage;
         node.role ??= "solver";
@@ -352,7 +386,9 @@
         node.choices.push(choice);
       } else if (name === "official_evaluation") state.official = data;
       else if (name === "evaluation") {
-        node.evaluations.push(Object.assign({
+        if (data.passed === true && node.product && node.artifact.state_ref === data.state_ref)
+          state.qualifiedAt ??= event.timestamp;
+        node.evaluations.push(Object.assign({}, data, {
           purpose: data.purpose ?? null, revision: data.revision ?? null, score: data.score ?? null,
           feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
         }, at));
@@ -409,6 +445,7 @@
       artifacts: [], executions: 0, stopped: null, progress: [], unknown: 0,
       firstTimestamp: null, lastTimestamp: null, lastEvent: null,
       epochs: [], challenges: [], choices: [],
+      products: new Map(), jobs: new Map(), bindings: new Map(),
     };
     return projectEvents(state, record.events, upto);
   }
@@ -431,6 +468,7 @@
       const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
       switch (event.type) {
         case "lifecycle":
+          if (TERMINAL.has(payload.status)) state.terminalAt ??= event.timestamp;
           state.status = payload.status || state.status;
           state.summary = payload.summary ?? state.summary;
           state.cleanup = payload.cleanup || state.cleanup;
@@ -454,6 +492,10 @@
           break;
         }
         case "selection":
+          for (const id of Array.isArray(payload.candidate_ids) ? payload.candidate_ids : []) {
+            const group = state.nodes.get(id)?.product;
+            if (group) group.winner = id;
+          }
           state.selection = {
             candidates: Array.isArray(payload.candidate_ids) ? payload.candidate_ids.slice() : [],
             reason: payload.reason ?? null, sequence,
@@ -467,6 +509,15 @@
           break;
         case "extension": {
           const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+          if (payload.namespace === "agent" && ["job_started", "job_usage"].includes(payload.name)) {
+            state.jobs.set(data.job_id, { ...state.jobs.get(data.job_id), ...data });
+            if (data.run_usage) state.usage = data.run_usage;
+            break;
+          }
+          if (payload.namespace === "run-manager" && ["candidate_artifact", "candidate_retention", "selected_artifact"].includes(payload.name)) {
+            projectExtension(state, event, data, sequence);
+            break;
+          }
           if (!supports(payload) || !projectExtension(state, event, data, sequence)) state.unknown += 1;
           else if (!state.algorithm) state.algorithm = payload.namespace;
           break;
@@ -577,13 +628,6 @@
     return `${seconds} 秒`;
   }
 
-  function failureMessage(detail) {
-    const prefix = "algorithm failed: ";
-    if (typeof detail !== "string" || !detail.startsWith(prefix)) return detail;
-    const failure = parseJson(detail.slice(prefix.length));
-    return failure?.code === "NoCandidates" && typeof failure.message === "string" ? failure.message : detail;
-  }
-
   function summarize(record, state, atEnd) {
     const request = record.request || {};
     const run = record.run || {};
@@ -596,7 +640,7 @@
     const result = atEnd ? record.result : null;
     const stop = (result && result.stop_reason) || (state.stopped && state.stopped.reason) || null;
     const selected = state.selection ? state.selection.candidates : (result && result.selected_candidate_id ? [result.selected_candidate_id] : []);
-    const usage = atEnd ? record.usage : null;
+    const usage = atEnd ? record.usage : state.usage ?? null;
     const status = atEnd ? (run.status || state.status) : state.status;
     const challenge = state.challenges.at(-1) || null;
     return {
@@ -607,14 +651,16 @@
       backend: run.backend ?? null,
       nodes: state.order.length, scored, round: state.round, revision: state.revision,
       best,
-      duration: durationText(state.firstTimestamp, state.lastTimestamp),
+      duration: durationText(state.firstTimestamp, state.terminalAt || state.lastTimestamp),
+      scorable: durationText(state.firstTimestamp, state.scorableAt),
+      qualified: durationText(state.firstTimestamp, state.qualifiedAt),
       selected,
       stop, stopText: stop ? (STOP_TEXT[stop] || stop) : null,
       usage,
       cleanup: atEnd ? ((record.run && record.run.cleanup) || state.cleanup) : state.cleanup,
       official: atEnd ? officialEvaluation(record) : null,
       failure: atEnd ? (record.failure || null) : null,
-      failureReason: atEnd && status === "failed" ? failureMessage(record.failure?.message) : null,
+      failureReason: atEnd && status === "failed" ? record.failure?.message ?? run.summary : null,
       challenge: challenge ? { text: challengeText(challenge.result), success: challenge.result?.success ?? null,
         incomplete: challenge.result?.reason === "author_revision_failed" } : null,
       epochs: state.epochs.length,
@@ -680,7 +726,9 @@
       case "extension": {
         const data = payload.data && typeof payload.data === "object" ? payload.data : {};
         const name = `${payload.namespace ?? "?"}.${payload.name ?? "?"}`;
-        if (supports(payload)) {
+        if (payload.namespace === "agent" && payload.name === "job_usage")
+          return { kind: "extension", label: "用量", text: `${data.job_id} · ${data.total_tokens ?? "—"} tokens` };
+        if (supports(payload) || payload.namespace === "run-manager") {
           const node = typeof data.node_id === "string" ? data.node_id : undefined;
           if (Object.hasOwn(detailLabels, payload.name)) {
             return { kind: "extension", label: detailLabels[payload.name], node,
@@ -717,7 +765,6 @@
     UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
     failedAuthorRound,
-    failureMessage,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Replay = api;

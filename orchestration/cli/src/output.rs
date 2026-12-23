@@ -1,6 +1,6 @@
 use orchestration_contract::run::{ListResponse, RunSummary};
 use orchestration_mcp::follow::Follow;
-use orchestration_run_manager::{Result, Usage};
+use orchestration_run_manager::Result;
 use serde_json::Value;
 
 pub use orchestration_mcp::follow::first_line;
@@ -37,6 +37,9 @@ pub fn preview(value: &Value) -> String {
                 .unwrap_or("auto")
         ),
     ];
+    if let Some(max) = value["candidate_archive_max_bytes"].as_u64() {
+        lines.push(format!("Retain scored patches: up to {max} bytes per run"));
+    }
     if let Some(files) = manifest["files"].as_array() {
         const VISIBLE_FILES: usize = 12;
         lines.push(format!(
@@ -120,10 +123,12 @@ pub async fn result(client: &crate::start::McpEntry, value: Value) -> Result<()>
 
 pub fn usage(client: &crate::start::McpEntry, run: &str, elapsed: &str) {
     println!("Elapsed: {elapsed}");
-    let directory = client.config.runs_dir.join(run);
-    let tokens = std::fs::read(directory.join("usage.json"))
+    let tokens = client
+        .service
+        .manager
+        .result_run(orchestration_contract::run::ResultRequest { run_id: run.into() })
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Usage>(&bytes).ok());
+        .map(|response| response.usage);
     match tokens {
         Some(usage) if usage.token_usage_incomplete => {
             println!("Tokens: {} (partial)", usage.tokens)

@@ -82,7 +82,7 @@ impl RunManager {
             let patch_view = self.patch_metadata(record, patch_limit.into());
             let run = orchestration_query::summary(&record.summary, record.failure.as_ref());
             Ok(orchestration_query::StatusPage {
-                page: StatusResponse { run, patch_view, events, next_sequence, has_more },
+                page: StatusResponse { usage: record.usage.clone(), run, patch_view, events, next_sequence, has_more },
                 algorithm: record.request.config.algorithm.namespace.clone(),
                 agent: record.solver_agent.as_ref().map(|a| a.kind.command().into()),
             })
@@ -200,9 +200,10 @@ impl RunManager {
             crate::redaction::value(&mut request, &self.secrets);
             atomic_json(&config_path, &request)?;
         }
-        let usage = serde_json::to_value(&record.usage)?;
-        let result = serde_json::to_value(&record.result)?;
-        let failure = serde_json::to_value(&record.failure)?;
+        let view = self.response(&tx, &record, self.patch_metadata(&record, None))?;
+        let usage = serde_json::to_value(&view.usage)?;
+        let result = serde_json::to_value(&view.result)?;
+        let failure = serde_json::to_value(&view.failure)?;
         for (key, file, value) in [
             ("usage", "usage.json", &usage),
             ("result", "result.json", &result),
@@ -241,17 +242,17 @@ impl RunManager {
                 }
             }
         }
-        let mut state = serde_json::to_value(&record.summary)?;
+        let mut state = serde_json::to_value(&view.run)?;
         if let Some(mode) = record.worktree_isolation {
             state["worktree_isolation"] = serde_json::to_value(mode)?;
             state["worktree_read_only_paths"] =
                 serde_json::to_value(&record.worktree_read_only_paths)?;
         }
-        state["patch_view"] = serde_json::to_value(self.patch_metadata(&record, None))?;
+        state["patch_view"] = serde_json::to_value(view.patch_view)?;
         state["record"] = serde_json::json!({
-            "usage": record.usage.clone(),
-            "result": record.result,
-            "failure": record.failure,
+            "usage": usage,
+            "result": result,
+            "failure": failure,
             "last_sequence": last_sequence,
         });
         if state != previous {

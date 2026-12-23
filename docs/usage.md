@@ -153,7 +153,7 @@ OpenCode 在工具进度区更新搜索树。xiaoO 按页追加事件，支持 M
 
 [回放任务](viewer.md)可以逐步查看 Agent 的尝试。想发给同事，先[导出单次运行](viewer.md#把某一次运行分享给别人)。
 
-### 取回未评分的候选
+### 取回单个候选
 
 如果 MCTS 或 BoN 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
 
@@ -161,9 +161,34 @@ OpenCode 在工具进度区更新搜索树。xiaoO 按页追加事件，支持 M
 xg-go export RUN_ID --pending root/c1 --output candidate.json
 ```
 
-运行必须已进入终态。若进程被强制终止后仍显示运行中，可先用 `xg-go reconcile-usage RUN_ID` 核对中断状态。收到评分后，系统会删除该节点的副本。捕获提交前进程退出、提取失败、补丁为空、超出 `export_max_bytes` 或检测到凭据时，无法取回补丁。
+运行必须已进入终态。若进程被强制终止后仍显示运行中，可先用 `xg-go reconcile-usage RUN_ID` 核对中断状态。默认在第一次评分后删除该节点的副本。捕获提交前进程退出、提取失败、补丁为空、超出 `export_max_bytes` 或检测到凭据时，无法取回补丁。
 
-输出为新的私有 JSON 文件，含运行和节点编号、`status: "unscored"`、`selected: false`、字节数、SHA-256 和 `patch`。文件可能含业务数据，请妥善保管。默认导出不包含这些副本，系统也不会自动应用它们。
+要抽查已评分的落选补丁，请在启动前设置 [`candidate_archive_max_bytes`](configuration.md)，在预览中核对每次运行的留存上限。系统按首次评分顺序扣减额度。单份补丁超出剩余额度时跳过，后续复测不会重新扣减。用量包含最终获选的候选，未评分副本另计。副本随运行记录一起回收。
+
+在 `candidate_retention` 事件中找到 `status` 为 `retained` 的节点。确认运行已结束且另一个节点获选后执行下列命令。
+
+```sh
+xg-go export RUN_ID --candidate root/c1 --output reviewed.json
+```
+
+两个选项互斥，只写新的私有 JSON 文件。文件含运行和节点编号、评分状态（`unscored` 或 `scored`）、`selected: false`、字节数、SHA-256 和 `patch`。系统复核快照、评分、摘要、敏感内容和当前单份 `export_max_bytes` 限制。文件可能含业务数据，请妥善保管。常规导出只带这些副本的元数据。两种手工导出都不会应用补丁。
+
+### 核对搜索过程
+
+- 按运行内 `sequence` 查看事件。用 `dispatch_index` 串起每次预留、提交和结束或丢弃。实际分支创建从 `node_stage.forking` 开始。
+- `candidate_artifact` 使用任务准备后的干净根。查看器按同一运行、基准和完整差异摘要归组，区分最先待评分的节点、最浅深度、送审代表与赢家。空补丁、无法解析的补丁和二进制摘要不计为已核实的产品。交付相对原始输入，`selected_artifact.comparable` 为假时请分别检查两份差异。
+- 评分看 `evaluation` 的脚本 SHA-256、评分器版本、候选快照和实测结果。相同版本号可能对应不同脚本。失败的复测见 `evaluation_failed`。终选逐节点依据见 `selection_decision`，实际入围数、修复和回退见 `selection_review`。
+- 首次可评分指首个节点进入评分阶段，首次通过要求存在完整补丁且对应快照实测通过。用时从受理算至终态。按 `job_id` 关联 `turn_binding`、`agent.job_started` 和 `agent.job_usage`。总量取 `usage`，请勿累加进度快照。标为不完整时，已观察到的 token 数仅为下界。缺失费用和缓存量无法推算。
+
+### 开发测试用的同题对照
+
+在源码目录执行下列命令。测试部署需使用 worktree、显式开启已评分留存，并使用装好两种算法包的 Python。测试目录需要足够空间容纳两个独立副本，临时目录应位于输入仓库外。
+
+```sh
+python3 orchestration/tests/paired/runner.py /path/to/config.json /path/to/repo "修复导入失败" --python /path/to/venv/bin/python --index 0
+```
+
+驱动只在副本上运行，使用 MCTS Low（关闭早停和 Challenge）和 BoN 六次采样、三路并发。两臂共用 MCTS 配置中的共同角色设置及送审上限。按 `--index` 奇偶交替首臂。首臂出题并封存初稿，次臂检查题意、输入内容和脚本摘要。两臂都禁用在线修题，从各自干净根启动终选。打印的私有目录中，`pair.json` 保留两次分配和可比性，`initial.json` 含脚本和题意。请妥善保管，勿把封存材料当作独立验收结果。
 
 ## 取消与清理
 
