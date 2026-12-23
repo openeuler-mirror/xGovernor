@@ -25,7 +25,7 @@ fn redact_result_text(result: &mut Value, secrets: &[String]) {
 }
 
 impl Worker<'_> {
-    pub(super) async fn deliver(&mut self, mut value: Value) -> Result<(RunStatus, RunResult)> {
+    pub(super) async fn deliver(&mut self, mut value: Value) -> Result<ExecutionOutcome> {
         redact_result_text(&mut value, &self.manager.secrets);
         let mut result = RunResult {
             changed_files: None,
@@ -43,26 +43,30 @@ impl Worker<'_> {
             continuation: None,
             limitations: serde_json::from_value(value["limitations"].clone()).unwrap_or_default(),
         };
-        let status = match self.deliver_artifacts(&value, &mut result).await {
-            Ok(()) => RunStatus::Completed,
-            Err(error) => {
+        let failure = self
+            .deliver_artifacts(&value, &mut result)
+            .await
+            .err()
+            .map(|error| {
                 let message = redact_text(
                     format!("selected-result delivery failed: {error}"),
                     &self.manager.secrets,
                 );
-                let failure = message.clone();
-                self.ledger(move |manager, id| manager.fail(id, failure))
-                    .await?;
-                result.limitations.push(message);
-                RunStatus::Failed
-            }
-        };
+                result.limitations.push(message.clone());
+                message
+            });
         value["limitations"] = serde_json::to_value(&result.limitations)?;
         self.write_json("selection.json", value).await?;
         for reference in result.artifacts.clone() {
             self.event(EventPayload::Artifact { reference }).await?;
         }
-        Ok((status, result))
+        Ok(match failure {
+            Some(message) => ExecutionOutcome::Failed {
+                message,
+                result: Some(result),
+            },
+            None => ExecutionOutcome::Completed(result),
+        })
     }
 
     async fn deliver_artifacts(&mut self, value: &Value, result: &mut RunResult) -> Result<()> {

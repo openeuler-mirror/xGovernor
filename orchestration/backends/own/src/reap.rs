@@ -66,6 +66,7 @@ impl OwnBackend {
     /// Recover the private resources of an interrupted or reclaiming local run.
     pub async fn reap_local_run(
         directory: &Path,
+        deployment_db: &Path,
         run_id: &str,
         owner: &str,
         runtime: Arc<dyn AgentRuntime>,
@@ -77,7 +78,7 @@ impl OwnBackend {
             return Ok(None);
         };
         let Some((backend, provider)) =
-            Self::recover_local(directory, run_id, owner, runtime, lock, true)?
+            Self::recover_local(directory, deployment_db, run_id, owner, runtime, lock, true)?
         else {
             return Ok(None);
         };
@@ -95,18 +96,28 @@ impl OwnBackend {
     /// Read durable jobs under the accountant's lock, even before the lease expires.
     pub fn open_local_for_usage(
         directory: &Path,
+        deployment_db: &Path,
         run_id: &str,
         owner: &str,
         runtime: Arc<dyn AgentRuntime>,
         lock: RunLock,
     ) -> BackendResult<Self> {
-        Self::recover_local(directory, run_id, owner, runtime, lock, false)?
-            .map(|(backend, _)| backend)
-            .ok_or_else(|| internal("missing local run"))
+        Self::recover_local(
+            directory,
+            deployment_db,
+            run_id,
+            owner,
+            runtime,
+            lock,
+            false,
+        )?
+        .map(|(backend, _)| backend)
+        .ok_or_else(|| internal("missing local run"))
     }
 
     fn recover_local(
         directory: &Path,
+        deployment_db: &Path,
         run_id: &str,
         owner: &str,
         runtime: Arc<dyn AgentRuntime>,
@@ -160,7 +171,7 @@ impl OwnBackend {
             Arc::new(
                 SqliteProviderInstanceLedger::open_with_deployment_quota(
                     &ledger_path,
-                    &directory.join("quota.sqlite"),
+                    deployment_db,
                     run_id,
                 )
                 .map_err(internal)?,

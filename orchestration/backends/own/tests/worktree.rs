@@ -317,7 +317,7 @@ fn assemble(
         Arc::new(
             SqliteProviderInstanceLedger::open_with_deployment_quota(
                 &state_dir.join("platform.sqlite"),
-                &state_dir.join("quota.sqlite"),
+                &state_dir.parent().unwrap().join("xgovernor.db"),
                 &context.run_id,
             )
             .unwrap(),
@@ -460,15 +460,16 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
 
     let db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
     expire_worktree_lease(&db);
-    let reap = || {
-        OwnBackend::reap_local_run(
-            &directory,
-            &request.context.run_id,
-            "fixture",
-            Arc::new(TestAgent::default()),
-        )
-    };
-    let receipt = reap().await.unwrap().unwrap();
+    let receipt = OwnBackend::reap_local_run(
+        &directory,
+        &root.0.join("xgovernor.db"),
+        &request.context.run_id,
+        "fixture",
+        Arc::new(TestAgent::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(receipt.status, ReclaimStatus::Complete, "{receipt:?}");
     assert!(receipt.remaining.is_empty());
     assert!(provider.list_instances().await.unwrap().is_empty());
@@ -503,6 +504,7 @@ async fn reap_preserves_checkout_without_private_git_registration() {
     expire_worktree_lease(&rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap());
     let receipt = OwnBackend::reap_local_run(
         directory,
+        &root.0.join("xgovernor.db"),
         &request.context.run_id,
         "fixture",
         Arc::new(TestAgent::default()),

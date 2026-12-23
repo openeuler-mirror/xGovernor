@@ -127,10 +127,14 @@ impl Command {
                 if parameters.contains_key(key) {
                     return Err(invalid(format!("repeated algorithm parameter {key}")));
                 }
-                parameters.insert(
-                    key.into(),
-                    serde_json::from_str(value).unwrap_or_else(|_| json!(value)),
-                );
+                let value = match serde_json::from_str(value) {
+                    Ok(query::UniqueJson(value)) => value,
+                    Err(error) if error.is_data() => {
+                        return Err(invalid(format!("invalid --param {key}: {error}")));
+                    }
+                    Err(_) => Value::String(value.into()),
+                };
+                parameters.insert(key.into(), value);
                 continue;
             }
             if key == "run_id" || allowed.get(&key).is_none() || options.contains_key(&key) {
@@ -366,4 +370,30 @@ pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) ->
         receipt["workspace"] = workspace;
     }
     receipt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_duplicate_keys_in_configuration_and_parameters() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"runs_dir":"r","algorithms_dir":"a","algorithm_parameters":{
+                "example":{"items":[{"n":1,"n":2}]}}}"#,
+        )?;
+        for load in [Configuration::load, Configuration::load_for_recovery] {
+            assert!(load(&path).unwrap_err().to_string().contains("duplicate"));
+        }
+        let param = r#"items=[{"n":1,"n":2}]"#;
+        assert!(Command::words(vec!["--param".into(), param.into()], true).is_err());
+        assert!(Command::parse(&format!("--param {param}"), true).is_err());
+        let command = Command::parse(r#"--param name=plain --param items=[{"n":1}]"#, true)?;
+        assert_eq!(command.parameters["name"], "plain");
+        assert_eq!(command.parameters["items"], json!([{"n":1}]));
+        Ok(())
+    }
 }
