@@ -293,6 +293,8 @@
       stat("出题版本", s.revision == null ? null : "v" + s.revision),
       stat("最高分", s.best ? R.formatNumber(s.best.value) : null, { small: s.best ? s.best.version || "评分版本无数据" : null, title: s.best ? `${s.best.node} · ${s.best.name} · ${s.best.version || "评分版本无数据"}` : null }),
       stat("用时", s.duration),
+      ...(s.scorable ? [stat("首次可评分", s.scorable)] : []),
+      ...(s.qualified ? [stat("首次通过评分", s.qualified)] : []),
       stat("选中", s.selected.length ? s.selected.join("、") : null),
       s.failureReason ? stat("失败原因", s.failureReason, { wide: true }) : stat("停止原因", s.stopText),
       ...(s.challenge ? [stat("满分挑战", s.challenge.text, { tone: s.challenge.incomplete ? null : s.challenge.success === true ? "ok" : s.challenge.success === false ? "bad" : "running" })] : []),
@@ -554,7 +556,7 @@
   function renderTab(state, atEnd) {
     if (ui.tab === "node") renderNode(state);
     else if (ui.tab === "result") renderResult(state, atEnd);
-    else if (ui.tab === "run") renderRun();
+    else if (ui.tab === "run") renderRun(state, atEnd);
   }
 
   function candidateOf(id) {
@@ -737,6 +739,16 @@
       ]),
     ];
     const algorithmDetails = [];
+    if (node.product) {
+      const { first, shallowest, representative, winner } = node.product;
+      algorithmDetails.push(["相同补丁", node.product.sources.join("、")],
+        ["首次出现", `${first.node} · #${first.sequence} · 深度 ${first.depth ?? "—"}`],
+        ["最浅深度", Number.isFinite(shallowest) ? String(shallowest) : "—"],
+        ["终选代表", representative ?? "—"], ["赢家", winner ?? "—"]);
+    }
+    if (node.retention) algorithmDetails.push(["留存状态", node.retention]);
+    if (node.comparable === false) algorithmDetails.push(["交付核对", "无法确认与候选一致"]);
+    if (node.decision) algorithmDetails.push(["终选", node.decision.reason || node.decision.label || "—"]);
     if (node.expandedFrom) algorithmDetails.push(["扩展自", node.expandedFrom]);
     if (node.forkSource) algorithmDetails.push(["补出", `由 ${node.forkSource} 触发`]);
     if (node.oracleRevision !== null && node.oracleRevision !== undefined) algorithmDetails.push(["测试修订", `第 ${node.oracleRevision} 版`]);
@@ -821,7 +833,7 @@
       ["选中", value(result && result.selected_candidate_id)],
       ["限制", result && result.limitations && result.limitations.length ? el("span", { class: "prose", text: result.limitations.join("\n") }) : none("无")],
     ]));
-    if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: R.failureMessage(record.failure.message) ?? "" })]]));
+    if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: record.failure.message ?? "" })]]));
     const official = R.officialEvaluation(record);
     if (official) parts.push(el("h2", { text: "官方评测" }), fields([["结论", el("span", { class: "pill " + (official.status === "passed" ? "ok" : official.status === "failed" ? "bad" : ""), text: official.text })], ["候选", value(official.candidate)]]));
     if (state.official) {
@@ -882,7 +894,7 @@
     body.replaceChildren(...parts);
   }
 
-  function renderRun() {
+  function renderRun(state, atEnd) {
     const record = ui.record;
     const request = record.request;
     const run = record.run || {};
@@ -910,7 +922,19 @@
       if (algorithm.parameters) parts.push(collapsible("算法参数", jsonText(algorithm.parameters), false));
       if (config.requirements) parts.push(collapsible("执行要求", jsonText(config.requirements), false));
     }
-    if (record.usage) parts.push(el("h2", { text: "用量" }), block(jsonText(record.usage)));
+    if (state.paired) parts.push(el("h2", { text: "对照运行" }), block(jsonText(state.paired)));
+    if (state.selection_review) parts.push(el("h2", { text: "终选" }), block(jsonText(state.selection_review)));
+    if (state.jobs.size) {
+      parts.push(el("h2", { text: "逐项用量" }), el("table", { class: "list" },
+        el("tr", {}, ...["任务", "角色", "尝试", "配置", "模型", "状态", "Tokens", "评分等待时间 (ms)"].map(text => el("th", { text }))),
+        Array.from(state.jobs, ([id, job]) => {
+          const binding = state.bindings.get(id);
+          return el("tr", {}, ...[id, binding?.node_id ?? (job.kind === "exec" ? "命令" : "未知"),
+            binding?.attempt, job.profile, job.model, job.status, job.total_tokens, job.elapsed_ms].map(item => el("td", {}, value(item))));
+        })));
+    }
+    const usage = atEnd ? record.usage : state.usage;
+    if (usage) parts.push(el("h2", { text: "用量" }), block(jsonText(usage)));
     const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "events", "selection", "patch", "patch_view", "cleanup", "omitted"]);
     const extra = Object.keys(record).filter((key) => !known.has(key));
     if (extra.length) {

@@ -212,6 +212,8 @@ pub struct RunSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
+    #[serde(default)]
+    pub usage: Usage,
     pub run: RunSummary,
     pub patch_view: PatchView,
     pub events: Vec<crate::event::RunEvent>,
@@ -303,6 +305,8 @@ pub enum PatchView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
+    #[serde(default)]
+    pub usage: Usage,
     pub goal: String,
     pub next_sequence: u64,
     pub verification: Option<Verification>,
@@ -356,4 +360,12 @@ impl RunError {
     pub fn json(&self) -> String {
         serde_json::to_string(self).expect("run error serializes")
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub tokens: u64,
+    pub cost_microunits: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_usage_incomplete: bool,
 }

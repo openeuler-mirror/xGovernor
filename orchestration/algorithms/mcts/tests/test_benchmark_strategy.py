@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import time
 import unittest
@@ -227,6 +228,26 @@ class BenchmarkStrategyTests(unittest.TestCase):
                         strategy.expand(executor, root, child, host)
                 strategy.stop_author_worker(executor)
 
+    def test_measurements_distinguish_scripts_and_keep_failed_retests_separate(self):
+        from xgovernor_algorithm_common.engine.candidate import ExpansionFailed
+        with tempfile.TemporaryDirectory() as tmp:
+            strategy = BenchmarkStrategy(Task(Path(tmp) / "testcases.py"))
+            executor = ExecutorStub(ScriptedHost())
+            node = Node("a", state_id="solution")
+            with patch.object(strategy, "_score_candidate", side_effect=[
+                    Evaluation(0.5, "first", False), Evaluation(1, "second", True),
+                    ExpansionFailed("unavailable")]):
+                for script in [b"one", b"two"]:
+                    strategy.measure(executor, None, node, node.state_id, "scope", script, "solver", 0)
+                with self.assertRaises(ExpansionFailed):
+                    strategy.measure(executor, None, node, node.state_id, "scope", b"three", "epoch_retest", 1)
+            first, second, failed = executor.events
+            self.assertNotEqual(first[1]["oracle_sha256"], second[1]["oracle_sha256"])
+            self.assertEqual(failed[0], "evaluation_failed")
+            self.assertEqual(failed[1]["oracle_sha256"], hashlib.sha256(b"three").hexdigest())
+            self.assertNotIn("score", failed[1])
+            self.assertEqual(list(node.measurements), [0])
+
     def test_revision_during_scoring_keeps_the_observed_script_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "testcases.py"
@@ -271,6 +292,10 @@ class BenchmarkStrategyTests(unittest.TestCase):
                 retest, = [data for name, data in executor.events
                            if name == "evaluation" and data["purpose"] == "parent_retest"]
                 self.assertEqual((retest["revision"], result.oracle_version), (1, 2))
+                measurements = [d for k, d in executor.events if k == "evaluation"]
+                self.assertEqual([e["oracle_sha256"] for e in measurements],
+                                 [hashlib.sha256(data).hexdigest() for data in observed])
+                self.assertEqual(first.measurements[1], {k: retest[k] for k in first.measurements[1]})
                 self.assertEqual(strategy.oracle_version, 3)
                 self.assertEqual(len(set(observed + [path.read_bytes()])), 4)
 

@@ -56,6 +56,9 @@ enum Action {
         /// Export only this unscored candidate for manual review after the run ends.
         #[arg(long, value_name = "NODE_ID")]
         pending: Option<String>,
+        /// Export one retained, scored, non-winning candidate for manual review.
+        #[arg(long, value_name = "NODE_ID", conflicts_with = "pending")]
+        candidate: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },

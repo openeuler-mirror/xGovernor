@@ -86,6 +86,7 @@ class RunExecutor(ABC):
         self.reason = "cancelled by host"
         self._initial_author_failure: str | None = None
         self.tokens = 0
+        self._dispatched = {}
         self._accounted_jobs: set[str | tuple[str, int]] = set()
         self._usage_lock = threading.Lock()
         self.official_started = False
@@ -212,6 +213,8 @@ class RunExecutor(ABC):
             self._emit("plugin.progress", progress)
 
     def extension(self, name, *, candidate=None, **data):
+        if name == "dispatch" and data["action"] == "submitted":
+            self._dispatched[data["node_id"]] = data["depth"]
         if name == "official_evaluation":
             data["tokens"] = self.tokens
         self.event("extension", candidate=candidate, namespace=self.context.plugin_id, version=self.version,
@@ -318,7 +321,12 @@ class RunExecutor(ABC):
             base_state_id = getattr(strategy, "search_root_state_id", None) or self.context.root_state_id
             self.event("node", node_id="root", parents=[], role="root", status="prepared")
             schedule = self.create_scheduler(base_state_id)
+            fixed = getattr(strategy, "initial_policy", None) is not None
             author_thread.start()
+            if fixed:
+                author_thread.join()
+                if strategy.author_error:
+                    raise strategy.author_error
             try:
                 schedule()
             except Exception:
@@ -358,7 +366,22 @@ class RunExecutor(ABC):
             stopped_author = isinstance(strategy.author_error, ExpansionStopped)
             if strategy.author_error is not None and not (stopped_author or isinstance(strategy.author_error, HostJobFailed)):
                 raise strategy.author_error
+            decisions = {
+                n.node_id: dict(node_id=n.node_id, depth=n.depth, eligible=False,
+                                reason="retest_failed" if n.retest_failures else "no_measurement",
+                                submitted_chars=0, label=None, group=None, representative=None)
+                for n in outcome.candidates
+            }
+            for node_id, depth in self._dispatched.items():
+                if node_id not in decisions:
+                    decisions[node_id] = dict(node_id=node_id, depth=depth, eligible=False, reason="discarded",
+                                              submitted_chars=0, label=None, group=None, representative=None)
+            for n in nodes:
+                decisions[n.node_id].update(eligible=True, reason="lower_score",
+                                            measurement=n.measurements.get(n.oracle_version))
             if not nodes:
+                for row in decisions.values():
+                    self.extension("selection_decision", **row)
                 self.extension("search_stopped", reason="no_candidates", tokens=self.tokens)
                 first_failure = outcome.first_failure
                 if first_failure is not None:
@@ -375,21 +398,27 @@ class RunExecutor(ABC):
             task = getattr(self.strategy, "task", None)
             selected = fallback
             selection_reason = "highest score; stable tie-break"
-            if task is not None:
-                selector_parent_state_id = getattr(strategy, "author_state_id", None) or base_state_id
-                selected = select_node(
-                    tied, task, fallback, base_state_id=base_state_id,
-                    max_candidates=(self.managed_parameters or {}).get("selection_max_candidates"),
-                    min_score=best_score,
-                    host=self.host, wait_job=self.wait_job,
-                    on_event=self.emit, on_exclusion=selection_notes.append,
-                    selector_parent_state_id=selector_parent_state_id,
-                    selector_inherit_history=True,
-                    selector_branch_id=getattr(strategy, "author_branch_id", None),
-                    required_revision=required_revision,
-                    check=self.check,
-                )
-                selection_reason = "highest score; submission selector with stable fallback"
+            review = dict(method="rank", shortlisted=0, repair=False)
+            try:
+                if task is not None:
+                    selector_parent_state_id = getattr(strategy, "author_state_id", None) or base_state_id
+                    selected = select_node(
+                        tied, task, fallback, base_state_id=base_state_id,
+                        max_candidates=(self.managed_parameters or {}).get("selection_max_candidates"),
+                        min_score=best_score,
+                        host=self.host, wait_job=self.wait_job,
+                        on_event=self.emit, on_exclusion=selection_notes.append,
+                        selector_parent_state_id=base_state_id if fixed else selector_parent_state_id,
+                        selector_inherit_history=True,
+                        selector_branch_id=None if fixed else getattr(strategy, "author_branch_id", None),
+                        required_revision=required_revision,
+                        check=self.check, decisions=decisions, review=review, observe=self.extension,
+                    )
+                    selection_reason = "highest score; submission selector with stable fallback"
+            finally:
+                for row in decisions.values():
+                    self.extension("selection_decision", **row)
+            self.extension("selection_review", winner=selected.node_id, **review)
             if selected is not None and selected.stop_reason:
                 selection_reason += f"; {selected.stop_reason}, workspace deliverable passed independent evaluation at oracle v{selected.oracle_version}"
             if selection_notes:

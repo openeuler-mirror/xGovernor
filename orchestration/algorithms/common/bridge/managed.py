@@ -58,7 +58,7 @@ def validate_stdin(normalize_parameters):
 
 
 def serve(*, manifest, version, schema, validate, validator, profiles,
-          strategy_type, executor_type, transport):
+          strategy_type, executor_type, transport, initial_policy=None):
     with dependency_imports():
         from xgovernor_sdk.lifecycle import RunRegistry
         from xgovernor_tasks.common.mode import MODES
@@ -92,7 +92,7 @@ def serve(*, manifest, version, schema, validate, validator, profiles,
         arguments.setdefault("task_id", params["run_id"])
         task = spec.loader()(spec, **arguments)
         renderer = ProfileRenderer(task, params, profile, manifest=profiles) if profile else None
-        return strategy_type(task, renderer=renderer, oracle=getattr(task, "oracle_host_path", None),
+        return strategy_type(task, renderer=renderer, initial_policy=initial_policy, oracle=getattr(task, "oracle_host_path", None),
                              evaluation_version=f"{spec.id}:{spec.scorer}:v1")
 
     def executor_factory(params, transport, emit, *, strategy):

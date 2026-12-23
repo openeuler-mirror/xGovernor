@@ -287,10 +287,21 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
             id
         ],
     )?;
-    let hash = "63c3ee8ab0016400e29ceb296b0e255fb33bf11530835114f5fe6a306bde5687";
+    let patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+candidate\n";
+    let bytes = patch.len() as u64;
+    let hash = "b3c57cf4dc1c9e936ea1ebf286b0a14005159d7a8e6fea0a45f6a07d9c7da011";
+    let sequence: u64 = db.query_row(
+        "SELECT sequence FROM events WHERE source='algorithm'",
+        [],
+        |r| r.get(0),
+    )?;
+    manager.record_event(&id, EventSource {source:"candidate_artifact".into(),source_sequence:1},
+        orchestration_contract::event::EventPayload::observation("run-manager","candidate_artifact",
+            json!({"pending_sequence":sequence,"pending_source_sequence":1,"node_id":"a","state_ref":"s","sha256":hash,
+                   "bytes":bytes,"complete":true})))?;
     db.execute(
-        "INSERT INTO pending_candidates VALUES(?1,'a','s',1,11,?2,?3,NULL)",
-        rusqlite::params![id, hash, b"+candidate\n".as_slice()],
+        "INSERT INTO pending_candidates VALUES(?1,'a','s',1,?2,?3,?4,NULL)",
+        rusqlite::params![id, bytes, hash, patch.as_bytes()],
     )?;
     let config = root.path().join("config.json");
     let out = root.path().join("candidate.json");
@@ -307,10 +318,24 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
             .status
             .success())
     };
-    assert!(!export(11, "")?);
+    let conflict = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .args([
+            "export",
+            &id,
+            "--pending",
+            "a",
+            "--candidate",
+            "b",
+            "--output",
+            "unused",
+        ])
+        .output()?;
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--candidate"));
+    assert!(!export(bytes, "")?);
     manager.finish(&id, RunStatus::Failed, CleanupStatus::Complete, None)?;
-    assert!(!export(10, "")?);
-    assert!(!export(11, "candidate")?);
+    assert!(!export(bytes - 1, "")?);
+    assert!(!export(bytes, "candidate")?);
     assert!(manager.export_pending(&id, "missing", &out, None).is_err());
     let mut other = manager.request(&id)?;
     other.start_key = "other".into();
@@ -323,23 +348,23 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
     manager.export_run(&id, &record, None)?;
     assert!(!fs::read_to_string(&record)?.contains("+candidate"));
     symlink(&record, &out)?;
-    assert!(!export(11, "")?);
+    assert!(!export(bytes, "")?);
     fs::remove_file(&out)?;
-    assert!(export(11, "")?);
+    assert!(export(bytes, "")?);
     assert_eq!(fs::metadata(&out)?.permissions().mode() & 0o777, 0o600);
     let saved: Value = serde_json::from_slice(&fs::read(&out)?)?;
     assert_eq!(
         saved,
         json!({"run_id":id,"node_id":"a","status":"unscored","selected":false,
-        "bytes":11,"sha256":hash,"patch":"+candidate\n"})
+        "bytes":bytes,"sha256":hash,"patch":patch})
     );
-    assert!(!export(11, "")?);
+    assert!(!export(bytes, "")?);
     fs::remove_file(&out)?;
     db.execute("UPDATE pending_candidates SET state_ref='other'", [])?;
-    assert!(!export(11, "")?);
+    assert!(!export(bytes, "")?);
     db.execute("UPDATE pending_candidates SET state_ref='s'", [])?;
     db.execute("UPDATE pending_candidates SET sha256='wrong'", [])?;
-    assert!(!export(11, "")?);
+    assert!(!export(bytes, "")?);
     assert!(!out.exists());
     Ok(())
 }

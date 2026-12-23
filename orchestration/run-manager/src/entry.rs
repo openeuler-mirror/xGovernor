@@ -128,6 +128,7 @@ async fn admitted_service_on_path(
     )?
     .with_secrets(crate::worker::configured_secrets(config))
     .with_admission(descriptor, identity, &service.manager);
+    manager.candidate_archive_max_bytes = config.candidate_archive_max_bytes;
     if let Some(profile) = request.config.algorithm.parameters.get("prompt_profile") {
         if !orchestration_contract::algorithm(algorithm).is_some_and(|spec| spec.prompt_profile) {
             return Err("algorithm does not support prompt_profile".into());
@@ -256,8 +257,9 @@ pub async fn start(
     if let Some(path) = &local {
         request.code_source = CodeSource::LocalRepository { path: path.clone() };
     }
+    let archive = config.candidate_archive_max_bytes;
     let manifest = token
-        .map(|token| command::verify(&request, token, worktree))
+        .map(|token| command::verify(&request, token, worktree, archive))
         .transpose()?
         .flatten();
     if let Some(existing) = service.manager.find_start(&request.start_key)? {
@@ -291,8 +293,8 @@ pub async fn start(
         let _ = service.spawn_accepted(existing.clone());
         return receipt(&service.manager, existing);
     }
-    if local.is_none() && !service.manager.local_entry && token.is_none() {
-        return Ok(command::confirmation(&request, None));
+    if local.is_none() && token.is_none() && (!service.manager.local_entry || archive.is_some()) {
+        return Ok(command::confirmation(&request, None, archive));
     }
     if worktree {
         let path = local.expect("local worktree path");
@@ -302,11 +304,13 @@ pub async fn start(
                 format!("could not inspect submodules: {error}"),
             )
         })?;
-        if !missing.is_empty() && token.is_none() {
-            let mut receipt = command::confirmation(&request, None);
+        if (!missing.is_empty() || archive.is_some()) && token.is_none() {
+            let mut receipt = command::confirmation(&request, None, archive);
             receipt["backend"] = json!("worktree");
-            receipt["uninitialized_submodules"] = json!(missing);
-            receipt["submodule_hint"] = json!(SUBMODULE_HINT);
+            if !missing.is_empty() {
+                receipt["uninitialized_submodules"] = json!(missing);
+                receipt["submodule_hint"] = json!(SUBMODULE_HINT);
+            }
             return Ok(receipt);
         }
         let service = admitted_service(service, config, &request).await?;
@@ -326,6 +330,7 @@ pub async fn start(
                 return Ok(command::confirmation(
                     &request,
                     Some((preview, &proof.manifest_ref)),
+                    archive,
                 ))
             }
             workspace::Admission::Confirmed(approval, auto_apply) => (approval, auto_apply),
@@ -603,8 +608,14 @@ assert not sys.stdin.readline()
             normalize_start_request(raw, None, None, Some(&config))
         };
         let original = normalized()?;
-        let receipt = command::confirmation(&original, None);
+        let receipt = command::confirmation(&original, None, None);
         let token = receipt["confirm_token"].as_str().unwrap();
+        let enabled = command::confirmation(&original, None, Some(99));
+        assert_eq!(enabled["candidate_archive_max_bytes"], 99);
+        assert!(command::verify(&original, token, false, Some(99)).is_err());
+        let consent = enabled["confirm_token"].as_str().unwrap();
+        command::verify(&original, consent, false, Some(99))?;
+        assert!(command::verify(&original, consent, false, Some(100)).is_err());
         assert!(!receipt.to_string().contains("private-first"));
         assert_eq!(
             receipt["parameters"]["prompt_profile"]["turns"],
@@ -612,7 +623,7 @@ assert not sys.stdin.readline()
         );
         fs::write(&file, "private-next {{feedback}}")?;
         let changed = normalized()?;
-        assert!(command::verify(&changed, token, false).is_err());
+        assert!(command::verify(&changed, token, false, None).is_err());
         let manager = admitted_service_on_path(&service, &config, &changed, Some(path.as_os_str()))
             .await?
             .manager;

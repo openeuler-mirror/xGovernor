@@ -30,8 +30,9 @@ class HostMergeClient:
         timeout_ms: Callable[[], int | None] | None = None,
         emit=None,
         check=None,
-        on_release_failure=None,
+        on_release_failure=None, observe=None,
     ) -> None:
+        self.observe = observe
         self.host = host
         self.wait_job = wait_job
         self.run_id = run_id
@@ -68,6 +69,8 @@ class HostMergeClient:
                 idempotency_key=operation_key(branch_id, f"{self.run_id}:{self.profile}:turn", user),
                 profile=self.profile,
             )
+            if self.observe:
+                self.observe("turn_binding", job_id=receipt["job_id"], node_id=self.profile, attempt=0)
             job = self.wait_job(receipt)
             return _job_output(job)
 

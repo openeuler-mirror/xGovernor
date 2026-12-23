@@ -311,8 +311,8 @@ fn goal_text(original: Option<&str>, words: &[&str]) -> String {
     goal
 }
 
-fn digest(request: &StartRequest, manifest: &str) -> String {
-    let mut value = json!([request, manifest]);
+fn digest(request: &StartRequest, manifest: &str, archive: Option<u64>) -> String {
+    let mut value = json!([request, manifest, archive]);
     value.sort_all_objects();
     format!("{:x}", Sha256::digest(value.to_string()))
 }
@@ -321,6 +321,7 @@ pub(super) fn verify<'a>(
     request: &StartRequest,
     token: &'a str,
     worktree: bool,
+    archive: Option<u64>,
 ) -> Result<Option<&'a str>> {
     let local = matches!(request.code_source, CodeSource::LocalRepository { .. });
     let mismatch = || {
@@ -338,25 +339,29 @@ pub(super) fn verify<'a>(
     let upload = local && !worktree;
     if encoded != URL_SAFE_NO_PAD.encode(&request.start_key)
         || upload == manifest.is_empty()
-        || digest_value != digest(request, manifest)
+        || digest_value != digest(request, manifest, archive)
     {
         return Err(mismatch().into());
     }
     Ok(upload.then_some(manifest))
 }
 
-pub fn confirmation(request: &StartRequest, workspace: Option<(Value, &str)>) -> Value {
+pub fn confirmation(
+    request: &StartRequest,
+    workspace: Option<(Value, &str)>,
+    archive: Option<u64>,
+) -> Value {
     let algorithm = &request.config.algorithm;
     let manifest = workspace.as_ref().map_or("", |(_, reference)| *reference);
     let token = format!(
         "{}.{}.{}",
         URL_SAFE_NO_PAD.encode(&request.start_key),
         manifest,
-        digest(request, manifest)
+        digest(request, manifest, archive)
     );
     let mut receipt = json!({"status":"confirmation_required","goal":request.goal,
         "algorithm":algorithm.namespace,"parameters":algorithm.parameters,
-        "start_key":request.start_key,"confirm_token":token});
+        "candidate_archive_max_bytes":archive,"start_key":request.start_key,"confirm_token":token});
     if let Some((workspace, _)) = workspace {
         receipt["workspace"] = workspace;
     }
@@ -379,6 +384,14 @@ mod tests {
         for load in [Configuration::load, Configuration::load_for_recovery] {
             assert!(load(&path).unwrap_err().to_string().contains("duplicate"));
         }
+        std::fs::write(
+            &path,
+            r#"{"runs_dir":"r","algorithms_dir":"a","candidate_archive_max_bytes":0}"#,
+        )?;
+        assert!(Configuration::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("candidate_archive_max_bytes"));
         let param = r#"items=[{"n":1,"n":2}]"#;
         assert!(Command::words(vec!["--param".into(), param.into()], true).is_err());
         assert!(Command::parse(&format!("--param {param}"), true).is_err());

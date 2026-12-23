@@ -201,16 +201,6 @@ def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
 
     result = projected("result", "result.json")
     selection = _json(directory / "selection.json", strict=True)
-    artifacts = result.get("artifacts") if isinstance(result, dict) else None
-    if isinstance(selection, dict) and isinstance(artifacts, list) and any(
-        isinstance(item, dict) and item.get("artifact_id") == "selection.json" for item in artifacts
-    ):
-        if not result.get("answer") and isinstance(selection.get("answer"), str):
-            result["answer"] = selection["answer"]
-        limits = selection.get("limitations")
-        if not result.get("limitations") and isinstance(limits, list) and all(isinstance(x, str) for x in limits):
-            result["limitations"] = limits
-
     events, event_offset = _events(directory / "events.jsonl", after, projection.get("last_sequence"), offset)
     return {
         "format": FORMAT,

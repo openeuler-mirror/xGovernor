@@ -10,6 +10,7 @@ from .branch_release import RecoveredBranchBusy, release_branch
 
 class ExpansionFailed(RuntimeError):
     """A failed evaluation path, excluded from candidates and future expansion."""
+    evaluation_reported = False
 
 
 class ExpansionStopped(RuntimeError):
@@ -54,6 +55,8 @@ class Candidate:
     oracle_version: int | None = None
     score: float = 0.0
     progress_sequence: int = 0
+    dispatch_index: int = 0
+    measurements: dict = field(default_factory=dict)
     failed: bool = False
     stop_reason: str | None = None
     stage: str = "preparing"
@@ -85,6 +88,8 @@ class Candidate:
         lines = str(error).strip().splitlines()
         reason = lines[0] if lines else type(error).__name__
         self.retest_failures[revision] = reason
+        if error.evaluation_reported:
+            return
         if observe:
             observe("evaluation_failed", node_id=self.node_id, revision=revision,
                     purpose=purpose, reason=reason)
@@ -96,7 +101,8 @@ def private_attempt(host, run_id, child, edge, *, timeout_ms, emit, check, clock
     """Publish local failures and latch fatal errors before releasing the branch."""
     try:
         if observe:
-            observe("node_stage", stage="forking", **edge)
+            observe("node_stage", stage="forking", depth=child.depth,
+                    dispatch_index=child.dispatch_index, **edge)
         try:
             branch = host.fork(edge["state_ref"], timeout_ms=timeout_ms,
                                idempotency_key=f"{run_id}:{child.node_id}:fork")
