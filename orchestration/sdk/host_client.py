@@ -47,8 +47,7 @@ class RpcHostCapabilities:
         response = self.peer.call(method, {**common, **params}, timeout=None if timeout_ms is None else timeout_ms / 1000)
         if "error" in response:
             error = response["error"]
-            message = f"host RPC {method} failed: {error['code']} {error['message']}"
-            raise ProtocolError(message)
+            raise ProtocolError(error["message"], method=method, code=error["code"], data=error.get("data"))
         validate_result(method, response["result"])
         return response["result"]
 

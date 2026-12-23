@@ -1,17 +1,20 @@
-"""JSON-RPC v1 lifecycle server with real background MCTS execution."""
+"""JSON-RPC v1 lifecycle server with background execution."""
 from __future__ import annotations
 import threading
 import sys
-from xgovernor_sdk.protocol import error, result, ProtocolError
-from .lifecycle import RunRegistry
-from xgovernor_mcts.engine.executor import RunExecutor
+from xgovernor_sdk.protocol import error, result, ProtocolError, RpcErrorCode
+
 
 class LifecycleServer:
-    def __init__(self, transport, registry=None, executor_factory=None, strategy_factory=None):
-        self.transport=transport; self.registry=registry or RunRegistry(); self.running=True
-        self.executors={}; self.executor_factory=executor_factory or RunExecutor
+    def __init__(self, transport, registry, *, executor_factory, strategy_factory=None):
+        self.transport = transport
+        self.registry = registry
+        self.running = True
+        self.executors = {}
+        self.executor_factory = executor_factory
         self.strategy_factory = strategy_factory
-        self._send_lock=threading.Lock()
+        self._send_lock = threading.Lock()
+
     def _emit(self, run_id, method, payload):
         with self._send_lock:
             run = self.registry.runs[run_id]
@@ -28,9 +31,9 @@ class LifecycleServer:
         if err is None:
             payload = result(request_id, value, method=method)
         elif isinstance(err, ProtocolError):
-            payload = error(request_id, -32602, str(err))
+            payload = error(request_id, RpcErrorCode.INVALID_PARAMS, str(err))
         else:
-            payload = error(request_id, -32603, str(err) or type(err).__name__)
+            payload = error(request_id, RpcErrorCode.INTERNAL_ERROR, str(err) or type(err).__name__)
         with self._send_lock:
             self.transport.send(payload)
 
@@ -101,13 +104,13 @@ class LifecycleServer:
                 value=self.registry.close(); self.running=False
             else: raise ProtocolError(f'unsupported plugin method: {method}')
             return result(request_id,value,method=method)
-        except ProtocolError as exc: return error(request_id,-32602,str(exc))
-        except Exception as exc: return error(request_id,-32603,str(exc))
+        except ProtocolError as exc: return error(request_id,RpcErrorCode.INVALID_PARAMS,str(exc))
+        except Exception as exc: return error(request_id,RpcErrorCode.INTERNAL_ERROR,str(exc))
     def serve_forever(self):
         while self.running:
             message=self.transport.recv()
             if message is None:
-                print("mcts plugin: stdin closed before plugin.shutdown", file=sys.stderr)
+                print(f"{self.registry.manifest.plugin_id} plugin: stdin closed before plugin.shutdown", file=sys.stderr)
                 break
             if message.get("method") == "plugin.permission" and "id" in message:
                 executor = self.executors.get(message["params"]["run_id"])

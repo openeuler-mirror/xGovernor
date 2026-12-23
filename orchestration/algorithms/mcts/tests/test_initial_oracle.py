@@ -9,7 +9,7 @@ from unittest.mock import patch
 from test_benchmark_strategy import ExecutorStub, ScriptedHost
 from xgovernor_mcts.bridge.event_validator import load_validator
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, ExpansionStopped
-from xgovernor_mcts.roles.task_prompts import prompts_for
+from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.protocol import ProtocolError
 from xgovernor_tasks.common.mode import MODES
 from xgovernor_tasks.common.paths import WORKTREE_PATHS
@@ -25,14 +25,15 @@ class InitialOracleTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.dict(os.environ, {
-            "TMPDIR": directory.name, "XIAOO_AUTHOR_MATERIALIZE_ATTEMPTS": "1",
+            "TMPDIR": directory.name,
         }))
-        self.enterContext(patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False))
+        self.enterContext(patch("xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"))
         self.task = GenericTask(MODES.get("generic"), task_id="repair", paths=WORKTREE_PATHS,
                                 goal='1. Edit "answer".\n2. Run the build.\n"}\n3. Commit the result.')
         self.host = ScriptedHost()
         self.executor = ExecutorStub(self.host)
         self.strategy = BenchmarkStrategy(self.task)
+        self.strategy.rescue_attempts = 1
         self.addCleanup(self.strategy.stop_author_worker, self.executor)
 
     def test_instructions_are_quoted_as_one_specification(self):
@@ -56,7 +57,9 @@ class InitialOracleTests(unittest.TestCase):
 
         def read(branch, path, **kwargs):
             if (branch, path) not in self.host.files:
-                raise ProtocolError(f"host RPC host.file_read failed: -32603 Internal: {read_error}: private-path")
+                raise ProtocolError("file read rejected", method="host.file_read", code=-32603,
+                                    data={"kind": "rejected", "code": "internal",
+                                          "message": f"{read_error}: private-path"})
             return self.host.files[branch, path]
 
         with patch.object(self.executor, "wait_job", side_effect=complete), \
@@ -99,7 +102,7 @@ class InitialOracleTests(unittest.TestCase):
         self.assertNotIn(self.task.issue_text(), repair)
 
     def test_repeated_limits_guide_creation_then_incremental_repair(self):
-        with patch.dict(os.environ, {"XIAOO_AUTHOR_MATERIALIZE_ATTEMPTS": "3"}):
+        with patch.object(self.strategy, "rescue_attempts", 3):
             self.author(None, b"", b"if true; then\n", VALID)
         self.assertIsNone(self.strategy.author_error)
         create, empty, repair = self.repair_prompts()
@@ -113,7 +116,7 @@ class InitialOracleTests(unittest.TestCase):
             self.assertIn("small edits", prompt.lower())
 
     def test_ordinary_repairs_do_not_suggest_an_output_limit(self):
-        with patch.dict(os.environ, {"XIAOO_AUTHOR_MATERIALIZE_ATTEMPTS": "2"}):
+        with patch.object(self.strategy, "rescue_attempts", 2):
             self.author(None, b"if true; then\n", VALID, outcome=None)
         self.assertIsNone(self.strategy.author_error)
         missing, invalid = self.repair_prompts()

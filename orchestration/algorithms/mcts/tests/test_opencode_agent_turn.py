@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 from xgovernor_mcts.bridge.launch_spec import configure_profiles
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_mcts.engine.mcts_coordinator import Node
-from xgovernor_mcts.engine.submission_selector import collect_candidates, select_node
-from xgovernor_mcts.roles.task_prompts import prompts_for
+from xgovernor_algorithm_common.engine.submission_selector import collect_candidates, select_node
+from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_tasks.common.mode import MODES
@@ -101,7 +101,7 @@ class SolverWorkspaceTests(unittest.TestCase):
             executor.operation_timeout_ms.return_value = 1000
             executor.wait_job.side_effect = lambda receipt: receipt
             with patch.dict("os.environ", TMPDIR=tmp), patch(
-                "xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False
+                "xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"
             ):
                 strategy.initialize(executor)
             self.assertIn(checker, strategy.oracle_bytes)
@@ -176,7 +176,7 @@ class SubmissionSelectorTests(unittest.TestCase):
         host = Mock()
         host.fork.return_value = {"branch_id": "branch"}
         host.diff.return_value = ""
-        selected = select_node(root, task, root, min_score=0.0, host=host, wait_job=Mock())
+        selected = select_node(root.children, task, root, base_state_id=root.state_id, min_score=0.0, host=host, wait_job=Mock())
         self.assertIs(selected, child)
         host.fork.assert_called_once()
         self.assertEqual(host.fork.call_args.args[0], child.state_id)
@@ -203,7 +203,7 @@ class SubmissionSelectorTests(unittest.TestCase):
             host.fork.side_effect = lambda state, **kw: {"branch_id": state}
             host.diff.side_effect = lambda branch, base, **kw: _git(wt, "diff", base, branch)
             task = GenericTask(MODES.get("generic"), task_id="selector-case", goal="fix app")
-            candidates = collect_candidates(tree, task, min_score=1.0, host=host)
+            candidates = collect_candidates([first, node], task, base_state_id=tree.state_id, min_score=1.0, host=host)
             self.assertEqual(len(candidates), 1, candidates)
             self.assertIs(candidates[0].node, node)
             diff = candidates[0].artifact

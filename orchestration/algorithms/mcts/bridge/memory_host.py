@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from xgovernor_mcts import limits
-from xgovernor_mcts.engine.branch_release import release_branch
+from xgovernor_algorithm_common import limits
+from xgovernor_algorithm_common.engine.branch_release import release_branch
 
 import threading
 from typing import Any, Callable

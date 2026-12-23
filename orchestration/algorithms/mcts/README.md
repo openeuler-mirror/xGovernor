@@ -6,13 +6,16 @@ Python 3.11+ 软件包 `xgovernor-mcts`。搜索调度位于 `engine/`，共享�
 
 ```sh
 python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
-    ./orchestration/algorithms/mcts
+    ./orchestration/algorithms/common ./orchestration/algorithms/mcts
+python3 -m unittest discover -s orchestration/algorithms/common/tests -v
 python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 ```
 
-宿主通过 stdio 启动 `python3 -m xgovernor_mcts.engine.main --mode generic --task-id <id> --goal <goal>`。算法通过宿主能力执行操作，本身不持有模型或沙箱凭据。SDK 提供执行客户端和 stdio 传输，任务包提供任务操作。MCTS 角色配置位于 `roles/tasks/`。
+开发时将 `algorithms_dir` 设为仓库中 `orchestration/algorithms` 的绝对路径，用 `python_executable` 指定的解释器在同一环境安装上述四个包。`xgovernor-algorithm-common` 提供执行、评分和终选逻辑，导入名为 `xgovernor_algorithm_common`。通用任务的角色模板在 [common/roles/tasks/generic](../common/roles/tasks/generic/)，记忆合并和分叉裁判模板在 [MCTS 的 roles 目录](roles/)。
 
-持久化运行时，请将 `algorithms_dir` 设为 `orchestration/algorithms`，并使用 `python_executable` 指定的 Python 解释器安装上述三个软件包。
+宿主为每次托管运行准备快照，使用 `python -u <algorithms_dir>/mcts/__main__.py` 启动求解，通过 stdio 提供模型与工作区操作。`python -I -B -m xgovernor_mcts.bridge.managed` 仅从 stdin 读取 JSON 并校验参数。两条入口都使用已安装的包，无需设置 PYTHONPATH。
+
+独立驱动使用 `python -m xgovernor_mcts.engine.main --mode generic --task-id <id> --goal <goal>`，仍需连接实现宿主协议的 stdio 客户端。
 
 配置时使用 `config.algorithm.namespace: "mcts"`、`version: "1"`、`schema: "urn:xgovernor:mcts:run-config:1"`，参数示例如下：
 
@@ -38,6 +41,7 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 | `max_iters` | int，必填 | `>= 1` | 搜索迭代上限。当 `expansion_count` 达到 `max_iters + 1` 时停止扩展。 |
 | `branching` | int，必填 | `>= 1` | 每批扩展生成的子节点数量。 |
 | `max_concurrent` | int，默认 `3` | `>= 1` | 同时运行的求解者（Solver）作业数上限。 |
+| `selection_max_candidates` | int，默认不限 | `>= 1` | 最高分候选按遍历顺序去重后，最多送审的份数。超过上限的候选会写入终选说明。 |
 | `scheduling_policy` | string，默认 `auto` | `auto`、`async`、`batch` | 兼容时对固定宽度扩展启用流水线调度，或使用 `batch` 强制采用原有批处理调度器。 |
 | `search_policy` | string，默认 `default` | `default`、`versioned` | `versioned` 在每次出题者（Author）/ Oracle 修订后用最新 Oracle 重评整棵树并重建 UCT；`default` 保持原有的逐节点评测，不全局重建。 |
 | `fork_policy` | string，默认 `fixed` | `fixed`、`dynamic`、`pre_write` | `fixed` 每批调度 `branching` 个兄弟节点；`dynamic` 由分叉评审决定是否继续探索，宿主不支持 `job_progress` 时回退为 `fixed`；`pre_write` 让首批兄弟节点共享求解者的阅读历史。 |

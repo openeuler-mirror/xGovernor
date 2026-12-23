@@ -109,7 +109,7 @@ class RunChallengeTests(unittest.TestCase):
         host.fork.return_value = {"branch_id": "revision"}
         host.agent_turn.return_value = {"job_id": "author-job"}
         host.file_read.return_value = b"#!/bin/sh\nexit 1\n"
-        host.snapshot.side_effect = ProtocolError("host RPC host.snapshot failed: -32603 snapshot rejected")
+        host.snapshot.side_effect = ProtocolError("snapshot rejected", method="host.snapshot", code=-32603)
         with tempfile.TemporaryDirectory() as tmp:
             oracle = strategy.task.oracle_host_path = Path(tmp) / "verify.sh"
             oracle.write_bytes(strategy.oracle_bytes)

@@ -3,8 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from xgovernor_mcts.bridge.launch_spec import resolve_profile_source
-from xgovernor_mcts.roles.task_prompts import prompts_for
+from xgovernor_algorithm_common.bridge.launch_spec import resolve_profile_source
+from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.host_client import RenderedPrompt
 
 
@@ -68,7 +68,8 @@ def load_snapshot(metadata):
 class ProfileRenderer:
     """Resolve both layers before the strategy captures a replayable turn."""
 
-    def __init__(self, task, params, profile):
+    def __init__(self, task, params, profile, *, manifest=None):
+        self.manifest = manifest
         self.fallback = prompts_for(task)
         self.templates = profile["templates"]
         self.turns = profile.get("turn_templates", {})
@@ -78,7 +79,7 @@ class ProfileRenderer:
 
     def role_prompt(self, role, values=None):
         if role not in self.templates:
-            return resolve_profile_source("generic", role).read_text()
+            return resolve_profile_source("generic", role, manifest=self.manifest).read_text()
         text = render_template(role, self.templates[role], values or self.values)
         if role == "submission-selector":
             text += "\n\nChoose one supplied candidate. Reply with exactly one line:\nSELECTED: candidate_XX"

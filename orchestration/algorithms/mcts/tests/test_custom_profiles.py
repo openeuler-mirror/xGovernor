@@ -5,11 +5,11 @@ import json
 from unittest.mock import patch
 from xgovernor_sdk.rpc_transport import MockTransport
 from xgovernor_sdk.host_client import RpcHostCapabilities
-from xgovernor_mcts.roles.prompt_profile import ProfileRenderer, load_snapshot, validate_snapshot
+from xgovernor_algorithm_common.roles.prompt_profile import ProfileRenderer, load_snapshot, validate_snapshot
 from types import SimpleNamespace
 import unittest
 
-from xgovernor_mcts.bridge.launch_spec import configure_profiles
+from xgovernor_mcts.bridge.launch_spec import configure_profiles, load_manifest
 from xgovernor_mcts.bridge.managed import DEFAULTS, normalize_parameters
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_tasks.common.mode import MODES
@@ -24,7 +24,7 @@ class ProfileTests(unittest.TestCase):
     def render(self, roles=None, turns=None):
         snapshot = {"name": "test", "templates": roles or {}, "turn_templates": turns or {}}
         validate_snapshot(snapshot)
-        return ProfileRenderer(self.task, {"goal": "goal", "content": "{{goal}}"}, snapshot)
+        return ProfileRenderer(self.task, {"goal": "goal", "content": "{{goal}}"}, snapshot, manifest=load_manifest())
 
     def test_partial_roles_and_turns(self):
         renderer = self.render({"solver-init": "{{goal}} {{content}}"},

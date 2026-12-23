@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from xgovernor_sdk.protocol import notification
 from xgovernor_sdk.rpc_transport import MockTransport
-from xgovernor_mcts.bridge.server import LifecycleServer
+from xgovernor_algorithm_common.bridge.server import LifecycleServer
 
 
 class MultiRunIsolationTests(unittest.TestCase):
@@ -15,7 +15,8 @@ class MultiRunIsolationTests(unittest.TestCase):
             def dispatch(self, message):
                 self.messages.append(message)
 
-        server = LifecycleServer(MockTransport())
+        from xgovernor_mcts.bridge.lifecycle import RunRegistry
+        server = LifecycleServer(MockTransport(), RunRegistry(), executor_factory=None)
         run1 = RecordingPeer()
         run2 = RecordingPeer()
         server.executors = {

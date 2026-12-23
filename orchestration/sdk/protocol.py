@@ -76,7 +76,31 @@ _COMPLETION_VALIDATOR = jsonschema.Draft202012Validator(
 
 
 class ProtocolError(ValueError):
-    """Raised when a JSON-RPC v1 message violates the wire contract."""
+    """Wire validation failure or explicit host rejection."""
+
+    def __init__(self, message, *, method=None, code=None, data=None):
+        if method is not None:
+            message = f"host RPC {method} failed: {code} {message}"
+        super().__init__(message)
+        self.method = method
+        self.code = code
+        self.data = data
+
+
+def host_rpc_rejected(error: BaseException, method: str, *, code: int | None = None) -> bool:
+    return (isinstance(error, ProtocolError) and error.method == method
+            and (code is None or error.code == code))
+
+
+def file_not_found(error: BaseException) -> bool:
+    if not host_rpc_rejected(error, "host.file_read", code=RpcErrorCode.INTERNAL_ERROR):
+        return False
+    # BackendError has no separate missing-file code. Only the operation's
+    # not-found diagnostic establishes absence within an internal rejection.
+    data = error.data
+    return (isinstance(data, dict) and data.get("kind") == "rejected"
+            and data.get("code") == "internal" and isinstance(data.get("message"), str)
+            and data["message"].startswith("not found: "))
 
 
 class RpcErrorCode:
@@ -92,7 +116,7 @@ class RpcErrorCode:
     CANCELLED = -32005
     STATE_EXPIRED = -32006
     IDEMPOTENCY_CONFLICT = -32007
-    INCOMPATIBLE_PROTOCOL = -32008
+    UNSUPPORTED = -32008
     BRANCH_BUSY = -32009
     BUDGET_EXHAUSTED = -32010
 
@@ -272,7 +296,7 @@ def validate_completion_result(value: Any) -> None:
         if selected not in candidates:
             raise ProtocolError("selected candidate does not exist")
         plan = obj["apply_plan"]
-        if plan["state_id"] != candidates[selected]["state_id"]:
+        if plan is None or plan["state_id"] != candidates[selected]["state_id"]:
             raise ProtocolError("apply_plan.state_id must match selected candidate")
 
 

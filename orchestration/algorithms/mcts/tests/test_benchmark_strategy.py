@@ -114,7 +114,7 @@ class ExecutorStub:
 class BenchmarkStrategyTests(unittest.TestCase):
     def test_failed_revision_discards_session_and_restores_last_publication_once(self):
         with tempfile.TemporaryDirectory() as tmp, patch(
-            "xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False,
+            "xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker",
         ):
             host = ScriptedHost()
             executor = ExecutorStub(host)
@@ -166,8 +166,8 @@ class BenchmarkStrategyTests(unittest.TestCase):
                 return job
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False), \
-             patch("xgovernor_mcts.engine.executor.author_materialize_attempts", return_value=0):
+             patch("xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"), \
+             patch.object(BenchmarkStrategy, "rescue_attempts", 0):
             task = Task(Path(tmp) / "verify.sh")
             task.spec = Spec("verify.sh")
             host = ScriptedHost()
@@ -185,7 +185,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
             executor.script = b"if true; then\n"
             self.assertFalse(strategy._sync_author(executor, "invalid script"))
             self.assertEqual(task.oracle_host_path.read_bytes(), original)
-            with patch.object(host, "agent_turn", side_effect=ProtocolError("host RPC host.agent_turn failed: -32603 rejected")):
+            with patch.object(host, "agent_turn", side_effect=ProtocolError("rejected", method="host.agent_turn", code=-32603)):
                 self.assertFalse(strategy._sync_author(executor, "rejected revision"))
             self.assertEqual(strategy.oracle_version, 0)
             executor.script = b"#!/bin/bash\necho PASS changed\n"
@@ -256,7 +256,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
                 return 1.0, "checked"
 
             strategy = BenchmarkStrategy(task, score, oracle=path)
-            with patch("xgovernor_mcts.engine.executor.memory_pool_enabled", return_value=False):
+            with patch("xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"):
                 strategy.initialize(executor)
                 root = Node("root", state_id=strategy.search_root_state_id)
                 first = Node("first", parent=root, branch_id=host.fork(

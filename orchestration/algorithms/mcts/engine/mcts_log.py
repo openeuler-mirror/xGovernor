@@ -98,12 +98,6 @@ def event(name: str, *, stream: Stream = "solver", **fields) -> None:
         )
 
 
-def debug_print(text: str) -> None:
-    """Lifecycle debug output: always prints to stdout when enabled."""
-    if os.environ.get("XIAOO_LIFECYCLE_DEBUG", "1").strip().lower() not in {"0", "false", "no", "off"}:
-        print(text, flush=True)
-
-
 def write(text: str = "", *, stream: Stream = "solver") -> None:
     log_file = _file(stream)
     if log_file:

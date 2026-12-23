@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from xgovernor_mcts import limits
+from xgovernor_algorithm_common import limits
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import frexp, isfinite, ldexp
