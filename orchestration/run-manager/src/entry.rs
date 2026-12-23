@@ -173,7 +173,9 @@ pub fn default_local_backend(config: &Configuration) -> Result<&crate::config::B
     } else {
         BackendSelection::Auto
     };
-    configured_backend(config, &selection)
+    let backend = configured_backend(config, &selection)?;
+    assembly::validate_backend(backend)?;
+    Ok(backend)
 }
 
 fn select_local_worktree(

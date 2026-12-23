@@ -2,6 +2,50 @@ use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn check_accepts_docker_alone_without_creating_provider_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let opencode = root.join("opencode");
+    fs::write(&opencode, "#!/bin/sh\necho 'opencode v2.4.0'\n").unwrap();
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(root.join("algorithms/external")).unwrap();
+    fs::write(root.join("algorithms/external/__main__.py"), "").unwrap();
+    let config = root.join("config.json");
+    for (docker, valid) in [
+        (json!({"image":"fixture"}), true),
+        (json!({"image":"-invalid"}), false),
+        (json!({"image":"fixture","socket":"docker.sock"}), false),
+        (json!(null), false),
+    ] {
+        fs::write(
+            &config,
+            json!({
+                "agent":"opencode", "runs_dir":"runs", "algorithms_dir":"algorithms",
+                "algorithm":"external", "python_executable":"/bin/echo",
+                "backends":[{"kind":"docker","driver":"own","docker":docker}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .arg("--config")
+            .arg(&config)
+            .arg("check")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HOME", root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "{docker}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!root.join("runs").exists());
+    }
+}
+
+#[test]
 fn check_probes_only_the_default_local_path_without_creating_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -126,7 +170,17 @@ fn check_rejects_invalid_inputs_and_reap_ignores_them() {
     let root = dir.path();
     let path = root.join("config/config.json");
     let key = root.join("keys/token");
-    for sub in ["config/sub", "keys/sub", ".ssh", ".config/xg-go"] {
+    for sub in [
+        "config/sub",
+        "keys/sub",
+        ".ssh",
+        ".config/xg-go",
+        "settings/xg-go",
+        "settings/xiaoo",
+        "settings/opencode",
+        "data/opencode/sub",
+        "data/xg-go",
+    ] {
         fs::create_dir_all(root.join(sub)).unwrap();
     }
     fs::write(&key, "private").unwrap();
@@ -148,6 +202,8 @@ fn check_rejects_invalid_inputs_and_reap_ignores_them() {
             .arg(&path)
             .arg(action)
             .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("settings"))
+            .env("XDG_DATA_HOME", root.join("data"))
             .env("PATH", root)
             .output()
             .unwrap()
@@ -159,6 +215,11 @@ fn check_rejects_invalid_inputs_and_reap_ignores_them() {
         "relative".into(),
         "~/.ssh".into(),
         "~/.config/xg-go".into(),
+        root.join("settings/xg-go"),
+        root.join("settings/xiaoo"),
+        root.join("settings/opencode"),
+        root.join("data/opencode/sub"),
+        root.join("data/xg-go"),
     ] {
         write(json!({"read_only_paths":[input]}));
         let output = invoke("check");

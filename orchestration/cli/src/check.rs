@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use orchestration_contract::run::BackendKind;
 use orchestration_run_manager::{config::Configuration, entry, Result};
 
 const WORKER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -119,9 +118,8 @@ pub async fn run(path: &Path) -> Result<()> {
                 &mut errors,
             );
             match entry::default_local_backend(&config) {
-                Ok(b) if b.driver == "own" => match (b.kind, &b.e2b, &b.docker) {
-                    (BackendKind::Worktree, None, None) => {
-                        let mode = b.worktree_isolation().expect("worktree backend");
+                Ok(b) => {
+                    if let Some(mode) = b.worktree_isolation() {
                         let (interpreter, search_path) = mode.python_environment();
                         python(
                             Path::new(interpreter),
@@ -133,17 +131,15 @@ pub async fn run(path: &Path) -> Result<()> {
                         if let Err(e) = config.check_worktree(b) {
                             errors.push(e.to_string());
                         }
-                    }
-                    (BackendKind::E2b, Some(e2b), None) if e2b.timeout_secs > 0 => {
+                    } else if let Some(e2b) = &b.e2b {
                         errors.extend(entry::upload_errors(&config, e2b));
                         if let Err(e) = git("/usr/bin:/bin".as_ref()) {
                             errors
                                 .push(format!("Install Git in /usr/bin:/bin for E2B uploads: {e}"));
                         }
                     }
-                    _ => errors.push("Check the local worktree or E2B backend settings.".into()),
-                },
-                _ => errors.push("Configure one own backend per kind for local runs.".into()),
+                }
+                Err(error) => errors.push(error.to_string()),
             }
             match entry::check_solver(&config).await {
                 Ok(kind) => println!("{} executable check passed.", kind.label()),

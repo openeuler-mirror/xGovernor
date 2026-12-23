@@ -494,6 +494,10 @@ pub enum SolverAgentKind {
 }
 
 impl SolverAgentKind {
+    pub(crate) fn uses_run_directory(self, backend: BackendKind) -> bool {
+        self == Self::Opencode && matches!(backend, BackendKind::E2b | BackendKind::Worktree)
+    }
+
     pub fn command(self) -> &'static str {
         match self {
             Self::Opencode => "opencode",

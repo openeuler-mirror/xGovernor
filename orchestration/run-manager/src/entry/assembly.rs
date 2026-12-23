@@ -20,6 +20,30 @@ use platform_sandbox::{
 };
 use serde_json::json;
 
+/// Resolve local settings without opening provider state or contacting a daemon.
+pub(super) fn validate_backend(descriptor: &BackendDescriptor) -> Result<Option<DockerConfig>> {
+    if descriptor.driver != "own" {
+        return Err("backend kind/driver is not supported by this distribution".into());
+    }
+    match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
+        (BackendKind::Worktree, None, None) => Ok(None),
+        (BackendKind::E2b, Some(e2b), None) if e2b.timeout_secs > 0 => Ok(None),
+        (BackendKind::E2b, Some(_), None) => Err("E2B timeout must be positive".into()),
+        (BackendKind::Docker, None, Some(settings)) => {
+            let mut config = DockerConfig::from_env_with_overrides(
+                settings.tool_user.as_deref(),
+                &settings.limits,
+            )
+            .map_err(docker_unavailable)?;
+            config.image = settings.image.clone();
+            config.socket = settings.socket.clone();
+            config.validate().map_err(docker_unavailable)?;
+            Ok(Some(config))
+        }
+        _ => Err("own backend requires matching configuration".into()),
+    }
+}
+
 pub(super) async fn assemble(
     descriptor: &BackendDescriptor,
     identity: &SolverIdentity,
@@ -32,34 +56,23 @@ pub(super) async fn assemble(
     local: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionBackend>> {
     let policy = run_config.network_policy;
-    if descriptor.driver != "own" {
-        return Err("backend kind/driver is not supported by this distribution".into());
-    }
-    match (descriptor.kind, &descriptor.e2b, &descriptor.docker) {
-        (BackendKind::E2b, Some(e2b), None) => {
-            if e2b.timeout_secs == 0 {
-                return Err("E2B timeout must be positive".into());
-            }
-        }
-        (BackendKind::Docker, None, Some(_)) => {}
-        (BackendKind::Worktree, None, None) if local.is_some() => {
-            if policy == NetworkPolicy::Offline {
-                return Err(RunError::new(
-                    RunErrorCode::CapabilityMismatch,
-                    "worktree does not support offline execution",
-                )
-                .into());
-            }
-        }
-        (BackendKind::Worktree, None, None) => {
+    let docker = validate_backend(descriptor)?;
+    if descriptor.kind == BackendKind::Worktree {
+        if local.is_none() {
             return Err(RunError::new(
                 RunErrorCode::BackendUnavailable,
                 "worktree requires a local Git checkout",
             )
             .into());
         }
-        _ => return Err("own backend requires matching configuration".into()),
-    };
+        if policy == NetworkPolicy::Offline {
+            return Err(RunError::new(
+                RunErrorCode::CapabilityMismatch,
+                "worktree does not support offline execution",
+            )
+            .into());
+        }
+    }
     let llm = None;
     let ledger = Arc::new(SqliteProviderInstanceLedger::open_with_deployment_quota(
         &directory.join("platform.sqlite"),
@@ -68,8 +81,7 @@ pub(super) async fn assemble(
     )?);
     let runtime = solver::runtime(
         identity,
-        (resolve_files && matches!(descriptor.kind, BackendKind::E2b | BackendKind::Worktree))
-            .then_some(directory),
+        (resolve_files && identity.kind.uses_run_directory(descriptor.kind)).then_some(directory),
         &config.limits,
         Some(run_config),
     );
@@ -152,15 +164,7 @@ pub(super) async fn assemble(
         )?;
         (own, manager)
     } else {
-        let settings = descriptor
-            .docker
-            .as_ref()
-            .expect("Docker configuration validated");
-        let mut config =
-            DockerConfig::from_env_with_overrides(settings.tool_user.as_deref(), &settings.limits)
-                .map_err(docker_unavailable)?;
-        config.image = settings.image.clone();
-        config.socket = settings.socket.clone();
+        let mut config = docker.expect("Docker configuration validated");
         config.deployment = format!("xg-go-{}", context.run_id);
         config.state_dir = directory.join("docker-state");
         config.limits.snapshot_enabled = true;
@@ -342,11 +346,8 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 Ok(None) => {}
                 Err(error) => results.push(json!({"run_id": id, "error": error.to_string()})),
             }
-            if let Some((Some(BackendKind::E2b), identity)) = &recorded {
-                if identity
-                    .as_ref()
-                    .is_none_or(|identity| identity.kind == SolverAgentKind::Opencode)
-                {
+            if let Some((Some(kind), _)) = &recorded {
+                if local_solver.kind.uses_run_directory(*kind) {
                     let cleanup = (|| {
                         let Some(_lock) = orchestration_backend_own::lock_run(&path)? else {
                             return Ok(0);

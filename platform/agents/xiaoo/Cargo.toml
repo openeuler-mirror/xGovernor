@@ -19,6 +19,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 tokio-util.workspace = true
 toml.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
