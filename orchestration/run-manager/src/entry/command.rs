@@ -255,15 +255,6 @@ impl Command {
             }
         }
         if let Some(preset) = options["preset"].as_str() {
-            if algorithm
-                .or(hint)
-                .or_else(|| fields.get("algorithm")?.as_str())
-                .or_else(|| fields.get("config")?["algorithm"]["namespace"].as_str())
-                .unwrap_or("mcts")
-                != "mcts"
-            {
-                return Err(invalid("--preset applies only to MCTS"));
-            }
             if parameters.insert("preset".into(), json!(preset)).is_some() {
                 return Err(invalid("repeated algorithm parameter preset"));
             }

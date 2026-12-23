@@ -9,13 +9,18 @@ const WORKER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 fn python(
     path: &Path,
     mode: &str,
+    algorithms: &[String],
     search_path: impl AsRef<std::ffi::OsStr>,
     errors: &mut Vec<String>,
 ) {
     let mut command = Command::new(path);
     command.env_clear().env("PATH", search_path);
     let probe = include_str!("../distribution/preflight.py");
-    match command.args(["-IB", "-c", probe, mode]).output() {
+    match command
+        .args(["-IB", "-c", probe, mode])
+        .args(algorithms)
+        .output()
+    {
         Ok(out) if !out.stdout.is_empty() => {
             let text = String::from_utf8_lossy(&out.stdout);
             if out.status.success() {
@@ -59,6 +64,44 @@ fn git(path: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
+fn check_algorithms(config: &Configuration, errors: &mut Vec<String>) -> Vec<String> {
+    use orchestration_contract::CATALOG;
+    let default = config.default_algorithm();
+    println!("Default algorithm: {default}");
+    let mut names =
+        orchestration_run_manager::config::installed_algorithms(config).unwrap_or_else(|e| {
+            errors.push(format!("Cannot list installed algorithms: {e}"));
+            Vec::new()
+        });
+    names.push(default.into());
+    if config
+        .package_directory
+        .as_ref()
+        .is_some_and(|dir| dir.join("distribution.json").is_file())
+    {
+        names.extend(CATALOG.algorithms.keys().cloned());
+    }
+    names.sort();
+    names.dedup();
+    let mut managed = Vec::new();
+    for name in names {
+        if !config.algorithm_entry(&name).is_ok_and(|p| p.is_file()) {
+            errors.push(format!("{name}: missing or invalid algorithm entry"));
+        }
+        if CATALOG.algorithms.contains_key(&name) {
+            if let Err(e) = entry::command::Command::parse("check", false)
+                .and_then(|command| command.request(config, Some(&name)))
+            {
+                errors.push(format!("{name}: {e}"));
+            }
+            managed.push(name);
+        } else {
+            println!("{name}: external plugin, entry check only");
+        }
+    }
+    managed
+}
+
 pub async fn run(path: &Path) -> Result<()> {
     let mut errors = Vec::new();
     match Configuration::load(path) {
@@ -67,12 +110,11 @@ pub async fn run(path: &Path) -> Result<()> {
             path.display()
         )),
         Ok(config) => {
-            if !config.algorithm_entry("mcts")?.is_file() {
-                errors.push("Missing MCTS entry. Check algorithms_dir or reinstall xg-go.".into());
-            }
+            let managed = check_algorithms(&config, &mut errors);
             python(
                 &config.python_executable,
                 "runtime",
+                &managed,
                 WORKER_PATH,
                 &mut errors,
             );
@@ -81,7 +123,13 @@ pub async fn run(path: &Path) -> Result<()> {
                     (BackendKind::Worktree, None, None) => {
                         let mode = b.worktree_isolation().expect("worktree backend");
                         let (interpreter, search_path) = mode.python_environment();
-                        python(Path::new(interpreter), "worktree", search_path, &mut errors);
+                        python(
+                            Path::new(interpreter),
+                            "worktree",
+                            &[],
+                            search_path,
+                            &mut errors,
+                        );
                         if let Err(e) = config.check_worktree(b) {
                             errors.push(e.to_string());
                         }
@@ -133,5 +181,44 @@ pub async fn run(path: &Path) -> Result<()> {
     if !errors.is_empty() {
         return Err("Fix the reported dependencies and run xg-go check again.".into());
     }
+    Ok(())
+}
+
+#[test]
+fn checks_the_default_and_installed_plugins_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for name in ["bon", "external"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("__main__.py"), "raise SystemExit(1)")?;
+    }
+    let config = serde_json::from_value(serde_json::json!({
+        "runs_dir":"runs", "algorithms_dir":root.path(), "algorithm":"missing",
+        "algorithm_parameters":{"bon":{"n":0}, "external":{"custom":42}}
+    }))?;
+    let mut errors = vec![];
+    assert_eq!(check_algorithms(&config, &mut errors), ["bon"]);
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|e| e.starts_with("bon:")));
+    assert!(errors.iter().any(|e| e.starts_with("missing:")));
+    Ok(())
+}
+
+#[test]
+fn discovery_failure_still_checks_the_default_algorithm() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let resources = root.path().join("common/resources");
+    std::fs::create_dir_all(&resources)?;
+    std::fs::write(resources.join("catalog.json"), "{}")?;
+    std::fs::create_dir(root.path().join("bon"))?;
+    std::fs::write(root.path().join("bon/__main__.py"), "")?;
+    let config = serde_json::from_value(serde_json::json!({
+        "runs_dir":"runs", "algorithms_dir":root.path(), "algorithm":"bon",
+        "python_executable":root.path().join("missing-python")
+    }))?;
+    let mut errors = Vec::new();
+    assert_eq!(check_algorithms(&config, &mut errors), ["bon"]);
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|e| e.starts_with("bon:")));
     Ok(())
 }

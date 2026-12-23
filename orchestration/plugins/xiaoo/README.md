@@ -20,4 +20,4 @@
 
 缺失子模块和工作区上传的确认流程见 [MCP 确认说明](../../mcp/README.md)。
 
-MCTS 可用 `--prompt-profile NAME` 选择配置中的提示词，或在 MCP 请求中指定 `prompt_profile`。确认时保留名称，不传模板正文。
+MCTS 和 BoN 都可用 `--prompt-profile NAME` 选择配置中的提示词，或在 MCP 请求中指定 `prompt_profile`。确认时保留名称，不传模板正文。

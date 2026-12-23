@@ -136,6 +136,12 @@ pub struct McpEntry {
 
 #[async_trait]
 impl RunClient for McpEntry {
+    fn default_algorithm(&self) -> &str {
+        self.config.default_algorithm()
+    }
+    fn installed_algorithms(&self) -> Vec<String> {
+        orchestration_run_manager::config::installed_algorithms(&self.config).unwrap_or_default()
+    }
     fn local_runs_dir(&self) -> Option<&std::path::Path> {
         Some(&self.config.runs_dir)
     }
@@ -199,4 +205,37 @@ impl RunClient for McpEntry {
             .list_runs(request)
             .map_err(public_error)
     }
+}
+
+#[tokio::test]
+async fn tools_list_reflects_the_deployment_and_discovered_capabilities() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let config = serde_json::from_value(serde_json::json!({
+        "runs_dir": root.join("runs"), "algorithms_dir": root, "algorithm":"bon"
+    }))?;
+    for name in ["bon", "mcts"] {
+        std::fs::create_dir(root.join(name))?;
+        std::fs::write(root.join(name).join("__main__.py"), "")?;
+    }
+    let service = Service {
+        manager: orchestration_run_manager::RunManager::open(&root.join("runs"), vec![])?,
+        configuration: root.join("config.json"),
+        executable: root.join("xg-go"),
+    };
+    let result = orchestration_mcp::McpServer::new(McpEntry { service, config })
+        .handle(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let tool = result["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "xg_go_command")
+        .unwrap();
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("Default algorithm: bon"));
+    assert!(description.contains("preset=false") && description.contains("preset=true"));
+    assert!(tool["inputSchema"]["properties"].get("algorithm").is_none());
+    Ok(())
 }

@@ -2,6 +2,8 @@
 (function (root) {
   "use strict";
 
+  const replay = root.Replay || require("./replay.js");
+
   function readTurnTraces(record, { node_id, round, attempt, through_seq = Infinity }) {
     const bindings = new Map();
     const availability = new Map();
@@ -11,7 +13,7 @@
       const { namespace, name, version, data } = event.payload ?? {};
       if (version !== "1" || typeof data?.job_id !== "string") continue;
       const { job_id } = data;
-      if (namespace === "mcts" && name === "turn_binding" &&
+      if (replay.display(namespace) && name === "turn_binding" &&
           data.node_id === node_id && (round === undefined || data.round === round) &&
           (attempt === undefined || data.attempt === attempt)) {
         if (!bindings.has(job_id)) bindings.set(job_id, { job_id, attempt: data.attempt });

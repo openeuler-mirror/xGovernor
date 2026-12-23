@@ -26,6 +26,19 @@ Linux 默认启用 [worktree 命令隔离](configuration.md#worktree-命令隔�
 
 如果启动或任务加载失败并提示缺少 Python 模块，先核对报错中的解释器路径，再用同一配置执行 `xg-go check`。例如缺少 `_sqlite3` 时，请换用支持 SQLite 的 Python 并重新安装 xg-go。已取得运行 ID 时，可用 `xg-go result RUN_ID` 查看失败原因。
 
+### 选择求解算法
+
+希望各路从同一份代码独立尝试、使用同一份脚本评分时，选 BoN（Best-of-N）。希望根据上一轮结果继续改进时，选 MCTS。用 `xg-go algorithms` 列出已安装的算法。
+
+```bash
+xg-go run -a bon --param n=6 --param max_concurrent=3 -- "修复导入失败"
+xg-go run -a mcts --preset Low -- "修复导入失败"
+```
+
+BoN 默认独立尝试 6 次，同时最多处理 3 个候选。单路失败消耗一次机会，提前得到满分也会继续。相同补丁会在终选时去重。所有实测都得零分时仍会选出一个结果，请查看验证报告再决定是否采用。没有可用实测时，运行失败。
+
+两种算法都默认跟随进度。回放时，BoN 的候选在根节点下并列展示。未指定算法时，使用[部署默认值](configuration.md#算法默认参数)，初次安装为 MCTS。
+
 ### 使用外置输入和工具链
 
 在 `config.json` 的 [worktree 配置](configuration.md#worktree-命令隔离)中填写需要只读访问的路径。下面是 `backends` 数组中的一项。按需删减，把路径换成本机实际位置，再运行 `xg-go check`。
@@ -94,7 +107,7 @@ rpmbuild --define "_tmppath $TMPDIR" --define "_topdir $HOME/build" -bp package.
    /xg-go 修复读取空文件时的解析错误，并补一个回归用例
    ```
 
-   按提示选择[搜索档次](#搜索档次)。任务开始后，对话里会显示运行编号和进度。
+   也可以用 `/bon` 或 `/mcts` 指定算法。仅 MCTS 需要选择[搜索档次](#搜索档次)。任务开始后，对话里会显示运行编号和进度。
 
 2. 中途停止查看后，在对话里用原编号查当前进度。
 
@@ -142,7 +155,7 @@ OpenCode 在工具进度区更新搜索树。xiaoO 按页追加事件，支持 M
 
 ### 取回未评分的候选
 
-如果 MCTS 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
+如果 MCTS 或 BoN 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
 
 ```sh
 xg-go export RUN_ID --pending root/c1 --output candidate.json
@@ -197,13 +210,13 @@ Uninitialized submodules:
 
 用 `--agent opencode` 或 `--agent xiaoo` 选择本次任务的 Agent，也可以和 `--request` 一起用。
 
-在 OpenCode 中，先切换模型和变体，再提交 `/mcts <目标>` 或 `/xg-go <目标>`。插件会把提交消息实际使用的提供商、模型和可选变体保存到本次运行中。为[角色指定模型](configuration.md#算法默认参数)时，该角色的设置优先。运行中切换模型只影响下次提交。xg-go 在执行机器上按提供商读取凭据，启动请求只携带模型标识。直接使用 CLI 且未指定模型时，仍沿用 OpenCode 的默认模型。
+在 OpenCode 中，先切换模型和变体，再提交 `/bon <目标>`、`/mcts <目标>` 或 `/xg-go <目标>`。插件会把提交消息实际使用的提供商、模型和可选变体保存到本次运行中。为[角色指定模型](configuration.md#算法默认参数)时，该角色的设置优先。运行中切换模型只影响下次提交。xg-go 在执行机器上按提供商读取凭据，启动请求只携带模型标识。直接使用 CLI 且未指定模型时，仍沿用 OpenCode 的默认模型。
 
 用 `--repo PATH` 指定另一个仓库。
 
 ### 搜索档次
 
-想快点看结果就选 Low，想多试几种改法就选 High，不指定档次时用默认设置。
+使用 MCTS 时，想快点看结果就选 Low，想多试几种改法就选 High，不指定档次时用默认设置。
 
 ```bash
 xg-go run '修复读取空文件时的解析错误' --preset Low
@@ -213,7 +226,7 @@ xg-go run '修复读取空文件时的解析错误' --preset Low
 
 异步调度每次预留一组子节点，消耗一次展开预算。空闲槽优先执行排队任务，再选择最浅的可展开节点，同层按 UCT 路径排序。向更深层展开前，给仍在运行的浅层节点各留一次展开机会。High 收到新验证版本后暂停派发，等在途任务结束并完成最新版全树重测，再继续执行原队列。
 
-新安装的 xg-go 默认开启满分早停，Agent 和 CLI 共用该设置。默认阈值为 3，要求一个 Solver 父节点和它的至少两个直接子节点都得 1.0。初始根节点不计入，父、子、孙各得 1.0 也不满足该条件。用 `--param early_stop_patience=2` 可改为父节点和一个直接子节点满分，设为 1 时单个 Solver 满分即可。用 `--param early_stop=false` 可单次关闭。升级保留原有配置，旧配置可按[算法默认参数](configuration.md#算法默认参数)开启。
+新安装的 xg-go 为 MCTS 默认开启满分早停，Agent 和 CLI 共用该设置。默认阈值为 3，要求一个 Solver 父节点和它的至少两个直接子节点都得 1.0。初始根节点不计入，父、子、孙各得 1.0 也不满足该条件。用 `--param early_stop_patience=2` 可改为父节点和一个直接子节点满分，设为 1 时单个 Solver 满分即可。用 `--param early_stop=false` 可单次关闭。升级保留原有配置，旧配置可按[算法默认参数](configuration.md#算法默认参数)开启。
 
 批次模式在两批之间检查早停，异步模式在节点完成和 Author 空闲后检查。评分必须来自最新 Oracle，且 Author 没有待合并、待处理的反馈或进行中的更新。Challenge 和版本重测优先。异步早停会清空队列、请求取消其余 Solver 和评分任务，等任务结束和分支释放后，从全树已接纳的合格满分节点中选点。宿主无法取消时等待自然结束，丢弃迟到结果。Author 更新失败后，本次运行不再触发满分早停。
 

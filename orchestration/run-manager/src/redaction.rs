@@ -286,13 +286,16 @@ pub(crate) fn excerpt(event: &mut EventPayload) {
     else {
         return;
     };
-    let fields: &[&str] = match (namespace.as_str(), name.as_str()) {
-        ("agent", "turn_step") => &["tool", "args_excerpt", "output_excerpt", "text_excerpt"],
-        ("mcts", "author_round") => &["reason", "revision_diff"],
-        ("mcts", "branch_message") => &["summary", "query"],
-        ("mcts", "evaluation") => &["feedback"],
-        ("mcts", "retry") => &["reason"],
-        ("mcts", "turn_failed") => &["reason", "partial_output"],
+    let managed = orchestration_contract::algorithm(namespace).is_some();
+    let fields: &[&str] = match name.as_str() {
+        "turn_step" if namespace == "agent" => {
+            &["tool", "args_excerpt", "output_excerpt", "text_excerpt"]
+        }
+        "author_round" if managed => &["reason", "revision_diff"],
+        "branch_message" if managed => &["summary", "query"],
+        "evaluation" if managed => &["feedback"],
+        "retry" if managed => &["reason"],
+        "turn_failed" if managed => &["reason", "partial_output"],
         _ => return,
     };
     let limit = Limits::mcts_detail_max_bytes();

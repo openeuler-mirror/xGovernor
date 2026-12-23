@@ -2,9 +2,21 @@
 
 `orchestration-mcp` 通过经典 MCP JSON-RPC stdio 暴露 `run_status`、`run_cancel`、`run_result`、`run_follow`、`xg_go_command` 和 `run_list`。它本身不包含运行引擎或存储。CLI 的 `xg-go mcp` 入口构造 `McpServer::new(client)`，并在带缓冲的 stdin 和 stdout 上调用 `serve`；诊断输出一律写到 stderr。
 
-使用 `xg_go_command` 发起运行，在 `command` 中传入目标描述与选项。启动请求还接受 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters` 和 `source_session`。
+使用 `xg_go_command` 发起运行，在 `command` 中传入目标描述与选项。启动请求还接受 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters`、`prompt_profile` 和 `source_session`。
 
-通用 MCTS 按顺序由 `command` 中的目标、`config.algorithm.parameters.task.arguments.goal` 和 `content` 拼接最终目标：跳过空段落，对完全重复的段落仅保留首次出现的那一份，其余段落之间用空行连接。
+`tools/list` 的命令说明列出当前默认算法和已发现的算法能力。用 `command` 中的 `--algorithm` 指定算法。只有支持 `preset` 的算法才询问档次。BoN 与 MCTS 都默认跟随进度。
+
+```json
+{
+  "command": "--algorithm bon -- 修复导入失败",
+  "algorithm_parameters": {"n": 6, "max_concurrent": 3},
+  "prompt_profile": "team"
+}
+```
+
+`prompt_profile` 是部署中已有的模板名称，等价于 `--prompt-profile team`。只选一种写法，使用内置模板时省略。确认和重试时保留原算法、参数、模板名称和 `start_key`。
+
+两种算法的通用任务都按顺序由 `command` 中的目标、`config.algorithm.parameters.task.arguments.goal` 和 `content` 拼接最终目标：跳过空段落，对完全重复的段落仅保留首次出现的那一份，其余段落之间用空行连接。
 
 选择 MCTS 档次本身并不授权上传。本机 Git worktree 通常不需要工作区确认。遇到 `confirmation_required` 时，向用户展示预览并妥善保管 `confirm_token`（勿泄露）：
 

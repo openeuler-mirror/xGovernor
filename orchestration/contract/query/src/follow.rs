@@ -421,7 +421,7 @@ impl Follow {
                 name,
                 data,
                 ..
-            } if namespace == "mcts" => {
+            } if orchestration_contract::algorithm(&namespace).is_some() => {
                 if let Some(tokens) = data["tokens"].as_u64() {
                     self.tokens = Some(self.tokens.unwrap_or(0).max(tokens));
                 }

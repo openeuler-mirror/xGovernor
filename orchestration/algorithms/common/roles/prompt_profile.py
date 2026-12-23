@@ -4,11 +4,9 @@ import json
 from pathlib import Path
 
 from xgovernor_algorithm_common.bridge.launch_spec import resolve_profile_source
+from xgovernor_algorithm_common.catalog import PROFILE_ROLES
 from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.host_client import RenderedPrompt
-
-
-CUSTOM_ROLES = ("author-init", "author-step", "solver-init", "solver-step", "submission-selector")
 
 
 def render_template(role, template, values, *, turn=False):
@@ -43,13 +41,17 @@ def render_template(role, template, values, *, turn=False):
 
 
 def validate_snapshot(profile):
+    name = profile["name"]
+    if (not isinstance(name, str) or not 1 <= len(name) <= 128
+            or any(c.isspace() or ord(c) < 32 or 127 <= ord(c) < 160 for c in name)):
+        raise ValueError("invalid prompt profile name")
     templates = profile["templates"]
     turns = profile.get("turn_templates", {})
     if not templates and not turns:
         raise ValueError("empty prompt profile")
     for layer, turn in ((templates, False), (turns, True)):
         for role, text in layer.items():
-            if role not in CUSTOM_ROLES or (turn and role == "submission-selector"):
+            if role not in PROFILE_ROLES or (turn and not PROFILE_ROLES[role]):
                 raise ValueError("unsupported prompt role")
             if not text.strip() or "\0" in text:
                 raise ValueError(f"{role}: empty or invalid prompt")

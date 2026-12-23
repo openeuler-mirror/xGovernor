@@ -1,6 +1,6 @@
 ---
 name: xg-go
-description: Use xg-go for Git changes with several viable approaches and a test or script to compare them, or when the user explicitly requests xg-go or an installed algorithm. If an explicit request clearly needs no code changes, explain why in one line and answer directly. Run that task only if explicitly asked again in a later turn. Installed algorithms are @ALGORITHMS@.
+description: Use xg-go for Git changes with several viable approaches and a test or script to compare them, or when the user explicitly requests xg-go or an installed algorithm. If an explicit request clearly needs no code changes, explain why in one line and answer directly. Run that task only if explicitly asked again in a later turn. Installed algorithms are @ALGORITHMS@. Trigger phrases include @TRIGGERS@.
 ---
 
 Use xg-go for a Git coding task with multiple viable approaches and a test or
@@ -14,9 +14,9 @@ the goal clearly needs no code changes, give a one-line reason why search is
 unnecessary and answer directly. Start that goal only if the user explicitly
 asks again in a later turn.
 
-Before a new MCTS run (including the default algorithm), ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
+Read the default and capabilities from the xg_go_command description. Only for preset=true on the selected algorithm, ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
 
-If the user selects an MCTS prompt profile, keep `--prompt-profile NAME` before any `--` separator or set the structured MCP field `prompt_profile` once. Preserve the name on confirmation and retries. Never inline templates. Omit the field for default prompts. The Custom search preset does not select a profile.
+If prompt_profile=true and the user requests a profile, keep `--prompt-profile NAME` before any `--` separator or set the structured MCP field `prompt_profile` once. Keep the same algorithm, parameters, profile and start_key on confirmation and retries. Never inline templates. Omit the field for default prompts. The Custom search preset does not select a profile.
 
 Pass the user's command to `xg_go_command` in the `command` field.
 Use `GOAL [--algorithm NAME] [--preset LEVEL] [--prompt-profile NAME] [--param KEY=VALUE]...`.
@@ -35,7 +35,7 @@ cancel RUN_ID [--reason TEXT]
 list [--limit N] [--cursor C]
 ```
 
-To pass structured values, add `start_key`, `content`, `code_source`, `config`, `algorithm_parameters` or `source_session` alongside `command`. Reuse the same key if acceptance is uncertain. Show the returned run ID. Follow MCTS by default unless the user asks to detach. Follow other algorithms on explicit request.
+To pass structured values, add `start_key`, `content`, `code_source`, `config`, `algorithm_parameters` or `source_session` alongside `command`. Reuse the same key if acceptance is uncertain. Show the returned run ID. Follow immediately if auto_follow=true unless the user asks to detach. Otherwise follow on explicit request.
 Set `after_sequence` to zero on acceptance or omit it for a reconnect snapshot.
 In OpenCode, call `xg_go_live_follow` once per attachment, directly or as `tools.xg_go_live_follow` inside `execute`.
 It streams progress until terminal or detach. If unavailable or interrupted by an error, report the run ID and the error.
@@ -52,11 +52,10 @@ Runs started from a terminal continue in the background after the caller exits.
 Acceptance means the run has been received. The OpenCode plugin passes the model
 and optional variant from the initiating message and reuses them on confirmation retries.
 
-The installed algorithms are @ALGORITHMS@. Trigger phrases include @TRIGGERS@.
 When starting a run for an explicitly requested algorithm, follow the confirmation
 workflow above and include `--algorithm NAME` in `command`. Use
 `algorithm_parameters` for structured overrides. With no selection,
-the tool uses MCTS. A full `config.algorithm` carries its own namespace,
+the tool uses its advertised default. A full `config.algorithm` carries its own namespace,
 version, schema and parameters. Any top-level selection or parameters supplied
 alongside it must agree. An unavailable algorithm is rejected before acceptance.
 

@@ -1,0 +1,22 @@
+{
+  "profile_roles": {
+    "author-init": true, "author-step": true, "solver-init": true, "solver-step": true,
+    "submission-selector": false
+  },
+  "algorithms": {
+    "mcts": {
+      "package": "xgovernor_mcts", "module": "xgovernor_mcts.bridge.managed",
+      "version": "1", "schema": "urn:xgovernor:mcts:run-config:1", "events": "urn:xgovernor:mcts:events:1",
+      "budget": "iterations", "prompt_profile": true, "preset": true, "auto_follow": true,
+      "display": "tree", "triggers": ["MCTS", "蒙特卡洛树搜索"],
+      "roles": ["author-init", "author-step", "solver-init", "solver-step", "submission-selector", "memory-merge", "fork-judge"]
+    },
+    "bon": {
+      "package": "xgovernor_bon", "module": "xgovernor_bon.managed",
+      "version": "1", "schema": "urn:xgovernor:bon:run-config:1", "events": "urn:xgovernor:bon:events:1",
+      "budget": "samples", "prompt_profile": true, "preset": false, "auto_follow": true,
+      "display": "flat", "triggers": ["BoN", "Best-of-N", "独立采样"],
+      "roles": ["author-init", "solver-init", "submission-selector"]
+    }
+  }
+}

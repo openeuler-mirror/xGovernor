@@ -37,7 +37,7 @@ xg-go --config ./config.json list
 
 ## 调整搜索档次
 
-默认算法 MCTS 会尝试多种改法，再比较得分。[档次](#搜索档次和参数)决定试几轮、同时试几种。
+MCTS 会尝试多种改法，再比较得分。[档次](#搜索档次和参数)决定试几轮、同时试几种。
 
 1. 在 `config.json` 中把默认档次改为 Medium，最多同时试两种改法。
 
@@ -62,7 +62,7 @@ xg-go --config ./config.json list
 
    看到运行编号后，终端会显示[任务进度](usage.md#实时跟随)。
 
-在对话里，Agent 会先问你选哪一档。如果你已指定档次、给出搜索参数或要求用默认配置，Agent 就按你的选择执行。
+在对话里使用 MCTS 时，Agent 会先问你选哪一档。如果你已指定档次、给出搜索参数或要求用默认配置，Agent 就按你的选择执行。
 
 ## 在 E2B 上运行
 
@@ -170,6 +170,7 @@ xg-go reap
 | 字段 | 默认值或要求 |
 | --- | --- |
 | `runs_dir` | 必填。安装目录下的 `runs`，存放运行记录和补丁。只允许自己访问。 |
+| `algorithm` | 默认用 `mcts`。可改为 `bon` 或其他已安装的算法名。 |
 | `algorithms_dir` | 必填。安装目录下的 `algorithms`，每个算法的入口是 `<算法名>/__main__.py`。 |
 | `package_directory` | 注册插件时用。安装器填入包含 `plugins/` 和 `skills/` 的安装目录，省略时为空。 |
 | `python_executable` | 安装器写入自带虚拟环境的 Python 路径。省略时用 `python3`。 |
@@ -224,17 +225,32 @@ xg-go reap
 xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 ```
 
-未指定 Profile 时沿用 generic。Profile 只改变 MCTS 的提示词，和搜索档次 `--preset Custom` 相互独立。MCP 结构化请求使用 `"prompt_profile": "strict"`，也可在请求文件的 `config.algorithm.parameters.prompt_profile` 中指定名称。只选一种方式，不能内联模板。
+未指定 Profile 时沿用 generic。MCTS 和 BoN 都可以选择 Profile。名称为 1 至 128 个字符，不含空白和控制字符。Profile 只改变提示词，和 MCTS 搜索档次 `--preset Custom` 相互独立。MCP 结构化请求使用 `"prompt_profile": "strict"`，也可在请求文件的 `config.algorithm.parameters.prompt_profile` 中指定名称。只选一种方式，不能内联模板。
 
 单文件最多 64 KiB，所有模板合计最多 256 KiB。请求和确认回执只记录名称、覆盖列表和 SHA-256 摘要。确认前修改模板需要重新确认。启动时将正文冻结到运行私有文件 `prompt-profile.json`，后续修改只影响新任务。最终提示词会发送给模型，请勿写入密钥。选择器的 `SELECTED: candidate_XX` 输出要求由框架追加。
 
 ### 算法默认参数
 
-`--algorithm` 指定算法，默认用 MCTS。只读取所选算法的参数。
+单次指定的算法优先，其次是配置文件顶层的 `algorithm`，省略时用 `mcts`。只读取所选算法的参数。选择未安装的算法会报错。命令行和请求文件同时指定算法时，名称必须一致。
+
+要把默认算法换成 BoN，在 `config.json` 中合并以下字段。原来的 `algorithm_parameters.mcts` 可以保留。
+
+```json
+{
+  "algorithm": "bon",
+  "algorithm_parameters": {
+    "bon": {"n": 6, "max_concurrent": 3}
+  }
+}
+```
+
+`n` 是从干净根目录独立求解的次数，默认 6，最少 1。`max_concurrent` 是单次运行的在途候选上限，默认 3，须为正整数，同时最多处理 `n` 个。等待评分和释放分支也占用名额。出题单独进行。BoN 不接受档次、早停和树搜索策略参数。
+
+BoN 的 `roles` 只允许设置 `author-init`、`solver-init` 和 `submission-selector`。可以复用包含后续轮次模板的完整 Profile，只有实际调用的角色会用到模板。每次运行单独指定 `prompt_profile`，不能放进部署默认参数。
 
 同一项设置，本次命令或请求文件优先，其次是配置文件，最后才用内置值。在同一处既选了档次又指定了单项参数时，以单项参数为准。
 
-新安装的 xg-go 默认开启满分早停。[默认阈值 3](usage.md#搜索档次) 要求一个 Solver 父节点和至少两个直接子节点在最新 Oracle 下都得 1.0。四个档次都继承此设置。升级保留原配置，缺少 `early_stop` 时仍关闭早停。要开启，在 `algorithm_parameters.mcts` 中加入[示例](#调整搜索档次)里的 `early_stop` 和 `early_stop_patience`，并按[配置生效时点](#配置生效时点)重启使用该配置的助手或 MCP 服务。
+新安装的 xg-go 为 MCTS 默认开启满分早停。[默认阈值 3](usage.md#搜索档次) 要求一个 Solver 父节点和至少两个直接子节点在最新 Oracle 下都得 1.0。四个档次都继承此设置。升级保留原配置，缺少 `early_stop` 时仍关闭早停。要开启，在 `algorithm_parameters.mcts` 中加入[示例](#调整搜索档次)里的 `early_stop` 和 `early_stop_patience`，并按[配置生效时点](#配置生效时点)重启使用该配置的助手或 MCP 服务。
 
 要给某个角色指定模型，在 `algorithm_parameters.mcts.roles` 下填写角色名。例如，以下配置只指定求解者第一轮使用的模型。把示例值换成 Agent 提供的选项。无需指定推理档时，删掉 `reasoning`。
 
@@ -247,7 +263,7 @@ xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 }
 ```
 
-可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
+MCTS 可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
 
 #### 搜索档次和参数
 
@@ -362,7 +378,7 @@ xg-go 仍会启用快照。`export_max_bytes` 是独立的顶层交付限制，�
 
 ### 任务与网络
 
-MCTS 只接受 `generic` 任务，默认允许联网。
+MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 
 **修改 tasks.generic 的默认网络策略**
 

@@ -6,6 +6,7 @@ pub mod result;
 
 pub use self::json::UniqueJson;
 use async_trait::async_trait;
+pub use orchestration_contract::algorithm;
 use orchestration_contract::{execution::Failure, run::*};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -39,6 +40,12 @@ impl RunAction {
 /// Errors must be safe for display to the invoking agent.
 #[async_trait]
 pub trait RunClient: Send + Sync {
+    fn default_algorithm(&self) -> &str {
+        orchestration_contract::DEFAULT_ALGORITHM
+    }
+    fn installed_algorithms(&self) -> Vec<String> {
+        vec![]
+    }
     /// Only local callers can use filesystem paths and the local result command.
     fn local_runs_dir(&self) -> Option<&std::path::Path> {
         None
@@ -119,9 +126,9 @@ fn build_start_schema() -> Value {
         });
     config["properties"]["algorithm"]["description"] =
         json!("Full algorithm configuration. If supplied with --algorithm or algorithm_parameters, the corresponding values must agree.");
-    schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to mcts if config.algorithm is also omitted."});
-    schema["properties"]["prompt_profile"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Configured MCTS prompt profile name. Equivalent to --prompt-profile NAME; omit to use generic prompts."});
-    schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. For MCTS these override the default parameters."});
+    schema["properties"]["algorithm"] = json!({"type": "string", "description": "Installed algorithm name. Defaults to the configured algorithm, then mcts."});
+    schema["properties"]["prompt_profile"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Configured prompt profile name. Equivalent to --prompt-profile NAME; omit to use generic prompts."});
+    schema["properties"]["algorithm_parameters"] = json!({"type": "object", "description": "Algorithm-specific parameters. Overrides the selected algorithm defaults."});
     fn close_objects(schema: &mut Value) {
         if let Some(object) = schema.as_object_mut() {
             if object.get("properties").is_some_and(Value::is_object) {
@@ -191,7 +198,7 @@ pub fn client_error(error: String) -> RunError {
 }
 
 pub fn auto_follow(algorithm: &str) -> bool {
-    algorithm == "mcts"
+    orchestration_contract::algorithm(algorithm).is_some_and(|s| s.auto_follow)
 }
 
 #[derive(Serialize)]

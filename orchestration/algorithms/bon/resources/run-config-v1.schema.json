@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:xgovernor:bon:run-config:1",
+  "type": "object",
+  "required": ["n", "max_concurrent", "task"],
+  "properties": {
+    "n": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615, "default": 6},
+    "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},
+    "selection_max_candidates": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/selection_max_candidates"},
+    "prompt_profile": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/prompt_profile"},
+    "roles": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/roles", "propertyNames": {"$ref": "#/$defs/roleName"}},
+    "task": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/task"}
+  },
+  "additionalProperties": false
+}

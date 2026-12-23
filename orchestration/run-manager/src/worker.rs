@@ -1000,6 +1000,9 @@ impl<'a> Worker<'a> {
                         let receipt: InitializeResult = serde_json::from_value(value["result"].clone())?;
                         if initialized || receipt.api_version != API_VERSION || !receipt.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
                         if let Some(schema) = receipt.event_schema {
+                            if orchestration_contract::algorithm(&self.context().plugin_id).is_some_and(|s| s.events != schema) {
+                                return Err("algorithm event schema mismatch".into());
+                            }
                             event_schema = schema;
                         }
                         let start = StartParams {
@@ -1120,6 +1123,16 @@ impl<'a> Worker<'a> {
                     }
                     EventPayload::Extension { namespace, .. } if namespace != &event.plugin_id => {
                         return Err("extension namespace mismatch".into());
+                    }
+                    EventPayload::Extension {
+                        namespace,
+                        version,
+                        schema,
+                        ..
+                    } if orchestration_contract::algorithm(namespace)
+                        .is_some_and(|spec| spec.version != *version || spec.events != *schema) =>
+                    {
+                        return Err("extension schema mismatch".into());
                     }
                     _ => payload,
                 }
@@ -1276,7 +1289,9 @@ impl<'a> Worker<'a> {
                     return Err(format!("unknown field `{field}`").into());
                 }
                 let algorithm = &self.request.config.algorithm;
-                let roles = algorithm.parameters.get("roles").and_then(Value::as_object);
+                let roles = orchestration_contract::algorithm(&algorithm.namespace)
+                    .and_then(|_| algorithm.parameters.get("roles"))
+                    .and_then(Value::as_object);
                 let options = params["profile"].as_str().and_then(|profile| {
                     let selection = roles
                         .and_then(|r| r.get(profile))
@@ -1318,7 +1333,6 @@ impl<'a> Worker<'a> {
         }
         result
     }
-
 }
 
 mod jobs {

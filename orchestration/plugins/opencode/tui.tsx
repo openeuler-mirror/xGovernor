@@ -5,7 +5,7 @@ import Replay from "./replay.mjs"
 
 const cli = ["xg-go"]
 const exec = promisify(execFile)
-const statuses = { prepared: "就绪", running: "进行中", completed: "完成", cancelled: "已取消", failed: "失败" }
+const statuses = Replay.NODE_TEXT
 const extensions = new Set(["author_round", "expansion", "oracle", "node_stage", "evaluation", "branch_message", "turn_failed"])
 
 async function query(args, signal) {
@@ -19,7 +19,6 @@ const dashed = {
   topLeft: "╭", topRight: "╮", bottomLeft: "╰", bottomRight: "╯",
   horizontal: "┄", vertical: "┆", topT: "┬", bottomT: "┴", leftT: "├", rightT: "┤", cross: "┼",
 }
-const spinning = new Set(["running", "forking", "solving", "scoring", "retrying"])
 const bold = 1, underline = 8 // OpenTUI text attributes
 const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -44,7 +43,7 @@ function diagram(state) {
     const score = Replay.nodeScore(node)
     const version = score?.version?.split(":").pop()?.replace(/^oracle-/, "") ??
       (node.oracleRevision == null ? null : "v" + node.oracleRevision)
-    const active = spinning.has(node.status)
+    const active = Replay.nodeTone(node) === "running"
     const status = statuses[node.status] || Replay.STAGE_TEXT[node.status] || node.status
     const label = [status, score && "分数 " + Replay.formatNumber(score.value), version,
       selected.has(id) && "◆ 选中"].filter(Boolean).join(" · ")
@@ -96,7 +95,7 @@ function recordActivity(current, turns, event) {
     return Boolean(turn)
   }
   if (event.type !== "extension" || version !== "1" || typeof data?.job_id !== "string") return false
-  if (namespace === "mcts" && name === "turn_binding") {
+  if (Replay.display(namespace) && name === "turn_binding") {
     current.set(data.node_id, data.job_id)
     return true
   }
@@ -147,7 +146,7 @@ function nodeDetail(node, turn, runStatus, result, live) {
 }
 
 function Tree(props) {
-  const [mcts, setMcts] = createSignal()
+  const [visible, setVisible] = createSignal()
   const [graph, setGraph] = createSignal()
   const [inspectedId, setInspectedId] = createSignal()
   const [hoveredId, setHoveredId] = createSignal()
@@ -186,6 +185,8 @@ function Tree(props) {
     const current = new Map(), turns = new Map()
     setTrace({ current, turns })
     const state = Replay.project({ events: [] })
+    setVisible(undefined)
+    setGraph(undefined)
     const controller = new AbortController()
     let timer
     let cursor = 0
@@ -194,8 +195,10 @@ function Tree(props) {
         const page = await query(["status", id, "--after-sequence", String(cursor), "--limit", "128"], controller.signal)
         if (controller.signal.aborted) return
         if (cursor === 0) {
-          const matched = isMctsPage(id, page)
-          setMcts(matched)
+          const matched = props.collapsible ? page.run.run_id === id && Boolean(Replay.display(page.algorithm))
+            : isMctsPage(id, page)
+          setVisible(matched && Replay.display(page.algorithm))
+          state.algorithm = page.algorithm
           if (!matched) return
         }
         let traceChanged = false
@@ -205,7 +208,7 @@ function Tree(props) {
         if (traceChanged) setTrace({ current, turns })
         const events = page.events.filter(e => e.sequence > cursor &&
           (["node", "score", "selection"].includes(e.type) ||
-            (e.type === "extension" && e.payload.namespace === "mcts" && extensions.has(e.payload.name))))
+            (e.type === "extension" && e.payload.namespace === page.algorithm && extensions.has(e.payload.name))))
         Replay.projectEvents(state, events)
         cursor = page.next_sequence
         setError("")
@@ -239,7 +242,7 @@ function Tree(props) {
   })
   const tree = () => <box flexDirection="column" flexShrink={0}>
     <Show when={ended()} fallback={
-      <text fg={props.fg}>MCTS 树 · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
+      <text fg={props.fg}>{visible() === "flat" ? "并列候选" : "MCTS 树"} · {header()} · {props.id}{graph()?.cards.length && !inlineDetail() ? " · 点击节点查看详情" : ""}</text>
     }>
       <box onMouseDown={event => { if (event.button === 0) setExpanded(current => !current) }}>
         <text fg={props.fg}>{summary()}{expanded() ? " · 点击收起" : " · 点击展开回溯"}</text>
@@ -275,13 +278,13 @@ function Tree(props) {
       </Show>
     </Show>
   </box>
-  return <Show when={mcts() || !props.collapsible || props.active}>
+  return <Show when={visible() || !props.collapsible || props.active}>
     <Frame fg={props.fg}>
-      <Show when={mcts()} fallback={<Show when={!props.collapsible}>
-        <text fg={props.fg}>{mcts() === false ? "该运行不是 MCTS 任务" : error() || header()}</text>
+      <Show when={visible()} fallback={<Show when={!props.collapsible}>
+        <text fg={props.fg}>{visible() === false ? "该运行不是 MCTS 任务" : error() || header()}</text>
       </Show>}>{tree()}</Show>
       <Show when={props.active?.id} keyed>{() => <FollowPanel fg={props.fg} page={props.active?.state.metadata}
-        maxHeight={mcts() ? 3 : Infinity} />}</Show>
+        maxHeight={visible() ? 3 : Infinity} />}</Show>
     </Frame>
   </Show>
 }

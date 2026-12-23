@@ -491,7 +491,7 @@ class RunExecutor(BaseExecutor):
         return self.coordinator.first_error if self.coordinator is not None else None
 
     def solver_stop_requested(self):
-        return self.coordinator.solver_stop.is_set()
+        return self.coordinator is not None and self.coordinator.solver_stop.is_set()
 
     def record_node_failure(self, child, error):
         if self.coordinator is not None:

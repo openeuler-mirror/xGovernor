@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:xgovernor:common:parameters:1",
+  "$defs": {
+    "selection_max_candidates": {"type": "integer", "minimum": 1},
+    "roleSetting": {
+      "type": "string",
+      "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "prompt_profile": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "roles", "turns", "sha256"],
+      "properties": {
+        "name": {"type":"string", "minLength":1, "maxLength":128},
+        "roles": {"type":"array", "uniqueItems":true, "items":{"type":"string"}},
+        "turns": {"type":"array", "uniqueItems":true, "items":{"type":"string"}},
+        "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$"}
+      }
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "required": ["model"], "additionalProperties": false,
+        "properties": {
+          "model": {"$ref": "#/$defs/roleSetting"},
+          "reasoning": {"$ref": "#/$defs/roleSetting"}
+        }
+      }
+    },
+    "task": {
+      "type": "object",
+      "default": {"mode": "generic"},
+      "required": ["mode"],
+      "properties": {
+        "mode": {"enum": ["generic"]},
+        "arguments": {"type": "object"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -51,7 +51,7 @@
    首次安装后应看到以下输出。
 
    ```text
-   ["mcts"]
+   ["bon","mcts"]
    ```
 
 ## 第一次运行
@@ -132,7 +132,7 @@ Finished · Completed · Patch not applied: <原因>. Apply <补丁文件> manua
 
 如果本机无法提供隔离，可在允许上传代码时[配置并选择 E2B](configuration.md#添加-e2b)。仅在接受宿主文件读写风险时才[关闭命令隔离](configuration.md#worktree-命令隔离)。
 
-检查覆盖运行 Python、MCTS、Git、默认 Agent 和本机默认后端。同时配置 worktree 和 E2B 时优先检查 worktree。选择 E2B 时只核对本机上传凭据和工具，不连接远端。检查会显示 Git 路径和版本。目前尚未验证最低版本，检查通过不能保证旧版 Git 支持所有快照操作。
+检查覆盖运行 Python、默认算法、随包算法、Git、默认 Agent 和本机默认后端。会逐项检查算法入口、校验器、模板和默认参数。外部插件只检查入口。同时配置 worktree 和 E2B 时优先检查 worktree。选择 E2B 时只核对本机上传凭据和工具，不连接远端。检查会显示 Git 路径和版本。目前尚未验证最低版本，检查通过不能保证旧版 Git 支持所有快照操作。
 
 安装或配置时选定 Agent 后会单独请求默认模型。连通成功只说明这个模型能回复，各角色指定的提供商凭据仍需在运行时验证。`xg-go check` 只执行本地准入探测，不请求模型。
 
@@ -191,10 +191,23 @@ xg-go setup
 ```text
 /xg-go <目标>
 /mcts <目标>
+/bon <目标>
 ```
 
 - 本机任务通常会直接开始，进度显示在当前对话里。
 - 如果中途停止查看，把运行编号发给 Agent，让它继续显示进度或查询结果。
+
+### 从源码安装算法
+
+在仓库根目录用 `python_executable` 指定的解释器安装开发包。以下示例同时安装两种算法。
+
+```bash
+python3 -m pip install -e orchestration/sdk -e orchestration/tasks \
+  -e orchestration/algorithms/common -e orchestration/algorithms/mcts \
+  -e orchestration/algorithms/bon -e orchestration/viewer
+```
+
+把 `algorithms_dir` 指向 `orchestration/algorithms` 的绝对路径。只安装一种算法时，在安装命令中省去另一种算法的包，并把已安装的算法设为[默认算法](configuration.md#算法默认参数)。
 
 ## 升级与卸载
 

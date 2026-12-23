@@ -171,7 +171,14 @@ class Handler(BaseHTTPRequestHandler):
             path = "/" + path[len(prefix):]
         if path in ASSETS:
             name, content_type = ASSETS[path]
-            self._send(HTTPStatus.OK, (STATIC / name).read_bytes(), content_type)
+            data = (STATIC / name).read_bytes()
+            # Release wheels embed display modes. Source runs read the checkout.
+            catalog = STATIC.parents[1] / "algorithms/common/resources/catalog.json"
+            if name == "replay.js" and catalog.is_file():
+                algorithms = json.loads(catalog.read_bytes())["algorithms"]
+                displays = {k: v["display"] for k, v in algorithms.items()}
+                data = f"const displays = {json.dumps(displays)};\n".encode() + data
+            self._send(HTTPStatus.OK, data, content_type)
             return
         if path == "/api/runs":
             self._json(HTTPStatus.OK, {"runs": record.list_runs(self.server.runs_dir)})

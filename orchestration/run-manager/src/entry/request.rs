@@ -126,13 +126,16 @@ pub fn normalize_start_request(
             ));
         }
     } else {
-        let name = name.unwrap_or("mcts");
+        let name = name
+            .or_else(|| deployment.map(Configuration::default_algorithm))
+            .unwrap_or(orchestration_contract::DEFAULT_ALGORITHM);
+        let spec = orchestration_contract::algorithm(name);
         config.insert(
             "algorithm".into(),
             json!({
                 "namespace": name,
-                "version": "1",
-                "schema": format!("urn:xgovernor:{name}:run-config:1"),
+                "version": spec.map_or("1", |s| &s.version),
+                "schema": spec.map(|s| s.schema.clone()).unwrap_or_else(|| format!("urn:xgovernor:{name}:run-config:1")),
                 "parameters": parameters.unwrap_or_default(),
             }),
         );
@@ -160,23 +163,39 @@ pub fn normalize_start_request(
     }
     let configured =
         deployment.and_then(|config| config.algorithm_parameters.get(&algorithm.namespace));
-    let mut parameters = configured.cloned().unwrap_or_default();
+    let mut parameters: BTreeMap<String, Value> = configured
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| invalid_start("algorithm defaults must be an object"))?
+        .unwrap_or_default();
     if parameters.contains_key("prompt_profile") {
         return Err(invalid_start(
             "select a named prompt profile per run, not in deployment defaults",
         ));
     }
-    if algorithm.namespace != "mcts" && algorithm.parameters.contains_key("prompt_profile") {
-        return Err(invalid_start("prompt_profile applies only to MCTS"));
+    let spec = orchestration_contract::algorithm(&algorithm.namespace);
+    if algorithm.parameters.contains_key("prompt_profile")
+        && !spec.is_some_and(|s| s.prompt_profile)
+    {
+        return Err(invalid_start("algorithm does not support prompt_profile"));
     }
-    if algorithm.namespace == "mcts" {
+    if (algorithm.parameters.contains_key("preset") || parameters.contains_key("preset"))
+        && !spec.is_some_and(|s| s.preset)
+    {
+        return Err(invalid_start("algorithm does not support preset"));
+    }
+    if let Some(spec) = spec {
+        if algorithm.version != spec.version || algorithm.schema != spec.schema {
+            return Err(invalid_start("algorithm version or schema mismatch"));
+        }
         let mut snapshot = None;
         if let Some(profile) = algorithm.parameters.get_mut("prompt_profile") {
             let name = profile
                 .as_str()
                 .filter(|s| {
                     !s.is_empty()
-                        && s.len() <= 128
+                        && s.chars().count() <= 128
                         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
                 .ok_or_else(|| invalid_start("prompt_profile must be a configured name"))?;
@@ -192,7 +211,8 @@ pub fn normalize_start_request(
         let python = deployment
             .map(|config| config.python_executable.as_path())
             .unwrap_or_else(|| Path::new("python3"));
-        algorithm.parameters = mcts_parameters(
+        algorithm.parameters = managed_parameters(
+            spec,
             python,
             &parameters,
             &algorithm.parameters,
@@ -211,31 +231,21 @@ pub fn normalize_start_request(
 }
 
 /// Use the installed algorithm's schema and validator before admission.
-fn mcts_parameters(
+fn managed_parameters(
+    spec: &orchestration_contract::Algorithm,
     python: &Path,
     configured: &BTreeMap<String, Value>,
     overrides: &BTreeMap<String, Value>,
     snapshot: Option<&Value>,
 ) -> Result<BTreeMap<String, Value>, RunError> {
-    // Only caller-supplied values need the installed validator. The built-in
-    // defaults come directly from the schema shipped with this binary.
-    let schema: Value = serde_json::from_str(include_str!(
-        "../../../algorithms/mcts/resources/run-config-v1.schema.json"
-    ))
-    .expect("bundled MCTS schema");
-    let defaults: BTreeMap<_, _> = schema["properties"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter_map(|(key, spec)| Some((key.clone(), spec.get("default")?.clone())))
-        .collect();
-    if configured.is_empty() && overrides.is_empty() {
-        return Ok(defaults);
-    }
-
-    let unavailable = || invalid_start("could not run the MCTS parameter validator");
+    let unavailable = || {
+        invalid_start(&format!(
+            "could not run the {} parameter validator",
+            spec.module
+        ))
+    };
     let mut child = Command::new(python)
-        .args(["-I", "-B", "-m", "xgovernor_mcts.bridge.managed"])
+        .args(["-I", "-B", "-m", &spec.module])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .stdin(Stdio::piped())
@@ -243,7 +253,7 @@ fn mcts_parameters(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| unavailable())?;
-    let layers = [&defaults, configured, overrides];
+    let layers = [configured, overrides];
     let stdin = child.stdin.take().unwrap();
     let sent = match snapshot {
         Some(data) => serde_json::to_writer(stdin, &json!({"layers": layers, "snapshot":data})),
@@ -256,6 +266,11 @@ fn mcts_parameters(
     let result: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
     if let Value::String(message) = result {
         return Err(invalid_start(&message));
+    }
+    if let Some(roles) = result["roles"].as_object() {
+        if let Some(role) = roles.keys().find(|role| !spec.roles.contains(role)) {
+            return Err(invalid_start(&format!("unsupported role: {role}")));
+        }
     }
     serde_json::from_value(result).map_err(|_| unavailable())
 }
@@ -408,4 +423,66 @@ mod tests {
         let runtime: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(json!(request.config.algorithm.parameters), runtime);
     }
+}
+
+#[test]
+fn sample_defaults_and_explicit_selection_use_only_the_chosen_parameters() {
+    use super::command::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = "字".repeat(128);
+    let mut deployment: Configuration = serde_json::from_value(json!({
+        "runs_dir":"runs", "algorithms_dir":"algorithms", "algorithm":"bon",
+        "algorithm_parameters":{"bon":{"n":4},"mcts":false},
+        "prompt_profiles":{profile.clone():{"directory":dir.path()}}
+    }))
+    .unwrap();
+    let file = dir.path().join("turn_solver_step.txt");
+    std::fs::write(&file, "check {{feedback}}").unwrap();
+    let start = |config: &Configuration, text: &str| {
+        Command::parse(text, false).and_then(|cmd| cmd.request(config, None))
+    };
+    let request = start(&deployment, "fix").unwrap().0;
+    assert_eq!(request.config.algorithm.namespace, "bon");
+    assert_eq!(request.config.algorithm.parameters["n"], 4);
+    assert_eq!(request.config.algorithm.parameters["max_concurrent"], 3);
+    let text = format!("--param n=1 --prompt-profile {profile} -- fix");
+    let request = start(&deployment, &text).unwrap().0;
+    assert_eq!(request.config.algorithm.parameters["n"], 1);
+    assert_eq!(
+        request.config.algorithm.parameters["prompt_profile"]["turns"],
+        json!(["solver-step"])
+    );
+    for bad in [
+        "--preset Low fix",
+        "--param branching=2 fix",
+        "--param n=0 fix",
+        "--param n=1 --param n=2 fix",
+    ] {
+        assert!(start(&deployment, bad).is_err());
+    }
+    let mut raw = json!(request);
+    raw["config"]["algorithm"]["schema"] = json!("urn:xgovernor:mcts:run-config:1");
+    raw["config"]["algorithm"]["parameters"] = json!({});
+    assert!(normalize_start_request(raw, None, None, Some(&deployment)).is_err());
+    deployment.algorithm_parameters.clear();
+    assert_eq!(
+        start(&deployment, "-a mcts fix")
+            .unwrap()
+            .0
+            .config
+            .algorithm
+            .namespace,
+        "mcts"
+    );
+    deployment.python_executable = dir.path().join("missing");
+    assert!(start(&deployment, "fix").is_err());
+    assert_eq!(
+        start(&deployment, "-a external fix")
+            .unwrap()
+            .0
+            .config
+            .algorithm
+            .namespace,
+        "external"
+    );
 }

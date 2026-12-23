@@ -30,7 +30,13 @@ pub struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<SolverAgentKind>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub algorithm_parameters: BTreeMap<String, BTreeMap<String, Value>>,
+    pub algorithm_parameters: BTreeMap<String, Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "algorithm_name"
+    )]
+    pub algorithm: Option<String>,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
     /// Private signing key for local workspace approvals (file:/absolute/path).
@@ -90,15 +96,9 @@ impl PromptProfile {
         let mut total = 0;
         let mut templates = BTreeMap::new();
         let mut turns = BTreeMap::new();
-        for role in [
-            "author-init",
-            "author-step",
-            "solver-init",
-            "solver-step",
-            "submission-selector",
-        ] {
+        for (role, &has_turn) in &orchestration_contract::CATALOG.profile_roles {
             for (prefix, target) in [("prompt", &mut templates), ("turn", &mut turns)] {
-                if prefix == "turn" && role == "submission-selector" {
+                if prefix == "turn" && !has_turn {
                     continue;
                 }
                 let file = format!("{prefix}_{}.txt", role.replace('-', "_"));
@@ -138,7 +138,19 @@ impl PromptProfile {
     }
 }
 
+fn algorithm_name<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 impl Configuration {
+    pub fn default_algorithm(&self) -> &str {
+        self.algorithm
+            .as_deref()
+            .unwrap_or(orchestration_contract::DEFAULT_ALGORITHM)
+    }
+
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_inner(path, false)
@@ -281,6 +293,35 @@ pub fn installed_algorithms(config: &Configuration) -> Result<Vec<String>> {
         } else {
             eprintln!("Skipping algorithm with invalid or reserved name: {file_name:?}");
         }
+    }
+    // A source checkout can contain entry scripts for optional, uninstalled wheels.
+    if config
+        .algorithms_dir
+        .join("common/resources/catalog.json")
+        .is_file()
+    {
+        let packages = names
+            .iter()
+            .filter_map(|name| orchestration_contract::algorithm(name).map(|s| &s.package));
+        let output = std::process::Command::new(&config.python_executable)
+            .args([
+                "-IB",
+                "-c",
+                "from importlib.util import find_spec
+import sys
+for package in sys.argv[1:]:
+    if find_spec(package) is None: print(package)",
+            ])
+            .args(packages)
+            .output()?;
+        if !output.status.success() {
+            return Err("cannot inspect installed Python packages".into());
+        }
+        let missing = String::from_utf8(output.stdout)?;
+        names.retain(|name| {
+            !orchestration_contract::algorithm(name)
+                .is_some_and(|s| missing.lines().any(|package| package == s.package))
+        });
     }
     names.sort_unstable();
     Ok(names)
