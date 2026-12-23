@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xgovernor-bon"
+version = "0.1.1"
+requires-python = ">=3.11"
+dependencies = ["xgovernor-algorithm-common==0.1.1", "xgovernor-sdk==0.1.1", "jsonschema>=4.18,<5", "xgovernor-tasks==0.1.1"]
+
+[tool.setuptools]
+packages = ["xgovernor_bon"]
+package-dir = {xgovernor_bon = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+xgovernor_bon = ["resources/*.json"]

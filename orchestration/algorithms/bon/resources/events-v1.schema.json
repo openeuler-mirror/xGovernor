@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:xgovernor:bon:events:1",
+  "type": "object",
+  "required": ["type", "payload"],
+  "properties": {
+    "type": {"enum": ["node", "score", "selection", "artifact", "extension"]},
+    "payload": {"type": "object"}
+  },
+  "if": {"properties": {"type": {"const": "extension"}}},
+  "then": {"properties": {"payload": {
+    "required": ["namespace", "version", "schema", "name", "data"],
+    "properties": {
+      "namespace": {"const": "bon"}, "version": {"const": "1"},
+      "schema": {"const": "urn:xgovernor:bon:events:1"}, "data": {"type": "object"}
+    }
+  }}}
+}

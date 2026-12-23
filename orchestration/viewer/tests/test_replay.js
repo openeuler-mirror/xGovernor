@@ -123,3 +123,38 @@ test("follow and replay retain parent order, latest stage, retest score and sele
   assert.deepEqual(R.nodeScore(a), { name: "score", value: 0.9, version: "oracle-v2" });
   assert.deepEqual(R.selectedPath(state), new Set(["a", "b", "root"]));
 });
+
+test("flat sampling shares node tones and turn bindings without tree choices", () => {
+  const detail = (name, data) => ev("extension", { namespace: "bon", version: "1", name, data });
+  const input = { events: [
+    ev("node", { node_id: "root", role: "root", parents: [], status: "prepared" }),
+    ...["a", "b"].map(node_id => detail("node_stage", { node_id, parent_id: "root", stage: "solving" })),
+    detail("turn_binding", { node_id: "a", job_id: "j" }),
+    detail("parent_choice", { node_id: "root", candidates: [] }),
+  ] };
+  const state = R.project(input);
+  assert.equal(R.nodeTone(state.nodes.get("a")), "running");
+  assert.equal(R.layout(state).positions.get("b").depth, 1);
+  assert.equal(state.choices.length, 0);
+  const { readTurnTraces } = require("../static/turn-traces.js");
+  assert.equal(readTurnTraces(input, { node_id: "a" })[0].job_id, "j");
+  R.projectEvents(state, [ev("score", { node_id: "a", metrics: { score: 0 } }),
+    ev("selection", { candidate_ids: ["a"] })]);
+  assert.deepEqual(state.selection.candidates, ["a"]);
+  assert.equal(R.nodeScore(state.nodes.get("a")).value, 0);
+});
+
+test("opening a portable file clears the server selection and stops polling", async () => {
+  const source = require("node:fs").readFileSync(require.resolve("../static/app.js"), "utf8");
+  const handlers = source.slice(source.indexOf("function loadText("), source.indexOf("async function openDirectory("));
+  const ui = { serverRun: "old", polling: true };
+  const select = { selectedIndex: 0 };
+  const openFile = require("node:vm").compileFunction(handlers + "\nreturn openFile",
+    ["ui", "$", "R", "stopPolling", "setRecord", "showError"])(ui, id => id === "run-select" && select, R,
+      () => { ui.polling = false; }, value => { ui.record = value; }, assert.fail);
+  await openFile({ text: async () => JSON.stringify({ ...header, events }) });
+  assert.equal(ui.serverRun, null);
+  assert.equal(ui.polling, false);
+  assert.equal(select.selectedIndex, -1);
+  assert.equal(ui.record.format, header.format);
+});

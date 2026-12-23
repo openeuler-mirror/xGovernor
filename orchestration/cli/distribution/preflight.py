@@ -58,8 +58,8 @@ def runtime_version():
 
 RUNTIME = {
     "hashlib": ("verifying files", check_hashlib),
-    "sqlite3": ("MCTS search memory", check_sqlite),
-    "uuid": ("MCTS identifiers", lambda m: m.uuid4()),
+    "sqlite3": ("search memory", check_sqlite),
+    "uuid": ("run identifiers", lambda m: m.uuid4()),
 }
 
 
@@ -133,7 +133,21 @@ def worktree_platform(ctypes):
         os.stat("/proc/self/fd")
 
 
-def runtime_errors(worktree):
+def algorithm_errors(names):
+    from importlib import import_module
+    from xgovernor_algorithm_common.catalog import ALGORITHMS, check_runtime
+    for name in names:
+        try:
+            plugin = import_module(ALGORITHMS[name]["module"])
+            check_runtime(name, **plugin.runtime())
+            plugin.normalize_parameters([])
+            if not callable(plugin.main):
+                raise ValueError("missing entry point")
+        except (Exception, SystemExit) as error:
+            yield f"{name}: check installed package, validator and templates ({error})"
+
+
+def runtime_errors(worktree, algorithms=()):
     import os
     import shutil
     bash = ["bash", "--noprofile", "--norc", "-n", "-c", ":"]
@@ -160,11 +174,14 @@ def runtime_errors(worktree):
         checks = {
             **RUNTIME,
             "jsonschema": ("schema validation", None),
-            "xgovernor_mcts.bridge.event_validator": ("MCTS events", lambda m: m.load_validator()),
-            "xgovernor_mcts.engine.executor": ("MCTS", None),
+            "xgovernor_algorithm_common.catalog": ("algorithm catalog", None),
             "xgovernor_tasks.common.mode": ("task discovery", lambda m: m.MODES.get("generic")),
         }
-        yield from module_errors(checks, [], "MCTS")
+        yield from module_errors(checks, [], "algorithm runtime")
+        try:
+            yield from algorithm_errors(algorithms)
+        except Exception as error:
+            yield f"Cannot load algorithm catalog: {error}"
         try:
             import xgovernor_viewer.server
         except Exception:
@@ -181,8 +198,8 @@ def runtime_errors(worktree):
 
 
 if __name__ == "__main__":
-    if sys.argv[0] == "-c" and sys.argv[1:] in (["runtime"], ["worktree"]):
-        errors = list(runtime_errors(sys.argv[1] == "worktree"))
+    if sys.argv[0] == "-c" and sys.argv[1:2] in (["runtime"], ["worktree"]):
+        errors = list(runtime_errors(sys.argv[1] == "worktree", sys.argv[2:]))
         print(f"{sys.argv[1]} Python: {sys.executable}")
         for error in errors:
             print(error)

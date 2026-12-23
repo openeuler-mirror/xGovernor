@@ -58,6 +58,7 @@ esac
         for name in ("setup.py", "preflight.py"):
             shutil.copy2(distribution / name, bundle / "plugins")
         orchestration = Path(install.__file__).resolve().parents[2]
+        build.stage_algorithms(orchestration.parent, bundle / "share/xgovernor")
         for agent in ("opencode", "xiaoo", "dsh"):
             shutil.copytree(
                 orchestration / "plugins" / agent, bundle / "plugins" / agent,
@@ -125,6 +126,17 @@ esac
 
         manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
         return publish, command, env, config, manifest
+
+    def test_preflight_checks_each_installed_validator_and_templates(self):
+        import preflight
+        from xgovernor_bon import managed
+        with patch.object(managed, "load_validator", side_effect=ValueError("broken schema")):
+            errors = list(preflight.algorithm_errors(["bon", "mcts"]))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bon", errors[0])
+        with patch("xgovernor_algorithm_common.bridge.launch_spec.resolve_profile_source",
+                   side_effect=FileNotFoundError()):
+            self.assertEqual(len(list(preflight.algorithm_errors(["bon", "mcts"]))), 2)
 
     def test_preflight_reports_missing_dependencies_without_writing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -202,7 +214,10 @@ $3"
             publish, command, env, config, _ = self.release_fixture(Path(directory))
             publish("a" * 40)
             subprocess.run(command, check=True, env=env, capture_output=True)
-            mcts = json.loads(config.read_bytes())["algorithm_parameters"]["mcts"]
+            settings = json.loads(config.read_bytes())
+            entries = Path(settings["algorithms_dir"])
+            self.assertEqual({p.parent.name for p in entries.glob("*/__main__.py")}, {"bon", "mcts"})
+            mcts = settings["algorithm_parameters"]["mcts"]
             self.assertIs(mcts["early_stop"], True)
             self.assertEqual(mcts["early_stop_patience"], 3)
             subprocess.run(["xg-go", "--config", str(config), "algorithms"],
@@ -333,6 +348,7 @@ def install(**options):
             publish("a" * 40)
             subprocess.run(command, check=True, env=env, capture_output=True)
             settings = json.loads(config.read_bytes())
+            settings["algorithm"] = "bon"
             settings["export_max_bytes"] = 42
             settings["algorithm_parameters"]["mcts"]["early_stop"] = False
             config.write_text(json.dumps(settings))

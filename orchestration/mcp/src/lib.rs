@@ -34,7 +34,6 @@ impl Progress {
             && request["params"]["name"] == RunAction::Follow.name()
             && (token.is_string() || token.is_number())
     }
-
 }
 
 #[async_trait]
@@ -106,7 +105,9 @@ impl<C: RunClient> McpServer<C> {
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => {
+                json!({"tools": tools(self.client.default_algorithm(), self.client.installed_algorithms())})
+            }
             "tools/call" => {
                 let Some(action) = actions()
                     .into_iter()
@@ -260,13 +261,25 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn tools() -> Vec<Value> {
+fn tools(default: &str, installed: Vec<String>) -> Vec<Value> {
+    let mut description =
+        format!("Default algorithm: {default}. Use --algorithm NAME to override. ");
+    for name in installed {
+        description.push_str(&format!(" {name}: "));
+        if let Some(spec) = query::algorithm(&name) {
+            description.push_str(&format!(
+                "budget={}, preset={}, prompt_profile={}, auto_follow={}. ",
+                spec.budget, spec.preset, spec.prompt_profile, spec.auto_follow
+            ));
+        } else {
+            description.push_str("external plugin. ");
+        }
+    }
+    description.push_str("Start a run or pass status, list, cancel or result as command text. Use run_follow for progress. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. Only when the selected algorithm has preset=true, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. For a requested profile with prompt_profile=true pass --prompt-profile NAME independently of the preset. Preserve the algorithm, parameters, profile and start_key on confirmation and retries. Show confirmation details and wait for consent before appending --confirm TOKEN. Briefly summarize final results.");
+
     actions().into_iter().map(|action| {
         let (description, schema) = match action {
-            RunAction::Command => (
-                "Start a run or pass status, list, cancel or result as command text. Use run_follow for progress. Use search for Git code changes with multiple viable approaches and a test or script to judge the result, or at the user's explicit request. If the user explicitly requests xg-go or an installed algorithm for a goal that clearly needs no code changes, explain in one line why search is unnecessary and answer directly. Start that goal only if the user explicitly asks again in a later turn. Runs usually take several minutes and start multiple Agent sessions. For a new MCTS run, ask for Low, Medium, High, or Custom (active xg-go configuration) and wait for the choice unless the user already selected a level, supplied search settings, or requested defaults. Pass the choice with --preset LEVEL before the -- separator. For a requested MCTS prompt profile pass --prompt-profile NAME independently of the preset. Use start_key for retries. Show confirmation details and wait for consent before appending --confirm TOKEN. Briefly summarize final results.",
-                command_schema(),
-            ),
+            RunAction::Command => (description.as_str(), command_schema()),
             action => {
                 let description = match action {
                     RunAction::Status => "Read a snapshot or a page of events. Continue with next_sequence as after_sequence.",

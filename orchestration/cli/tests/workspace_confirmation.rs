@@ -176,6 +176,10 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         .unwrap();
     let mut config = json!({
         "runs_dir": "runs", "algorithms_dir": "algorithms", "agent":"opencode",
+        "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| {
+            String::from_utf8(Command::new("python3").args(["-c","import sys; print(sys.executable)"])
+                .output().unwrap().stdout).unwrap().trim().to_owned()
+        }),
         "workspace_approval_key_ref": format!("file:{}", root.join("approval.key").display()),
         "backends":[{"kind":"e2b","driver":"own","e2b":{
             "api_url":"https://api.example.invalid","domain":"example.invalid","envd_scheme":"https",

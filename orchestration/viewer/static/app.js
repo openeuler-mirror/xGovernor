@@ -13,7 +13,6 @@
   const LANE_GAP = 72;
   const LANE_STEP = CARD_H + 18;
   const ROLE_TEXT = { root: "初始代码", solver: "解题", author: "出题", merge: "合并" };
-  const NODE_STATUS_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
 
   const ui = {
     record: null, index: 0, playing: false, timer: null, node: null, tab: "events",
@@ -127,6 +126,7 @@
     if (!file) return;
     stopPolling();
     ui.serverRun = null;
+    $("run-select").selectedIndex = -1;
     try {
       setRecord(loadText(await file.text()));
     } catch (error) {
@@ -137,6 +137,7 @@
   async function openDirectory(files) {
     stopPolling();
     ui.serverRun = null;
+    $("run-select").selectedIndex = -1;
     const groups = new Map();
     for (const file of files) {
       if (!R.RECORD_FILES.includes(file.name)) continue;
@@ -205,6 +206,10 @@
       return option;
     }));
     $("run-picker").hidden = false;
+    if (ui.record) {
+      select.selectedIndex = -1;
+      return;
+    }
     const wanted = new URLSearchParams(location.hash.slice(1)).get("run");
     const chosen = runs.some((run) => run.run_id === wanted) ? wanted : runs[0].run_id;
     select.value = chosen;
@@ -219,7 +224,9 @@
     params.set("run", runId);
     history.replaceState(null, "", "#" + params.toString());
     try {
-      setRecord(R.normalize(await fetchJson("api/runs/" + encodeURIComponent(runId) + "?patch=0"), { deferPatch: true }));
+      const record = await fetchJson("api/runs/" + encodeURIComponent(runId) + "?patch=0");
+      if (ui.serverRun !== runId) return;
+      setRecord(R.normalize(record, { deferPatch: true }));
       applyHash();
     } catch (error) {
       showError(error.message || String(error));
@@ -296,15 +303,6 @@
     );
   }
 
-  function nodeTone(node) {
-    // The latest status decides; a failed turn that was retried stays a marker only.
-    const status = String(node.status || "").toLowerCase();
-    if (/fail|error/.test(status)) return "failed";
-    if (/running|pending|started|scoring|forking|retry/.test(status)) return "running";
-    if (!status && node.failure !== null) return "failed";
-    return "done";
-  }
-
   function truncate(text, limit) {
     const value = String(text ?? "");
     return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
@@ -315,10 +313,10 @@
   }
 
   function nodeStatusText(status) {
-    return status ? (NODE_STATUS_TEXT[status] || status) : "无数据";
+    return status ? (R.STAGE_TEXT[status] || R.NODE_TEXT[status] || status) : "无数据";
   }
 
-  // MCTS draws the author in its own lane: one card per draft or revision of the scoring script.
+  // One Author card per draft or revision of the scoring script.
   function renderAuthorLane(state, left, fresh) {
     const group = svg("g", {});
     const rounds = state.authorRounds;
@@ -356,7 +354,7 @@
   function renderGraph(state) {
     const root = $("graph-root");
     const authors = state.order.filter((id) => state.nodes.get(id).role === "author");
-    const lane = state.algorithm === "mcts" || authors.length > 0;
+    const lane = R.display(state.algorithm) || authors.length > 0;
     const layout = R.layout(state, lane ? new Set(authors) : null);
     const path = R.selectedPath(state);
     const selected = new Set(state.selection ? state.selection.candidates : []);
@@ -386,7 +384,7 @@
       const node = state.nodes.get(id);
       const p = position(id);
       const score = R.nodeScore(node);
-      const classes = ["node", nodeTone(node)];
+      const classes = ["node", R.nodeTone(node)];
       if (path.has(id)) classes.push("path");
       if (selected.has(id)) classes.push("selected");
       if (ui.node === id) classes.push("focus");
@@ -738,12 +736,12 @@
         ]),
       ]),
     ];
-    const mcts = [];
-    if (node.expandedFrom) mcts.push(["扩展自", node.expandedFrom]);
-    if (node.forkSource) mcts.push(["补出", `由 ${node.forkSource} 触发`]);
-    if (node.oracleRevision !== null && node.oracleRevision !== undefined) mcts.push(["测试修订", `第 ${node.oracleRevision} 版`]);
-    if (node.failure !== null) mcts.push(["回合失败", el("span", { class: "prose", text: node.failure || "（无原因）" })]);
-    if (mcts.length) parts.push(el("h2", { text: "MCTS" }), fields(mcts));
+    const algorithmDetails = [];
+    if (node.expandedFrom) algorithmDetails.push(["扩展自", node.expandedFrom]);
+    if (node.forkSource) algorithmDetails.push(["补出", `由 ${node.forkSource} 触发`]);
+    if (node.oracleRevision !== null && node.oracleRevision !== undefined) algorithmDetails.push(["测试修订", `第 ${node.oracleRevision} 版`]);
+    if (node.failure !== null) algorithmDetails.push(["回合失败", el("span", { class: "prose", text: node.failure || "（无原因）" })]);
+    if (algorithmDetails.length) parts.push(el("h2", { text: "算法详情" }), fields(algorithmDetails));
     if (node.role === "author") parts.push(...authorRounds(state));
     parts.push(...nodeStages(state, node), ...nodeEvaluations(state, node), ...nodeMessages(state, node), ...nodeTraces(state, node));
     for (const challenge of state.challenges.filter((item) => item.parent === node.id)) {

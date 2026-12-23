@@ -8,7 +8,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from install_support import Installation, STATE, command_file, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
+from install_support import algorithm_catalog, Installation, STATE, command_file, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
 
 COMMAND = "commands/xg-go.md"
 PANEL = "plugins/xg-go-view/tui.tsx"
@@ -52,6 +52,7 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
     contents = {path: source.read_bytes() for path, source in sources.items()}
     # The viewer ships a browser/CommonJS module. OpenCode's TUI loader imports ESM.
     contents[root / REPLAY] = (b"export default (() => {\nconst module = { exports: {} };\n"
+                               + b"const displays = " + json.dumps({k: v["display"] for k, v in algorithm_catalog().items()}).encode() + b";\n"
                                + contents[root / REPLAY] + b"\nreturn module.exports;\n})();\n")
     cli = [launch_command(), *launch_args(config)[:-1]]
     contents[root / PANEL] = contents[root / PANEL].replace(

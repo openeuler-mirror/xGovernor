@@ -33,7 +33,7 @@ enum Action {
             value_name = "GOAL AND OPTIONS"
         )]
         direct: Vec<String>,
-        /// Installed algorithm name. Defaults to mcts when the request omits it.
+        /// Installed algorithm name. Defaults to the configured algorithm, then mcts.
         #[arg(short, long)]
         algorithm: Option<String>,
         /// Name from prompt_profiles in config.json.

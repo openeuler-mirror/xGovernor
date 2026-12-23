@@ -170,6 +170,9 @@ pub(super) fn runtime(
         SolverAgentKind::Opencode => {
             let models = run
                 .map(|run| &run.algorithm)
+                .filter(|algorithm| {
+                    orchestration_contract::algorithm(&algorithm.namespace).is_some()
+                })
                 .and_then(|algorithm| algorithm.parameters.get("roles"))
                 .and_then(|v| v.as_object())
                 .into_iter()

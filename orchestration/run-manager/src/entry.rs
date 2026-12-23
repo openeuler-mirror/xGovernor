@@ -129,6 +129,9 @@ async fn admitted_service_on_path(
     .with_secrets(crate::worker::configured_secrets(config))
     .with_admission(descriptor, identity, &service.manager);
     if let Some(profile) = request.config.algorithm.parameters.get("prompt_profile") {
+        if !orchestration_contract::algorithm(algorithm).is_some_and(|spec| spec.prompt_profile) {
+            return Err("algorithm does not support prompt_profile".into());
+        }
         let name = profile["name"].as_str().ok_or("invalid prompt profile")?;
         manager.prompt_snapshot = Some(
             config
@@ -651,7 +654,7 @@ assert not sys.stdin.readline()
             "config":{"network_policy":"offline",
                 "backend":{"selection":"auto"},"requirements":{"capabilities":[],
                     "isolation":"none","joint_snapshots":false,"independent_branches":false},
-                "algorithm":{"namespace":"mcts","version":"1","schema":"v1","parameters":{}}},
+                "algorithm":{"namespace":"mcts","version":"1","schema":"urn:xgovernor:mcts:run-config:1","parameters":{}}},
             "approval":{}
         }))?;
         Ok((service, config, request))

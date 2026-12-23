@@ -3,6 +3,14 @@
 (function (root) {
   "use strict";
 
+  const modes = typeof displays !== "undefined" ? displays : typeof require === "function"
+    ? Object.fromEntries(Object.entries(require("../../algorithms/common/resources/catalog.json").algorithms)
+        .map(([id, spec]) => [id, spec.display])) : {};
+  const display = id => Object.hasOwn(modes, id) ? modes[id] : null;
+  const treeOnly = new Set(["parent_choice", "epoch", "challenge_started", "challenge_result"]);
+  const supports = payload => display(payload?.namespace) === "tree" ||
+    (display(payload?.namespace) === "flat" && !treeOnly.has(payload.name));
+
   const FORMAT = "urn:xgovernor:run-record:1";
   const UNSUPPORTED_RECORD = "无法打开运行记录，请检查文件是否完整、格式是否正确。";
   const RECORD_FILES = ["state.json", "config.json", "usage.json", "result.json", "selection.json", "cleanup.json", "failure.json", "events.jsonl", "selected.patch", "workspace.tar"];
@@ -16,12 +24,20 @@
     early_stop_satisfied: "达到满分早停阈值且 Author 已空闲",
     node_budget: "节点数上限", no_candidates: "无候选", challenge_satisfied: "挑战达成",
   };
-  const STAGE_TEXT = { forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
+  const STAGE_TEXT = { preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
+    author_revision: "修订", stopped: "停止", discarded: "丢弃", fork_failed: "分叉失败", forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
   const RETEST_PURPOSES = new Set(["parent_retest", "epoch_retest", "challenge_retest"]);
   const PURPOSE_TEXT = { solver: "解题评分", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
   const PHASE_TEXT = { started: "开始", completed: "完成", failed: "失败", unchanged: "未改动" };
   const MODE_TEXT = { all_pass: "全部通过", any_pass: "任一通过" };
   const NODE_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
+  const active = new Set(["preparing", "running", "started", "forking", "solving", "materializing",
+    "snapshotting", "pending", "pending_score", "scoring", "retry", "retrying", "author_revision"]);
+  function nodeTone(node) {
+    const status = String(node.status || "").toLowerCase();
+    if (/fail|error/.test(status) || (!status && node.failure != null)) return "failed";
+    return active.has(status) ? "running" : "done";
+  }
   const label = (table, key) => (key == null ? "—" : table[key] || String(key));
 
   function parseLines(text, last) {
@@ -289,105 +305,102 @@
     }
   }
 
-  // MCTS-specific extension handling; other namespaces stay generic.
-  const MODULES = {
-    mcts(state, event, data, sequence) {
-      const name = event.payload.name;
-      const id = typeof data.node_id === "string" ? data.node_id : null;
-      const at = { sequence, timestamp: event.timestamp || null };
-      if (name === "epoch") {
-        state.epochs.push(Object.assign({ revision: data.revision ?? null, nodes: data.node_count ?? null, ms: data.rescore_ms ?? null }, at));
-        return true;
+  function projectExtension(state, event, data, sequence) {
+    const name = event.payload.name;
+    const id = typeof data.node_id === "string" ? data.node_id : null;
+    const at = { sequence, timestamp: event.timestamp || null };
+    if (name === "epoch") {
+      state.epochs.push(Object.assign({ revision: data.revision ?? null, nodes: data.node_count ?? null, ms: data.rescore_ms ?? null }, at));
+      return true;
+    }
+    if (name === "challenge_started" || name === "challenge_result") {
+      const parent = typeof data.parent_id === "string" ? data.parent_id : null;
+      let challenge = state.challenges.find((item) => item.parent === parent && !item.result);
+      if (!challenge || name === "challenge_started") {
+        challenge = { parent, revision: data.revision ?? null, start: at, result: null, sequences: [] };
+        state.challenges.push(challenge);
       }
-      if (name === "challenge_started" || name === "challenge_result") {
-        const parent = typeof data.parent_id === "string" ? data.parent_id : null;
-        let challenge = state.challenges.find((item) => item.parent === parent && !item.result);
-        if (!challenge || name === "challenge_started") {
-          challenge = { parent, revision: data.revision ?? null, start: at, result: null, sequences: [] };
-          state.challenges.push(challenge);
+      challenge.sequences.push(sequence);
+      if (name === "challenge_result") {
+        challenge.result = { success: data.success === true, mode: data.mode ?? null,
+          passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], reason: data.reason ?? null, sequence };
+      }
+      if (parent) nodeOf(state, parent, sequence).sequences.push(sequence);
+      return true;
+    }
+    if (id && Object.hasOwn(detailLabels, name)) {
+      const node = nodeOf(state, id, sequence);
+      node.details.push(event);
+      node.sequences.push(sequence);
+      if (name === "author_round") {
+        recordRound(state, event, data);
+        node.role = "author";
+        if (data.base_revision == null) node.status = data.phase === "started" ? "running" : data.phase;
+        else node.status ??= "completed";
+        if (data.revision != null) state.revision = data.revision;
+      } else if (name === "node_stage") {
+        if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
+        if (data.error_class) node.failure = data.error_class;
+        if (typeof data.fork_source === "string") node.forkSource = data.fork_source;
+        node.stages.push(Object.assign({ stage: data.stage, stateRef: data.state_ref ?? null, error: data.error_class ?? null }, at));
+        node.status = data.stage;
+        node.role ??= "solver";
+      } else if (name === "parent_choice") {
+        state.round = data.round;
+        const choice = Object.assign({ round: data.round, node: id, candidates: Array.isArray(data.candidates) ? data.candidates : [] }, at);
+        state.choices.push(choice);
+        node.choices.push(choice);
+      } else if (name === "official_evaluation") state.official = data;
+      else if (name === "evaluation") {
+        node.evaluations.push(Object.assign({
+          purpose: data.purpose ?? null, revision: data.revision ?? null, score: data.score ?? null,
+          feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
+        }, at));
+        // Solver scores also arrive as public `score` events; retests only arrive here.
+        if (RETEST_PURPOSES.has(data.purpose) && Number.isInteger(data.revision) && typeof data.score === "number") {
+          node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}`, purpose: data.purpose });
         }
-        challenge.sequences.push(sequence);
-        if (name === "challenge_result") {
-          challenge.result = { success: data.success === true, mode: data.mode ?? null,
-            passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], reason: data.reason ?? null, sequence };
-        }
-        if (parent) nodeOf(state, parent, sequence).sequences.push(sequence);
-        return true;
+      } else if (name === "branch_message") {
+        node.messages.push(Object.assign({ round: data.round ?? null, attempt: data.attempt ?? 0, summary: data.summary ?? "",
+          query: data.query ?? null, tools: Array.isArray(data.tools) ? data.tools : [], stop: data.stop_reason ?? null, truncated: data.truncated === true }, at));
+      } else if (name === "retry") {
+        node.retries.push(Object.assign({ round: data.round ?? null, attempt: data.attempt, reason: data.reason ?? null }, at));
       }
-      if (id && Object.hasOwn(detailLabels, name)) {
-        const node = nodeOf(state, id, sequence);
-        node.details.push(event);
-        node.sequences.push(sequence);
-        if (name === "author_round") {
-          recordRound(state, event, data);
-          node.role = "author";
-          if (data.base_revision == null) node.status = data.phase === "started" ? "running" : data.phase;
-          else node.status ??= "completed";
-          if (data.revision != null) state.revision = data.revision;
-        } else if (name === "node_stage") {
-          if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
-          if (data.error_class) node.failure = data.error_class;
-          if (typeof data.fork_source === "string") node.forkSource = data.fork_source;
-          node.stages.push(Object.assign({ stage: data.stage, stateRef: data.state_ref ?? null, error: data.error_class ?? null }, at));
-          node.status = data.stage;
-          node.role ??= "solver";
-        } else if (name === "parent_choice") {
-          state.round = data.round;
-          const choice = Object.assign({ round: data.round, node: id, candidates: Array.isArray(data.candidates) ? data.candidates : [] }, at);
-          state.choices.push(choice);
-          node.choices.push(choice);
-        } else if (name === "official_evaluation") state.official = data;
-        else if (name === "evaluation") {
-          node.evaluations.push(Object.assign({
-            purpose: data.purpose ?? null, revision: data.revision ?? null, score: data.score ?? null,
-            feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
-          }, at));
-          // Solver scores also arrive as public `score` events; retests only arrive here.
-          if (RETEST_PURPOSES.has(data.purpose) && Number.isInteger(data.revision) && typeof data.score === "number") {
-            node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}`, purpose: data.purpose });
-          }
-        } else if (name === "branch_message") {
-          node.messages.push(Object.assign({ round: data.round ?? null, attempt: data.attempt ?? 0, summary: data.summary ?? "",
-            query: data.query ?? null, tools: Array.isArray(data.tools) ? data.tools : [], stop: data.stop_reason ?? null, truncated: data.truncated === true }, at));
-        } else if (name === "retry") {
-          node.retries.push(Object.assign({ round: data.round ?? null, attempt: data.attempt, reason: data.reason ?? null }, at));
-        }
-        return true;
+      return true;
+    }
+    if (name === "expansion" && id) {
+      const node = nodeOf(state, id, sequence);
+      node.expandedFrom = typeof data.parent_id === "string" ? data.parent_id : null;
+      if (node.expandedFrom) addParents(node, [node.expandedFrom]);
+      node.sequences.push(sequence);
+      return true;
+    }
+    if (name === "oracle" && id) {
+      const node = nodeOf(state, id, sequence);
+      node.oracleRevision = data.revision === undefined ? null : data.revision;
+      node.sequences.push(sequence);
+      if (id === "author") {
+        state.revision = node.oracleRevision;
+        if (!state.explicitRounds) authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
       }
-      if (name === "expansion" && id) {
-        const node = nodeOf(state, id, sequence);
-        node.expandedFrom = typeof data.parent_id === "string" ? data.parent_id : null;
-        if (node.expandedFrom) addParents(node, [node.expandedFrom]);
-        node.sequences.push(sequence);
-        return true;
-      }
-      if (name === "oracle" && id) {
-        const node = nodeOf(state, id, sequence);
-        node.oracleRevision = data.revision === undefined ? null : data.revision;
-        node.sequences.push(sequence);
-        if (id === "author") {
-          state.revision = node.oracleRevision;
-          if (!state.explicitRounds) authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
-        }
-        return true;
-      }
-      if (name === "turn_failed" && id) {
-        const node = nodeOf(state, id, sequence);
-        node.failure = typeof data.reason === "string" ? data.reason : "";
-        node.sequences.push(sequence);
-        return true;
-      }
-      if (name === "search_stopped") {
-        state.stopped = { reason: data.reason || null, sequence };
-        return true;
-      }
-      if (typeof name === "string" && name.startsWith("plugin.")) {
-        if (typeof data.summary === "string") state.progress.push({ sequence, text: data.summary });
-        return true;
-      }
-      return false;
-    },
-  };
+      return true;
+    }
+    if (name === "turn_failed" && id) {
+      const node = nodeOf(state, id, sequence);
+      node.failure = typeof data.reason === "string" ? data.reason : "";
+      node.sequences.push(sequence);
+      return true;
+    }
+    if (name === "search_stopped") {
+      state.stopped = { reason: data.reason || null, sequence };
+      return true;
+    }
+    if (typeof name === "string" && name.startsWith("plugin.")) {
+      if (typeof data.summary === "string") state.progress.push({ sequence, text: data.summary });
+      return true;
+    }
+    return false;
+  }
 
   function project(record, upto) {
     const state = {
@@ -407,7 +420,7 @@
       state.sequence = sequence;
       state.lastEvent = event;
       if (["node", "score", "selection", "lifecycle"].includes(event.type) ||
-          (event.type === "extension" && event.payload?.namespace === "mcts" &&
+          (event.type === "extension" && supports(event.payload) &&
            typeof event.payload.name === "string" && !event.payload.name.startsWith("plugin."))) {
         state.currentEvent = event;
       }
@@ -453,9 +466,8 @@
           state.executions += 1;
           break;
         case "extension": {
-          const module = MODULES[payload.namespace];
           const data = payload.data && typeof payload.data === "object" ? payload.data : {};
-          if (!module || !module(state, event, data, sequence)) state.unknown += 1;
+          if (!supports(payload) || !projectExtension(state, event, data, sequence)) state.unknown += 1;
           else if (!state.algorithm) state.algorithm = payload.namespace;
           break;
         }
@@ -620,7 +632,7 @@
       return `${payload.node_id} 得分 ${primary ? formatNumber(primary.value) : "—"}。`;
     }
     if (event.type === "node") return `${payload.node_id ?? "节点"}：${STAGE_TEXT[payload.status] || NODE_TEXT[payload.status] || payload.status || "—"}。`;
-    if (event.type !== "extension" || payload.namespace !== "mcts") return describe(event).text;
+    if (event.type !== "extension" || !supports(payload)) return describe(event).text;
     switch (payload.name) {
       case "author_round":
         if (d.phase === "started") return d.trigger_nodes?.length
@@ -668,7 +680,7 @@
       case "extension": {
         const data = payload.data && typeof payload.data === "object" ? payload.data : {};
         const name = `${payload.namespace ?? "?"}.${payload.name ?? "?"}`;
-        if (payload.namespace === "mcts") {
+        if (supports(payload)) {
           const node = typeof data.node_id === "string" ? data.node_id : undefined;
           if (Object.hasOwn(detailLabels, payload.name)) {
             return { kind: "extension", label: detailLabels[payload.name], node,
@@ -701,7 +713,7 @@
   }
 
   const api = {
-    FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
+    display, nodeTone, NODE_TEXT, FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
     UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
     failedAuthorRound,

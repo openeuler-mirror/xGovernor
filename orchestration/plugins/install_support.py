@@ -288,21 +288,34 @@ def command_file(directory: Path, path: Path) -> bool:
     return path.parent == directory and path.suffix == ".md" and (name == "xg-go" or algorithm_command(name))
 
 
+def algorithm_catalog():
+    root = Path(__file__).resolve().parents[1]
+    path = root / "share/xgovernor/catalog.json"
+    if not path.exists():
+        path = root / "algorithms/common/resources/catalog.json"
+    return json.loads(path.read_bytes())["algorithms"]
+
+
 def render_commands(algorithms, command="Command: $ARGUMENTS", *, include_generic=True):
     template = (Path(__file__).parent / "opencode/commands/xg-go.md").read_text(encoding="utf-8")
     prompts = {"xg-go": template.replace("Command: $ARGUMENTS", command)} if include_generic else {}
-    prompts.update(
-        (name, template.replace("Command: $ARGUMENTS",
-                                f'Pass "{name}" as the algorithm by prepending "--algorithm {name}" to the command text.\n\n{command}'))
-        for name in algorithms if algorithm_command(name)
-    )
+    catalog = algorithm_catalog()
+    for name in algorithms:
+        if not algorithm_command(name):
+            continue
+        choice = f'For new runs prepend "--algorithm {name}" to the command text.'
+        if spec := catalog.get(name):
+            choice += " " + ", ".join(f"{key}={str(spec[key]).lower()}"
+                                     for key in ("preset", "prompt_profile", "auto_follow"))
+        prompts[name] = template.replace("Command: $ARGUMENTS", f"{choice}\n\n{command}")
     return prompts
 
 
 def render_skill(source: Path, algorithms: tuple[str, ...]) -> bytes:
     keywords = ["explore alternative solutions", "多方案搜索"]
-    if "mcts" in algorithms:
-        keywords.extend(("MCTS", "蒙特卡洛树搜索"))
+    catalog = algorithm_catalog()
+    for name in algorithms:
+        keywords.extend(catalog.get(name, {}).get("triggers", ()))
     return (source.read_text(encoding="utf-8")
             .replace("@ALGORITHMS@", ", ".join(algorithms) or "none")
             .replace("@TRIGGERS@", ", ".join(keywords))

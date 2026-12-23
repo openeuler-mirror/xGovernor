@@ -3,12 +3,6 @@
   "$id": "urn:xgovernor:mcts:run-config:1",
   "type": "object",
   "required": ["max_iters", "branching", "task"],
-  "$defs": {
-    "roleSetting": {
-      "type": "string",
-      "pattern": "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
-    }
-  },
   "x-presets": {
     "low": {"branching": 2, "max_iters": 2, "max_concurrent": 3},
     "medium": {"branching": 3, "max_iters": 3, "max_concurrent": 4},
@@ -16,19 +10,10 @@
     "custom": {}
   },
   "properties": {
-    "prompt_profile": {
-      "type": "object", "additionalProperties": false,
-      "required": ["name", "roles", "turns", "sha256"],
-      "properties": {
-        "name": {"type":"string", "minLength":1, "maxLength":128},
-        "roles": {"type":"array", "uniqueItems":true, "items":{"enum":["author-init","author-step","solver-init","solver-step","submission-selector"]}},
-        "turns": {"type":"array", "uniqueItems":true, "items":{"enum":["author-init","author-step","solver-init","solver-step"]}},
-        "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$"}
-      }
-    },
+    "prompt_profile": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/prompt_profile"},
     "max_iters": {"type": "integer", "minimum": 1, "default": 3},
     "branching": {"type": "integer", "minimum": 1, "default": 3},
-    "selection_max_candidates": {"type": "integer", "minimum": 1},
+    "selection_max_candidates": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/selection_max_candidates"},
     "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},
     "scheduling_policy": {"type": "string", "enum": ["auto", "async", "batch"], "default": "auto"},
     "search_policy": {"type": "string", "enum": ["default", "versioned"], "default": "default"},
@@ -37,26 +22,8 @@
     "challenge_mode": {"type": "string", "enum": ["all_pass", "any_pass"], "default": "any_pass"},
     "early_stop": {"type": "boolean", "default": false},
     "early_stop_patience": {"type": "integer", "minimum": 1, "default": 3},
-    "roles": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object", "required": ["model"], "additionalProperties": false,
-        "properties": {
-          "model": {"$ref": "#/$defs/roleSetting"},
-          "reasoning": {"$ref": "#/$defs/roleSetting"}
-        }
-      }
-    },
-    "task": {
-      "type": "object",
-      "default": {"mode": "generic"},
-      "required": ["mode"],
-      "properties": {
-        "mode": {"enum": ["generic"]},
-        "arguments": {"type": "object"}
-      },
-      "additionalProperties": false
-    }
+    "roles": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/roles"},
+    "task": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/task"}
   },
   "additionalProperties": false
 }

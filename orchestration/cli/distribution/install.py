@@ -354,9 +354,11 @@ def install_payload(source, prefix, destination, lock):
     subprocess.run([*pip, "install", "--no-index", "--no-deps", *map(str, wheels)], env=env, check=True, pass_fds=(lock,))
     subprocess.run([*pip, "check"], env=env, check=True, pass_fds=(lock,))
     relocate_venv(prefix / "python", destination / "python")
-    algorithm = prefix / "algorithms/mcts"
-    algorithm.mkdir(parents=True, exist_ok=True)
-    (algorithm / "__main__.py").write_text("from xgovernor_mcts.bridge.managed import main\nmain()\n")
+    share = prefix / "share/xgovernor"
+    for name in json.loads((share / "catalog.json").read_bytes())["algorithms"]:
+        target = prefix / "algorithms" / name
+        target.mkdir(parents=True)
+        shutil.copy2(share / "algorithms" / name / "__main__.py", target)
     launcher = prefix / "bin/xg-go"
     launcher.rename(prefix / "bin/xg-go-native")
     launcher.write_text(

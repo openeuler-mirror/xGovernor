@@ -324,5 +324,6 @@ def require_capability(granted: tuple[str, ...] | list[str] | set[str], capabili
 
 
 __all__ = [
+    "host_rpc_rejected", "file_not_found",
     "ALL_METHODS", "ALL_NOTIFICATIONS", "CAPABILITIES", "HOST_JOB_EVENTS", "HOST_METHODS", "PLUGIN_EVENTS", "PLUGIN_METHODS", "JSONRPC_VERSION", "PROTOCOL_VERSION", "PluginManifest", "ProtocolError", "RpcErrorCode", "decode", "error", "notification", "request", "require_capability", "result", "validate_completion_result", "validate_message", "validate_notification_params", "validate_params", "validate_result",
 ]

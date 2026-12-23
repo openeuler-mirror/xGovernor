@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -95,6 +96,32 @@ def cargo_build(source, profile, env, target):
     return target_dir / ('debug' if profile == 'dev' else 'release'), completion
 
 
+def stage_algorithms(source, share):
+    algorithms = source / 'orchestration/algorithms'
+    catalog = runpy.run_path(str(algorithms / 'common/catalog.py'))
+    share.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(algorithms / 'common/resources/catalog.json', share)
+    for name, spec in catalog['ALGORITHMS'].items():
+        root = algorithms / name
+        package = tomllib.loads((root / 'pyproject.toml').read_text())['project']['name']
+        version = spec['version']
+        schema = root / f'resources/run-config-v{version}.schema.json'
+        events = json.loads((root / f'resources/events-v{version}.schema.json').read_bytes())
+        module = root.joinpath(*spec['module'].split('.')[1:]).with_suffix('.py')
+        if (not module.is_file() or package.replace('-', '_') != spec['package']
+                or not spec['module'].startswith(spec['package'] + '.')
+                or f"from {spec['module']} import main" not in (root / '__main__.py').read_text()
+                or spec['schema'] != f'urn:xgovernor:{name}:run-config:{version}'
+                or events['$id'] != spec['events'] or spec['events'] != f'urn:xgovernor:{name}:events:{version}'):
+            raise ValueError(f'{name}: inconsistent algorithm catalog')
+        config = catalog['config_schema'](schema, name)
+        if bool(config.get('x-presets')) != spec['preset'] or ('prompt_profile' in config['properties']) != spec['prompt_profile']:
+            raise ValueError(f'{name}: inconsistent configuration capabilities')
+        entry = share / 'algorithms' / name
+        entry.mkdir(parents=True)
+        shutil.copy2(root / '__main__.py', entry)
+
+
 def python_wheels(source, wheelhouse, work, env, wheel_platform):
     distribution = source / DISTRIBUTION
     wheelhouse.mkdir()
@@ -109,7 +136,21 @@ def python_wheels(source, wheelhouse, work, env, wheel_platform):
     pip = [str(venv / 'bin/python'), '-m', 'pip', '--disable-pip-version-check']
     subprocess.run([*pip, 'install', '--no-index', '--no-deps', *map(str, sorted(build_wheels.glob('*.whl')))],
                    check=True, env=env)
-    packages = ('sdk', 'tasks', 'algorithms/common', 'algorithms/mcts', 'viewer')
+    catalog = runpy.run_path(str(source / 'orchestration/algorithms/common/catalog.py'))
+    plugins = []
+    for name, spec in catalog['ALGORITHMS'].items():
+        # Build from isolated copies so a source checkout retains local references.
+        plugin = work / name
+        shutil.copytree(source / 'orchestration/algorithms' / name, plugin)
+        schema = plugin / f"resources/run-config-v{spec['version']}.schema.json"
+        schema.write_text(json.dumps(catalog['config_schema'](schema, name), indent=2))
+        plugins.append(plugin)
+    viewer = work / 'viewer'
+    shutil.copytree(source / 'orchestration/viewer', viewer)
+    replay = viewer / 'static/replay.js'
+    displays = {k: v['display'] for k, v in catalog['ALGORITHMS'].items()}
+    replay.write_text(f'const displays = {json.dumps(displays)};\n' + replay.read_text())
+    packages = ('sdk', 'tasks', 'algorithms/common', *plugins, viewer)
     subprocess.run([*pip, 'wheel', '--no-index', '--no-deps', '--no-build-isolation',
                     '--wheel-dir', str(wheelhouse), *[str(source / 'orchestration' / p) for p in packages]],
                    check=True, env=env)
@@ -127,6 +168,7 @@ def stage_package(package, source, target, work, env, wheel_platform, completion
     bin_dir = package / 'bin'
     bin_dir.mkdir()
     shutil.copy2(target / package.name, bin_dir)
+    stage_algorithms(source, package / 'share/xgovernor')
     bootstrap = package / 'share/xgovernor/docker-bootstrap'
     bootstrap.mkdir(parents=True)
     for name in ('bootstrap.py', 'helper.py', 'command_tree.py'):
