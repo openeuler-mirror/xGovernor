@@ -15,8 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
-from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
-from xgovernor_sdk.protocol import ProtocolError, file_not_found
+from xgovernor_sdk.protocol import ProtocolError, file_not_found, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version
 from xgovernor_tasks.common.patch_export import excluded_oracle, filter_workspace_patch
@@ -25,6 +24,7 @@ from xgovernor_tasks.common.paths import paths_for
 from ..roles.task_prompts import prompts_for
 from .branch_release import original_error, release_branch
 from .candidate import Candidate, Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
+from .turn import job_field, turn_stop
 
 if TYPE_CHECKING:
     from .executor import RunExecutor
@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 class HostJobFailed(ExpansionFailed):
     """A terminal failed host job."""
     def __init__(self, job):
-        self.partial_output = _job_field(job, "partial_output")
-        self.failure = _job_field(job, "failure")
+        self.partial_output = job_field(job, "partial_output")
+        self.failure = job_field(job, "failure")
         super().__init__(f"host job failed: {self.failure}")
 
 
@@ -70,30 +70,35 @@ class RunCancelled(Exception):
     pass
 
 
-def _job_field(job, name, default=None):
-    return job.get(name, default) if isinstance(job, dict) else getattr(job, name, default)
-
-
-def _turn_stop(job):
-    outcome = _job_field(job, "outcome")
-    return outcome if outcome in INCOMPLETE_TURN_OUTCOMES else None
-
-
 def _turn_binding(executor, receipt, node_id, *, attempt=0, author_round=None):
     executor.extension("turn_binding", job_id=receipt["job_id"],
                        node_id=node_id, attempt=attempt,
                        **({"round": author_round} if author_round is not None else {}))
 
 
-def _branch_message(executor, job, node_id, *, query="", attempt=0, author_round=None):
-    visible = _job_field(job, "output", "") or ""
-    tools = [tool["name"] for batch in _job_field(job, "progress", [])
+def _branch_message(executor, job, node_id, *, reason, query="", attempt=0, author_round=None):
+    visible = job_field(job, "output", "") or ""
+    tools = [tool["name"] for batch in job_field(job, "progress", [])
              for tool in batch.get("tools", []) if isinstance(tool.get("name"), str)]
     executor.extension("branch_message", node_id=node_id,
                        summary=visible, tools=tools, attempt=attempt,
                        **({"query": query} if query else {}),
                        **({"round": author_round} if author_round is not None else {}),
-                       **({"stop_reason": reason} if (reason := _turn_stop(job)) else {}))
+                       **({"stop_reason": reason} if reason else {}))
+
+
+def _read_oracle(executor, branch_id, path) -> bytes | None:
+    """Only confirmed absence permits creating a missing oracle."""
+    try:
+        return executor.host.file_read(branch_id, path, timeout_ms=executor.operation_timeout_ms())
+    except (OSError, ProtocolError) as exc:
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            raise
+        if isinstance(exc, FileNotFoundError) or file_not_found(exc):
+            return None
+        if isinstance(exc, ProtocolError) and not host_rpc_rejected(exc, "host.file_read"):
+            raise
+        raise ExpansionFailed(f"Could not read oracle: {path}") from exc
 
 
 def digest(data):
@@ -274,39 +279,40 @@ class BenchmarkStrategy:
                     self._initial_author = (branch_id, receipt)
                 _turn_binding(executor, receipt, "author", attempt=attempt, author_round=number)
                 job = executor.wait_job(receipt)
-                _branch_message(executor, job, "author", attempt=attempt, author_round=number)
-                reason = _turn_stop(job)
+                reason = turn_stop(job)
+                _branch_message(executor, job, "author", reason=reason, attempt=attempt, author_round=number)
                 if reason:
                     if not script or reason != "model_output_limit":
                         phase = "repair" if attempt else "initialization"
                         raise ExpansionStopped(f"Author {phase} stopped: {reason}")
                     observe("model_output_limit")
                 if not script:
-                    author_output = _job_field(job, "output", "") or author_output
+                    author_output = job_field(job, "output", "") or author_output
                 executor.check()
                 try:
-                    data = host.file_read(branch_id, repo_path, timeout_ms=executor.operation_timeout_ms())
-                except (OSError, ProtocolError) as exc:
-                    if isinstance(exc, FileNotFoundError) or file_not_found(exc):
+                    data = _read_oracle(executor, branch_id, repo_path)
+                except ExpansionFailed:
+                    observe("oracle_unavailable", reason="read_failed")
+                    author_output = ""
+                    problem = "could not be read"
+                    action = "Check the path and inspect any existing content before writing"
+                else:
+                    if data is None:
                         observe("oracle_missing", exists=False)
                         problem = "does not exist"
                         action = "Create the file"
-                    else:
-                        observe("oracle_unavailable", reason="read_failed")
-                        problem = "could not be read"
-                        action = "Check the path and inspect any existing content before writing"
-                else:
-                    if _oracle_is_valid(self.task, data):
+                    elif _oracle_is_valid(self.task, data):
                         observe("oracle_valid", exists=True, bytes=len(data))
                         break
-                    observe("oracle_incomplete", exists=True, bytes=len(data))
-                    if data.strip():
-                        language = "Bash" if script else "Python"
-                        problem = f"is not valid {language}"
-                        action = "Inspect and repair the existing script in place"
                     else:
-                        problem = "is empty"
-                        action = "Fill the empty file"
+                        observe("oracle_incomplete", exists=True, bytes=len(data))
+                        if data.strip():
+                            language = "Bash" if script else "Python"
+                            problem = f"is not valid {language}"
+                            action = "Inspect and repair the existing script in place"
+                        else:
+                            problem = "is empty"
+                            action = "Fill the empty file"
                 if attempt == attempts:
                     continue
                 check = "bash -n" if script else "python3 -m py_compile"
@@ -556,9 +562,9 @@ class BenchmarkStrategy:
         return receipt
 
     def finish_solver(self, executor, child, host, job, current_version, *, solver=None, feedback=None):
-        harvested = harvest_triplet(job)
-        child.stop_reason = _turn_stop(job)
-        _branch_message(executor, job, child.node_id, query=harvested["query"])
+        child.stop_reason = turn_stop(job)
+        harvested = {} if child.stop_reason else harvest_triplet(job)
+        _branch_message(executor, job, child.node_id, reason=child.stop_reason, query=harvested.get("query", ""))
         executor.check()
         # Snapshot the product immediately after the solver turn.  Destructive
         # benchmark evaluation happens on a fork of this immutable snapshot.
@@ -606,7 +612,7 @@ class BenchmarkStrategy:
         if not child.stop_reason and feedback is not None:
             child.stage = "author_revision"
             feedback(executor, harvested.get("query", ""), child.node_id)
-        visible = _job_field(job, "output", "") if not child.stop_reason else ""
+        visible = job_field(job, "output", "") if not child.stop_reason else ""
         return Expansion(
             float(score), str(evidence), visible if getattr(executor, "managed_parameters", None) is not None else harvested.get("solution", ""),
             harvested.get("query", ""), state_id=solution_snapshot["state_id"],

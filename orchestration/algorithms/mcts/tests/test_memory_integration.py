@@ -4,6 +4,7 @@ import json
 import time
 import unittest
 
+from xgovernor_sdk.job_registry import JobState
 from xgovernor_mcts.memory import MemoryPool
 from xgovernor_mcts.memory.merger import SemanticMerger
 from xgovernor_mcts.bridge.memory_host import HostMergeClient
@@ -36,6 +37,20 @@ class FakeHost:
 
 
 class HostMergeClientTests(unittest.TestCase):
+    def test_incomplete_decisions_are_rejected_before_returning_text(self):
+        for profile, job in [
+            ("memory-merge", {"output": "{}", "outcome": "model_output_limit"}),
+            ("fork-judge", JobState("run", "job-1", status="completed", output="true", outcome="max_turns")),
+            ("fork-judge", {"output": "true", "truncated": True}),
+        ]:
+            with self.subTest(job=job):
+                host = FakeHost()
+                client = HostMergeClient(host=host, wait_job=lambda _: job, run_id="run",
+                                         author_state_id=lambda: "state", profile=profile)
+                with self.assertRaises(RuntimeError):
+                    client.complete([])
+                self.assertEqual(host.calls[-1][0], "release")
+
     def test_complete_sends_user_message_and_releases_branch(self) -> None:
         host = FakeHost()
         wait_job = lambda receipt: {"output": "{}"}

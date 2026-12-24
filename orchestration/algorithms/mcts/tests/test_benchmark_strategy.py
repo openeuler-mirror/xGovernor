@@ -140,11 +140,18 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertEqual(strategy.author_state_id, state)
             self.assertEqual(strategy.task.oracle_host_path.read_bytes(), published)
 
-            with patch.object(executor, "wait_job", return_value={"output": "DONE"}):
+            # Ignored files may be omitted from a worktree snapshot.
+            del host.snapshots[state][path]
+
+            def check_restored(branch, *args, **kwargs):
+                self.assertEqual(host.files[branch, path], published)
+                return {"job_id": "retry"}
+
+            with patch.object(host, "agent_turn", side_effect=check_restored), \
+                 patch.object(executor, "wait_job", return_value={"output": "DONE"}):
                 self.assertTrue(strategy._sync_author(executor, "retry"))
                 restored = strategy.author_branch_id
                 self.assertNotEqual(restored, original)
-                self.assertEqual(host.files[restored, path], published)
                 self.assertTrue(strategy._sync_author(executor, "next"))
                 self.assertEqual(strategy.author_branch_id, restored)
             self.assertEqual([p["parent_state_id"] for op, p in host.calls if op == "fork"
@@ -154,6 +161,28 @@ class BenchmarkStrategyTests(unittest.TestCase):
             for branch in (original, restored):
                 self.assertEqual(sum(op == "release" and p["branch_id"] == branch
                                      for op, p in host.calls), 1)
+
+    def test_unreadable_revision_branch_is_released_without_overwriting_the_oracle(self):
+        host = ScriptedHost()
+        executor = ExecutorStub(host)
+        strategy = BenchmarkStrategy(Task(None))
+        strategy._published_oracle = (1, b"x = 1", "state-root")
+        with patch.object(host, "file_read", side_effect=PermissionError()):
+            self.assertFalse(strategy._sync_author(executor, "retry"))
+        self.assertEqual(host.branches, {"branch-root"})
+        self.assertFalse(host.job_data or host.files)
+
+    def test_oracle_transport_failure_propagates_after_releasing_revision_branch(self):
+        host = ScriptedHost()
+        executor = ExecutorStub(host)
+        strategy = BenchmarkStrategy(Task(None))
+        strategy._published_oracle = (1, b"x = 1", "state-root")
+        for error in (TimeoutError(), ConnectionError()):
+            with self.subTest(error=error), patch.object(host, "file_read", side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    strategy._sync_author(executor, "retry")
+                self.assertIs(caught.exception, error)
+                self.assertEqual(host.branches, {"branch-root"})
 
     def test_checks_shell_oracle_before_publication_and_distinguishes_revision_outcomes(self):
         class ShellExecutor(ExecutorStub):
@@ -211,7 +240,8 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     kind, branch_id, prompt, profile = host.job_data[receipt["job_id"]]
                     if kind != "agent" or profile != "solver-init":
                         return original_wait(receipt)
-                    return {"output": "```python\nanswer = 42\n```", "outcome": "model_output_limit"}
+                    return {"output": "<solution>partial</solution><query>partial</query>",
+                            "outcome": "model_output_limit"}
 
                 executor.wait_job = complete
                 root = Node("root", state_id=strategy.search_root_state_id)
@@ -222,6 +252,7 @@ class BenchmarkStrategyTests(unittest.TestCase):
                     with patch.object(host, "diff", return_value=product_patch):
                         candidate = strategy.expand(executor, root, child, host)
                     self.assertEqual(candidate.score, 1.0)
+                    self.assertEqual((candidate.output, candidate.query), ("", ""))
                     self.assertEqual(child.stop_reason, "model_output_limit")
                 else:
                     with patch.object(host, "diff", return_value=""), self.assertRaisesRegex(RuntimeError, "without a product change"):
