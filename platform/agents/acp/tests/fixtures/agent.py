@@ -34,6 +34,9 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert request["params"]["sessionId"] == session
+        if scenario == "exit_during_prompt":
+            update(session, "partial")
+            sys.exit(1)
         if scenario == "ignore_cancel":
             child = subprocess.Popen(["sleep", "60"])
             tool(0, "in_progress")

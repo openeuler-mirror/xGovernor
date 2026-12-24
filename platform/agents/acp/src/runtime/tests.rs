@@ -4,9 +4,7 @@ use platform_contracts_operation::{
     capability::{filesystem::*, path::ResolvePathRequest, *},
     *,
 };
-use platform_execution::{
-    cancel_turn, forward_turn, submit_turn, verify_restore_request, TurnGate,
-};
+use platform_execution::{cancel_turn, verify_restore_request};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -173,36 +171,21 @@ async fn terminal(mut events: RuntimeEventReceiver) -> RuntimeEvent {
 }
 
 #[tokio::test]
-async fn ignored_cancellation_kills_group_and_releases_gate() {
+async fn ignored_cancellation_kills_group_and_terminates_turn() {
     let runtime = start("ignore_cancel", false).await;
     let session = runtime.session("r").await.unwrap();
     session.idle().unwrap().cancel_grace = GRACE;
     let group = session.process.pgid;
-    let gate = Arc::new(TurnGate::default());
-    let incoming = submit_turn(&gate, &*runtime, turn()).await.ok().unwrap();
-    let (sender, mut events) = mpsc::channel(8);
-    let task = tokio::spawn(forward_turn(
-        gate.clone(),
-        runtime.clone(),
-        "r".into(),
-        "t".into(),
-        incoming,
-        sender,
-        std::future::ready,
-        || panic!("missing terminal"),
-    ));
+    let mut events = runtime.submit_turn(turn()).await.unwrap();
     assert_eq!(activity(&mut events).await.1, Begin);
     let started = Instant::now();
-    assert!(gate.is_active("r", "t"));
     cancel_turn(runtime.as_ref(), "r", Some("t")).await.unwrap();
-    timeout(WAIT, task).await.unwrap().unwrap();
-    assert!(started.elapsed() >= GRACE);
-    assert!(!gate.is_active("r", "t"));
-    assert!(!process_group_exists(group));
     assert_eq!(activity(&mut events).await.1, End);
     assert!(
         matches!(terminal(events).await, RuntimeEvent::Failed { error, .. } if error.code == "operation_result_unknown")
     );
+    assert!(started.elapsed() >= GRACE);
+    assert!(!process_group_exists(group));
     runtime.stop("r").await.unwrap();
 }
 
@@ -253,6 +236,18 @@ async fn stop_retries_until_the_whole_group_is_gone() {
         runtime.stop("r").await,
         Err(RuntimeError::NotFound { .. })
     ));
+}
+
+#[tokio::test]
+async fn lost_prompt_reply_fails_once_after_partial_output() {
+    let runtime = start("exit_during_prompt", false).await;
+    let mut events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(matches!(timeout(WAIT, events.recv()).await.unwrap(),
+        Some(RuntimeEvent::OutputDelta { delta, .. }) if delta == "partial"));
+    assert!(matches!(terminal(events).await,
+        RuntimeEvent::Failed { error, .. } if error.code == "acp_prompt_failed"
+            && error.details["usage_complete"] == false));
+    runtime.stop("r").await.unwrap();
 }
 
 #[tokio::test]

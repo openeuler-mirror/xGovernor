@@ -1156,20 +1156,53 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn managed_stop_skips_a_replaced_generation() {
         use platform_contracts_sandbox::ProviderKind;
-        use platform_sandbox::local::LocalProvider;
-        let provider = Arc::new(LocalProvider::new());
+        use platform_sandbox::worktree::{WorktreeConfig, WorktreeIsolation, WorktreeProvider};
+
+        let dir = SnapshotTestDir(std::env::temp_dir().join(id()));
+        let source = dir.0.join("source");
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir(&state_dir).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&source)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "baseline"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let provider = Arc::new(
+            WorktreeProvider::open(
+                WorktreeConfig {
+                    state_dir,
+                    source_repository: source,
+                },
+                WorktreeIsolation::None,
+                &[],
+            )
+            .unwrap(),
+        );
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
             Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
-            ProviderKind("local".into()),
+            ProviderKind("worktree".into()),
             InstanceManagerConfig::new(1),
         ));
-        let backend = OwnBackend::open_for_environment(
+        let backend = OwnBackend::open_worktree(
             Path::new(":memory:"),
             provider_fixture_runtime(false),
             manager.clone(),
-            Value::Null,
             "owner".into(),
             CallContext {
                 plugin_id: "plugin".into(),
@@ -1177,20 +1210,19 @@ pub(crate) mod tests {
                 timeout_ms: Some(1000),
             },
             BTreeSet::new(),
-            NetworkPolicy::Offline,
+            NetworkPolicy::AllowInternet,
             None,
             Default::default(),
-            Environment::Docker,
-            Some(chrono::Duration::hours(24)),
-            None,
+            provider.clone(),
+            "https://example.invalid/fixture.git".into(),
         )
         .unwrap();
         let start = || {
             manager.start_instance(
                 "reused".into(),
-                BackendId("local".into()),
+                BackendId("worktree".into()),
                 "owner".into(),
-                json!({"workspace_root": std::env::current_dir().unwrap()}),
+                json!({"commit":commit}),
             )
         };
         start().await.unwrap();
@@ -1208,6 +1240,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&live, &manager.backend_for("reused").unwrap()));
         assert_eq!(provider.list_instances().await.unwrap().len(), 1);
         assert_eq!(manager.global_active_count(), 1);
+        manager.stop_instance("reused").await.unwrap();
     }
 
     struct SnapshotTestDir(std::path::PathBuf);

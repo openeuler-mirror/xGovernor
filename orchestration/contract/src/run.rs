@@ -18,7 +18,7 @@ pub enum BackendKind {
     Worktree,
 }
 
-/// Auto chooses the first configured backend in ThinkProcess, E2B, Docker,
+/// Auto chooses the first configured backend in E2B, Docker,
 /// worktree order. Validate that selection; rejection never falls through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]

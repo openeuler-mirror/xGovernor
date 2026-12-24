@@ -102,8 +102,6 @@ fn elapsed_clock(seconds: i64) -> String {
 
 #[derive(Serialize)]
 pub struct Update {
-    #[serde(skip_serializing_if = "Value::is_null")]
-    pub writeback: Value,
     #[serde(skip)]
     pub status: RunStatus,
     pub text: String,
@@ -739,7 +737,6 @@ impl Follow {
         }
         lines.extend(finished.iter().cloned());
         Update {
-            writeback: Value::Null,
             status: page.run.status,
             text: lines.join("\n"),
             frame,
@@ -864,10 +861,7 @@ impl Follow {
         if page.terminal {
             let request = ResultRequest { run_id: run.into() };
             let body = match crate::result::query(client, request).await {
-                Ok(mut entry) => {
-                    page.writeback = entry["writeback"].take();
-                    entry["display"].as_str().unwrap().to_owned()
-                }
+                Ok(entry) => entry["display"].as_str().unwrap().to_owned(),
                 Err(error) => crate::result::unavailable(client, run, page.status, &error),
             };
             page.finished = Some(body);

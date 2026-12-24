@@ -71,15 +71,12 @@ def exercise(root, cli, installer, native_fixture):
     algorithm.write_text(ALGORITHM)
     (root / "xg-go").symlink_to(cli)
     _, body = Path(native_fixture).read_bytes().split(b"\n", 1)
-    for agent, version in (("opencode", "2.3.0"), ("xiaoo", "5.0.0-fixture")):
+    for agent in ("opencode", "xiaoo"):
         directory = root / f"{agent}-bin"
         directory.mkdir()
         executable = directory / agent
         executable.write_bytes(b"#!" + os.fsencode(sys.executable) + b"\n" + body)
         executable.chmod(0o700)
-        (directory / "settings.json").write_text(json.dumps(
-            dict(adapter=agent, version=version, incompatible=False)
-        ))
     path = os.pathsep.join(map(str, (root, root / "opencode-bin", root / "xiaoo-bin", os.environ["PATH"])))
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / ".config"),
                XGOVERNOR_DATA_DIR=str(root / ".xgovernor"), PATH=path)

@@ -9,21 +9,18 @@ license.workspace = true
 platform-agent-acp = { path = "../acp" }
 platform-deployment = { path = "../../deployment" }
 platform-agent-support = { path = "../support" }
-platform-contracts-operation = { path = "../../contracts/operation" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 async-trait.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
-tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+platform-contracts-operation = { path = "../../contracts/operation" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 platform-execution = { path = "../../execution" }
 platform-sandbox = { path = "../../sandbox" }
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }

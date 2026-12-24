@@ -46,7 +46,7 @@ pub trait RunClient: Send + Sync {
     fn installed_algorithms(&self) -> Vec<String> {
         vec![]
     }
-    /// Only local callers can use filesystem paths and the local result command.
+    /// Runs directory used to display local patch paths and retrieval commands.
     fn local_runs_dir(&self) -> Option<&std::path::Path> {
         None
     }

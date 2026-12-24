@@ -106,7 +106,7 @@ async fn docker_swe_and_independent_checkpoint_restore() {
     let kind = BackendId("docker".into());
     let owner = "xiaoo-compat";
     let options = json!({"network_mode":"none","bootstrap":true});
-    let runtime = XiaooRuntime::new();
+    let runtime = platform_agent_acp::AcpRuntime::new(XiaooRuntime::new());
     let secret = std::env::var("MODEL_API_KEY").unwrap();
     let original = manager
         .start_instance(

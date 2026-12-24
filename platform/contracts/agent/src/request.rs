@@ -138,15 +138,3 @@ pub struct RuntimeCapabilityContext {
     #[serde(default)]
     pub ext: RuntimeExtensions,
 }
-
-/// Internal worker command envelope. This is deliberately separate from the
-/// public HTTP session API and can be used by Pi, xiaoO, or another worker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorkerRequest {
-    SubmitTurn(RuntimeTurnRequest),
-    AnswerInteraction(RuntimeInteractionRequest),
-    Cancel(RuntimeCancelRequest),
-    LoadState(RuntimeStateSnapshot),
-    Shutdown,
-}

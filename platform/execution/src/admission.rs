@@ -1,7 +1,7 @@
 use platform_contracts_agent::{
     AdmissionPurpose, AdmissionRequest, AgentDriver, AgentNetworkPolicy, CheckpointCapability,
     DeploymentBinding, DriverExecutionContext, ExecutableIdentity, ExecutableProbe,
-    ExecutionFailure, ExecutionFailureKind as FailureKind, LlmApi, ModelProbeKey, ModelProbeResult,
+    ExecutionFailure, ExecutionFailureKind as FailureKind, ModelProbeKey, ModelProbeResult,
     ModelProbeTarget, PreparedAgentStart, ProbeRejection, ProbeTransient, ProtocolCode,
     RestoreMode, RuntimeCapabilities, RuntimeCapability, RuntimeError, StartCredential,
 };
@@ -10,7 +10,6 @@ use platform_contracts_sandbox::{
     BackendId, ProviderCapabilities, ProviderCapability, ProviderSnapshotId,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering as VersionOrdering,
     collections::{BTreeSet, HashMap},
@@ -22,8 +21,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-pub use platform_contracts_agent::{TurnDeadlineView, TurnPolicy};
 
 pub const EXECUTABLE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -304,38 +301,35 @@ pub struct InstanceAdmission<'a, Expected = &'a ExecutableIdentity> {
     pub deadline: Option<Instant>,
 }
 
-/// Build a probe identity from the adapter's resolved configuration.
-pub fn model_probe_key(
-    binding: &DeploymentBinding,
-    (endpoint, model, protocol): (&str, &str, LlmApi),
-    configuration: impl serde::Serialize,
-    (source, credential): (&str, &[u8]),
-) -> Option<ModelProbeKey> {
-    if endpoint.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
-        return None;
+/// Validate the source before workspace allocation and again before invoking Git.
+pub fn validate_git_workspace(
+    source: &str,
+    subdirectory: Option<&str>,
+) -> Result<url::Url, RuntimeError> {
+    if subdirectory.is_some() {
+        return Err(RuntimeError::InvalidRequest {
+            code: "invalid_git_workspace".into(),
+            message: "Git workspace subdirectory is not supported".into(),
+        });
     }
-    let endpoint = url::Url::parse(endpoint).ok()?;
-    if !matches!(endpoint.scheme(), "http" | "https")
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
+    let parsed = url::Url::parse(source)
+        .ok()
+        .filter(|_| source.starts_with("https://"));
+    let url = parsed.ok_or_else(|| RuntimeError::InvalidRequest {
+        code: "invalid_git_workspace".into(),
+        message: "Git workspace requires a valid HTTPS URL".into(),
+    })?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
-        return None;
+        return Err(RuntimeError::InvalidRequest {
+            code: "invalid_git_workspace".into(),
+            message: "Git workspace URL must not carry credentials, a query, or a fragment".into(),
+        });
     }
-    let config = serde_json::to_vec(&configuration).ok()?;
-    Some(ModelProbeKey {
-        normalized_endpoint: endpoint.into(),
-        model: model.into(),
-        protocol,
-        mode_and_config_identity: format!("{:x}", Sha256::digest(config)),
-        deployment_revision: format!(
-            "{}:{:?}:{}",
-            binding.version, binding.model_revision, binding.deployment_digest
-        ),
-        credential_source: source.into(),
-        credential_generation: format!("{:x}", Sha256::digest(credential)),
-    })
+    Ok(url)
 }
 
 #[derive(Clone)]

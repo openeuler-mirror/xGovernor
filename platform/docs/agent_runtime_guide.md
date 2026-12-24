@@ -1,44 +1,12 @@
 # Agent Runtime 接入指南
 
-runtime 直接实现 `platform_contracts_agent::AgentRuntime`。
+OpenCode 和 xiaoO 实现 [`AcpAgent`](../agents/acp/src/runtime.rs)，由共享的 `AcpRuntime` 实现 [`AgentRuntime`](../contracts/agent/src/runtime.rs)。适配器提供可执行文件探测、启动命令和状态传输方式。宿主在分配执行环境前检查 Agent 安装。
 
-在部署设定整体启动期限时，执行层通过
-`DriverExecutionContext.startup_deadline` 提供该期限。字段缺省时没有整体截止，
-可执行文件与模型探测继续使用各自的超时。
+## 回合与取消
 
-## 必须实现的边界
+`submit_turn` 返回事件接收器。运行时在后台处理 ACP 提示、工具回调及权限请求。每个已接受的回合只发送一个终态事件，连接中断前收到的部分输出不能作为成功凭据。
 
-```rust
-#[async_trait]
-pub trait AgentRuntime: Send + Sync {
-    fn runtime_kind(&self) -> &str;
-    fn capabilities(&self) -> BTreeSet<RuntimeCapability>;
-    async fn start(&self, request: RuntimeStartRequest,
-                   context: RuntimeExecutionContext) -> Result<(), RuntimeError>;
-    async fn attach(&self, runtime_id: &str,
-                    context: RuntimeExecutionContext) -> Result<(), RuntimeError>;
-    async fn stop(&self, runtime_id: &str) -> Result<(), RuntimeError>;
-    async fn check_alive(&self, runtime_id: &str) -> Result<bool, RuntimeError>;
-    async fn submit_turn(&self, request: RuntimeTurnRequest)
-        -> Result<RuntimeEventReceiver, RuntimeError>;
-    async fn answer_interaction(&self, request: RuntimeInteractionRequest)
-        -> Result<(), RuntimeError>;
-    async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError>;
-    async fn export_state(&self, runtime_id: &str) -> Result<RuntimeStateSnapshot, RuntimeError>;
-    async fn load_state(&self, runtime_id: &str, state: RuntimeStateSnapshot)
-        -> Result<(), RuntimeError>;
-}
-```
-
-`RuntimeExecutionContext` 提供 `operation_backend` 和 `network_policy`。provider 的创建、恢复、停止、checkpoint 和删除由宿主通过 `InstanceManager` 完成。runtime 可以保存自身 `ext` 中的 backend 标识，但不持有 manager，也不自行创建、恢复或删除 provider。
-
-## Worker
-
-Pi 适配器为每个运行时实例启动 worker。worker 使用 `WorkerRequest` / `WorkerResponse` NDJSON；runtime supervisor 负责 worker 进程、turn、interaction、取消和事件转发。worker 退出或协议损坏必须产生 `WorkerUnavailable`，已接受的 turn 必须恰好产生一个 terminal event。
-
-`submit_turn` 必须快速返回 receiver，实际 turn 在后台 task/worker 中执行。`cancel` 必须能影响正在执行的 turn，而不是只返回成功。
-
-取消必须有界（Pi adapter 的默认 grace 为 5 秒）：supervisor 先把 `Cancel` 送进 worker 走协作 abort；grace 内没有看到 terminal event 时，必须杀掉 worker 的整个进程组（worker + 嵌套的原生 `pi`），从 EOF 合成恰好一个 `Completed { Cancelled }` terminal event 来释放 turn gate，并在下一个 turn 到达时懒启动新 worker。只杀 worker 而不杀原生 `pi` 会把卡住的 LLM 连接留成孤儿，问题不会真正消失。
+取消时拦截新操作，通知 Agent 并等待已有操作清理。若取消后无法确认结果，运行时报告 `operation_result_unknown`。停止实例时回收 ACP 进程组。
 
 ## Provider 与操作 backend
 
@@ -55,11 +23,8 @@ runtime 只能通过 `OperationBackend` 执行文件、命令和搜索操作，�
 
 runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。runtime 只实现 export/load；checkpoint snapshot 的创建、恢复、删除属于 provider manager，宿主负责将工作区快照与运行时状态关联。搜索分叉时，后端用它们恢复新分支。
 
-## 新 runtime 清单
+## 接入检查
 
-1. 实现 `AgentRuntime` 和 worker RPC；
-2. 定义自己的 `runtime_kind`、`ext` 命名空间和版本化 state；
-3. 只从 `RuntimeExecutionContext` 获取 operation backend；
-4. 实现 capability、事件、interaction、cancel 和 worker crash 映射；
-5. 在宿主中接入 runtime，核对执行环境及其操作能力；
-6. 添加 protocol round-trip、worker NDJSON、state schema、terminal event exactly-once 测试。
+- 核对可执行文件、启动配置和状态格式。
+- 通过宿主注入的操作接口访问工作区，验证权限拒绝与取消。
+- 检查成功、失败和中断时的终态事件，以及分支恢复后的隔离。

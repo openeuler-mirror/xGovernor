@@ -49,7 +49,7 @@ struct SandboxPermissionGrant {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum LocalIsolationOptions {
-    /// Portable "modify only inside the tool workspace" mode. The provider
+    /// Portable "modify only inside the tool workspace" mode. The backend
     /// resolves this to `macos_seatbelt` or `linux_bubblewrap` at build time;
     /// callers do not need to know the host platform.
     Workspace {
@@ -717,8 +717,7 @@ fn build_workspace_isolation(
 
 /// Strict form of the portable `workspace` mode: the canonicalized workspace
 /// is the only readable/writable root. The per-session temp directory lives
-/// inside it (see `LocalProvider`), so shared host temp directories are not
-/// part of the sandbox.
+/// inside it, so shared host temp directories are outside the sandbox.
 fn build_workspace_isolation_config(
     allow_network: bool,
     workspace_root: &Path,
