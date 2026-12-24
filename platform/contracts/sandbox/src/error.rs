@@ -44,3 +44,11 @@ pub enum ProviderControlError {
         max: usize,
     },
 }
+
+impl ProviderControlError {
+    /// The provider definitely rejected creation, so no resource can appear later.
+    pub fn creation_rejected(&self) -> bool {
+        matches!(self, Self::ResourceLimitExceeded { .. })
+            || matches!(self, Self::ProviderFailure { details, .. } if details["creation_rejected"] == true)
+    }
+}

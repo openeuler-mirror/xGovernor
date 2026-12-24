@@ -632,7 +632,18 @@ impl RunManager {
             .cancel_run(request)
     }
 
+    // Cancellation and completion compete for the same transition. Never wait
+    // for this guard inside SQLite or while publishing a projection.
+    fn transition_lock(&self, id: &str) -> Result<File> {
+        let directory = self.run_directory(id)?;
+        fs::create_dir_all(&directory)?;
+        let guard = File::open(directory)?;
+        guard.lock()?;
+        Ok(guard)
+    }
+
     pub fn cancel_run(&self, request: CancelRequest) -> Result<CancelResponse> {
+        let _transition = self.transition_lock(&request.run_id)?;
         self.update(&request.run_id, |tx, record| {
             let reason = crate::redaction::text(request.reason, &self.secrets);
             request_cancellation(tx, record, &reason)?;
@@ -659,11 +670,13 @@ impl RunManager {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut outcome = Ok(());
         for id in ids {
-            let result = self.update(&id, |tx, record| {
-                if record.stdio_owner.as_ref() == Some(owner) {
-                    cancel_for_stdio_exit(tx, record)?;
-                }
-                Ok(())
+            let result = self.transition_lock(&id).and_then(|_transition| {
+                self.update(&id, |tx, record| {
+                    if record.stdio_owner.as_ref() == Some(owner) {
+                        cancel_for_stdio_exit(tx, record)?;
+                    }
+                    Ok(())
+                })
             });
             if outcome.is_ok() {
                 outcome = result;
@@ -677,6 +690,7 @@ impl RunManager {
             Ok((record.summary.status, record.stdio_owner_exited()))
         })?;
         if owner_exited {
+            let _transition = self.transition_lock(run_id)?;
             return self.update(run_id, |tx, record| {
                 cancel_for_stdio_exit(tx, record)?;
                 Ok(record.summary.status)
@@ -748,12 +762,48 @@ impl RunManager {
         mut result: Option<RunResult>,
         failure: Option<Failure>,
     ) -> Result<()> {
+        let _transition = self.transition_lock(run_id)?;
+        let selected = result.as_ref().is_some_and(|result| {
+            result
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.artifact_id == "selected.patch")
+        });
+        // The worker owns the transition until the receipt and terminal event
+        // commit together. A lost worker leaves the existing unknown outcome.
+        let (owner_exited, repository) = self.read(run_id, |_, record| {
+            require_owner(record)?;
+            let exited = record.stdio_owner_exited();
+            let repository = match &record.request.code_source {
+                CodeSource::LocalRepository { path }
+                    if selected
+                        && record.auto_apply
+                        && status == RunStatus::Completed
+                        && record.summary.status == RunStatus::Running
+                        && !exited =>
+                {
+                    Some(path.clone())
+                }
+                _ => None,
+            };
+            Ok((exited, repository))
+        })?;
+        let application = if let Some(path) = repository {
+            // Preserve serialization of check/apply across runs sharing the
+            // store, without excluding unrelated ledger writes.
+            let deliveries = File::open(&self.root)?;
+            deliveries.lock()?;
+            let patch = self.root.join(run_id).join("selected.patch");
+            crate::application::apply(&path, &patch, &self.secrets)
+        } else {
+            selected.then_some(PatchApplication::NotAttempted)
+        };
         self.update(run_id, |tx, record| {
             require_owner(record)?;
             if terminal(record.summary.status) {
                 return Ok(());
             }
-            if record.stdio_owner_exited() {
+            if owner_exited {
                 cancel_for_stdio_exit(tx, record)?;
             }
             let cancelling = record.summary.status == RunStatus::Cancelling;
@@ -782,24 +832,13 @@ impl RunManager {
                 record.failure = None;
             }
             let result = result.map(|mut result| {
-                if result
-                    .artifacts
-                    .iter()
-                    .any(|artifact| artifact.artifact_id == "selected.patch")
+                if let Some(
+                    outcome @ (PatchApplication::Applied { .. } | PatchApplication::Failed { .. }),
+                ) = &application
                 {
-                    if let (RunStatus::Completed, true, CodeSource::LocalRepository { path }) =
-                        (status, record.auto_apply, &record.request.code_source)
-                    {
-                        let patch = self.root.join(run_id).join("selected.patch");
-                        let applied = crate::application::apply(path, &patch, &self.secrets);
-                        if let Some(outcome) = &applied {
-                            projection::append_application(&mut result.summary, outcome);
-                        }
-                        record.summary.patch_application = applied;
-                    } else {
-                        record.summary.patch_application = Some(PatchApplication::NotAttempted);
-                    }
+                    projection::append_application(&mut result.summary, outcome);
                 }
+                record.summary.patch_application = application;
                 crate::redaction::result_fields(&mut result, &self.secrets);
                 if result
                     .artifacts

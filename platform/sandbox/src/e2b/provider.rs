@@ -883,7 +883,7 @@ impl ProviderLifecycle for E2bProvider {
             if !request.provider_options["metadata"].is_object() {
                 request.provider_options["metadata"] = json!({});
             }
-            request.provider_options["metadata"]["xgovernor_create_request"] = json!(id);
+            request.provider_options["metadata"][super::request_key("create")] = json!(id);
         }
         let (instance, live, provider_options) = self
             .provision_sandbox(
@@ -928,7 +928,7 @@ impl ProviderLifecycle for E2bProvider {
             if !provider_options["metadata"].is_object() {
                 provider_options["metadata"] = json!({});
             }
-            provider_options["metadata"]["xgovernor_load_request"] = json!(id);
+            provider_options["metadata"][super::request_key("load")] = json!(id);
         }
 
         match source {
@@ -1701,13 +1701,13 @@ async fn create_e2b_sandbox(
         body.insert("autoResume".to_string(), json!({ "enabled": value }));
     }
     let mut metadata = platform_metadata(options, backend_id, owner_ref);
-    let identity_key = if operation == ProviderLifecycleOperation::Load {
-        "xgovernor_load_request"
+    let operation = if operation == ProviderLifecycleOperation::Load {
+        "load"
     } else {
-        "xgovernor_create_request"
+        "create"
     };
     let identity = metadata
-        .entry(identity_key.into())
+        .entry(super::request_key(operation))
         .or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
     body.insert("metadata".into(), json!(metadata));
@@ -1743,25 +1743,21 @@ async fn create_e2b_sandbox(
     )
     .await;
     let Err(error) = outcome else { return outcome };
-    if creation_rejected(&error) {
+    if error.creation_rejected() {
         return Err(error);
     }
     let kind = ProviderKind(E2B_PROVIDER_KIND.into());
     let matches = list_all_instances(http, api_base, api_key, &kind).await?;
-    let mut owned = matches.into_iter().filter(|instance| {
-        let metadata = &instance.metadata["platform_metadata"];
-        instance.backend_id.0 == backend_id
-            && metadata["xgovernor_owner_ref"] == owner_ref
-            && metadata[identity_key] == identity
-    });
-    let Some(instance) = owned.next() else {
+    let Some(instance) = crate::quota::InstanceManager::find_provision(
+        matches,
+        &kind,
+        backend_id,
+        owner_ref,
+        &[(operation, identity)],
+    )?
+    else {
         return Err(error);
     };
-    if owned.next().is_some() {
-        return Err(ProviderControlError::Conflict {
-            message: "E2B provision identity matched multiple sandboxes".into(),
-        });
-    }
     let detail = fetch_sandbox_detail(http, api_base, api_key, &instance.instance_id.0).await?;
     Ok(CreateSandboxResponse {
         sandbox_id: instance.instance_id.0,
@@ -1868,7 +1864,7 @@ async fn create_snapshot(
     )
     .await;
     let Err(error) = outcome else { return outcome };
-    if creation_rejected(&error) {
+    if error.creation_rejected() {
         return Err(error);
     }
     let mut snapshots = query_snapshots(http, api_base, api_key, id).await?;
@@ -1879,10 +1875,6 @@ async fn create_snapshot(
             message: "E2B checkpoint identity matched multiple snapshots".into(),
         }),
     }
-}
-
-fn creation_rejected(error: &ProviderControlError) -> bool {
-    matches!(error, ProviderControlError::ProviderFailure { details, .. } if details["creation_rejected"] == true)
 }
 
 async fn post_mutation<T: serde::de::DeserializeOwned>(

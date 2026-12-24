@@ -9,21 +9,16 @@ use platform_contracts_operation::{
     BackendPath, OperationBackend, OperationError,
 };
 use platform_contracts_sandbox::{
-    BackendId, ProviderControlError, ProviderInstance, ProviderInstanceId, ProviderLifecycle,
-    ProviderSnapshotId,
+    BackendId, ProviderControlError, ProviderInstanceId, ProviderSnapshotId,
 };
 use platform_execution::{
     CaptureCheckpointError, QuiescentCheckpointError, RestoreInstanceError, StartInstanceError,
 };
+use platform_sandbox::{
+    policy::{for_backend, ProviderPolicy, Provisioning},
+    quota::ProvisionKind,
+};
 use serde_json::{json, Value};
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ProvisionKind {
-    Create,
-    Load,
-    Unknown,
-}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProvisionIntent {
@@ -40,10 +35,9 @@ pub(super) struct ProvisionIntent {
 }
 
 impl ProvisionIntent {
-    fn absence_start_ms(&self, environment: Environment) -> i64 {
-        if environment == Environment::E2b {
-            // Older workers did not record completion. Allow their full
-            // 120-second HTTP deadline before starting the observation window.
+    fn absence_start_ms(&self, provisioning: Provisioning) -> i64 {
+        if provisioning == Provisioning::Journaled {
+            // A lost worker may leave an in-flight request without a completion time.
             self.request_finished_ms
                 .unwrap_or_else(|| self.started_ms.saturating_add(120_000))
         } else {
@@ -129,11 +123,6 @@ fn runtime_failure(e: RuntimeError) -> BackendError {
     error(code, message)
 }
 
-fn definite_rejection(error: &ProviderControlError) -> bool {
-    matches!(error, ProviderControlError::ResourceLimitExceeded { .. })
-        || matches!(error, ProviderControlError::ProviderFailure { details, .. } if details["creation_rejected"] == true)
-}
-
 pub(super) async fn resolve_path(
     backend: &dyn OperationBackend,
     path: String,
@@ -148,6 +137,10 @@ pub(super) async fn resolve_path(
 }
 
 impl OwnBackend {
+    fn provider_policy(&self) -> &'static dyn ProviderPolicy {
+        for_backend(self.0.environment.backend_id())
+    }
+
     pub(super) fn backend_id(&self) -> BackendId {
         BackendId(self.0.environment.backend_id().into())
     }
@@ -189,22 +182,17 @@ impl OwnBackend {
                 "workspace options must be an object",
             )
         })?;
+        let provider = self.provider_policy();
         for (key, value) in selection {
-            match (self.0.environment, key.as_str()) {
-                (Environment::E2b, "template_id")
-                | (Environment::Docker, "image" | "bootstrap")
-                | (Environment::Worktree, "commit") => {
-                    options[key] = value.clone();
-                }
-                _ => {
-                    return Err(error(
-                        ErrorCode::InvalidParams,
-                        format!("provider option is not permitted: {key}"),
-                    ))
-                }
+            if !provider.workspace_options().contains(&key.as_str()) {
+                return Err(error(
+                    ErrorCode::InvalidParams,
+                    format!("provider option is not permitted: {key}"),
+                ));
             }
+            options[key] = value.clone();
         }
-        if self.0.environment != Environment::Worktree {
+        if provider.remote_workspace() {
             options["workspace_root"] = json!(root);
         }
         let network = self.0.environment.network_options(self.0.policy);
@@ -280,7 +268,7 @@ impl OwnBackend {
     }
 
     fn record_provision_finished(&self, branch: &str) -> BackendResult<()> {
-        if self.0.environment == Environment::E2b {
+        if self.provider_policy().provisioning() == Provisioning::Journaled {
             self.0
                 .store
                 .update("provision", branch, |intent: &mut ProvisionIntent| {
@@ -344,12 +332,7 @@ impl OwnBackend {
             .into());
         }
         let mut options = self.provider_options(root, &selection)?;
-        if self.0.environment == Environment::E2b {
-            if !options["metadata"].is_object() {
-                options["metadata"] = json!({});
-            }
-            options["metadata"]["xgovernor_create_request"] = json!(format!("create:{branch}"));
-        }
+        self.0.manager.identify_root(branch, &mut options);
         let workspace = RuntimeWorkspace {
             workspace_id: branch.into(),
             root: root.into(),
@@ -379,7 +362,7 @@ impl OwnBackend {
             Ok(_) => {}
             Err(StartInstanceError::Provider(e)) => {
                 let failure = error(provider_code(&e), e.to_string());
-                if definite_rejection(&e) {
+                if e.creation_rejected() {
                     self.mark_released(branch)?;
                     return Err(MutationFailure::Definite(failure));
                 }
@@ -470,11 +453,11 @@ impl OwnBackend {
                 error: e,
                 state,
             })) => {
-                if self.0.environment == Environment::E2b {
+                if self.provider_policy().requires_snapshot_receipt() {
                     intent.started_ms = chrono::Utc::now().timestamp_millis();
                     intent.absent_since_ms = None;
                     self.0.store.put("capture", &state_id, &intent)?;
-                    if definite_rejection(&e) {
+                    if e.creation_rejected() {
                         self.0
                             .runtime
                             .delete_checkpoint_state(&state)
@@ -495,7 +478,7 @@ impl OwnBackend {
                 }
                 // An uncertain provider response keeps the operation and intent
                 // open for reconciliation under the original identity.
-                let code = if definite_rejection(&e) {
+                let code = if e.creation_rejected() {
                     provider_code(&e)
                 } else {
                     ErrorCode::Internal
@@ -508,11 +491,14 @@ impl OwnBackend {
         let manifest =
             SnapshotManifest::new(self.backend_id(), snapshot.snapshot_id, workspace, state)
                 .map_err(runtime_failure)?;
-        let expires_at = match self.0.environment {
-            Environment::E2b | Environment::Worktree => self.run_lease_expiry()?,
-            Environment::Docker => {
-                (started + self.0.snapshot_ttl.expect("Docker snapshot TTL")).to_rfc3339()
-            }
+        let expires_at = if self.provider_policy().independent_snapshot_expiry() {
+            let ttl = self
+                .0
+                .snapshot_ttl
+                .ok_or_else(|| internal("missing snapshot lifetime"))?;
+            (started + ttl).to_rfc3339()
+        } else {
+            self.run_lease_expiry()?
         };
         self.0.store.insert(
             "state",
@@ -579,7 +565,7 @@ impl OwnBackend {
                 Ok(backend)
             }
             Err(e) => {
-                if definite_rejection(&e) {
+                if e.creation_rejected() {
                     self.mark_released(branch)?;
                 } else {
                     self.record_provision_finished(branch)?;
@@ -636,7 +622,7 @@ impl OwnBackend {
                 .publish_execution(branch, &workspace)
                 .map_err(Into::into),
             Err(RestoreInstanceError::Provider(e)) => {
-                let definite = definite_rejection(&e);
+                let definite = e.creation_rejected();
                 if definite {
                     self.mark_released(branch)?;
                 } else {
@@ -748,17 +734,9 @@ impl OwnBackend {
                 )
             })?;
         let known = target.instance();
-        if let Some(instance) = known {
-            if self.0.environment == Environment::E2b
-                && (instance.backend_id != self.backend_id()
-                    || instance.metadata["owner_ref"].as_str() != Some(self.0.owner.as_str()))
-            {
-                return Err(error(
-                    ErrorCode::CapabilityDenied,
-                    "recorded instance does not match run ownership",
-                ));
-            }
-        }
+        cleanup
+            .verify_owner(&self.backend_id(), &self.0.owner)
+            .map_err(|e| error(ErrorCode::CapabilityDenied, e.to_string()))?;
         match self.0.runtime.stop(branch).await {
             Ok(()) | Err(RuntimeError::NotFound { .. }) => {}
             Err(e) if !matches!(self.0.runtime.check_alive(branch).await, Ok(false)) => {
@@ -786,10 +764,11 @@ impl OwnBackend {
                     .await
                     .map_err(internal)?;
             } else {
-                let absence_start = intent.absence_start_ms(self.0.environment);
-                // A successful empty E2B listing cannot confirm absence until
+                let provisioning = self.provider_policy().provisioning();
+                let absence_start = intent.absence_start_ms(provisioning);
+                // A successful empty listing cannot confirm absence until
                 // the observation window ends. Avoid polling the API meanwhile.
-                if self.0.environment == Environment::E2b
+                if provisioning == Provisioning::Journaled
                     && intent.absent_since_ms.is_some_and(|first| {
                         !absence_window_elapsed(
                             absence_start,
@@ -802,45 +781,35 @@ impl OwnBackend {
                 }
                 intent.provider_step = Some(uuid::Uuid::new_v4().simple().to_string());
                 self.0.store.put("provision", branch, &intent)?;
-                let instance = match self.pending_provision(branch, intent.kind).await {
+                let instance = match cleanup
+                    .pending_provision(intent.kind, &self.backend_id(), &self.0.owner)
+                    .await
+                {
                     Ok(instance) => instance,
                     Err(error) => {
                         intent.absent_since_ms = None;
                         self.0.store.put("provision", branch, &intent)?;
-                        return Err(error);
+                        return Err(match error {
+                            ProviderControlError::Conflict { .. } => {
+                                super::error(ErrorCode::CapabilityDenied, error.to_string())
+                            }
+                            other => internal(other),
+                        });
                     }
                 };
                 intent.provider_step = None;
                 if let Some(instance) = instance {
                     intent.absent_since_ms = None;
-                    let owner = match self.0.environment {
-                        Environment::E2b => {
-                            &instance.metadata["platform_metadata"]["xgovernor_owner_ref"]
-                        }
-                        Environment::Docker | Environment::Worktree => {
-                            &instance.metadata["owner_ref"]
-                        }
-                    };
-                    if owner.as_str() != Some(&self.0.owner)
-                        || instance.backend_id != self.backend_id()
-                    {
-                        self.0.store.put("provision", branch, &intent)?;
-                        return Err(error(
-                            ErrorCode::CapabilityDenied,
-                            "provider identity does not match run ownership",
-                        ));
-                    }
                     intent.resolved_instance = Some(instance.instance_id.clone());
                     self.0.store.put("provision", branch, &intent)?;
                     cleanup
                         .reclaim_unrecorded(self.backend_id(), instance.instance_id)
                         .await
                         .map_err(internal)?;
-                } else if !matches!(self.0.environment, Environment::Worktree)
+                } else if provisioning != Provisioning::Serialized
                     && !absence_confirmed(absence_start, &mut intent.absent_since_ms)
                 {
-                    // Worktree inventory and provisioning hold the same
-                    // provider lock. Engine/API operations can outlive a call.
+                    // An asynchronous creation may outlive the call.
                     self.0.store.put("provision", branch, &intent)?;
                     return Err(awaiting_provision_absence());
                 }
@@ -848,60 +817,6 @@ impl OwnBackend {
             cleanup.confirm_instance_absent().await.map_err(internal)?;
         }
         self.mark_released(branch)
-    }
-
-    async fn pending_provision(
-        &self,
-        branch: &str,
-        kind: ProvisionKind,
-    ) -> BackendResult<Option<ProviderInstance>> {
-        let create = matches!(kind, ProvisionKind::Create | ProvisionKind::Unknown);
-        let load = matches!(kind, ProvisionKind::Load | ProvisionKind::Unknown);
-        let (created, loaded) = if let Some(source) = &self.0.worktree {
-            let instances = source.provider.list_instances().await.map_err(internal)?;
-            let find = |prefix| {
-                let request = format!("{prefix}:{branch}");
-                instances
-                    .iter()
-                    .find(|instance| instance.metadata["request_id"].as_str() == Some(&request))
-                    .cloned()
-            };
-            (
-                create.then(|| find("create")).flatten(),
-                load.then(|| find("load")).flatten(),
-            )
-        } else {
-            tokio::try_join!(
-                async {
-                    if create {
-                        self.0.manager.pending_created_instance(branch).await
-                    } else {
-                        Ok(None)
-                    }
-                },
-                async {
-                    if load {
-                        self.0.manager.pending_snapshot_load_instance(branch).await
-                    } else {
-                        Ok(None)
-                    }
-                },
-            )
-            .map_err(|error| {
-                internal(format!(
-                    "cannot query pending provider provisioning; check provider access and rerun cleanup: {error}"
-                ))
-            })?
-        };
-        if let (Some(created), Some(loaded)) = (&created, &loaded) {
-            if created.instance_id != loaded.instance_id {
-                return Err(error(
-                    ErrorCode::CapabilityDenied,
-                    "multiple owned resources match the capacity identity",
-                ));
-            }
-        }
-        Ok(created.or(loaded))
     }
 
     fn mark_released(&self, branch: &str) -> BackendResult<()> {
@@ -994,7 +909,7 @@ impl OwnBackend {
                     intent.provider_step = None;
                     if !ids.is_empty() {
                         intent.absent_since_ms = None;
-                        if self.0.environment == Environment::E2b && ids.len() == 1 {
+                        if self.provider_policy().requires_snapshot_receipt() && ids.len() == 1 {
                             // Preserve the positively identified resource if
                             // the worker is lost while deleting it.
                             intent.snapshot = Some(ids[0].clone());
@@ -1003,9 +918,9 @@ impl OwnBackend {
                     if ids.is_empty() {
                         let elapsed =
                             absence_confirmed(intent.started_ms, &mut intent.absent_since_ms);
-                        // A successful inventory read never proves that an
-                        // E2B snapshot POST has reached a terminal state.
-                        if self.0.environment == Environment::E2b || !elapsed {
+                        // A successful inventory read never proves that a
+                        // snapshot request has reached a terminal state.
+                        if self.provider_policy().requires_snapshot_receipt() || !elapsed {
                             self.0.store.put("capture", &id, &intent)?;
                             return Ok(());
                         }
@@ -1037,7 +952,7 @@ impl OwnBackend {
     }
 
     pub(super) async fn expire_snapshots(&self, blocked: &[String]) -> BackendResult<()> {
-        if self.0.environment != Environment::Docker {
+        if !self.provider_policy().independent_snapshot_expiry() {
             return Ok(());
         }
         let mut first = None;
@@ -1091,6 +1006,7 @@ impl OwnBackend {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use platform_contracts_sandbox::ProviderLifecycle;
     use platform_sandbox::{
         e2b::E2bProvider, quota::InstanceManagerConfig, SqliteProviderInstanceLedger,
     };

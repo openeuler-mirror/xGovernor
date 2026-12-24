@@ -454,7 +454,9 @@ impl platform_agent_acp::AcpAgent for OpenCodeAgent {
         )
         .await?;
         let model = self.model.as_ref().map(ModelSelection::config_name);
-        let remote = matches!(backend, "e2b" | "docker").then(|| cwd.to_owned());
+        let remote = platform_execution::provider_policy(backend)
+            .remote_workspace()
+            .then(|| cwd.to_owned());
         // The wrapper binds a Unix socket, even when the run directory has a long path.
         let tmp = private_tempdir("xg-oc-", Some(Path::new("/tmp")))
             .map_err(|_| failure("Cannot prepare OpenCode temporary directory"))?;
