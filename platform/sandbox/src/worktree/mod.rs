@@ -23,7 +23,39 @@ use crate::OperationAttach;
 
 type Result<T> = std::result::Result<T, ProviderControlError>;
 type Id = uuid::Uuid;
-const KIND: &str = "worktree";
+pub(crate) const KIND: &str = "worktree";
+pub(crate) struct Policy;
+
+impl crate::policy::ProviderPolicy for Policy {
+    fn provisioning(&self) -> crate::policy::Provisioning {
+        crate::policy::Provisioning::Serialized
+    }
+
+    fn workspace_options(&self) -> &'static [&'static str] {
+        &["commit"]
+    }
+
+    fn supervised_execution(&self) -> bool {
+        true
+    }
+
+    fn checkpoint_fence(&self) -> crate::policy::CheckpointFence {
+        crate::policy::CheckpointFence::Turn(|error| {
+            platform_contracts_operation::OperationError::Unsupported {
+                message: format!("worktree checkpoint requires an idle execution: {error}"),
+            }
+        })
+    }
+
+    fn owner<'a>(&self, instance: &'a ProviderInstance) -> Option<&'a str> {
+        instance.metadata["owner_ref"].as_str()
+    }
+
+    fn inventory_request<'a>(&self, instance: &'a ProviderInstance, _: &str) -> Option<&'a str> {
+        instance.metadata["request_id"].as_str()
+    }
+}
+
 const SOURCE_REF: &str = "refs/xg/source";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -767,18 +799,19 @@ fn correlated(ledger: &Ledger, record: &Record) -> Result<Option<Record>> {
     let Some(request) = &record.request else {
         return Ok(None);
     };
-    let old = ledger.list()?.into_iter().find(|entry| {
-        is_instance(entry) == is_instance(record)
-            && entry.backend == record.backend
-            && entry.request.as_ref() == Some(request)
+    let matching = ledger.list()?.into_iter().filter(|entry| {
+        is_instance(entry) == is_instance(record) && entry.request.as_ref() == Some(request)
     });
-    if old
-        .as_ref()
-        .is_some_and(|entry| entry.owner != record.owner)
-    {
-        return Err(conflict("worktree request belongs to a different owner"));
+    fn identity(record: &Record) -> crate::quota::ProvisionOwner<'_> {
+        crate::quota::ProvisionOwner {
+            provider: KIND,
+            backend: &record.backend.0,
+            owner: &record.owner,
+        }
     }
-    Ok(old)
+    crate::quota::InstanceManager::unique_provision(matching, identity(record), |entry| {
+        Some(identity(entry))
+    })
 }
 
 fn new_record(

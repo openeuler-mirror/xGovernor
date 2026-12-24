@@ -16,6 +16,49 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) const KIND: &str = "docker";
+pub(crate) struct Policy;
+
+impl crate::policy::ProviderPolicy for Policy {
+    fn remote_workspace(&self) -> bool {
+        true
+    }
+
+    fn workspace_options(&self) -> &'static [&'static str] {
+        &["image", "bootstrap"]
+    }
+
+    fn supervised_execution(&self) -> bool {
+        true
+    }
+
+    fn checkpoint_fence(&self) -> crate::policy::CheckpointFence {
+        crate::policy::CheckpointFence::Provider
+    }
+
+    fn independent_snapshot_expiry(&self) -> bool {
+        true
+    }
+
+    fn inspect_registered(&self) -> bool {
+        true
+    }
+
+    fn matches_deployment(&self, instance: &ProviderInstance, options: &Value) -> bool {
+        ["network_mode", "workspace_root"]
+            .iter()
+            .all(|field| instance.metadata[*field] == options[*field])
+    }
+
+    fn owner<'a>(&self, instance: &'a ProviderInstance) -> Option<&'a str> {
+        instance.metadata["owner_ref"].as_str()
+    }
+
+    fn inventory_request<'a>(&self, instance: &'a ProviderInstance, _: &str) -> Option<&'a str> {
+        instance.metadata["request_id"].as_str()
+    }
+}
+
 const LABEL: &str = "io.xgovernor.docker-prototype";
 const OWNER: &str = "io.xgovernor.owner";
 const REQUEST: &str = "io.xgovernor.request";
@@ -134,7 +177,7 @@ fn conflict(message: &str) -> ProviderControlError {
 }
 fn unsupported(capability: &str) -> ProviderControlError {
     ProviderControlError::UnsupportedCapability {
-        provider: ProviderKind("docker".into()),
+        provider: ProviderKind(KIND.into()),
         capability: capability.into(),
     }
 }
@@ -189,7 +232,7 @@ impl DockerProvider {
             journal,
             controls: Default::default(),
             config: Arc::new(config),
-            kind: ProviderKind("docker".into()),
+            kind: ProviderKind(KIND.into()),
             creation_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }

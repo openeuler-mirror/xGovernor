@@ -14,6 +14,7 @@ use crate::ledger::{
     ActiveLedgerEntry, CapacityReservation, ProviderInstanceLedger, ProvisionAttempt,
     ProvisionDispatch, INSTANCE_GENERATION,
 };
+use crate::policy::{for_backend, Provisioning};
 use async_trait::async_trait;
 use platform_contracts_sandbox::{
     BackendId, ProviderCapabilities, ProviderControlError, ProviderEndpoint, ProviderInstance,
@@ -244,8 +245,8 @@ impl SqliteProviderInstanceLedger {
                 request TEXT NOT NULL,
                 PRIMARY KEY(scope,provider,runtime_id,generation,operation)
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS e2b_unique_dispatch_request
-                ON provider_dispatches(provider,request) WHERE provider='e2b';
+            CREATE UNIQUE INDEX IF NOT EXISTS unique_provider_dispatch_request
+                ON provider_dispatches(provider,request);
             CREATE TABLE IF NOT EXISTS provider_provision_results (
                 scope TEXT NOT NULL, provider TEXT NOT NULL, request TEXT NOT NULL,
                 instance TEXT NOT NULL, PRIMARY KEY(scope,provider,request)
@@ -437,7 +438,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
         request: Option<&str>,
     ) -> Result<Option<ProvisionDispatch>, ProviderControlError> {
         use crate::valid_resource_identifier as valid;
-        if provider.0 != "e2b" {
+        if for_backend(&provider.0).provisioning() != Provisioning::Journaled {
             return Ok(None);
         }
         if !valid(attempt.runtime)
@@ -485,7 +486,7 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
                     .map_err(failed)?;
                 if inserted == 0 {
                     return Err(ProviderControlError::Conflict {
-                        message: "E2B provisioning correlation is already registered".into(),
+                        message: "provider provisioning correlation is already registered".into(),
                     });
                 }
             }
@@ -530,12 +531,13 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
         attempt: ProvisionAttempt<'_>,
         request: &str,
     ) -> Result<(), ProviderControlError> {
-        if provider.0 != "e2b" {
+        if for_backend(&provider.0).provisioning() != Provisioning::Journaled {
             return Ok(());
         }
         let quota = self.quota.clone();
-        let (scope, runtime, generation, operation, request) = (
+        let (scope, provider, runtime, generation, operation, request) = (
             self.scope.clone(),
+            provider.0.clone(),
             attempt.runtime.to_owned(),
             attempt.generation.to_owned(),
             attempt.operation.to_owned(),
@@ -548,15 +550,16 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
             let conflict: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM provider_dispatches
-                   WHERE provider='e2b' AND request=?1 AND
-                   (scope<>?2 OR runtime_id<>?3 OR generation<>?4 OR operation<>?5))",
-                    params![request, scope, runtime, generation, operation],
+                   WHERE provider=?1 AND request=?2 AND
+                   (scope<>?3 OR runtime_id<>?4 OR generation<>?5 OR operation<>?6))",
+                    params![provider, request, scope, runtime, generation, operation],
                     |row| row.get(0),
                 )
                 .map_err(|error| transport_error(error.to_string()))?;
             if conflict {
                 return Err(ProviderControlError::Conflict {
-                    message: "E2B provisioning request belongs to a different acquisition".into(),
+                    message: "provider provisioning request belongs to a different acquisition"
+                        .into(),
                 });
             }
             Ok(())
@@ -1076,6 +1079,44 @@ impl ProviderInstanceLedger for SqliteProviderInstanceLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journaled_request_rejects_operation_change() -> Result<(), ProviderControlError> {
+        let ledger = SqliteProviderInstanceLedger::open_in_memory().unwrap();
+        let provider = ProviderKind(crate::e2b::KIND.into());
+        let generation = ledger
+            .reserve_capacity(&provider, "runtime", "owner", 1, None)
+            .await?;
+        let create = ProvisionAttempt {
+            runtime: "runtime",
+            generation: &generation,
+            operation: "create",
+        };
+        let load = ProvisionAttempt {
+            operation: "load",
+            ..create
+        };
+        ledger
+            .provision_dispatch(&provider, create, Some("request"))
+            .await?;
+        ledger
+            .verify_provision_correlation(&provider, create, "request")
+            .await?;
+        assert!(matches!(
+            ledger
+                .verify_provision_correlation(&provider, load, "request")
+                .await,
+            Err(ProviderControlError::Conflict { .. })
+        ));
+        assert!(matches!(
+            ledger
+                .provision_dispatch(&provider, load, Some("request"))
+                .await,
+            Err(ProviderControlError::Conflict { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn rejects_capacity_without_recorded_generations_without_rewriting_the_ledger() {
         for generation_column in ["", ", generation TEXT"] {

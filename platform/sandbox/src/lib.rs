@@ -27,6 +27,7 @@ mod exec_control;
 pub mod execution;
 pub mod ledger;
 pub mod local;
+pub mod policy;
 pub mod process_group;
 pub mod sqlite_ledger;
 #[cfg(unix)]

@@ -167,11 +167,10 @@ pub async fn capture_quiescent_checkpoint<E, F>(
 where
     F: Future<Output = Result<RuntimeStateSnapshot, E>>,
 {
-    match backend_id.0.as_str() {
-        "e2b" | "worktree" => {}
-        // The Docker provider fences its container during capture. Local has
-        // no independently running remote operations outside the caller guard.
-        "docker" | "local" => {
+    use platform_sandbox::policy::CheckpointFence;
+    let map_error = match crate::provider_policy(&backend_id.0).checkpoint_fence() {
+        CheckpointFence::Turn(map_error) => map_error,
+        CheckpointFence::Provider => {
             return capture_checkpoint(
                 runtime,
                 manager,
@@ -182,14 +181,14 @@ where
             .await
             .map_err(QuiescentCheckpointError::Capture);
         }
-        _ => {
+        CheckpointFence::Unsupported => {
             return Err(QuiescentCheckpointError::Control(
                 OperationError::Unsupported {
                     message: "provider does not supply a checkpoint fence".into(),
                 },
             ));
         }
-    }
+    };
     let operation = manager.backend_for(runtime_id).map_err(|error| {
         QuiescentCheckpointError::Control(OperationError::Transport {
             message: error.to_string(),
@@ -200,15 +199,7 @@ where
             message: "checkpoint requires supervised execution".into(),
         })
     })?;
-    let quiescence_error = |error| {
-        QuiescentCheckpointError::Control(if backend_id.0 == "worktree" {
-            OperationError::Unsupported {
-                message: format!("worktree checkpoint requires an idle execution: {error}"),
-            }
-        } else {
-            error
-        })
-    };
+    let quiescence_error = |error| QuiescentCheckpointError::Control(map_error(error));
     let fence = format!("checkpoint:{request_id}");
     control.begin_turn(&fence).await.map_err(quiescence_error)?;
     if let Err(error) = control.block_turn(&fence) {

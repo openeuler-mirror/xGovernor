@@ -10,7 +10,9 @@ mod turn;
 pub use admission::*;
 pub use checkpoint::*;
 pub use instance::*;
-pub use platform_sandbox::{execution::OperationExecutionExt, process_group};
+pub use platform_sandbox::{
+    execution::OperationExecutionExt, policy::for_backend as provider_policy, process_group,
+};
 pub use turn::*;
 
 use platform_contracts_operation::OperationContext;

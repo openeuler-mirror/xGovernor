@@ -712,6 +712,68 @@ mod tests {
     }
 
     #[test]
+    fn git_delivery_releases_the_sqlite_writer_and_serializes_cancellation() -> Result<()> {
+        let (f, id) = confirmed_upload(true)?;
+        let worker = manager(&f);
+        worker.claim(&id)?;
+        fs::write(
+            worker.run_directory(&id)?.join("selected.patch"),
+            "--- /dev/null\n+++ b/created\n@@ -0,0 +1 @@\n+applied\n",
+        )?;
+        // Block the first Git command on a repository-local config include.
+        let gate = f.repo.join(".git/gate");
+        assert!(Command::new("mkfifo").arg(&gate).status()?.success());
+        assert!(Command::new("git")
+            .current_dir(&f.repo)
+            .args(["config", "include.path", "gate"])
+            .status()?
+            .success());
+        let result = serde_json::from_value(json!({
+            "summary":"done", "answer":"", "stop_reason":"completed", "limitations":[],
+            "artifacts":[{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}]
+        }))?;
+        let run = id.clone();
+        let finish = std::thread::spawn(move || {
+            worker.finish(
+                &run,
+                RunStatus::Completed,
+                CleanupStatus::Complete,
+                Some(result),
+            )
+        });
+        let writer = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+            {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && !finish.is_finished() => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        fs::remove_file(gate)?;
+        let db = rusqlite::Connection::open(f.config.runs_dir.join("runs.sqlite"))?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        let write = db.execute_batch("BEGIN IMMEDIATE; COMMIT");
+        let client = manager(&f);
+        let cancel = std::thread::spawn(move || {
+            client.cancel_run(CancelRequest {
+                run_id: id,
+                reason: "stop".into(),
+            })
+        });
+        drop(writer);
+        finish.join().unwrap()?;
+        write?;
+        assert_eq!(cancel.join().unwrap()?.status, RunStatus::Completed);
+        assert!(f.repo.join("created").exists());
+        Ok(())
+    }
+
+    #[test]
     fn interruption_leaves_application_unknown_only_for_eligible_uploads() -> Result<()> {
         for local in [true, false] {
             let (f, id) = confirmed_upload(local)?;

@@ -918,6 +918,36 @@ async fn e2b_lost_create_response_replays_by_query_and_preserves_returned_instan
 }
 
 #[tokio::test]
+async fn worktree_cleanup_rejects_ambiguous_or_foreign_provisioning() {
+    use platform_sandbox::quota::ProvisionKind;
+    let mut provider = FakeLifecycle::new();
+    provider.provider = ProviderKind("worktree".into());
+    let mut first = provider.instance("first".into());
+    first.metadata = serde_json::json!({"request_id":"create:branch","owner_ref":"owner"});
+    let mut other = provider.instance("other".into());
+    other.metadata = serde_json::json!({"request_id":"create:branch","owner_ref":"other"});
+    let provider = Arc::new(provider);
+    let manager = InstanceManager::new(
+        provider.clone(),
+        Arc::new(FakeAttach::new()),
+        Arc::new(platform_sandbox::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+        provider.provider.clone(),
+        InstanceManagerConfig::new(1),
+    );
+    let target = manager.cleanup_target("branch").await.unwrap();
+    let cleanup = manager.lock_cleanup_target(&target).await.unwrap().unwrap();
+    for inventory in [vec![first, other.clone()], vec![other]] {
+        *provider.live_instances.lock().unwrap() = inventory;
+        assert!(matches!(
+            cleanup
+                .pending_provision(ProvisionKind::Unknown, &BackendId("fake".into()), "owner")
+                .await,
+            Err(ProviderControlError::Conflict { .. })
+        ));
+    }
+}
+
+#[tokio::test]
 async fn unreadable_reservation_isolated_from_startup_and_maintenance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.sqlite");

@@ -71,19 +71,15 @@ impl StartupTarget {
             (false, true) => Some(RestoreMode::Resume),
             (false, false) => None,
         };
-        let backend = self.backend.0.as_str();
+        let provider = crate::provider_policy(&self.backend.0);
         let mut capabilities = ProviderCapabilities::default();
-        let snapshot = backend == "e2b" || self.snapshot;
-        if snapshot {
+        provider.configure_capabilities(&self.options, &mut capabilities);
+        if self.snapshot {
             capabilities.lifecycle.insert(ProviderCapability::Snapshot);
         }
-        if backend == "e2b" && platform_sandbox::e2b::network_isolated(&self.options) {
-            capabilities
-                .lifecycle
-                .insert(ProviderCapability::NetworkIsolation);
-        } else {
-            capabilities.operation_plane.network = backend == "e2b";
-        }
+        let snapshot = capabilities
+            .lifecycle
+            .contains(&ProviderCapability::Snapshot);
         // Short requests still leave time to launch after admission.
         let remaining = self
             .deadline
@@ -105,7 +101,7 @@ impl StartupTarget {
                     capabilities,
                     supports_restore: snapshot,
                     supports_quiescence: snapshot,
-                    supports_supervised_execution: matches!(backend, "e2b" | "docker" | "worktree"),
+                    supports_supervised_execution: provider.supervised_execution(),
                 },
                 restore_source: self.source.clone(),
                 expected_installation: None::<&platform_contracts_agent::ExecutableIdentity>,
