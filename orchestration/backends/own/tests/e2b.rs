@@ -1,37 +1,27 @@
-//! Requires a real E2B account, Pi worker and host-only model credentials.
+//! Requires a real E2B account, OpenCode ACP and host-only model credentials.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orchestration_backend_own::{OwnBackend, WorkspaceUpload};
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
 use orchestration_workspace_pack::{prepare, BackendTarget, Confirmation};
-use platform_agent_pi::PiRuntime;
-use platform_contracts_agent::{
-    AgentRuntime, LlmApi, LlmCapabilities, LlmInput, ModelCredential, ResolvedModel,
-    RuntimeExtensions,
-};
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{e2b::E2bProvider, SqliteProviderInstanceLedger};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
+use xg_opencode_acp::OpenCodeAgent;
 
 struct E2bRun {
     root: PathBuf,
     backend: OwnBackend,
     context: CallContext,
     options: serde_json::Value,
-    model: Option<ResolvedModel>,
 }
 
 impl E2bRun {
     async fn provision(&self) -> compat::Fixture<'_> {
         let source = uuid::Uuid::new_v4().to_string();
         self.backend
-            .provision_root_with_model(
-                &source,
-                "/home/user/workspace",
-                json!({}),
-                self.model.clone(),
-            )
+            .provision_root(&source, "/home/user/workspace", json!({}))
             .await
             .unwrap();
         let state = self.backend.register_root(&source).await.unwrap();
@@ -77,36 +67,15 @@ async fn e2b_fixture(case: &str) -> Option<E2bRun> {
         platform_contracts_sandbox::ProviderKind("e2b".into()),
         InstanceManagerConfig::new(6),
     ));
-    let runtime: Arc<dyn AgentRuntime> = Arc::new(
-        PiRuntime::new_with_worker(
-            root.join("pi"),
-            PathBuf::from(std::env::var_os("OWN_PI_WORKER").unwrap()),
-        )
-        .unwrap(),
-    );
-    let llm = ResolvedModel {
-        profile: "solver".into(),
-        revision: 1,
-        provider: "deepseek".into(),
-        model: std::env::var("DEEPSEEK_LLM_MODEL").unwrap(),
-        api_base: std::env::var("XGOVERNOR_LLM_API_BASE").unwrap(),
-        api: LlmApi::OpenaiCompletions,
-        capabilities: Some(LlmCapabilities {
-            reasoning: Some(false),
-            input: Some(vec![LlmInput::Text]),
-            context_window: Some(32000),
-            max_tokens: Some(256),
-        }),
-        credential: ModelCredential::new(std::env::var("MODEL_API_KEY").unwrap().into_bytes()),
-    };
-    let bootstrap:RuntimeExtensions=serde_json::from_value(json!({"runtime_pi":{"backend_id":"e2b","executable":"/usr/local/bin/pi","extension_dir":std::env::var("OWN_PI_EXTENSION").ok(),"tools_enabled":false,"discovery":{"extensions":false,"skills":false,"context_files":false}}})).unwrap();
-
+    let runtime = Arc::new(platform_agent_acp::AcpRuntime::new(
+        OpenCodeAgent::new(std::env::var_os("OPENCODE_EXECUTABLE").unwrap())
+            .with_wrapper(std::env::var_os("COMPAT_OPENCODE_ACP").unwrap().into()),
+    ));
     let context = CallContext {
         plugin_id: "compat".into(),
         run_id: case.into(),
         timeout_ms: Some(90_000),
     };
-    let model = (case == "agent_turn").then_some(llm);
     let options = if case == "workspace_package" {
         json!({
             "api_base": std::env::var("E2B_API_URL").unwrap_or_else(|_| "https://api.e2b.app".into()),
@@ -117,39 +86,36 @@ async fn e2b_fixture(case: &str) -> Option<E2bRun> {
     } else {
         json!({})
     };
-    let assemble = |llm| {
-        OwnBackend::open(
-            &root.join(format!("{case}.db")),
-            runtime.clone(),
-            manager.clone(),
-            options.clone(),
-            owner.clone(),
-            context.clone(),
-            [
-                Capability::PrepareRoot,
-                Capability::PrepareWorkspacePackage,
-                Capability::RenewRunLease,
-                Capability::ReclaimRun,
-                Capability::ExportWorkspace,
-                Capability::Snapshot,
-                Capability::Fork,
-                Capability::AgentTurn,
-                Capability::CancelJob,
-                Capability::Inspect,
-                Capability::Exec,
-                Capability::FileRead,
-                Capability::FileWrite,
-                Capability::Diff,
-                Capability::Release,
-            ]
-            .into(),
-            NetworkPolicy::Offline,
-            llm,
-            bootstrap.clone(),
-        )
-        .unwrap()
-    };
-    let backend = assemble(model.clone());
+    let backend = OwnBackend::open(
+        &root.join(format!("{case}.db")),
+        runtime.clone(),
+        manager.clone(),
+        options.clone(),
+        owner.clone(),
+        context.clone(),
+        [
+            Capability::PrepareRoot,
+            Capability::PrepareWorkspacePackage,
+            Capability::RenewRunLease,
+            Capability::ReclaimRun,
+            Capability::ExportWorkspace,
+            Capability::Snapshot,
+            Capability::Fork,
+            Capability::AgentTurn,
+            Capability::CancelJob,
+            Capability::Inspect,
+            Capability::Exec,
+            Capability::FileRead,
+            Capability::FileWrite,
+            Capability::Diff,
+            Capability::Release,
+        ]
+        .into(),
+        NetworkPolicy::Offline,
+        None,
+        Default::default(),
+    )
+    .unwrap();
     backend
         .renew_run_lease(RenewRunLeaseRequest {
             context: MutationContext {
@@ -165,12 +131,11 @@ async fn e2b_fixture(case: &str) -> Option<E2bRun> {
         backend,
         context,
         options,
-        model,
     })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_workspace_package() {
     let Some(E2bRun {
         root,
@@ -245,7 +210,7 @@ async fn execution_interface_on_e2b_workspace_package() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_agent_turn() {
     let Some(run) = e2b_fixture("agent_turn").await else {
         return;
@@ -256,7 +221,7 @@ async fn execution_interface_on_e2b_agent_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_exec() {
     let Some(run) = e2b_fixture("exec").await else {
         return;
@@ -267,7 +232,7 @@ async fn execution_interface_on_e2b_exec() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_cancel_job() {
     let Some(run) = e2b_fixture("cancel_job").await else {
         return;
@@ -278,7 +243,7 @@ async fn execution_interface_on_e2b_cancel_job() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_fork() {
     let Some(run) = e2b_fixture("fork").await else {
         return;
@@ -289,7 +254,7 @@ async fn execution_interface_on_e2b_fork() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_outcome_unknown() {
     let Some(run) = e2b_fixture("outcome_unknown").await else {
         return;
@@ -305,7 +270,7 @@ async fn execution_interface_on_e2b_outcome_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real E2B, Pi and model credentials"]
+#[ignore = "requires real E2B, OpenCode ACP and model credentials"]
 async fn execution_interface_on_e2b_reclaim_run() {
     let Some(run) = e2b_fixture("reclaim_run").await else {
         return;

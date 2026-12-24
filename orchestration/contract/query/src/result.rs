@@ -28,11 +28,11 @@ pub async fn query(client: &impl RunClient, request: ResultRequest) -> Result<Va
         serde::Deserialize::deserialize(&entry).map_err(|e: serde_json::Error| e.to_string())?;
     reply.run = crate::summary(&reply.run, reply.failure.as_ref());
     entry["run"]["summary"] = reply.run.summary.clone().into();
-    entry["display"] = handoff(&reply, client, &entry["writeback"]).into();
+    entry["display"] = handoff(&reply, client).into();
     Ok(entry)
 }
 
-fn handoff(reply: &ResultResponse, client: &impl RunClient, writeback: &Value) -> String {
+fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
     let run = &reply.run;
     let id = &run.run_id;
     let status = run.status;
@@ -71,29 +71,11 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient, writeback: &Value) -
         reply.patch_view,
         PatchView::Delivered { bytes: 1.. } | PatchView::Omitted { bytes: 1.. }
     );
-    if directory.is_none() && saved {
-        lines.push("Server artifact: selected.patch (open in the authorized run viewer).".into());
-    } else if saved
+    if saved
         && status == RunStatus::Failed
         && matches!(run.patch_application, Some(PatchApplication::NotAttempted))
     {
         lines.push(patch);
-    }
-    if !writeback.is_null() {
-        let delivery = &writeback["delivery"];
-        let waiting = writeback["waiting"].as_str().unwrap_or("in progress");
-        let reason = delivery["reason"].as_str().unwrap_or("unknown reason");
-        let state = match delivery["status"].as_str() {
-            Some("delivered") => "delivered".into(),
-            Some("undelivered") => format!("failed ({reason})"),
-            _ => format!("waiting ({waiting})"),
-        };
-        let copy = if saved && writeback["patch_delivery"]["status"] == "delivered" {
-            format!(". Patch copy: .xg-go/runs/{id}/selected.patch (delivery only)")
-        } else {
-            String::new()
-        };
-        lines.push(format!("Session feedback: {state}{copy}"));
     }
     lines.push(format!("Cleanup: {:?}", run.cleanup));
     let result = reply.result.as_ref();

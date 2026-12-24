@@ -180,7 +180,7 @@ impl<C: RunClient> McpServer<C> {
     }
 
     /// Serve newline-delimited MCP messages; stdout contains protocol output only.
-    /// EOF closes the adapter and never cancels runs owned by the application.
+    /// On EOF, return control to the application to cancel runs owned by this connection.
     pub async fn serve<R, W>(&self, mut input: R, mut output: W) -> std::io::Result<()>
     where
         R: AsyncBufRead + Unpin,

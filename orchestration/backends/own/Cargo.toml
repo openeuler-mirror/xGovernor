@@ -33,4 +33,3 @@ platform-agent-acp = { path = "../../../platform/agents/acp" }
 orchestration-run-manager = { path = "../../run-manager" }
 xg-opencode-acp = { path = "../../../platform/agents/opencode-acp" }
 orchestration-compat = { path = "../../tests" }
-platform-agent-pi = { path = "../../../platform/agents/pi" }

@@ -96,11 +96,7 @@ pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
                 resolve_credential_ref(&backend.credential_ref, CredentialPurpose::E2b).ok()?;
             Some(value.as_str().ok()?.to_owned())
         })
-        .chain(
-            ["MCTS_OWN_E2B_KEY", "XGOVERNOR_BEARER_TOKEN"]
-                .into_iter()
-                .filter_map(|name| std::env::var(name).ok()),
-        )
+        .chain(std::env::var("MCTS_OWN_E2B_KEY").ok())
         .collect();
     let mut secrets: Vec<_> = raw_secrets
         .into_iter()

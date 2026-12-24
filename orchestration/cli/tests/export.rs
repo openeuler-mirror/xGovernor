@@ -309,7 +309,7 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
         let settings = json!({"runs_dir":"runs","algorithms_dir":"unused","export_max_bytes":max});
         fs::write(&config, settings.to_string())?;
         Ok(Command::new(env!("CARGO_BIN_EXE_xg-go"))
-            .env("XGOVERNOR_BEARER_TOKEN", secret)
+            .env("MCTS_OWN_E2B_KEY", secret)
             .arg("--config")
             .arg(&config)
             .args(["export", &id, "--pending", "a", "--output"])

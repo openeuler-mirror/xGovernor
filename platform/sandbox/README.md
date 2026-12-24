@@ -4,7 +4,7 @@
 [operation 操作面](../contracts/operation/README.md)。每个 provider 通过
 `OperationAttach` 将已创建的实例绑定到操作接口。
 
-- `local` 在宿主目录执行，可为文件和进程配置 bubblewrap 或 seatbelt 路径隔离。
+- `local` 为 worktree 提供本机文件、路径、搜索与导出操作。
 - [`docker`](src/docker/README.md) 暂缓支持。使用宿主配置的镜像，能力取决于网络和快照设置。
 - `e2b` 通过 E2B API 管理沙箱，经 envd 执行操作。
 - [`worktree`](src/worktree/README.md) 在 Linux 上默认用 bubblewrap 隔离委托命令，共享宿主网络，拒绝显式离线。

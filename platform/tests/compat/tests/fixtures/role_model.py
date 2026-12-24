@@ -32,14 +32,19 @@ def verify(agent, selection):
         env = dict(os.environ, HOME=directory, OPENCODE_CONFIG=str(home / "opencode.json"),
                    XIAOO_CONFIG=str(home / "user.toml"), FIXTURE_KEY="fixture")
         algorithms = Path(__file__).resolve().parents[5] / "orchestration/algorithms"
+        prompts = home / "prompts"
+        prompts.mkdir()
+        expected_models = {"author_init": "base", "solver_init": "alternate", "solver_step": "base"}
+        for role in expected_models:
+            (prompts / f"prompt_{role}.txt").write_text(f"fixture-role:{role}")
         (home / "config.json").write_text(json.dumps({"runs_dir": "runs", "agent": agent,
-            "algorithms_dir": str(algorithms),
+            "algorithms_dir": str(algorithms), "prompt_profiles": {"fixture": {"directory": "prompts"}},
             "backends": [{"kind": "worktree", "driver": "own", "worktree": {"isolation": "none"}}],
             "python_executable": env["XGOVERNOR_TEST_PYTHON"],
             "algorithm_parameters": {"mcts": {"max_iters": 1, "branching": 1, "max_concurrent": 1,
                 "roles": {"solver-init": {"model": selection}}}}}))
         output = subprocess.check_output(["xg-go", "--config", home / "config.json", "run", "Change alpha.txt",
-                                          "--repo", repo, "--json"], cwd=repo, env=env)
+                                          "--repo", repo, "--prompt-profile", "fixture", "--json"], cwd=repo, env=env)
         run = home / "runs" / json.loads(output)["run_id"]
         for _ in range(240):
             if (run / "cleanup.json").exists():
@@ -48,14 +53,14 @@ def verify(agent, selection):
         server.shutdown()
         assert (run / "cleanup.json").exists(), agent
         if agent == "opencode":
-            for role, expected in (("author_init", "base"), ("solver_init", "alternate"), ("solver_step", "base")):
-                template = (algorithms / f"mcts/roles/tasks/generic/prompt_{role}.txt").read_text().strip()
-                models = {model for prompt, model in server.models if template in prompt}
+            for role, expected in expected_models.items():
+                models = {model for prompt, model in server.models if f"fixture-role:{role}" in prompt}
                 assert models == {expected}, (role, models)
         else:
             events = (json.loads(line)["payload"] for line in (run / "events.jsonl").read_text().splitlines())
             failures = [e["data"]["reason"] for e in events if e.get("name") == "turn_failed"]
-            assert any("invalid_role_model" in reason and "solver-init" in reason for reason in failures), failures
+            assert any("invalid_role_model" in reason for reason in failures), failures
+            assert not any("fixture-role:solver_init" in prompt for prompt, _ in server.models)
 
 
 verify("opencode", "second/alternate")

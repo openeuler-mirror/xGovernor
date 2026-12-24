@@ -4,11 +4,6 @@ use platform_contracts_operation::{OperationBackend, OperationContext, Operation
 
 tokio::task_local! { pub static OPERATION_CONTEXT: OperationContext; }
 
-/// Scratch storage removed when the last handle closes.
-pub fn temporary_file() -> std::io::Result<std::fs::File> {
-    tempfile::tempfile()
-}
-
 /// Keep one command owner alive until it has settled the process, even if
 /// the awaiting HTTP, tool or startup future disappears. Closing the sender
 /// requests cancellation of this operation alone.

@@ -6,30 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
-platform-agent-pi = { path = "../../agents/pi" }
+[dev-dependencies]
+xg-opencode-acp = { path = "../../agents/opencode-acp" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread"] }
-
-[dev-dependencies]
-async-trait.workspace = true
-axum.workspace = true
 platform-agent-acp = { path = "../../agents/acp" }
 platform-agent-xiaoo = { path = "../../agents/xiaoo" }
 platform-contracts-agent = { path = "../../contracts/agent" }
 platform-contracts-sandbox = { path = "../../contracts/sandbox" }
 platform-execution = { path = "../../execution" }
 platform-sandbox = { path = "../../sandbox" }
-reqwest.workspace = true
-serde.workspace = true
 tempfile.workspace = true
-
-[[bin]]
-name = "compat-pi-worker"
-path = "src/pi_worker.rs"
-test = false
-
-[[bin]]
-name = "compat-fake-pi"
-path = "../../agents/pi/src/bin/fake_pi.rs"
-test = false

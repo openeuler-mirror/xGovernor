@@ -1,38 +1,3 @@
-pub fn page<T>(
-    values: &[T],
-    offset: usize,
-    requested: Option<usize>,
-    parameter: &str,
-    configured: Option<usize>,
-    offset_base: usize,
-    render: impl Fn(&T) -> String,
-) -> String {
-    let start = offset.min(values.len());
-    let limit = requested.into_iter().chain(configured).min();
-    let end = start
-        .saturating_add(limit.unwrap_or(usize::MAX))
-        .min(values.len());
-    let mut output = values[start..end]
-        .iter()
-        .map(render)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if end < values.len() {
-        let name = if configured == limit {
-            parameter
-        } else {
-            "limit"
-        };
-        let limit = limit.expect("a truncated page has a limit");
-        let next = end + offset_base;
-        output.push_str(&format!(
-            "\n{}; next offset={next}]",
-            marker(name, limit, values.len(), start, end)
-        ));
-    }
-    output
-}
-
 /// Apply line and byte limits before formatting the continuation marker.
 pub fn text_lines(
     text: &str,

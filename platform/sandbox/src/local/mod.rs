@@ -1,4 +1,4 @@
-//! Local (in-process, on-host) provider and operation backend.
+//! Local operation backend shared with worktree.
 
 mod backend;
 mod error;
@@ -8,12 +8,10 @@ mod factory;
 mod filesystem;
 mod path;
 mod policy;
-mod provider;
 mod search;
 
 pub use error::LocalBuildError;
 pub use factory::{local_backend, local_backend_with_isolation};
-pub use provider::{local_provider, LocalProvider};
 #[cfg(unix)]
 pub(crate) use {
     backend::{io_error_for_path, normalize_absolute_host_path, LocalOperationBackend},

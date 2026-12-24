@@ -1,114 +1,28 @@
 #![cfg(target_os = "linux")]
 
-use platform_agent_acp::{AcpAgent, AcpRuntime, AcpStateTransfer};
+mod common;
+
+use common::runtime_start;
 use platform_contracts_agent::*;
-use platform_contracts_sandbox::{BackendId, ProviderKind};
+use platform_contracts_sandbox::BackendId;
 use platform_execution::{
-    capture_quiescent_checkpoint, restore_instance, start_instance, submit_turn, PermissionBroker,
-    PermissionQuery, SnapshotManifest, StartupTarget, TurnGate, PERMISSION_BROKER,
+    capture_quiescent_checkpoint, restore_instance, submit_turn, PermissionBroker, PermissionQuery,
+    SnapshotManifest, TurnGate, PERMISSION_BROKER,
 };
-use platform_sandbox::{
-    local::local_backend,
-    quota::{AcquiredInstance, InstanceManager, InstanceManagerConfig},
-    worktree::{WorktreeConfig, WorktreeIsolation, WorktreeProvider},
-    SqliteProviderInstanceLedger,
-};
+use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use serde_json::json;
-use std::{fs, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::mpsc,
 };
-
-struct NativeAgent<'a> {
-    executable: &'a str,
-    home: &'a Path,
-    endpoint: String,
-    xiaoo: bool,
-}
-
-#[async_trait::async_trait]
-impl AcpAgent for NativeAgent<'_> {
-    fn kind(&self) -> &str {
-        if self.xiaoo {
-            "xiaoo"
-        } else {
-            "opencode"
-        }
-    }
-
-    fn state_transfer(&self) -> Option<AcpStateTransfer> {
-        Some(if self.xiaoo {
-            AcpStateTransfer::Extension {
-                export: "_org.openeuler.xiaoo/session/export",
-                import: "_org.openeuler.xiaoo/session/import",
-            }
-        } else {
-            AcpStateTransfer::Standalone
-        })
-    }
-
-    async fn prepare(
-        &self,
-        cwd: &Path,
-        instance: &str,
-        _: &str,
-    ) -> Result<platform_agent_acp::AcpCommand, RuntimeError> {
-        let mut command = Command::new(self.executable);
-        command.current_dir(cwd).env("HOME", self.home);
-        if self.xiaoo {
-            let config = self.home.join("acp.toml");
-            fs::write(
-                &config,
-                format!(
-                    r#"default_model = "fixture"
-[models.fixture]
-provider = "openai"
-model = "fixture-model"
-api_base = "{0}/chat/completions"
-api_key_env = "FIXTURE_KEY"
-[delegation]
-permission = "ask"
-exclusive_writer = true
-"#,
-                    self.endpoint
-                ),
-            )
-            .unwrap();
-            command
-                .env("FIXTURE_KEY", "fixture-key")
-                .arg("acp")
-                .arg("--config")
-                .arg(config);
-        } else {
-            let config = self.home.join("opencode.json");
-            fs::write(&config, json!({"update":"disable","model":"fixture/fixture-model",
-                "providers":{"fixture":{"name":"Fixture","package":"aisdk:@ai-sdk/openai-compatible",
-                    "settings":{"apiKey":"fixture-key","baseURL":self.endpoint},
-                    "models":{"fixture-model":{"name":"Fixture","capabilities":{"tools":true,
-                        "input":["text"],"output":["text"]},"limit":{"context":100000,"output":10000}}}}}
-            }).to_string()).unwrap();
-            command
-                .env("OPENCODE_CONFIG", config)
-                .env("OPENCODE_FLAGS", "-all")
-                .env("XDG_DATA_HOME", self.home.join(instance));
-        }
-        let template = command.into_std();
-        Ok(Box::new(move || {
-            let mut command = Command::new(template.get_program());
-            command
-                .current_dir(template.get_current_dir().unwrap())
-                .args(template.get_args());
-            command.envs(
-                template
-                    .get_envs()
-                    .map(|(key, value)| (key, value.unwrap())),
-            );
-            command
-        }))
-    }
-}
 
 async fn fixture_model() -> (Child, String) {
     let mut model = Command::new("python3")
@@ -129,56 +43,24 @@ async fn fixture_model() -> (Child, String) {
 #[tokio::test]
 #[ignore = "requires OpenCode ACP shell, xiaoO and Python 3"]
 async fn native_agents_delegate_workspace_tools() {
-    let (_model, endpoint) = fixture_model().await;
-    for (variable, xiaoo) in [("COMPAT_OPENCODE_ACP", false), ("COMPAT_XIAOO_ACP", true)] {
-        let executable = std::env::var(variable).unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let workspace = home.path().join("workspace");
-        fs::create_dir(&workspace).unwrap();
-        fs::write(workspace.join("alpha.txt"), "source marker").unwrap();
-        let runtime = AcpRuntime::new(NativeAgent {
-            executable: &executable,
-            home: home.path(),
-            endpoint: endpoint.clone(),
-            xiaoo,
-        });
-        let start = runtime_start("branch", &workspace);
-        let backend = local_backend(workspace.clone(), None, None, None).unwrap();
-        runtime
-            .start(
-                start,
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                    network_policy: AgentNetworkPolicy::Offline,
-                },
-            )
-            .await
-            .unwrap();
-        let gate = TurnGate::default();
-        let mut events = submit_turn(
-            &gate,
-            &runtime,
-            serde_json::from_value(json!({
-                "runtime_id":"branch","turn_id":"turn","text":"Exercise workspace tools",
-                "ext":{"tool_policy":{"run_id":"fixture","policy":{"read":"allow","write":"allow","exec":"allow"}}}
-            }))
-            .unwrap(),
+    with_source(async |runtime, manager, acquired, _, _| {
+        let backend = acquired.backend();
+        let workspace = Path::new(&backend.paths().workspace_root().0);
+        policy_turn(
+            runtime,
+            &TurnGate::default(),
+            "source",
+            "Exercise workspace tools",
+            json!({"read":"allow","write":"allow","exec":"allow"}),
+            RuntimeTurnOutcome::Complete,
         )
-        .await
-        .ok()
-        .unwrap();
-        let outcome = loop {
-            match events.recv().await.unwrap() {
-                RuntimeEvent::Completed { outcome, .. } => break outcome,
-                terminal if terminal.is_terminal() => panic!("{variable}: {terminal:?}"),
-                _ => {}
-            }
-        };
-        runtime.stop("branch").await.unwrap();
-        assert_eq!(outcome, RuntimeTurnOutcome::Complete);
+        .await;
         assert_eq!(fs::read(workspace.join("alpha.txt")).unwrap(), b"written");
         assert_eq!(fs::read(workspace.join("shell.txt")).unwrap(), b"written");
-    }
+        runtime.stop("source").await.unwrap();
+        manager.stop_acquired(acquired).await.unwrap();
+    })
+    .await;
 }
 
 async fn with_source(
@@ -191,59 +73,50 @@ async fn with_source(
     ),
 ) {
     let (_model, endpoint) = fixture_model().await;
-    for (variable, xiaoo) in [("COMPAT_OPENCODE_ACP", false), ("COMPAT_XIAOO_ACP", true)] {
-        let executable = std::env::var(variable).unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let source = home.path().join("source");
-        let state = home.path().join("state");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&state).unwrap();
-        git(&source, &["init", "-q"]);
-        fs::write(source.join("alpha.txt"), "source marker").unwrap();
-        git(&source, &["add", "alpha.txt"]);
-        git(&source, &["commit", "-qm", "fixture"]);
-        let commit = git(&source, &["rev-parse", "HEAD"]);
-        let config = WorktreeConfig {
-            state_dir: state,
-            source_repository: source,
-        };
-        let provider =
-            Arc::new(WorktreeProvider::open(config, WorktreeIsolation::None, &[]).unwrap());
-        let repository = BackendId("worktree".into());
-        let manager = InstanceManager::new(
-            provider.clone(),
-            provider,
-            Arc::new(SqliteProviderInstanceLedger::open_in_memory().unwrap()),
-            ProviderKind("worktree".into()),
-            InstanceManagerConfig::new(4),
-        );
-        let runtime = AcpRuntime::new(NativeAgent {
-            executable: &executable,
-            home: home.path(),
-            endpoint: endpoint.clone(),
-            xiaoo,
-        });
-        let root = runtime_start("source", Path::new("/workspace"));
-        let target = StartupTarget::new(
-            repository.clone(),
-            json!({"commit":commit}),
-            AdmissionPurpose::NewRoot,
-            AgentNetworkPolicy::AllowInternet,
-            None,
-        );
-        let (acquired, _) = start_instance(
-            &runtime,
-            &manager,
-            "fixture".into(),
-            root.clone(),
-            target,
-            async || Ok::<_, ()>(()),
-        )
-        .await
-        .unwrap()
-        .ok()
-        .unwrap();
-        check(&runtime, &manager, &acquired, repository, root.workspace).await;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    fs::write(
+        home.join("user.toml"),
+        format!(
+            r#"[llm]
+provider = "openai-compatible"
+model = "fixture-model"
+context_window = 100000
+api_base = "{endpoint}/chat/completions"
+api_key_env = "FIXTURE_KEY"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(home.join("opencode.json"), json!({"update":"disable","model":"fixture/fixture-model",
+        "providers":{"fixture":{"name":"Fixture","package":"aisdk:@ai-sdk/openai-compatible",
+            "settings":{"apiKey":"fixture-key","baseURL":endpoint},
+            "models":{"fixture-model":{"name":"Fixture","capabilities":{"tools":true,
+                "input":["text"],"output":["text"]},"limit":{"context":100000,"output":10000}}}}}
+    }).to_string()).unwrap();
+    // Set the user configuration on the child only. Private OpenCode commands
+    // keep the directories prepared by the adapter.
+    let launcher = |name: &str, variable: &str| {
+        let executable = fs::canonicalize(std::env::var_os(variable).unwrap()).unwrap();
+        let path = home.join(name);
+        fs::write(&path, format!(r#"#!/bin/sh
+root=$(dirname "$0")
+case "$1 $2" in
+  "acp --config") export HOME="$root" XIAOO_CONFIG="$root/user.toml" FIXTURE_KEY=fixture-key ;;
+  "api GET"|"auth export") export HOME="$root" OPENCODE_CONFIG="$root/opencode.json" XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config" ;;
+esac
+exec "$root/{name}.bin" "$@"
+"#)).unwrap();
+        std::os::unix::fs::symlink(executable, home.join(format!("{name}.bin"))).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let xiaoo = launcher("xiaoo-cli", "COMPAT_XIAOO_ACP");
+    let opencode = launcher("opencode-cli", "OPENCODE_EXECUTABLE");
+    let wrapper = PathBuf::from(std::env::var_os("COMPAT_OPENCODE_ACP").unwrap());
+    for runtime in common::solvers(&xiaoo, &opencode, &wrapper) {
+        let (manager, acquired, repository, workspace) = common::start(&*runtime, home).await;
+        check(&*runtime, &manager, &acquired, repository, workspace).await;
     }
 }
 
@@ -400,14 +273,6 @@ async fn native_agents_fork_after_rejected_write() {
     .await;
 }
 
-fn runtime_start(id: &str, workspace: &Path) -> RuntimeStartRequest {
-    serde_json::from_value(json!({
-        "runtime_id":id,"conversation_id":id,"sender_id":"fixture",
-        "workspace":{"workspace_id":id,"root":workspace,"access":"read_write"}
-    }))
-    .unwrap()
-}
-
 async fn policy_turn(
     runtime: &dyn AgentRuntime,
     gate: &TurnGate,
@@ -438,20 +303,4 @@ async fn policy_turn(
     gate.release(branch, text);
     assert_eq!(outcome, expected, "{branch} {text}");
     (active, trace)
-}
-
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-        ])
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    String::from_utf8(output.stdout).unwrap().trim().into()
 }

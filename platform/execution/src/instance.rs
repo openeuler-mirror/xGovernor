@@ -7,7 +7,6 @@ use platform_contracts_agent::{
 use platform_contracts_sandbox::{
     BackendId, ProviderCapabilities, ProviderCapability, ProviderControlError, ProviderSnapshotId,
 };
-use platform_sandbox::docker::{DockerNetworkMode, DockerProviderOptions};
 use platform_sandbox::quota::{AcquiredInstance, InstanceManager};
 use serde_json::Value;
 use std::{
@@ -282,18 +281,4 @@ fn runtime_error(error: ExecutionFailure) -> RuntimeError {
         },
         _ => RuntimeError::InvalidRequest { code, message },
     }
-}
-
-/// The workspace and network facts used for Docker admission.
-pub struct DockerWorkspace {
-    pub root: String,
-    pub network_isolated: bool,
-}
-
-pub fn docker_workspace(options: &Value) -> Result<DockerWorkspace, ProviderControlError> {
-    let options = DockerProviderOptions::parse(options)?;
-    Ok(DockerWorkspace {
-        root: options.workspace_root().to_owned(),
-        network_isolated: options.network_mode == DockerNetworkMode::None,
-    })
 }

@@ -392,7 +392,6 @@ fn preferred_backend<'a, T>(
     match selection {
         BackendSelection::Explicit(selected) => backends.iter().find(|b| kind(b) == *selected),
         BackendSelection::Auto => [
-            BackendKind::Thinkprocess,
             BackendKind::E2b,
             BackendKind::Docker,
             BackendKind::Worktree,

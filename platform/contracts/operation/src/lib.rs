@@ -9,7 +9,6 @@
 //! attached to.
 
 pub mod capability;
-pub mod diff;
 
 mod contract;
 mod error;
@@ -18,7 +17,6 @@ mod permission;
 mod types;
 
 pub use contract::{OperationBackend, OperationBackendCapabilities};
-pub use diff::{line_change_counts, FileChangeDelta};
 pub use error::{ExecutionState, OperationError};
 pub use execution::{OperationContext, OperationExecutionControl};
 pub use permission::{

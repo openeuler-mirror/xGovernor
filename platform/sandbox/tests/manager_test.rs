@@ -1,8 +1,6 @@
 use async_trait::async_trait;
-use platform_contracts_operation::capability::exec::ExecRequest;
 use platform_contracts_operation::OperationBackend;
 use platform_contracts_sandbox::*;
-use platform_sandbox::local::LocalProvider;
 use platform_sandbox::quota::{InstanceManager, InstanceManagerConfig};
 use platform_sandbox::{ActiveLedgerEntry, OperationAttach, ProviderInstanceLedger};
 use serde_json::Value;
@@ -680,122 +678,6 @@ async fn delete_failure_is_queued_and_a_manual_retry_sweep_eventually_cleans_up(
     assert_eq!(manager.active_count("owner-a"), 0);
     assert!(manager.backend_for("r1").is_err());
     assert_eq!(ledger.rows.lock().unwrap().len(), 0);
-}
-
-/// Real E2E regression test for Fix B's local half (Finding 1, root
-/// cause B): a `LocalProvider` started, persisted to a real (file-
-/// backed, not in-memory) SQLite ledger, then "restarted" by
-/// constructing a brand-new `LocalProvider` (empty in-memory registry,
-/// exactly what happens on every daemon restart) plus a brand-new
-/// `InstanceManager` pointed at the same ledger file. Before Fix B,
-/// `reconcile()` on the restarted manager would have orphaned this row
-/// unconditionally — first because `list_instances()` on a fresh
-/// `LocalProvider` is always empty (the old gate this test would have
-/// tripped), and second because `LocalProvider::attach()` was a
-/// registry-only lookup that could never succeed cold. This proves both
-/// halves of the fix together: `reconcile()` no longer gates on
-/// `list_instances()`, and `attach()` can rebuild a working backend from
-/// `provider_options` persisted on `ProviderInstance.metadata` alone.
-#[tokio::test]
-async fn reconcile_after_restart_rebuilds_a_local_instance_from_the_ledger_alone() {
-    let workspace = std::env::temp_dir().join(format!(
-        "xgovernor-manager-restart-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&workspace).unwrap();
-    let ledger_path = std::env::temp_dir().join(format!(
-        "xgovernor-manager-restart-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    {
-        // "Before restart": start an instance and let it persist to the
-        // real ledger file, then drop everything (provider included) —
-        // nothing here survives into the next block except the ledger
-        // file on disk and the workspace directory.
-        let local = Arc::new(LocalProvider::new());
-        let lifecycle: Arc<dyn ProviderLifecycle> = local.clone();
-        let attach: Arc<dyn OperationAttach> = local;
-        let ledger: Arc<dyn ProviderInstanceLedger> = Arc::new(
-            platform_sandbox::SqliteProviderInstanceLedger::open(&ledger_path)
-                .expect("open file-backed ledger"),
-        );
-        let manager = InstanceManager::new(
-            lifecycle,
-            attach,
-            ledger,
-            ProviderKind("local".to_string()),
-            InstanceManagerConfig::new(100),
-        );
-
-        manager
-            .start_instance(
-                "runtime-restart-e2e".to_string(),
-                BackendId("local".to_string()),
-                "test-owner".to_string(),
-                serde_json::json!({ "workspace_root": workspace.to_string_lossy() }),
-            )
-            .await
-            .expect("start_instance should succeed");
-    }
-
-    // "After restart": brand-new provider (empty registry), brand-new
-    // manager, same ledger file.
-    let restarted_local = Arc::new(LocalProvider::new());
-    let restarted_lifecycle: Arc<dyn ProviderLifecycle> = restarted_local.clone();
-    let restarted_attach: Arc<dyn OperationAttach> = restarted_local;
-    let restarted_ledger: Arc<dyn ProviderInstanceLedger> = Arc::new(
-        platform_sandbox::SqliteProviderInstanceLedger::open(&ledger_path)
-            .expect("reopen file-backed ledger"),
-    );
-    let restarted_manager = InstanceManager::new(
-        restarted_lifecycle,
-        restarted_attach,
-        restarted_ledger,
-        ProviderKind("local".to_string()),
-        InstanceManagerConfig::new(100),
-    );
-
-    let outcome = restarted_manager
-        .reconcile()
-        .await
-        .expect("reconcile should succeed");
-    assert_eq!(
-        outcome.confirmed.len(),
-        1,
-        "the ledger row must be confirmed live, not orphaned, after restart"
-    );
-    assert!(outcome.orphaned.is_empty());
-
-    let backend = restarted_manager
-        .backend_for("runtime-restart-e2e")
-        .expect("backend_for should find the reconciled instance");
-    let result = backend
-        .exec()
-        .exec(ExecRequest {
-            command: "echo".to_string(),
-            args: vec!["reattached-after-restart".to_string()],
-            shell: None,
-            cwd: None,
-            timeout_ms: Some(5_000),
-            env: None,
-            extra: None,
-        })
-        .await
-        .expect("exec through the reattached backend should succeed");
-    assert_eq!(result.exit_code, Some(0));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("reattached-after-restart"));
-
-    let _ = std::fs::remove_dir_all(&workspace);
-    let _ = std::fs::remove_file(&ledger_path);
 }
 
 #[tokio::test]

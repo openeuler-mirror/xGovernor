@@ -1,12 +1,19 @@
 # 平台 Agent 兼容性测试
 
-Linux 启动矩阵对 xiaoO 使用 ACP 对端，对 Pi 模型请求则通过锁定版本的原生 Pi 扩展运行；Pi 的安装与启动故障注入复用现有的 `fake_pi` 二进制。
-
-静态检查与安装检查随 `cargo test --workspace` 运行，要求 `/usr/bin/python3` 为 Python 3.11。原生矩阵测试还需要 Node 22 和锁定版本的 Pi CLI。在工作区根目录执行：
+Linux 上的默认矩阵使用本地 ACP 对端，通过 xiaoO 和 OpenCode 的正式适配器检查可执行文件、启动 worktree 并提交回合。它检查会话启动失败后的资源释放，以及模型认证失败、模型不存在与其他错误的分类以及错误消息脱敏。需要 Git 和 `/usr/bin/python3`。
 
 ```sh
-npm ci --prefix platform/agents/pi/extension
-cargo test --locked --offline -p platform-compat --test matrix -- --include-ignored
+cargo test --locked -p platform-compat --test matrix
 ```
 
-如果将锁定依赖安装在其他目录，请将 `COMPAT_PI_EXTENSION` 设为该扩展目录的绝对路径，且其下的 `node_modules/.bin/pi` 必须解析到锁定版本的可执行文件。
+原生测试用本机 HTTP 服务模拟模型，检查工具委托、权限、轨迹、快照恢复与角色模型选择。请先将支持 ACP 的 xiaoO 和 OpenCode 加入 `PATH`，并按[源码构建说明](../../../docs/build.md)准备 Python 环境。以下命令假设使用默认的 Cargo 输出目录。
+
+```sh
+cargo build --locked -p orchestration-cli -p xg-opencode-acp
+export PATH="$PWD/target/debug:$PATH"
+export COMPAT_XIAOO_ACP="$(command -v xiaoo)"
+export OPENCODE_EXECUTABLE="$(command -v opencode)"
+export COMPAT_OPENCODE_ACP="$(command -v xg-opencode-acp)"
+export XGOVERNOR_TEST_PYTHON="$(command -v python3)"
+cargo test --locked -p platform-compat --test acp -- --ignored
+```

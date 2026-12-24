@@ -628,6 +628,12 @@ async fn run_turn(
             .rejected
             .load(Ordering::Acquire);
     drop(client);
+    let model_error = match &reply {
+        Err(crate::Error::Rpc { error, .. }) => error.data.as_ref().map(|data| &data["modelError"]),
+        _ => None,
+    };
+    let status = model_error.and_then(|model| model["httpStatus"].as_u64());
+    let timed_out = model_error.is_some_and(|model| model["timedOut"] == true);
     let ((usage, complete), mut outcome) = match &reply {
         Ok(response) => (
             (session.reported_usage)(response).unwrap_or_default(),
@@ -635,7 +641,13 @@ async fn run_turn(
         ),
         Err(crate::Error::Rpc { error, .. }) => {
             let usage = crate::TurnUsage::from_error(error);
-            ((usage.counts(), usage.complete), Err("acp_prompt_failed"))
+            // Some agents also use the ACP auth-required number for general prompt failures.
+            let code = match status {
+                Some(401 | 403) => "llm_auth",
+                Some(404) => "llm_model",
+                _ => "acp_prompt_failed",
+            };
+            ((usage.counts(), usage.complete), Err(code))
         }
         Err(_) => (Default::default(), Err("acp_prompt_failed")),
     };
@@ -664,12 +676,10 @@ async fn run_turn(
                         let code = i32::from(error.code);
                         let mut message =
                             format!("ACP error {code}: {}", (session.redact)(error.message));
-                        let data = error.data.unwrap_or_default();
-                        let model = &data["modelError"];
-                        if let Some(status) = model["httpStatus"].as_u64() {
+                        if let Some(status) = status {
                             message.push_str(&format!(" (HTTP {status})"));
                         }
-                        if model["timedOut"] == true {
+                        if timed_out {
                             message.push_str(" (model request timed out)");
                         }
                         message

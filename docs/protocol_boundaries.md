@@ -15,8 +15,6 @@
 
 `RuntimeExecutionContext` 包含宿主注入的 `operation_backend` 和 `network_policy`，不包含 `InstanceManager` 或快照管理接口。
 
-worker 的 NDJSON 控制消息 (`WorkerRequest` / `WorkerResponse`) 也是 runtime protocol 的内部公共合同。worker 崩溃统一映射为 `RuntimeError::WorkerUnavailable`。
-
 ### `platform-contracts-sandbox`
 
 这是 `InstanceManager` 与基础设施 provider 之间的控制面合同：create、load、pause、checkpoint、delete、inspect 及 provider capability。它不依赖具体的 Agent 运行时。

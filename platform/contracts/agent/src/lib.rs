@@ -8,7 +8,6 @@ mod model;
 mod request;
 mod runtime;
 mod state;
-mod worker;
 
 pub use capability::*;
 pub use deployment::*;
@@ -20,4 +19,3 @@ pub use model::*;
 pub use request::*;
 pub use runtime::*;
 pub use state::*;
-pub use worker::*;
