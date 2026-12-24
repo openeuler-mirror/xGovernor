@@ -8,7 +8,10 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from install_support import APPENDED_COMMAND, Installation, STATE, command_file, json_bytes, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
+from install_support import (  # noqa: E402,F401
+    APPENDED_COMMAND, Installation, STATE, clean_temporaries, command_file, home_dir, json_bytes, launch_args,
+    launch_command, read, render_commands, render_skill, run_cli, serialized,
+)
 
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 
@@ -24,10 +27,10 @@ def _entry_bytes(entry) -> bytes:
     return json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def install(config_dir: Path | None = None, *, config: Path | None = None,
+@serialized("xiaoo")
+def install(root: Path, *, config: Path | None = None,
             uninstall=False, algorithms: tuple[str, ...] = (),
             rollback=None, executable: Path | None = None) -> None:
-    root = (config_dir or Path.home() / ".config/xiaoo").expanduser().absolute()
     registration = root / "mcp.json"
     if executable is not None:
         data = read(registration)
@@ -37,8 +40,9 @@ def install(config_dir: Path | None = None, *, config: Path | None = None,
             return
         if not isinstance(entry, dict) or entry.get("command") != str(executable):
             return
-    skill = Path.home() / ".xiaoo/skills/xg-go/SKILL.md"
+    skill = home_dir() / ".xiaoo/skills/xg-go/SKILL.md"
     commands = skill.parents[2] / "commands"
+    clean_temporaries(commands)
     installation = Installation(root, "xiaoo", (registration, skill), uninstall=uninstall, rollback=rollback,
                                 dynamic=lambda p: command_file(commands, p))
     if not installation.active:

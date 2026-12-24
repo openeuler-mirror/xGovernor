@@ -4,14 +4,16 @@ import argparse
 import base64
 from contextlib import ExitStack, contextmanager
 import errno
+import fcntl
+from functools import wraps
 import hashlib
 import json
 import os
 import re
 import runpy
 from pathlib import Path
+import secrets
 import stat
-import tempfile
 
 STATE = ".xg-go-install.json"
 PLUGIN_TARGETS = ("opencode", "xiaoo", "dsh")
@@ -28,64 +30,209 @@ def launch_command() -> str:
     return str(bundled) if bundled.is_file() and os.access(bundled, os.X_OK) else "xg-go"
 
 
+def home_dir(env=os.environ):
+    home = Path(env.get("HOME", ""))
+    return (home if home.is_absolute() else Path.home()).resolve()
+
+
+def entry_path(path):
+    """Resolve static ancestors at the entry boundary, leaving the leaf for O_NOFOLLOW."""
+    path = path.expanduser().absolute()
+    return path.resolve() if path.name == ".." else path.parent.resolve() / path.name
+
+
 def launch_args(config: Path | None) -> list[str]:
-    path = config if config is not None else Path.home() / ".config/xg-go/config.json"
-    return ["--config", str(path.expanduser().resolve()), "mcp"]
+    path = config if config is not None else home_dir() / ".config/xg-go/config.json"
+    path = entry_path(path)
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink: {path}")
+    return ["--config", str(path), "mcp"]
 
 
-def read(path: Path) -> bytes | None:
-    for part in (path, *path.parents):
-        if part.is_symlink():
-            raise ValueError(f"Refusing symlink: {part}")
+def _xdg_root(env, name, fallback):
+    root = Path(env.get(name, ""))
+    return (root if root.is_absolute() else home_dir(env) / fallback).resolve()
+
+
+def config_home(env=os.environ):
+    return _xdg_root(env, "XDG_CONFIG_HOME", ".config")
+
+
+def data_home(env=os.environ):
+    return _xdg_root(env, "XDG_DATA_HOME", ".local/share")
+
+
+def account_lock_path(env=os.environ):
+    return data_home(env) / "xg-go/opencode/auth.lock"
+
+
+def host_root(target):
+    if target == "opencode":
+        return config_home() / "opencode"
+    if target == "xiaoo":
+        return entry_path(home_dir() / ".config/xiaoo")
+    if target == "dsh":
+        return entry_path(Path(os.environ.get("DSH_HOME", home_dir() / ".dsh")))
+    raise ValueError(f"Unknown plugin: {target}")
+
+
+def lock_marker(prefix, info, directory=None):
+    return json_bytes({"xg-go": str(prefix), "lock": [info.st_dev, info.st_ino],
+                       "created_directory": [directory.st_dev, directory.st_ino] if directory else None})
+
+
+@contextmanager
+def directory_fd(path, *, create=False, durable=False):
+    """Walk from the filesystem root without following any directory links."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Expected an absolute path without '..': {path}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
     try:
-        kind = path.stat().st_mode
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(kind):
-        raise ValueError(f"Expected regular file: {path}")
-    return path.read_bytes()
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
+        for part in path.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                    if durable:
+                        os.fsync(fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
     finally:
         os.close(fd)
 
 
-def _make_durable_directory(path: Path) -> None:
-    if not path.is_dir():
-        _make_durable_directory(path.parent)
-        path.mkdir(exist_ok=True)
-        _sync_directory(path.parent)
-
-
-def _replace(path: Path, data: bytes | None, *, durable: bool = False) -> None:
-    if data is None:
-        path.unlink(missing_ok=True)
-        if durable:
-            _sync_directory(path.parent)
-        return
-    if durable:
-        _make_durable_directory(path.parent)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode if path.exists() else None
-    fd, temporary = tempfile.mkstemp(prefix=".xg-go-", dir=path.parent)
+def remove_empty(path, expected=None):
     try:
-        with os.fdopen(fd, "wb") as stream:
-            if mode is not None:
-                os.fchmod(stream.fileno(), stat.S_IMODE(mode))
-            stream.write(data)
+        with directory_fd(path.parent) as parent:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or expected is not None and not os.path.samestat(info, expected)):
+                raise ValueError(f"Directory changed: {path}")
+            os.rmdir(path.name, dir_fd=parent)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def _read_at(parent, path):
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Expected regular file: {path}")
+        return stream.read()
+
+
+def read(path: Path) -> bytes | None:
+    try:
+        with directory_fd(path.parent) as parent:
+            return _read_at(parent, path)
+    except FileNotFoundError:
+        return None
+
+
+def clean_temporaries(directory):
+    # Only the random staging names reserved by _replace, never the manifest.
+    try:
+        with directory_fd(directory) as parent:
+            for name in os.listdir(parent):
+                if re.fullmatch(r"\.xg-go-install-[0-9a-f]{32}\.tmp", name):
+                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1:
+                        os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+
+
+class FileConflict(ValueError):
+    pass
+
+
+def _replace(path: Path, data: bytes | None, *, expected, durable=False) -> None:
+    with directory_fd(path.parent, create=data is not None, durable=durable) as parent:
+        temporary = None
+        try:
+            if data is not None:
+                name = f".xg-go-install-{secrets.token_hex(16)}.tmp"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+                temporary = name
+                with os.fdopen(fd, "wb") as stream:
+                    if expected is not None:
+                        try:
+                            mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
+                        except FileNotFoundError as error:
+                            raise FileConflict(f"File removed concurrently: {path}") from error
+                        os.fchmod(fd, stat.S_IMODE(mode))
+                    stream.write(data)
+                    if durable:
+                        stream.flush()
+                        os.fsync(fd)
+            if _read_at(parent, path) != expected:
+                raise FileConflict(f"Concurrent edit, preserving {path}. Retry after reviewing the changes.")
+            if data is None:
+                os.unlink(path.name, dir_fd=parent)
+            else:
+                os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                temporary = None
             if durable:
-                stream.flush()
-                os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        if durable:
-            _sync_directory(path.parent)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+                os.fsync(parent)
+        finally:
+            if temporary is not None:
+                os.unlink(temporary, dir_fd=parent)
+
+
+@contextmanager
+def home_lock():
+    # xiaoO command and skill paths are shared even across --config-dir roots.
+    with directory_fd(home_dir()) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+
+
+class HostLocks(ExitStack):
+    def __init__(self):
+        super().__init__()
+        home = home_dir().stat()
+        self.roots = {(home.st_dev, home.st_ino)}
+
+    def acquire(self, root, uninstall):
+        try:
+            fd = self.enter_context(directory_fd(root, create=not uninstall, durable=True))
+        except FileNotFoundError:
+            return False
+        info = os.fstat(fd)
+        identity = (info.st_dev, info.st_ino)
+        if identity not in self.roots:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.roots.add(identity)
+        return True
+
+
+def serialized(target):
+    def decorate(install):
+        @wraps(install)
+        def locked(config_dir=None, **kwargs):
+            root = entry_path(config_dir) if config_dir is not None else host_root(target)
+            with HostLocks() as local:
+                rollback = kwargs.get("rollback")
+                if rollback is None:
+                    local.enter_context(home_lock())
+                # Custom roots can be shared by installers with different HOME values.
+                locks = rollback.locks if rollback is not None else local
+                if locks.acquire(root, kwargs.get("uninstall", False)):
+                    return install(root, **kwargs)
+        return locked
+    return decorate
 
 
 def _digest(data: bytes) -> str:
@@ -97,17 +244,21 @@ class PluginRollbackError(ValueError):
 
 
 @contextmanager
-def plugin_changes():
+def plugin_changes(*, home_locked=False):
     """Keep undo actions until the whole operation has succeeded."""
-    rollback = ExitStack()
-    try:
-        yield rollback
-    except BaseException as failure:
+    with HostLocks() as locks:
+        if not home_locked:
+            locks.enter_context(home_lock())
+        rollback = ExitStack()
+        rollback.locks = locks
         try:
-            rollback.close()
-        except BaseException as error:
-            raise PluginRollbackError(f"{failure}. Plugin rollback failed: {error}") from error
-        raise
+            yield rollback
+        except BaseException as failure:
+            try:
+                rollback.close()
+            except BaseException as error:
+                raise PluginRollbackError(f"{failure}. Plugin rollback failed: {error}") from error
+            raise
 
 
 def install_plugin(target, **options):
@@ -117,8 +268,8 @@ def install_plugin(target, **options):
     runpy.run_path(str(path))["install"](**options)
 
 
-def uninstall_plugins(prefix):
-    with plugin_changes() as rollback:
+def uninstall_plugins(prefix, *, home_locked=False):
+    with plugin_changes(home_locked=home_locked) as rollback:
         for target in PLUGIN_TARGETS:
             install_plugin(target, uninstall=True, executable=prefix / "bin/xg-go", rollback=rollback)
 
@@ -130,9 +281,12 @@ class Installation:
         self.uninstall = uninstall
         self.platform = platform
         self.state_path = root / STATE
+        self.paths = tuple(paths)
+        for directory in {root, *(path.parent for path in self.paths)}:
+            clean_temporaries(directory)
         self.original_state = read(self.state_path)
         self.originals = {}
-        self.paths = tuple(paths)
+        self.new_directories = {}
         self.state, self.owned_paths = self._manifest(self.original_state)
         if self.state is not None and "pending" in self.state:
             self.original_state = self._restore_pending()
@@ -181,30 +335,32 @@ class Installation:
             encoded = entry["before"]
             before = base64.b64decode(encoded, validate=True) if encoded is not None else None
             entries[path] = before, entry["after"]
-        self._restore(entries, previous)
+        self._restore(entries, previous, self.original_state)
         return previous
 
-    def _restore(self, entries, previous):
+    def _restore(self, entries, previous, manifest):
         restore = {}
         for path, (before, after) in entries.items():
             current = read(path)
             if current != before:
                 if ("" if current is None else _digest(current)) != after:
                     raise ValueError(f"Preserving changed file during xg-go recovery: {path}")
-                restore[path] = before
+                restore[path] = before, current
 
         # Keep the pending manifest until every target is restored. A later
         # invocation accepts files that have already been rolled back.
-        for path, before in reversed(restore.items()):
-            _replace(path, before, durable=True)
-        if read(self.state_path) != previous:
-            _replace(self.state_path, previous, durable=True)
+        for path, (before, current) in reversed(restore.items()):
+            _replace(path, before, expected=current, durable=True)
+        if manifest != previous:
+            _replace(self.state_path, previous, expected=manifest, durable=True)
 
     def _undo(self, entries, state, journal):
         current = read(self.state_path)
         if current not in (state, self.original_state) and (journal is None or current != journal):
             raise ValueError(f"Preserving changed plugin manifest: {self.state_path}")
-        self._restore(entries, self.original_state)
+        self._restore(entries, self.original_state, current)
+        for directory, info in self.new_directories.items():
+            remove_empty(directory, info)
 
     @property
     def active(self) -> bool:
@@ -236,9 +392,10 @@ class Installation:
                      if path.parent.parts[-2:] in {("skills", "xg-go"), ("plugins", "xg-go-view")}}
         created = {directory for directory in dedicated
                    if str(directory) in (self.state or {}).get("created_dirs", [])}
+        existing = {path: path.lstat() for path in dedicated if path.exists()}
         state = None
         if not self.uninstall:
-            created.update(directory for directory in dedicated if not directory.exists())
+            created.update(dedicated - existing.keys())
             manifest = {
                 "platform": self.platform,
                 "created_dirs": sorted(map(str, created)),
@@ -274,23 +431,36 @@ class Installation:
             if self.original_state is not None:
                 journal["previous_manifest"] = self.original_state.decode("utf-8")
             journal = json_bytes(journal)
-        if self.rollback is not None:
-            changed = {path: entry for path, entry in entries.items() if changes[path] != originals[path]}
-            self.rollback.callback(self._undo, changed, state, journal)
+        changed = {path: entry for path, entry in entries.items() if changes[path] != originals[path]}
         if journal is not None:
-            _replace(self.state_path, journal, durable=True)
+            _replace(self.state_path, journal, expected=self.original_state, durable=True)
+        if self.rollback is not None:
+            self.rollback.callback(self._undo, changed, state, journal)
 
+        published = {}
         try:
+            if not self.uninstall:
+                for directory in dedicated - existing.keys():
+                    with directory_fd(directory.parent, create=True, durable=True) as parent:
+                        os.mkdir(directory.name, dir_fd=parent)
+                        self.new_directories[directory] = os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+                        os.fsync(parent)
             for path, data in changes.items():
-                if data != originals[path] or (journal is not None and path == self.state_path):
-                    _replace(path, data, durable=journal is not None)
+                expected = journal if path == self.state_path and journal is not None else originals[path]
+                if data != expected:
+                    _replace(path, data, expected=expected, durable=journal is not None)
+                    if path in entries:
+                        published[path] = entries[path]
             if self.uninstall:
-                for directory in created:
-                    try:
-                        directory.rmdir()
-                    except OSError as error:
-                        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
-                            raise
+                for directory in created & existing.keys():
+                    remove_empty(directory, existing[directory])
+        except FileConflict:
+            # A user edit to an unpublished file must survive rollback too.
+            changed.clear()
+            changed.update(published)
+            if self.rollback is None:
+                self._undo(changed, state, journal)
+            raise
         except OSError:
             if self.rollback is None and self.uninstall:
                 self._undo(entries, state, journal)

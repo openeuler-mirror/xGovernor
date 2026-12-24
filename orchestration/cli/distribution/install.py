@@ -42,7 +42,6 @@ except (KeyError, TypeError, ValueError, OSError) as error:
     sys.exit(f"error: {error}")
 
 import argparse
-import errno
 import fcntl
 from pathlib import Path
 import re
@@ -55,6 +54,24 @@ import stat
 import subprocess
 import tempfile
 import time
+
+
+plugins = Path(__file__).resolve().parent / "plugins"
+if not plugins.exists() and plugins.parent.parts[-3:] == ("orchestration", "cli", "distribution"):
+    plugins = Path(__file__).resolve().parents[2] / "plugins"
+elif Path(__file__).name == "install.py" and (plugins.parent / DISTRIBUTION).is_file():
+    # The shared helpers run before inventory() can verify the whole bundle.
+    try:
+        files = json.loads((plugins.parent / DISTRIBUTION).read_bytes())["files"]
+        if hashlib.sha256((plugins / "install_support.py").read_bytes()).hexdigest() != files["plugins/install_support.py"]["sha256"]:
+            sys.exit("error: install_support.py does not match the distribution manifest")
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        sys.exit(f"error: {error}")
+sys.path.insert(0, str(plugins))
+from install_support import (
+    HostLocks, account_lock_path, config_home, data_home, directory_fd, home_dir, home_lock,
+    host_root, lock_marker, remove_empty, uninstall_plugins,
+)
 
 
 DEPLOYMENT = "deployment.json"
@@ -98,14 +115,23 @@ def missing_dirs(paths):
     return sorted(missing, key=lambda path: (len(path.parts), path))
 
 
-def remove_empty(path):
+def unlink_at(parent, path, expected):
+    current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    if (not os.path.samestat(current, expected) or current.st_uid != os.geteuid()
+            or current.st_mode != expected.st_mode or current.st_mtime_ns != expected.st_mtime_ns
+            or current.st_size != expected.st_size):
+        raise ValueError(f"File changed before removal: {path}")
+    os.unlink(path.name, dir_fd=parent)
+
+
+def remove_file(path, expected):
+    if expected is None:
+        return
     try:
-        path.rmdir()
+        with directory_fd(path.parent) as parent:
+            unlink_at(parent, path, expected)
     except FileNotFoundError:
         pass
-    except OSError as error:
-        if error.errno != errno.ENOTEMPTY:
-            raise
 
 
 def owned_path(path, kind, *, check_owner=True):
@@ -147,9 +173,10 @@ def read_deployment(prefix):
 
 def command_link():
     path = os.environ.get("PATH", "").split(os.pathsep)
-    local_bin = Path.home() / ".local/bin"
-    for directory in (local_bin, Path.home() / "bin"):
-        if str(directory) in path:
+    home = home_dir()
+    local_bin = home / ".local/bin"
+    for directory in (local_bin, home / "bin"):
+        if str(directory) in path or str(Path.home() / directory.relative_to(home)) in path:
             return directory / "xg-go", True
     system_bin = Path("/usr/local/bin")
     if os.geteuid() == 0 and os.access(system_bin, os.W_OK):
@@ -169,8 +196,7 @@ def owned_integration_files(deployment):
 
 
 def stage_integration(staged, prefix, owned):
-    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    completion = data.resolve() / "bash-completion/completions/xg-go"
+    completion = data_home() / "bash-completion/completions/xg-go"
     link, _ = command_link()
     target = prefix / "bin/xg-go"
     writes = {}
@@ -212,6 +238,7 @@ def validate_file(path):
         metadata = path.lstat()
         if metadata.st_uid != os.geteuid() or not (stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)):
             raise ValueError(f"Unexpected deployment file: {path}")
+        return metadata
 
 
 def deployment_dirs(prefix, deployment):
@@ -221,8 +248,9 @@ def deployment_dirs(prefix, deployment):
     allowed.update((*config.parents, Path(paths["credentials"])))
     allowed.update(parent for entry in deployment["integration_files"] for parent in Path(entry).parents)
     directories = [Path(path) for path in deployment["created_dirs"]]
+    home = home_dir()
     for path in directories:
-        if path in (Path("/"), Path.home()) or (path not in allowed and not path.is_relative_to(prefix)):
+        if path in (Path("/"), home) or (path not in allowed and not path.is_relative_to(prefix)):
             raise ValueError(f"Invalid deployment directory: {path}")
         owned_path(path, stat.S_ISDIR)
     return directories
@@ -264,7 +292,7 @@ def viewer_flag(option):
 def viewer_service(prefix, config, *, remove=False, snapshot=None):
     args = [str(prefix / "bin/xg-go"), "--config", str(config), "view"]
     manual_args = ["xg-go"]
-    if Path(config) != Path.home() / DEFAULT_CONFIG:
+    if Path(config) != home_dir() / DEFAULT_CONFIG:
         manual_args.extend(("--config", str(config)))
     manual_args.append("view")
     manual = f"Start the viewer with: {shlex.join(manual_args)}"
@@ -273,8 +301,8 @@ def viewer_service(prefix, config, *, remove=False, snapshot=None):
     content = ("[Unit]\nDescription=xGovernor replay viewer\n"
                f"[Service]\nType=simple\nExecStart={command}\nStandardOutput=journal\n"
                "[Install]\nWantedBy=default.target\n")
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").absolute()
-    unit = config_home / "systemd/user" / VIEWER_UNIT
+    unit = config_home() / "systemd/user" / VIEWER_UNIT
+    unit_info = unit.lstat() if os.path.lexists(unit) else None
     owned = not unit.is_symlink() and unit.is_file() and unit.read_text() == content
     if remove and not owned:
         return None
@@ -302,9 +330,10 @@ def viewer_service(prefix, config, *, remove=False, snapshot=None):
     if remove:
         if available:
             subprocess.run([*ctl, "disable", "--now", unit.name], check=True, stdout=sys.stderr)
-        if link.is_symlink() and link.resolve() == unit:
-            link.unlink()
-        unit.unlink()
+        link_info = link.lstat() if link.is_symlink() else None
+        if link_info and link.resolve() == unit:
+            remove_file(link, link_info)
+        remove_file(unit, unit_info)
         if available:
             subprocess.run([*ctl, "daemon-reload"], check=True, stdout=sys.stderr)
         return None
@@ -318,26 +347,89 @@ def viewer_service(prefix, config, *, remove=False, snapshot=None):
     return viewer_address(unit.name)
 
 
+def clean_account_lock(prefix, retained):
+    path = account_lock_path()
+    if not os.path.lexists(path):
+        return
+    retained[path] = "account lock ownership could not be verified"
+    try:
+        with directory_fd(path.parent) as parent:
+            directory = os.fstat(parent)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as lock:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                    return
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                marker = lock.read(8192)
+                created = marker == lock_marker(prefix, info, directory)
+                if not created and marker != lock_marker(prefix, info):
+                    return
+                unlink_at(parent, path, info)
+                del retained[path]
+        if created:
+            remove_empty(path.parent, directory)
+    except BlockingIOError:
+        retained[path] = "OpenCode account lock in use"
+    except (OSError, ValueError):
+        retained[path] = "could not safely remove account lock"
+
+
+def report_retained(prefix, deployment, retained):
+    home = home_dir()
+    data = Path(os.environ.get("XGOVERNOR_DATA_DIR", home / ".xgovernor")).absolute()
+    retained[data / "xgovernor.db"] = "shared run history and quota database"
+    retained[home / ".xgovernor/xiaoo-acp.log"] = "unverified legacy log"
+    opencode = host_root("opencode")
+    xiaoo = home / ".xiaoo"
+    dsh = host_root("dsh")
+    for path in (opencode / "plugins/xg-go-view", opencode / "skills/xg-go",
+                 xiaoo / "skills/xg-go", dsh / "skills/xg-go"):
+        retained[path] = "unverified ownership or remaining plugin data"
+    for directory in (opencode / "plugins", opencode / "commands", opencode / "skills",
+                      xiaoo / "commands", xiaoo / "skills", dsh / "skills", host_root("xiaoo"),
+                      opencode, xiaoo, dsh, config_home() / "systemd/user"):
+        retained[directory] = "host directory"
+    for path in (prefix, prefix.parent, Path(deployment["paths"]["config"]).parent,
+                 *(Path(name).parent for name in deployment["integration_files"]),
+                 account_lock_path().parent, data_home() / "xg-go", data):
+        retained.setdefault(path, "host directory or remaining user data")
+    kept = [f"  {path} ({reason})" for path, reason in retained.items() if os.path.lexists(path)]
+    if kept:
+        print("Kept the following paths. Verify ownership and usage before removing them manually.")
+        print("\n".join(kept))
+
+
 def uninstall(prefix):
+    manifest = prefix / DEPLOYMENT
+    manifest_info = validate_file(manifest)
     deployment = read_deployment(prefix)
-    directories = deployment_dirs(prefix, deployment)
+    directories = {path: path.lstat() for path in deployment_dirs(prefix, deployment) if path.exists()}
     files = [payload_path(prefix, entry) for entry in deployment["files"] if entry != DEPLOYMENT]
     files += external_files(deployment)
-    files += list(map(Path, owned_integration_files(deployment)))
-    for path in files:
-        validate_file(path)
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "plugins"))
-    from install_support import uninstall_plugins
+    snapshots = {path: validate_file(path) for path in files}
+    retained = {}
+    for entry, state in deployment["integration_files"].items():
+        path = Path(entry)
+        try:
+            info = validate_file(path)
+            if info and file_state(path) == state:
+                snapshots[path] = info
+                continue
+        except ValueError:
+            pass
+        retained[path] = "changed integration file"
 
-    uninstall_plugins(prefix)
+    uninstall_plugins(prefix, home_locked=True)
     viewer_service(prefix, deployment["paths"]["config"], remove=True)
-    for path in files:
-        path.unlink(missing_ok=True)
-    (prefix / DEPLOYMENT).unlink()
+    clean_account_lock(prefix, retained)
+    for path, info in snapshots.items():
+        remove_file(path, info)
+    remove_file(manifest, manifest_info)
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
-        remove_empty(directory)
+        remove_empty(directory, directories[directory])
     print(f"Uninstalled {deployment['name']} from {prefix}")
+    report_retained(prefix, deployment, retained)
 
 
 def install_payload(source, prefix, destination, lock):
@@ -424,7 +516,7 @@ def write_json(path, data):
 
 def journal_paths():
     # Recovery uses the same scope as the home lock.
-    journal = Path.home() / ".xg-install-transaction"
+    journal = home_dir() / ".xg-install-transaction"
     return journal, journal.with_suffix(".done")
 
 
@@ -510,7 +602,7 @@ def apply_plan(journal, plan):
     for entry in plan["remove"]:
         path = Path(entry)
         check_file_state(path, states[entry])
-        path.unlink(missing_ok=True)
+        remove_file(path, validate_file(path))
     for directory in plan["prune"]:
         remove_empty(Path(directory))
     # Publish the deployment manifest only after all payload operations have finished.
@@ -569,25 +661,51 @@ def restore_plugins(journal, undo):
     owned_path(helper, stat.S_ISREG)
     check_file_state(helper, [undo["plugin_helper"]])
     support = runpy.run_path(str(helper))
-    for root, pending, final, modes, directories in reversed(json.loads(records.read_bytes())):
+    entries = json.loads(records.read_bytes())
+    with HostLocks() as locks:
+        for root, *_ in entries:
+            locks.acquire(Path(root), uninstall=False)
+        restore_registrations(support, entries)
+    records.unlink()
+
+
+def restore_mode(path, mode):
+    try:
+        with directory_fd(path.parent) as parent:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                if os.path.samestat(info, os.fstat(fd)):
+                    os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+    except FileNotFoundError:
+        pass
+
+
+def restore_registrations(support, entries):
+    for root, pending, final, modes, directories in reversed(entries):
         state = json.loads(pending)
         manifest = Path(root) / support["STATE"]
         previous = state.get("previous_manifest")
         current = support["read"](manifest)
-        if current not in (previous.encode() if previous is not None else None, pending.encode(), final.encode()):
+        previous_bytes = previous.encode() if previous is not None else None
+        if current not in (previous_bytes, pending.encode(), final.encode()):
             raise ValueError(f"Plugin manifest changed: {manifest}")
-        # Construction handles a partially published registration. A finished
-        # registration uses the same pending record saved before publication.
-        plugin = support["Installation"](Path(root), state["platform"], (), uninstall=False,
-                                         dynamic=lambda path: str(path) in state["objects"])
-        if current == final.encode():
-            plugin.state, plugin.owned_paths = plugin._manifest(pending.encode())
-            plugin._restore_pending()
-        for path, mode in modes.items():
-            Path(path).chmod(mode)
+        if current != previous_bytes:
+            # Construction handles a partially published registration. A finished
+            # registration uses the same pending record saved before publication.
+            plugin = support["Installation"](Path(root), state["platform"], (), uninstall=False,
+                                             dynamic=lambda path: str(path) in state["objects"])
+            if current == final.encode():
+                plugin.state, plugin.owned_paths = plugin._manifest(pending.encode())
+                plugin._restore_pending()
+            for path, mode in modes.items():
+                restore_mode(Path(path), mode)
         for path in reversed(directories):
             remove_empty(Path(path))
-    records.unlink()
 
 
 def restore(journal, undo):
@@ -606,8 +724,15 @@ def restore(journal, undo):
         path = Path(entry)
         current = file_state(path)
         (path.parent / undo["temporary"]).unlink(missing_ok=True)
+        if entry == undo.get("config"):
+            marker = journal / "config.sha256"
+            allowed = [saved[1]] if saved else [None, undo.get("initial_config")]
+            if current not in allowed and not (marker.exists() and current
+                                               and current.get("sha256") == marker.read_text()):
+                print(f"warning: Preserving concurrently edited configuration: {path}", file=sys.stderr)
+                continue
         if saved is None:
-            path.unlink(missing_ok=True)
+            remove_file(path, validate_file(path))
         elif current != saved[1]:
             staged = journal / saved[0]
             if file_state(staged) != saved[1]:
@@ -820,14 +945,14 @@ def main(*, release=None):
             distribution = json.loads((source / DISTRIBUTION).read_bytes())
             if distribution["name"] != "xg-go":
                 parser.error("Unsupported bundle")
-        default = Path.home() / ".local/share/xg-go" if bundled else source
+        default = home_dir() / ".local/share/xg-go" if bundled else source
         prefix = (args.prefix or default).expanduser().absolute()
         config = args.config
         owned_path(prefix, stat.S_ISDIR)
         if args.uninstall:
             uninstall(prefix)
         else:
-            if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == Path.home():
+            if source.is_relative_to(prefix) or prefix.is_relative_to(source) or prefix == home_dir():
                 parser.error("Installation prefix must be a dedicated directory separate from the bundle")
             if "platform" not in distribution:
                 parser.error("Unsupported release manifest (platform); use a bundle from the current release.")
@@ -866,7 +991,7 @@ def main(*, release=None):
                     print(f"xg-go upgrade versions: {old} -> {new}", flush=True)
             if config is None and not upgrade:
                 config = configuration_path(
-                    Path.home() / DEFAULT_CONFIG, prefix
+                    home_dir() / DEFAULT_CONFIG, prefix
                 )
             if deployment is not None and not upgrade:
                 command = shlex.join(
@@ -889,22 +1014,15 @@ def main(*, release=None):
                 plan = stage(source, prefix, config, distribution, deployment, staging, descriptor)
             return prefix, config, distribution["version"], deployment is not None, plan
 
-    # The release launcher forwards terminal interrupts as SIGTERM.
-    for sig in (signal.SIGHUP, signal.SIGINT):
-        signal.signal(sig, signal.SIG_IGN if release is not None else signal.default_int_handler)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    descriptor = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        recover(journal, retired)
-        if args.uninstall:
-            prepare()
-            return
+    def install_locked():
         create_journal(journal)
         try:
             prefix, config, version, existing, plan = prepare()
             undo = {"files": {str(config): None}, "mkdir": [], "pruned": {},
                     "temporary": f".xg-install-{secrets.token_hex(16)}"}
+            undo["config"] = str(config)
+            if plan is not None and str(config) in plan["states"]:
+                undo["initial_config"] = plan["states"][str(config)][1]
             viewer = viewer_service(prefix, config, remove=args.no_viewer, snapshot=undo)
             if release:
                 helper = Path(shutil.copy2(source / "plugins/install_support.py", journal))
@@ -929,12 +1047,23 @@ def main(*, release=None):
             elif release:
                 print("No installation changes.", file=sys.stderr)
             raise
+        return prefix, config, version, viewer
+
+    # The release launcher forwards terminal interrupts as SIGTERM.
+    for sig in (signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN if release is not None else signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        with home_lock() as descriptor:
+            recover(journal, retired)
+            if args.uninstall:
+                prepare()
+                return
+            prefix, config, version, viewer = install_locked()
     except KeyboardInterrupt:
         parser.exit(1, "error: Installer interrupted.\n")
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"error: {error}\n")
-    finally:
-        os.close(descriptor)
     report(prefix, config, version, upgrade_existing, viewer)
 
 

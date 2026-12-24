@@ -2,12 +2,14 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
 import runpy
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,10 @@ from pathlib import Path
 
 # The bundle installs this entry alongside the plugin installers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_support import PluginRollbackError, _replace, json_bytes, plugin_changes, install_plugin
+from install_support import (
+    PluginRollbackError, _replace, account_lock_path, clean_temporaries, directory_fd,
+    entry_path, host_root, install_plugin, json_bytes, lock_marker, plugin_changes, read,
+)
 
 XG_GO = Path(__file__).resolve().parents[1] / "bin/xg-go"
 AGENTS = {"opencode": "OpenCode", "xiaoo": "xiaoO"}
@@ -144,7 +149,7 @@ def reason(error, stderr):
 def model_name(agent, command, directory, env, session_id):
     if agent == "xiaoo":
         path = Path(
-            os.environ.get("XIAOO_CONFIG") or Path.home() / ".config/xiaoo/config.toml"
+            os.environ.get("XIAOO_CONFIG") or host_root("xiaoo") / "config.toml"
         )
         return tomllib.loads(path.read_text()).get("llm", {}).get("model", "")
     if session_id:
@@ -172,18 +177,43 @@ def model_name(agent, command, directory, env, session_id):
 
 @contextmanager
 def opencode_account_lock(env):
-    data_home = Path(env.get("XDG_DATA_HOME", ""))
-    if not data_home.is_absolute():
-        data_home = Path.home() / ".local/share"
-    if not data_home.is_absolute():
-        raise OSError("Cannot locate user data directory")
-    directory = data_home / "xg-go" / "opencode"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # The native OpenCode adapter takes the same exclusive flock.
-    descriptor = os.open(directory / "auth.lock", os.O_WRONLY | os.O_CREAT, 0o600)
-    with os.fdopen(descriptor, "wb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    path = account_lock_path(env)
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for _ in range(3):
+        created_directory = None
+        with directory_fd(path.parent.parent, create=True) as parent:
+            try:
+                os.mkdir(path.parent.name, 0o700, dir_fd=parent)
+                created_directory = os.stat(path.parent.name, dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                pass
+        with directory_fd(path.parent, create=True) as parent:
+            try:
+                fd = os.open(path.name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+                created = True
+            except FileExistsError:
+                try:
+                    fd = os.open(path.name, flags, dir_fd=parent)
+                except FileNotFoundError:
+                    continue
+                created = False
+            with os.fdopen(fd, "wb") as lock:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"Expected regular account lock: {path}")
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                # A concurrent uninstall can unlink the file while we wait.
+                try:
+                    if not os.path.samestat(info, os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                        continue
+                except FileNotFoundError:
+                    continue
+                if created:
+                    lock.write(lock_marker(XG_GO.parents[1], info, created_directory))
+                    lock.flush()
+                yield
+                return
+    raise OSError(f"Account lock changed repeatedly: {path}")
 
 
 def agent_reply(agent, command):
@@ -266,6 +296,9 @@ def agent_reply(agent, command):
 
 
 def setup(config, requested, upgrade, warnings, rollback):
+    config = entry_path(config)
+    rollback.locks.acquire(config.parent, uninstall=False)
+    clean_temporaries(config.parent)
     warn = warnings.append
     agents = {key: path for key in AGENTS if (path := shutil.which(key))}
     selected = None
@@ -280,9 +313,15 @@ def setup(config, requested, upgrade, warnings, rollback):
             selected = choose_agent(agents, warn)
 
     if selected:
-        settings = json.loads(config.read_bytes())
+        original = read(config)
+        if original is None:
+            raise FileNotFoundError(str(config))
+        settings = json.loads(original)
         settings["agent"] = selected
-        _replace(config, json_bytes(settings), durable=True)
+        data = json_bytes(settings)
+        if isinstance(rollback, RegistrationLog):
+            rollback.record_config(data)
+        _replace(config, data, expected=original, durable=True)
         command = [str(Path(agents[selected]).absolute()), *COMMANDS[selected]]
         print(f"  Checking {AGENTS[selected]} default model connectivity ... ", end="", flush=True)
         try:
@@ -329,15 +368,19 @@ class RegistrationLog:
         self.path = installer["journal_paths"]()[0] / "plugins.json"
         self.missing_dirs = installer["missing_dirs"]
         self.stack = stack
+        self.locks = stack.locks
         self.records = []
 
+    def record_config(self, data):
+        (self.path.parent / "config.sha256").write_text(hashlib.sha256(data).hexdigest())
+
     def callback(self, undo, changed, state, journal):
+        self.stack.callback(undo, changed, state, journal)
         root = undo.__self__.state_path.parent
         modes = {str(path): path.stat().st_mode & 0o7777 for path in changed if path.exists()}
         directories = self.missing_dirs([root, *(path.parent for path in changed)])
         self.records.append((str(root), journal.decode(), state.decode(), modes, list(map(str, directories))))
-        _replace(self.path, json_bytes(self.records), durable=True)
-        self.stack.callback(undo, changed, state, journal)
+        _replace(self.path, json_bytes(self.records), expected=read(self.path), durable=True)
 
 
 def main():
@@ -354,7 +397,8 @@ def main():
     warnings = []
     errors = []
     try:
-        with plugin_changes() as rollback:
+        # The release launcher passes the locked HOME descriptor to this process.
+        with plugin_changes(home_locked=bool(args.install_version)) as rollback:
             if args.install_version and args.agent != "skip":
                 rollback = RegistrationLog(rollback)
             status = setup(args.config, args.agent, args.upgrade, warnings, rollback)
