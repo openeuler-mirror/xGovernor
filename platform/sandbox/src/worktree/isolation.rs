@@ -203,23 +203,36 @@ impl Bwrap {
         let mut host_roots = Vec::new();
         if let Some(home) = &host_home {
             if !read_only.is_empty() {
-                for name in [".cargo", ".local/share/opencode", ".netrc", ".docker"] {
+                for name in [".cargo", ".netrc", ".docker"] {
                     protected_dirs.push(protected_directory(&home.join(name))?);
                 }
             }
-            for name in [".xgovernor", ".config/xg-go"] {
-                host_roots.push(protected_directory(&home.join(name))?);
-            }
-            for name in [
-                ".config/xg-go/credentials",
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".config/xiaoo",
-                ".config/opencode",
-            ] {
+            host_roots.push(protected_directory(&home.join(".xgovernor"))?);
+            for name in [".ssh", ".aws", ".gnupg"] {
                 paths.push(protected_directory(&home.join(name))?);
             }
+        }
+        // Some clients still use HOME even when another client honors XDG.
+        let roots = |variable: &str, default: &str| {
+            host_home
+                .as_ref()
+                .map(|home| home.join(default))
+                .into_iter()
+                .chain(
+                    std::env::var_os(variable)
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute()),
+                )
+        };
+        for config in roots("XDG_CONFIG_HOME", ".config") {
+            host_roots.push(protected_directory(&config.join("xg-go"))?);
+            for name in ["xg-go/credentials", "xiaoo", "opencode"] {
+                paths.push(protected_directory(&config.join(name))?);
+            }
+        }
+        for data in roots("XDG_DATA_HOME", ".local/share") {
+            host_roots.push(protected_directory(&data.join("xg-go"))?);
+            paths.push(protected_directory(&data.join("opencode"))?);
         }
         if let Some(data) = std::env::var_os("XGOVERNOR_DATA_DIR").filter(|v| !v.is_empty()) {
             host_roots.push(protected_directory(

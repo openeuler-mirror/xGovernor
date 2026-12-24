@@ -652,6 +652,24 @@ impl<'a> Worker<'a> {
         result.map_err(Into::into)
     }
 
+    async fn finish_reclamation(&self, outcome: Result<Value>) -> Result<RunReclaimed> {
+        let reclaimed: RunReclaimed = serde_json::from_value(outcome?)?;
+        if cleanup_status(&reclaimed) == CleanupStatus::Complete {
+            // The worker still holds the run lock and the backend has stopped all jobs.
+            let directory = self.directory.clone();
+            self.ledger(move |manager, id| {
+                if let Some((Some(backend), Some(solver))) = manager.recorded_solver(id)? {
+                    if solver.kind.uses_run_directory(backend) {
+                        xg_opencode_acp::OpenCodeAgent::reap_run_directory(&directory)?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(reclaimed)
+    }
+
     async fn cleanup(&mut self) -> CleanupStatus {
         let _ = self.reconcile_turn_receipts().await;
         let _ = self.collect_job_usage(false).await;
@@ -670,7 +688,7 @@ impl<'a> Worker<'a> {
         let _ = self.reconcile_turn_receipts().await;
         let _ = self.collect_job_usage(false).await;
         let _ = self.check_usage_completeness().await;
-        match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
+        match self.finish_reclamation(outcome).await {
             Ok(reclaimed) => {
                 let status = cleanup_status(&reclaimed);
                 let _ = self.write_json("cleanup.json", reclaimed).await;
@@ -2150,6 +2168,59 @@ mod tests {
                 "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
             "approval":{}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn worktree_cleanup_and_reap_remove_private_opencode_state_under_lock() -> Result<()> {
+        use crate::config::{SolverAgentKind, SolverIdentity};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = tempfile::tempdir()?;
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":root.path(), "algorithms_dir":"unused",
+            "backends":[{"kind":"worktree","driver":"own"}]
+        }))?;
+        let backend = Arc::new(TestBackend::default());
+        let manager = RunManager::open(
+            root.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::Worktree,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let manager = manager.clone().with_admission(
+            &config.backends[0],
+            SolverIdentity {
+                kind: SolverAgentKind::Opencode,
+                executable: "opencode".into(),
+                version: None,
+                build_commit: None,
+            },
+            &manager,
+        );
+        let id = manager.start_run(test_request("fixture"))?.run_id;
+        let dir = manager.run_directory(&id)?;
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            backend,
+            &id,
+            dir.clone(),
+        );
+        let lock = orchestration_backend_own::lock_run(&dir)?.unwrap();
+        let runtime = dir.join("opencode-abc123");
+        let create = || std::fs::DirBuilder::new().mode(0o700).create(&runtime);
+        create()?;
+        assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
+        assert!(!runtime.exists());
+        create()?;
+        crate::entry::reap(&config).await?;
+        assert!(runtime.is_dir());
+        drop(lock);
+        crate::entry::reap(&config).await?;
+        assert!(!runtime.exists());
+        Ok(())
     }
 
     #[tokio::test]

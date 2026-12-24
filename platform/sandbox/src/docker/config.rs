@@ -117,7 +117,9 @@ impl DockerConfig {
         config.validate()?;
         Ok(config)
     }
-    pub(super) fn validate(&self) -> Result<(), ProviderControlError> {
+
+    /// Check the effective settings without opening provider state or connecting to Docker.
+    pub fn validate(&self) -> Result<(), ProviderControlError> {
         let l = &self.limits;
         if !self.socket.starts_with('/')
             || self.executable.is_empty()

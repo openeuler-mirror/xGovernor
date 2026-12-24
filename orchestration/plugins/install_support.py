@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -146,6 +147,8 @@ class Installation:
             state = None
         if (isinstance(state, dict) and state.get("platform") == self.platform
                 and isinstance(state.get("objects"), dict)
+                and isinstance(state.get("created_dirs", []), list)
+                and all(isinstance(path, str) for path in state.get("created_dirs", []))
                 and all(isinstance(digest, str) for digest in state["objects"].values())):
             paths = tuple(Path(path) for path in state["objects"])
             if (state["objects"].keys() == {str(path) for path in paths}
@@ -227,10 +230,18 @@ class Installation:
             raise ValueError(f"Plugin file check failed. The existing or modified file at {path} was left unchanged.")
 
     def apply(self, changes, objects, *, original_registration: bytes | None = None) -> None:
+        # Only remove dedicated plugin directories created by this installation.
+        # Derive candidates from the installer's targets, never from manifest paths.
+        dedicated = {path.parent for path in self.paths
+                     if path.parent.parts[-2:] in {("skills", "xg-go"), ("plugins", "xg-go-view")}}
+        created = {directory for directory in dedicated
+                   if str(directory) in (self.state or {}).get("created_dirs", [])}
         state = None
         if not self.uninstall:
+            created.update(directory for directory in dedicated if not directory.exists())
             manifest = {
                 "platform": self.platform,
+                "created_dirs": sorted(map(str, created)),
                 "objects": {str(path): _digest(data) for path, data in objects.items()},
                 "original_registration": (
                     original_registration.decode("utf-8") if original_registration is not None else None
@@ -273,6 +284,13 @@ class Installation:
             for path, data in changes.items():
                 if data != originals[path] or (journal is not None and path == self.state_path):
                     _replace(path, data, durable=journal is not None)
+            if self.uninstall:
+                for directory in created:
+                    try:
+                        directory.rmdir()
+                    except OSError as error:
+                        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                            raise
         except OSError:
             if self.rollback is None and self.uninstall:
                 self._undo(entries, state, journal)

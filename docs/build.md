@@ -94,4 +94,4 @@ glibc 2.38
 
 用 xiaoO 解题时，把 `~/.local/bin` 加入 `PATH`，再按使用指南[选择 Agent](usage.md#选择-agent-和搜索范围)。
 
-xGovernor 会检查 xiaoO 是否支持所需的 ACP 功能。缺少的功能会记在数据目录的 `xiaoo-acp.log` 里，默认路径是 `~/.xgovernor/xiaoo-acp.log`。
+xGovernor 会检查 xiaoO 是否支持所需的 ACP 功能。若提示版本不受支持，请核对 `PATH` 中的 `xiaoo` 是否为上面构建的版本。

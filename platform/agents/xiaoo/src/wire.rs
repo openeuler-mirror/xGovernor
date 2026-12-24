@@ -2,9 +2,7 @@ use crate::{unavailable, ExecutableIdentity, RuntimeError, XiaooRuntime};
 use platform_agent_acp::{Error, Wire as Transport};
 use serde_json::{json, Value};
 use std::{
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -196,7 +194,7 @@ pub(super) fn transport_error(error: Error) -> RuntimeError {
 }
 
 pub(super) fn unsupported_installation(missing: &str) -> RuntimeError {
-    log_diagnostic(format_args!("Missing required ACP capability: {missing}"));
+    tracing::warn!(missing, "Missing required xiaoO ACP capability");
     unavailable(INCOMPATIBLE)
 }
 
@@ -204,9 +202,7 @@ fn check_initialize(init: &Value, coding: bool) -> Result<(), RuntimeError> {
     let version = init["agentInfo"]["version"].as_str();
     let commit = init["_meta"][BUILD]["commit"].as_str();
     if version.is_some() || commit.is_some() {
-        log_diagnostic(format_args!(
-            "ACP agent version: {version:?}, build: {commit:?}"
-        ));
+        tracing::debug!(?version, ?commit, "xiaoO ACP agent");
     }
     if init["protocolVersion"] != 1 {
         return Err(unsupported_installation("protocolVersion=1"));
@@ -233,24 +229,6 @@ fn check_initialize(init: &Value, coding: bool) -> Result<(), RuntimeError> {
         }
     }
     Ok(())
-}
-
-fn log_diagnostic(message: std::fmt::Arguments<'_>) {
-    let directory = std::env::var_os("XGOVERNOR_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".xgovernor")));
-    if let Some(directory) = directory {
-        let result = std::fs::create_dir_all(&directory).and_then(|()| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(directory.join("xiaoo-acp.log"))
-        });
-        if let Ok(mut file) = result {
-            let _ = file.write_all(format!("{message}\n").as_bytes());
-        }
-    }
 }
 
 pub(super) fn session_id(response: &Value) -> Result<String, RuntimeError> {

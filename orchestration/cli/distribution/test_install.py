@@ -1,5 +1,4 @@
 """Tests for the native bundle installer."""
-import hashlib
 import json
 import os
 import shlex
@@ -7,9 +6,9 @@ import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -119,10 +118,10 @@ esac
                 "platform": sys.platform, "machine": os.uname().machine,
                 "python": list(sys.version_info[:2]), "files": install.inventory(bundle),
             }))
-            with tarfile.open(archive, "w:gz") as package:
-                package.add(bundle, arcname=bundle.name)
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n")
+            archive.unlink(missing_ok=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FutureWarning)
+                build.archive_package(bundle, archive)
 
         manifest = home / ".local/share/xg-go" / install.DEPLOYMENT
         return publish, command, env, config, manifest
@@ -333,13 +332,19 @@ def install(**options):
                            check=True, env=env, capture_output=True)
             plugin = servers.parents[1] / "opencode/plugins/xg-go.js"
             patch_file = Path(env["DSH_HOME"]) / "cordis.patch.yml"
+            private_dirs = (plugin.parent / "xg-go-view", plugin.parents[1] / "skills/xg-go",
+                            Path(env["HOME"]) / ".xiaoo/skills/xg-go")
+            self.assertTrue(all(path.is_dir() for path in private_dirs))
+            other = patch_file.parent / "skills/xg-go/notes"
+            other.write_text("keep")
             self.assertTrue(plugin.exists() and patch_file.exists())
             self.assertIn("xg-go", json.loads(servers.read_bytes())["mcpServers"])
 
             subprocess.run([sys.executable, manifest.parent / "uninstall.py", "--uninstall"],
                            check=True, env=env, capture_output=True)
             self.assertEqual(servers.read_bytes(), original)
-            for path in (plugin, patch_file, manifest):
+            self.assertEqual(other.read_text(), "keep")
+            for path in (plugin, patch_file, manifest, *private_dirs):
                 self.assertFalse(path.exists(), path)
 
     def test_upgrade_preserves_configuration_and_permissions(self):

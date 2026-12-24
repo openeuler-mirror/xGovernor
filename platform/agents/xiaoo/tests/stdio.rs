@@ -390,8 +390,20 @@ async fn caller_deadline_stops_the_native_turn() {
 }
 
 #[tokio::test]
-async fn missing_required_capability_is_logged_without_exposing_details() {
+async fn missing_capability_does_not_write_a_user_log() {
     let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os("XG_TEST_ACP_HOME").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "missing_capability_does_not_write_a_user_log"])
+            .env("XG_TEST_ACP_HOME", "1")
+            .env("HOME", dir.path())
+            .env_remove("XGOVERNOR_DATA_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!dir.path().join(".xgovernor").exists());
+        return;
+    }
     let binary = dir.path().join("xiaoo");
     fixture(&binary, "4.1.0-fixture");
     let script = fs::read_to_string(&binary)
@@ -412,15 +424,8 @@ async fn missing_required_capability_is_logged_without_exposing_details() {
         .await;
     assert!(
         matches!(result, Err(RuntimeError::WorkerUnavailable { message, .. })
-        if message == "The installed xiaoO version is not supported by xg-go.")
+        if !message.is_empty() && !message.contains("writeVersions"))
     );
-    let log_dir = std::env::var_os("XGOVERNOR_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".xgovernor")
-        });
-    let log = fs::read_to_string(log_dir.join("xiaoo-acp.log")).unwrap();
-    assert!(log.contains("Missing required ACP capability: writeVersions"));
 }
 
 fn request(runtime: &str, text: &str) -> RuntimeTurnRequest {

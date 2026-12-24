@@ -206,7 +206,7 @@ def archive_package(package, path):
         member.mode = 0o755 if member.isdir() or member.mode & 0o111 else 0o644
         return member
 
-    with path.open('xb') as stream, gzip.GzipFile(fileobj=stream, filename='', mtime=0) as compressed:
+    with path.open('xb') as stream, gzip.GzipFile(fileobj=stream, mode='wb', filename='', mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode='w') as archive:
             archive.add(package, arcname=package.name, filter=normalize)
     with path.open('rb') as stream:
