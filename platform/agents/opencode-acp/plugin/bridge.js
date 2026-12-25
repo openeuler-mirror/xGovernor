@@ -31,29 +31,162 @@ function workspacePath(cwd, path) {
   return name ? `./${name}` : ".";
 }
 
-function call(socket, method, params, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
+class UnknownOutcome extends Error {}
+
+async function call(socket, method, params, signal) {
+  signal?.throwIfAborted();
+  const mutates = method === "fs/write_text_file" || method === "terminal/create";
+  let sent = false;
+  const frame = await new Promise((resolve, reject) => {
     const stream = createConnection(socket);
     const abort = () => stream.destroy(new Error("Tool aborted"));
     signal?.addEventListener("abort", abort, { once: true });
-    stream.on("close", () => signal?.removeEventListener("abort", abort));
+    stream.on("close", () => {
+      signal?.removeEventListener("abort", abort);
+      reject(new Error("Bridge closed without a reply"));
+    });
     stream.on("error", reject);
     stream.setEncoding("utf8");
     let response = "";
     stream.on("data", (chunk) => { response += chunk; });
     stream.on("end", () => {
       try {
-        const frame = JSON.parse(response);
-        if (frame.error) reject(new Error(frame.error.message));
-        else resolve(frame.result);
+        resolve(JSON.parse(response));
       } catch (error) {
         reject(error);
       }
     });
-    stream.on("connect", () => stream.write(JSON.stringify({ method, params }) + "\n"));
+    stream.on("connect", () => {
+      if (signal?.aborted) return abort();
+      // Closing this socket cannot cancel a request already forwarded to ACP.
+      if (mutates) signal?.removeEventListener("abort", abort);
+      sent = true;
+      stream.write(JSON.stringify({ method, params }) + "\n");
+    });
+  }).catch((cause) => {
+    if (sent && mutates) throw new UnknownOutcome(method + " outcome unknown", { cause });
+    throw cause;
+  });
+  if (frame?.error?.message && !(mutates && frame.error.code === -32800)) {
+    throw new Error(frame.error.message);
+  }
+  if (!frame?.result || typeof frame.result !== "object" ||
+      (method === "terminal/create" && !frame.result.terminalId)) {
+    const Failure = mutates ? UnknownOutcome : Error;
+    throw new Failure(method + " outcome unknown");
+  }
+  return frame.result;
+}
+
+function sideEffects() {
+  let tail = Promise.resolve();
+  let blocked;
+  return (signal, run) => new Promise((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", cancel, { once: true });
+    tail = tail.then(async () => {
+      signal?.removeEventListener("abort", cancel);
+      if (signal?.aborted) return;
+      if (blocked) return reject(blocked);
+      try {
+        const result = await run();
+        signal?.throwIfAborted();
+        resolve(result);
+      } catch (error) {
+        if (error instanceof UnknownOutcome) blocked = error;
+        reject(error);
+      }
+    });
   });
 }
+
+async function terminal(rpc, signal, command, args, cwd) {
+  let terminalId;
+  let exited = false;
+  try {
+    ({ terminalId } = await rpc("terminal/create", { command, args, cwd }, signal));
+    const { exitCode } = await rpc("terminal/wait_for_exit", { terminalId }, signal);
+    exited = true;
+    const { output, truncated } = await rpc("terminal/output", { terminalId }, signal);
+    return { output, truncated, exitCode };
+  } finally {
+    if (terminalId) {
+      try {
+        await cleanup(rpc, { terminalId }, exited);
+      } catch (cause) {
+        throw new UnknownOutcome("Terminal cleanup unconfirmed", { cause });
+      }
+    }
+  }
+}
+
+async function cleanup(rpc, id, exited) {
+  try {
+    if (!exited) {
+      // A stop request alone does not establish that the command exited.
+      try {
+        await rpc("terminal/kill", id);
+      } finally {
+        await rpc("terminal/wait_for_exit", id);
+      }
+    }
+  } finally {
+    await rpc("terminal/release", id);
+  }
+}
+
+function page({ output, truncated }, start, limit, entries) {
+  const trimmed = output.replace(/\r?\n$/, "");
+  const lines = trimmed ? trimmed.split("\n") : [];
+  const end = start + Math.max(0, Math.min(limit ?? Infinity, entries));
+  const text = lines.slice(start, end).join("\n");
+  if (truncated) return text + "\n[truncated: terminal output incomplete, offsets may be inaccurate]";
+  return end < lines.length ? text + "\n[truncated: more entries available]" : text;
+}
+
+function edit(text, { oldString, newString, replaceAll }) {
+  if (!oldString || oldString === newString) throw new Error("Provide different, nonempty text to replace");
+  const needle = oldString.replaceAll("\r\n", "\n");
+  const parts = text.replaceAll("\r\n", "\n").split(needle);
+  if (parts.length === 1) throw new Error("Text to replace was not found");
+  if (parts.length > 2 && !replaceAll) throw new Error("Text to replace matches more than once");
+
+  // Match on LF, but take untouched spans directly from the original string.
+  let cursor = 0;
+  let crlf = text.indexOf("\r\n");
+  function advance(length) {
+    cursor += length;
+    while (crlf !== -1 && crlf < cursor) {
+      cursor++;
+      crlf = text.indexOf("\r\n", crlf + 2);
+    }
+  }
+  let result = "";
+  let next = text.indexOf("\n");
+  const last = text.lastIndexOf("\n");
+  for (const part of parts.slice(0, -1)) {
+    const start = cursor;
+    advance(part.length);
+    result += text.slice(start, cursor);
+    if (next !== -1 && next < cursor) next = text.indexOf("\n", cursor);
+    const eol = next === -1 ? last : next;
+    result += newString.replace(/\r?\n/g, text[eol - 1] === "\r" ? "\r\n" : "\n");
+    advance(needle.length);
+  }
+  result += text.slice(cursor);
+  if (text === result) throw new Error("Replacement leaves the file unchanged");
+  return result;
+}
+
+// Keep the file bytes in the terminal. Only the BOM flag crosses the bridge.
+const prepareWrite = `
+mkdir -p -- "$1" || exit $?
+if [[ -f "$2" ]]; then
+  prefix=$(od -An -N3 -tx1 -- "$2") || exit $?
+  if [[ $prefix == *"ef bb bf" ]]; then printf 1; fi
+fi
+`;
 
 const globScript = `
 shopt -s globstar nullglob
@@ -65,70 +198,56 @@ done
 exit 0
 `;
 
-async function execute(tool, args, cwd, rpc, signal) {
+async function execute(tool, args, cwd, rpc, signal, entries) {
   const path = resolve(cwd, args.path ?? ".");
   const read = async (range = {}) => (await rpc("fs/read_text_file", { path, ...range }, signal)).content;
   const write = (content) => rpc("fs/write_text_file", { path, content }, signal);
-  const terminal = async (command, args, cwd) => {
-    const { terminalId } = await rpc("terminal/create", { command, args, cwd }, signal);
-    try {
-      const { exitCode } = await rpc("terminal/wait_for_exit", { terminalId }, signal);
-      const { output, truncated } = await rpc("terminal/output", { terminalId }, signal);
-      return { output: truncated ? output + "\n[truncated]" : output, exitCode };
-    } finally {
-      await rpc("terminal/release", { terminalId });
-    }
-  };
-  const page = (text, start, limit) => text.trimEnd().split("\n").slice(start, limit == null ? undefined : start + limit).join("\n");
+  const run = (command, argv, dir = cwd) => terminal(rpc, signal, command, argv, dir);
   switch (tool) {
     case "read": {
-      const { exitCode } = await terminal("test", ["-d", path], cwd);
+      const { exitCode } = await run("test", ["-d", path]);
       const offset = Math.max(1, args.offset ?? 1);
       if (exitCode === 0) {
-        const { output, exitCode } = await terminal("ls", ["-1A", "--", path], cwd);
-        if (exitCode !== 0) throw new Error(output);
-        return page(output, offset - 1, args.limit);
+        const listing = await run("ls", ["-1A", "--", path]);
+        if (listing.exitCode !== 0) throw new Error(listing.output);
+        return page(listing, offset - 1, args.limit, entries);
       }
       return read({ line: offset, limit: args.limit });
     }
     case "write": {
-      const { output, exitCode } = await terminal("mkdir", ["-p", "--", dirname(path)], cwd);
+      const probe = args.content.startsWith("\uFEFF") ? "" : path;
+      const { output, exitCode } = await run("bash", ["-c", prepareWrite, "write", dirname(path), probe]);
       if (exitCode !== 0) throw new Error(output);
-      await write(args.content);
+      await write(output === "1" ? "\uFEFF" + args.content : args.content);
       return `Wrote ${workspacePath(cwd, path)}`;
     }
     case "edit": {
-      const text = await read();
-      if (!args.oldString || args.oldString === args.newString) throw new Error("Provide different, nonempty text to replace");
-      const parts = text.split(args.oldString);
-      if (parts.length === 1) throw new Error("Text to replace was not found");
-      if (parts.length > 2 && !args.replaceAll) throw new Error("Text to replace matches more than once");
-      await write(parts.join(args.newString));
+      await write(edit(await read(), args));
       return `Edited ${workspacePath(cwd, path)}`;
     }
     case "glob": {
       if (args.pattern.startsWith("/") || args.pattern.split("/").includes("..")) {
         throw new Error("Glob pattern must be relative to the search directory");
       }
-      const { output, exitCode } = await terminal("bash", ["-c", globScript, "glob", args.pattern, String(args.hidden ?? false)], path);
-      if (exitCode !== 0) throw new Error(output);
-      return page(output, 0, args.limit);
+      const result = await run("bash", ["-c", globScript, "glob", args.pattern, String(args.hidden ?? false)], path);
+      if (result.exitCode !== 0) throw new Error(result.output);
+      return page(result, 0, args.limit, entries);
     }
     case "grep": {
       const flags = ["-r", "-n", "-H", "-I", args.literal ? "-F" : "-E"];
       if (args.caseSensitive === false) flags.push("-i");
       if (args.include) flags.push("--include", args.include);
       const target = workspacePath(cwd, path);
-      const { output, exitCode } = await terminal("grep", [...flags, "--", args.pattern, target], cwd);
-      if (exitCode !== 0 && exitCode !== 1) throw new Error(output);
-      return page(output, 0, args.limit);
+      const result = await run("grep", [...flags, "--", args.pattern, target]);
+      if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(result.output);
+      return page(result, 0, args.limit, entries);
     }
     case "shell": {
       if (args.background) throw new Error("Background commands are disabled");
       const shell = ["bash", "-c", args.command];
       const command = args.timeout > 0 ? ["timeout", `${args.timeout / 1000}s`, ...shell] : shell;
-      const { output, exitCode } = await terminal(command[0], command.slice(1), resolve(cwd, args.workdir ?? "."));
-      return `exit=${exitCode ?? "unknown"}\n${output}`;
+      const { output, exitCode, truncated } = await run(command[0], command.slice(1), resolve(cwd, args.workdir ?? "."));
+      return `exit=${exitCode ?? "unknown"}\n${output}` + (truncated ? "\n[truncated]" : "");
     }
   }
 }
@@ -138,6 +257,15 @@ export default {
   async setup(ctx) {
     const socket = process.env.XG_OPENCODE_ACP_SOCKET;
     const cwd = process.env.XG_OPENCODE_REMOTE_ROOT ?? ctx.location.directory;
+    const enqueue = sideEffects();
+    const configured = process.env.XGOVERNOR_AGENT_SEARCH_ENTRIES;
+    let entries = Infinity;
+    if (configured !== undefined) {
+      entries = Number(configured);
+      if (!/^\d+$/.test(configured) || !Number.isSafeInteger(entries) || entries < 1) {
+        throw new Error("XGOVERNOR_AGENT_SEARCH_ENTRIES must be a positive integer");
+      }
+    }
     const bindings = new Set();
     const visible = (id) => tools.includes(id);
     await ctx.session.hook("prompt", (event) => {
@@ -180,7 +308,9 @@ export default {
                 input[key] = cwd + input[key].slice(local.length);
               }
             }
-            return { content: await execute(tool.id, input, cwd, rpc, context.signal) };
+            const run = () => execute(tool.id, input, cwd, rpc, context.signal, entries);
+            const mutates = ["edit", "write", "shell"].includes(tool.id);
+            return { content: await (mutates ? enqueue(context.signal, run) : run()) };
           };
         });
       }

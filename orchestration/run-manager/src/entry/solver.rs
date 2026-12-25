@@ -152,8 +152,9 @@ pub(super) fn runtime(
     run: Option<&orchestration_contract::run::RunConfig>,
 ) -> Arc<dyn AgentRuntime> {
     let limits = limits.agent();
-    let tools = limits
-        .with_tool_environment(|name| std::env::var_os(name))
+    let effective = limits.with_tool_environment(|name| std::env::var_os(name));
+    let search_entries = effective.as_ref().ok().and_then(|l| l.search_entries);
+    let tools = effective
         .map(|limits| ToolLimits {
             terminal: TerminalLimits {
                 timeout_ms: limits.command_timeout_ms(None),
@@ -178,7 +179,9 @@ pub(super) fn runtime(
                 .into_iter()
                 .flat_map(|r| r.values())
                 .filter_map(|role| role["model"].as_str());
-            let mut agent = OpenCodeAgent::new(&identity.executable).with_role_models(models);
+            let mut agent = OpenCodeAgent::new(&identity.executable)
+                .with_role_models(models)
+                .with_search_entries(search_entries);
             if let Some(model) = run.and_then(|run| run.opencode_model.as_ref()) {
                 agent = agent.with_model(&model.provider_id, &model.id, model.variant.as_deref());
             }

@@ -24,27 +24,53 @@ class Model(BaseHTTPRequestHandler):
         history = json.dumps(messages[:user])
         tools = [t["function"]["name"] for t in request.get("tools", [])]
         steps = []
-        required = True
+        parallel = False
+        required = tools == ["shell", "read", "write", "edit", "glob", "grep"]
         if prompt == "bridge":
             steps = BRIDGE
+        elif prompt in ("parallel edits", "conflict"):
+            parallel = True
+            edits = [("one\ntwo", "ONE\nTWO"), ("three", "THREE\nextra"), ("four", "FOUR")]
+            if prompt == "conflict":
+                edits = [("FOUR", "first"), ("FOUR", "second")]
+            steps = [
+                ("edit", {"path": "alpha.txt", "oldString": old, "newString": new}, None)
+                for old, new in edits
+            ]
+            if results:
+                expected = 1 if prompt == "conflict" else 3
+                required &= sum("./alpha.txt" in result for result in results) == expected
+        elif prompt == "limited":
+            steps = [
+                ("read", {"path": ".", "limit": 5}, "alpha.txt"),
+                ("glob", {"pattern": "*.txt"}, "alpha.txt"),
+                ("grep", {"pattern": "match", "path": "alpha.txt"}, "match-one"),
+            ]
+            required &= all("truncated" in result and "beta.txt" not in result
+                            and "match-two" not in result for result in results)
+        elif prompt == "failed wait":
+            steps = [("shell", {"command": "true"}, None)]
+        elif prompt == "write only":
+            steps = [
+                BRIDGE[1],
+                ("write", {"path": "alpha.txt", "content": "replaced"}, "./alpha.txt"),
+            ]
         elif prompt == "reject write":
             steps = [
                 BRIDGE[0],
                 ("write", {"path": "alpha.txt", "content": "denied"}, None),
             ]
-            required = len(results) < len(steps)
+            required &= len(results) < len(steps)
         elif prompt.startswith("branch "):
             name = prompt.split()[-1]
             sibling = "branch B" if name == "A" else "branch A"
-            required = "source marker" in history and sibling not in history
+            required &= "source marker" in history and sibling not in history
             steps = [
                 ("write", {"path": "alpha.txt", "content": name}, "./alpha.txt"),
                 ("read", {"path": "alpha.txt"}, name),
             ]
         elif prompt == "remote":
             steps = [BRIDGE[0]]
-        elif prompt == "list tools":
-            required = "question" not in tools and "read" in tools
 
         if prompt in ("reject write", "branch A", "branch B", "remote") and not results:
             system = [m for m in messages if m["role"] == "system"]
@@ -54,18 +80,18 @@ class Model(BaseHTTPRequestHandler):
                 self.server.prefix = prefix
             required = (
                 required and self.server.prefix == prefix and sys.argv[1] not in text
-                and "TMPDIR" in text and tools == ["shell", "read", "write", "edit", "glob", "grep"]
+                and "TMPDIR" in text
             )
         for output, (_, _, marker) in zip(results, steps):
             required = required and (marker is None or marker in output)
         attempt = len(results)
         finish = "stop"
         if required and attempt < len(steps) and steps[attempt][0] in tools:
-            name, arguments, _ = steps[attempt]
+            batch = steps[attempt:] if parallel else [steps[attempt]]
             delta = {"tool_calls": [{
-                "index": 0, "id": f"call_{user}_{attempt}", "type": "function",
+                "index": index, "id": f"call_{user}_{attempt}_{index}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)},
-            }]}
+            } for index, (name, arguments, _) in enumerate(batch)]}
             finish = "tool_calls"
         else:
             delta = {"content": "fixture-ok" if required and attempt == len(steps) else "fixture-failed"}
