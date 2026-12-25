@@ -42,6 +42,17 @@ class SubmissionSelectorParsingTests(unittest.TestCase):
         self.assertIs(winner, nodes[-1])
         self.assertIn("[candidate_12]", host.agent_turn.call_args.args[1])
 
+    def test_truncated_repair_cannot_override_fallback(self):
+        nodes = [Candidate(str(i), state_id=f"s{i}", score=1) for i in range(2)]
+        wait = Mock(side_effect=[{"output": "invalid"},
+                                 {"output": "SELECTED: candidate_02", "truncated": True}])
+        with patch("xgovernor_algorithm_common.engine.submission_selector._read_artifact",
+                   side_effect=lambda node, *a, **kw: node.state_id):
+            winner = select_node(nodes, "task", nodes[0], base_state_id="root",
+                                 host=Mock(), selector_branch_id="author", wait_job=wait)
+        self.assertEqual(wait.call_count, 2)
+        self.assertIs(winner, nodes[0])
+
     def test_limit_applies_after_deduplication_and_representative_ranking(self):
         nodes = [Candidate("first", state_id="a", score=1),
                  Candidate("second", state_id="b", score=1),

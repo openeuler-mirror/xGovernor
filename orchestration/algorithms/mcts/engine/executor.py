@@ -13,10 +13,11 @@ from xgovernor_algorithm_common.engine.branch_release import BranchReleaseFailed
 from xgovernor_algorithm_common.engine.candidate import Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
 from xgovernor_algorithm_common.engine.executor import RunExecutor as BaseExecutor, SearchOutcome
 from xgovernor_algorithm_common.engine.strategy import (
-    BenchmarkStrategy as BaseStrategy, SearchAborted, _branch_message, digest,
-    _job_field, _oracle_is_valid, _turn_binding, _turn_stop,
+    BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, _branch_message, digest,
+    _oracle_is_valid, _read_oracle, _turn_binding,
 )
-from xgovernor_sdk.protocol import host_rpc_rejected
+from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
+from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key, stamp_testcases_version, strip_testcases_version
 from xgovernor_tasks.common.paths import paths_for
@@ -68,13 +69,20 @@ class BenchmarkStrategy(BaseStrategy):
         return False
 
     @contextmanager
-    def _revision_branch(self, executor: "RunExecutor", state: str, scope: str):
-        # Only a discarded session needs to be restored from the last good snapshot.
-        if self.author_branch_id is None:
-            branch = executor.host.fork(state, timeout_ms=executor.operation_timeout_ms(),
-                                        idempotency_key=f"{scope}:fork")
-            self.author_branch_id = branch["branch_id"]
+    def _revision_branch(self, executor: "RunExecutor", scope: str, repo_path: str):
         try:
+            if self.author_branch_id is None:
+                branch = executor.host.fork(self.author_state_id, timeout_ms=executor.operation_timeout_ms(),
+                                            idempotency_key=f"{scope}:fork")
+                self.author_branch_id = branch["branch_id"]
+                # A snapshot can omit ignored files or retain an older tracked copy.
+                if _read_oracle(executor, self.author_branch_id, repo_path) != self.oracle_bytes:
+                    written = executor.host.file_write(
+                        self.author_branch_id, repo_path, self.oracle_bytes,
+                        timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:restore",
+                    )
+                    if written != len(self.oracle_bytes):
+                        raise ExpansionFailed(f"Incomplete oracle restore: {repo_path}")
             yield self.author_branch_id
         except BaseException:
             # Never let an invalid or interrupted revision leak into a later turn.
@@ -89,15 +97,18 @@ class BenchmarkStrategy(BaseStrategy):
             host = executor.host
             scope = operation_key(state, "author-revision", [number, query])
             repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
-            with self._revision_branch(executor, state, scope) as branch_id:
+            with self._revision_branch(executor, scope, repo_path) as branch_id:
                 prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
                 _turn_binding(executor, receipt, "author", author_round=number)
                 job = executor.wait_job(receipt)
-                _branch_message(executor, job, "author", author_round=number)
-                if reason := _turn_stop(job):
-                    raise ExpansionStopped(f"Author revision stopped: {reason}")
-                updated = host.file_read(branch_id, repo_path, timeout_ms=executor.operation_timeout_ms())
+                stop = turn_stop(job)
+                _branch_message(executor, job, "author", reason=stop, author_round=number)
+                if stop:
+                    raise ExpansionStopped(f"Author revision stopped: {stop}")
+                updated = _read_oracle(executor, branch_id, repo_path)
+                if updated is None:
+                    raise ExpansionFailed(f"Author revision left no oracle: {repo_path}")
                 if not _oracle_is_valid(self.task, updated):
                     raise ExpansionFailed(f"Author revision produced an invalid oracle: {repo_path}")
                 if strip_testcases_version(updated) != strip_testcases_version(original):
@@ -239,7 +250,7 @@ class BenchmarkStrategy(BaseStrategy):
         score, feedback = float(result[0]), str(result[1])
         return score, feedback, getattr(result, "passed", None), revision
 
-    def _challenge_evidence(self, executor: "RunExecutor", root: Node) -> str:
+    def _challenge_evidence(self, executor: "RunExecutor", root: Node, batch_id: int, revision: int) -> str:
         """Collect every completed leaf's diff so the author can hunt blind spots."""
         host = executor.host
         base = self.search_root_state_id or executor.context.root_state_id
@@ -253,24 +264,32 @@ class BenchmarkStrategy(BaseStrategy):
             "counterexamples and shared blind spots."
         ]
         for node in leaves:
-            branch = self._fork_for_scoring(
-                executor, host, node.state_id,
-                f"{executor.context.run_id}:{node.node_id}:challenge-evidence-fork",
-            )
+            executor.check()
+            scope = f"{executor.context.run_id}:{node.node_id}:batch{batch_id}:v{revision}:challenge-evidence"
+            stage = "fork"
             try:
+                branch = self._fork_for_scoring(executor, host, node.state_id, f"{scope}-fork")
+                stage = "diff"
                 with release_branch(
                     host, branch["branch_id"], timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{executor.context.run_id}:{node.node_id}:challenge-evidence-release",
+                    idempotency_key=f"{scope}-release",
                     emit=executor.emit, check=executor.check,
                 ):
                     patch = host.diff(
                         branch["branch_id"], base, timeout_ms=executor.operation_timeout_ms(),
-                    )
-            except BranchReleaseFailed:
+                    ).strip()
+            except (BranchReleaseFailed, RunCancelled, ExpansionStopped, ConnectionError, TimeoutError):
                 raise
-            except Exception:
-                patch = ""
-            artifact = (patch or "").strip()[:per_candidate] or "(no product change)"
+            except Exception as exc:
+                if isinstance(exc, ProtocolError) and not host_rpc_rejected(exc, f"host.{stage}"):
+                    raise
+                executor.emit("plugin.progress", {
+                    "summary": f"Challenge {batch_id} evidence unavailable for {node.node_id}: "
+                               f"{stage} failed ({type(exc).__name__})",
+                })
+                artifact = f"(evidence unavailable: {stage} failed)"
+            else:
+                artifact = patch[:per_candidate] if patch else "(no product change)"
             blocks.append(f"Candidate {node.node_id}, evaluation {node.feedback}\n{artifact}")
         return "\n".join(blocks)
 
@@ -305,7 +324,7 @@ class BenchmarkStrategy(BaseStrategy):
             return False, []
         previous = self.oracle_version
         executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
-        evidence = self._challenge_evidence(executor, coordinator.root)
+        evidence = self._challenge_evidence(executor, coordinator.root, batch_id, previous)
         if not self._sync_author(executor, evidence, [child.node_id for child in children], reason="Full-score challenge"):
             executor.extension("challenge_result", parent_id=parent.node_id, success=False,
                                mode=executor.challenge_mode, passed_nodes=[], reason="author_revision_failed")
@@ -406,7 +425,7 @@ class BenchmarkStrategy(BaseStrategy):
             job = executor.wait_job(receipt, solver=solver)
         else:
             job = executor.wait_job(receipt)
-        if (pre_write_root and _job_field(job, "outcome") == "policy_rejected"
+        if (pre_write_root and job_field(job, "outcome") == "policy_rejected"
                 and child.job_id in executor.rejected_writes):
             executor.check()
             child.stage = "snapshotting"

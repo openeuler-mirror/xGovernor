@@ -66,7 +66,9 @@ class FakeHostCapabilities:
 
     def file_read(self, branch_id: str, path: str, *, timeout_ms: int) -> bytes:
         self._call("file_read", branch_id=branch_id, path=path, timeout_ms=timeout_ms)
-        return self.files.get((branch_id, path), b"")
+        if (branch_id, path) not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[branch_id, path]
 
     def file_write(self, branch_id: str, path: str, data: bytes, *, timeout_ms: int, idempotency_key: str) -> int:
         self._call("file_write", branch_id=branch_id, path=path, timeout_ms=timeout_ms, idempotency_key=idempotency_key)

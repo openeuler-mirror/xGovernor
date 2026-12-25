@@ -8,14 +8,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from xgovernor_sdk.job_registry import INCOMPLETE_TURN_OUTCOMES
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key
 from xgovernor_tasks.common.patch_export import task_patch
 
 from .. import limits
 from .branch_release import BranchReleaseFailed, release_branch
-from .candidate import Candidate
+from .candidate import Candidate, ExpansionStopped
+from .turn import decision_output
 
 
 PROFILE_ID = "submission-selector"
@@ -246,13 +246,7 @@ def select_node(
                     decisions[node_id].update(fields)
             if observe:
                 observe("turn_binding", node_id="selector", job_id=receipt["job_id"], attempt=0)
-            completed = wait_job(receipt)
-            outcome = completed.get("outcome") if isinstance(completed, dict) else getattr(completed, "outcome", None)
-            if outcome in INCOMPLETE_TURN_OUTCOMES:
-                if on_exclusion:
-                    on_exclusion(f"Selector stopped with {outcome}; fallback={fallback.node_id}")
-                return fallback
-            raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
+            raw = decision_output(wait_job(receipt), "Selector")
             try:
                 winner = _parse_selection(raw, labels, task=task)
             except ValueError as parse_error:
@@ -269,8 +263,7 @@ def select_node(
                 review["repair"] = True
                 if observe:
                     observe("turn_binding", node_id="selector", job_id=receipt["job_id"], attempt=1)
-                completed = wait_job(receipt)
-                raw = completed.get("output", "") if isinstance(completed, dict) else getattr(completed, "output", "")
+                raw = decision_output(wait_job(receipt), "Selector")
                 winner = _parse_selection(raw, labels, task=task)
         review["method"] = "selector"
         selected = next(c for c in candidates if c.label == winner).node
@@ -284,6 +277,10 @@ def select_node(
         return selected
     except BranchReleaseFailed:
         raise
+    except ExpansionStopped as exc:
+        if on_exclusion:
+            on_exclusion(f"{exc}; fallback={fallback.node_id}")
+        return fallback
     except Exception as exc:
         if on_event:
             on_event("plugin.progress", {

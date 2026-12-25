@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 
+from xgovernor_algorithm_common.engine.strategy import RunCancelled
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, Node
 from xgovernor_mcts.engine.executor import BenchmarkStrategy
 from xgovernor_sdk.protocol import ProtocolError
@@ -61,6 +62,9 @@ class RunChallengeTests(unittest.TestCase):
         executor.events = []
         executor.emit = Mock()
         executor.check = Mock()
+        executor.context = SimpleNamespace(run_id="run", root_state_id="s")
+        executor.operation_timeout_ms = lambda: None
+        executor.host = Mock()
 
         def extension(name, **data):
             executor.events.append((name, data))
@@ -75,7 +79,7 @@ class RunChallengeTests(unittest.TestCase):
         root.children = [c0, c1, c2]
 
         strategy = self._strategy()
-        strategy._challenge_evidence = lambda executor, root: "evidence"
+        strategy._challenge_evidence = Mock(return_value="evidence")
 
         def fake_sync_author(executor, query, triggers, *, reason):
             self.assertEqual(reason, "Full-score challenge")
@@ -94,6 +98,44 @@ class RunChallengeTests(unittest.TestCase):
         self.assertIn("challenge_result", names)
         self.assertTrue(coordinator.challenge_satisfied)
 
+    def test_repeated_challenges_isolate_branches_and_distinguish_unavailable_evidence(self):
+        coordinator, root = make_coord(challenge=True)
+        root.children = [Node(str(i), parent=root, batch_id=i, state_id=f"s{i}") for i in (1, 2)]
+        strategy = self._strategy()
+        strategy._sync_author = Mock(return_value=True)
+        executor = self._executor(coordinator, strategy)
+        host = executor.host
+        host.fork.side_effect = [{"branch_id": "a"}, OSError("fork failed"),
+                                 {"branch_id": "b"}, OSError("fork failed")]
+        host.diff.side_effect = ["", ProtocolError("rejected", method="host.diff", code=-32603)]
+        for batch in (1, 2):
+            strategy.run_challenge(executor, batch)
+        for op, count in ((host.fork, 4), (host.release, 2)):
+            self.assertEqual(len({c.kwargs["idempotency_key"] for c in op.call_args_list}), count)
+        first, second = [c.args[1] for c in strategy._sync_author.call_args_list]
+        self.assertNotEqual(first, second)
+        self.assertEqual(executor.emit.call_count, 3)
+
+    def test_evidence_stops_on_cancellation_or_transport_and_protocol_errors(self):
+        coordinator, root = make_coord(challenge=True)
+        root.children = [Node(str(i), parent=root, batch_id=1, state_id=f"s{i}") for i in (1, 2)]
+        strategy = self._strategy()
+        for error in (RunCancelled(), TimeoutError(), ConnectionError(), ProtocolError("invalid result")):
+            with self.subTest(error=error):
+                executor = self._executor(coordinator, strategy)
+                host = executor.host
+                host.fork.return_value = {"branch_id": "a"}
+                if isinstance(error, RunCancelled):
+                    executor.check.side_effect = [None, error]
+                    host.diff.return_value = ""
+                else:
+                    host.diff.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    strategy.run_challenge(executor, 1)
+                self.assertIs(caught.exception, error)
+                host.fork.assert_called_once()
+                host.release.assert_called_once()
+
     def test_rejected_author_snapshot_leaves_challenge_incomplete_and_preserves_oracle(self):
         coordinator, root = make_coord(challenge=True)
         root.children = [Node("root/c0", parent=root, batch_id=7, score=1.0, state_id="s0")]
@@ -102,13 +144,11 @@ class RunChallengeTests(unittest.TestCase):
         strategy._challenge_evidence = Mock(return_value="evidence")
         strategy._rescore_all = Mock()
         executor = self._executor(coordinator, strategy)
-        host = executor.host = Mock()
-        executor.context = SimpleNamespace(run_id="run")
-        executor.operation_timeout_ms = lambda: None
+        host = executor.host
         executor.wait_job = lambda _: {"output": "revised"}
         host.fork.return_value = {"branch_id": "revision"}
         host.agent_turn.return_value = {"job_id": "author-job"}
-        host.file_read.return_value = b"#!/bin/sh\nexit 1\n"
+        host.file_read.side_effect = [strategy.oracle_bytes, b"#!/bin/sh\nexit 1\n"] * 2
         host.snapshot.side_effect = ProtocolError("snapshot rejected", method="host.snapshot", code=-32603)
         with tempfile.TemporaryDirectory() as tmp:
             oracle = strategy.task.oracle_host_path = Path(tmp) / "verify.sh"

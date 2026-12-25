@@ -4,16 +4,11 @@ from __future__ import annotations
 
 from xgovernor_algorithm_common import limits
 from xgovernor_algorithm_common.engine.branch_release import release_branch
+from xgovernor_algorithm_common.engine.turn import decision_output
 
 import threading
 from typing import Any, Callable
 from xgovernor_tasks.common.benchmark_util import operation_key
-
-
-def _job_output(job: Any) -> str:
-    if isinstance(job, dict):
-        return str(job.get("output", "") or "")
-    return str(getattr(job, "output", "") or "")
 
 
 class HostMergeClient:
@@ -71,8 +66,7 @@ class HostMergeClient:
             )
             if self.observe:
                 self.observe("turn_binding", job_id=receipt["job_id"], node_id=self.profile, attempt=0)
-            job = self.wait_job(receipt)
-            return _job_output(job)
+            return decision_output(self.wait_job(receipt), self.profile)
 
 
 class AuthorWorker:
