@@ -22,6 +22,7 @@ use platform_contracts_operation::{
     PathStat, SharedExportedFileHandle,
 };
 use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use super::{io, isolation, KIND};
 use crate::exec_control::{
@@ -34,6 +35,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) struct WorktreeOperations {
     local: Arc<crate::local::LocalOperationBackend>,
     control: Arc<CommandControl>,
+    access: Arc<RwLock<()>>,
     root: PathBuf,
     scratch: PathBuf,
     bwrap: Option<Arc<isolation::Bwrap>>,
@@ -61,16 +63,39 @@ impl WorktreeOperations {
             root: PathBuf::from(&local.paths().workspace_root().0),
             local,
             control: Default::default(),
+            access: Default::default(),
             scratch,
             bwrap,
         })
     }
 
-    // The supervisor and checkpoint take this same lock exclusively. Acquire it
-    // before resolving any component and retain it through the final file access.
-    fn file_lease(&self, mode: libc::c_int) -> Result<HostLease, OperationError> {
-        self.control.check_context()?;
-        lock_branch(&self.scratch, mode).map_err(execution_error)
+    // Queue only local tools. Take the nonblocking process lock before path
+    // validation and release it before waking the next local waiter.
+    async fn read_lease(&self) -> Result<(HostLease, RwLockReadGuard<'_, ()>), OperationError> {
+        let guard = self.control.wait_for_access(self.access.read()).await?;
+        let lease = lock_branch(&self.scratch, libc::LOCK_SH).map_err(execution_error)?;
+        Ok((lease, guard))
+    }
+
+    async fn write_lease(
+        &self,
+        mode: libc::c_int,
+    ) -> Result<(HostLease, OwnedRwLockWriteGuard<()>), OperationError> {
+        let guard = self
+            .control
+            .wait_for_access(self.access.clone().write_owned())
+            .await?;
+        let lease = lock_branch(&self.scratch, mode).map_err(execution_error)?;
+        Ok((lease, guard))
+    }
+
+    pub(super) fn checkpoint_lease(&self) -> super::Result<HostLease> {
+        // A queued tool may already own the next slot but not yet its flock.
+        let _idle = self
+            .access
+            .try_write()
+            .map_err(|_| super::conflict("worktree is busy"))?;
+        branch_lease(&self.scratch)
     }
 
     fn checked_path(root: &Path, path: &Path) -> Result<PathBuf, OperationError> {
@@ -176,7 +201,7 @@ impl OperationPathResolver for WorktreeOperations {
         &self,
         mut request: ResolvePathRequest,
     ) -> Result<BackendPath, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_SH)?;
+        let _lease = self.read_lease().await?;
         if let ResolveBase::Explicit(path) = &mut request.base {
             *path = self.path(path)?;
         }
@@ -204,12 +229,13 @@ impl OperationExec for WorktreeOperations {
                 .collect(),
         };
         let isolated = self.bwrap.is_some();
-        let lease = self
-            .file_lease(if isolated {
+        let access = self
+            .write_lease(if isolated {
                 libc::LOCK_EX
             } else {
                 libc::LOCK_SH
             })
+            .await
             .map_err(not_started)?;
         let cwd = self.path(&cwd).map_err(classify_before_dispatch)?;
         let mut args = vec!["-I".into()];
@@ -232,7 +258,7 @@ impl OperationExec for WorktreeOperations {
             #[cfg(target_os = "macos")]
             std::process::id().to_string(),
             if isolated {
-                lease.file.as_raw_fd().to_string()
+                access.0.file.as_raw_fd().to_string()
             } else {
                 self.scratch
                     .join("execution.lock")
@@ -302,7 +328,8 @@ impl OperationExec for WorktreeOperations {
         helper.current_dir(&self.root);
         // Pass the exclusive lock through exec so the validated private /tmp
         // cannot change before bwrap mounts it. Popen closes it in the child.
-        let inherited = isolated.then_some(lease);
+        let (lease, guard) = access;
+        let mut inherited = isolated.then_some(lease);
         let lock_fd = inherited.as_ref().map(|lock| lock.file.as_raw_fd());
         // SAFETY: inherited keeps lock_fd open through spawn. The closure
         // owns directory and only uses async-signal-safe calls.
@@ -321,18 +348,20 @@ impl OperationExec for WorktreeOperations {
         }
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
-        let flight = control.register_exclusive(context)?;
+        let flight = control.register_operation(context)?;
         crate::execution::supervise(move |stopped| async move {
+            // The caller can disappear before the supervisor has reaped the child.
+            let mut guard = Some(guard);
             let mut child = match helper.spawn() {
                 Ok(child) => child,
                 Err(error) => {
                     drop(inherited);
-                    control.complete(&flight, true);
+                    control.complete_with(&flight, true, || drop(guard.take()));
                     return Err(not_started(error));
                 }
             };
             drop(helper);
-            if let Some(mut lease) = inherited {
+            if let Some(lease) = &mut inherited {
                 lease.handed_off = true;
             }
             let mut stdin = child.stdin.take().expect("piped worktree input");
@@ -368,8 +397,8 @@ impl OperationExec for WorktreeOperations {
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         state: platform_contracts_operation::ExecutionState::RunningOrCompleted,
-        exit_code: None,
-        timed_out: None,
+                        exit_code: None,
+                        timed_out: None,
                     }),
                 }
             }.await;
@@ -383,7 +412,11 @@ impl OperationExec for WorktreeOperations {
                         ..
                     })
                 );
-            control.complete(&flight, settled);
+            if let Some(mut lease) = inherited {
+                // After confirmed exit, unlock even if another fork retained a copy.
+                lease.handed_off = !settled;
+            }
+            control.complete_with(&flight, settled, || drop(guard.take()));
             result
         })
         .await
@@ -451,12 +484,12 @@ impl OperationFileSystem for WorktreeOperations {
     }
 
     async fn stat(&self, path: &BackendPath) -> Result<PathStat, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_SH)?;
+        let _lease = self.read_lease().await?;
         self.local.files().stat(&self.path(path)?).await
     }
 
     async fn read_bytes(&self, mut request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_SH)?;
+        let _lease = self.read_lease().await?;
         request.path = self.path(&request.path)?;
         self.local.files().read_bytes(request).await
     }
@@ -465,18 +498,18 @@ impl OperationFileSystem for WorktreeOperations {
         &self,
         mut request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_EX)?;
+        let _lease = self.write_lease(libc::LOCK_EX).await?;
         request.path = self.path(&request.path)?;
         self.local.files().write_bytes(request).await
     }
 
     async fn create_dir_all(&self, path: &BackendPath) -> Result<(), OperationError> {
-        let _lease = self.file_lease(libc::LOCK_EX)?;
+        let _lease = self.write_lease(libc::LOCK_EX).await?;
         self.local.files().create_dir_all(&self.path(path)?).await
     }
 
     async fn temp_path(&self, mut request: TempPathRequest) -> Result<BackendPath, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_EX)?;
+        let _lease = self.write_lease(libc::LOCK_EX).await?;
         if [&request.prefix, &request.suffix]
             .into_iter()
             .flatten()
@@ -501,7 +534,7 @@ impl OperationFileSystem for WorktreeOperations {
 #[async_trait]
 impl OperationSearch for WorktreeOperations {
     async fn glob(&self, mut request: GlobRequest) -> Result<Vec<BackendPath>, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_SH)?;
+        let _lease = self.read_lease().await?;
         request.base_dir = Some(
             self.path(
                 request
@@ -518,7 +551,7 @@ impl OperationSearch for WorktreeOperations {
     }
 
     async fn grep(&self, mut request: GrepRequest) -> Result<GrepResult, OperationError> {
-        let _lease = self.file_lease(libc::LOCK_SH)?;
+        let _lease = self.read_lease().await?;
         request.base_dir = self.path(&request.base_dir)?;
         self.local.search_operations().grep_with(
             request,
@@ -534,10 +567,13 @@ impl OperationExport for WorktreeOperations {
         &self,
         mut request: ExportFileRequest,
     ) -> Result<SharedExportedFileHandle, OperationError> {
-        let lease = self.file_lease(libc::LOCK_SH)?;
+        // Only the shared flock follows the exported handle. Its owner may
+        // issue a conflicting command before dropping the last reader.
+        let lease = self.read_lease().await?;
         request.path = self.path(&request.path)?;
         let path = PathBuf::from(&request.path.0);
         let handle = self.local.export().export_file(request).await?;
+        let (lease, _guard) = lease;
         Ok(Arc::new(WorktreeExport {
             control: self.control.clone(),
             root: self.root.clone(),
@@ -628,33 +664,6 @@ mod receipt_tests {
     use super::*;
 
     #[tokio::test]
-    async fn concurrent_worktree_command_is_rejected_without_adding_a_flight() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let backend = WorktreeOperations::new(root.clone(), root, None).unwrap();
-        let running = backend.control.register_exclusive(None).unwrap();
-
-        let error = OperationBackend::exec(&backend)
-            .exec(ExecRequest {
-                command: "false".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            OperationError::ExecutionInterrupted {
-                state: ExecutionState::NotStarted,
-                ..
-            }
-        ));
-
-        backend.control.complete(&running, true);
-        backend.begin_turn("next").await.unwrap();
-        backend.finish_turn("next").await.unwrap();
-    }
-
-    #[tokio::test]
     async fn unknown_cleanup_fences_direct_workspace_access() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -674,7 +683,7 @@ mod receipt_tests {
         backend.begin_turn("owner").await.unwrap();
         let flight = backend
             .control
-            .register_exclusive(Some(platform_contracts_operation::OperationContext {
+            .register_operation(Some(platform_contracts_operation::OperationContext {
                 turn_id: "owner".into(),
                 operation_id: "command".into(),
             }))

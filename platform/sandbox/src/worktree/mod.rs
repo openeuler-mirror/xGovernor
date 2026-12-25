@@ -462,6 +462,14 @@ impl WorktreeProvider {
         self.rollback_on_error(ledger, record, result)
     }
 
+    fn attached(&self, id: Id) -> Option<Arc<operations::WorktreeOperations>> {
+        self.operations
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(Weak::upgrade)
+    }
+
     fn capture(
         &self,
         ledger: &Ledger,
@@ -469,8 +477,9 @@ impl WorktreeProvider {
         correlation: Value,
     ) -> Result<ProviderSnapshot> {
         self.verify_ready(&branch)?;
+        let operation = self.attached(branch.id);
         let _lease =
-            operations::branch_lease(&self.scratch(branch.id)).map_err(|error| match error {
+            idle_lease(&self.scratch(branch.id), operation).map_err(|error| match error {
                 ProviderControlError::Conflict { .. } => {
                     unsupported("checkpoint while the worktree is busy")
                 }
@@ -519,7 +528,7 @@ impl WorktreeProvider {
         result: Result<T>,
     ) -> Result<T> {
         if result.is_err() {
-            if let Err(error) = retire(&self.config.state_dir, ledger, record) {
+            if let Err(error) = retire(&self.config.state_dir, ledger, record, None) {
                 tracing::warn!(%error, "worktree resource cleanup will be retried");
             }
         }
@@ -533,14 +542,29 @@ fn repository(root: &Path) -> Repository {
     }
 }
 
-fn retire(root: &Path, ledger: &Ledger, mut record: Record) -> Result<()> {
+fn idle_lease(
+    scratch: &Path,
+    operation: Option<Arc<operations::WorktreeOperations>>,
+) -> Result<operations::HostLease> {
+    match operation {
+        Some(operation) => operation.checkpoint_lease(),
+        None => operations::branch_lease(scratch),
+    }
+}
+
+fn retire(
+    root: &Path,
+    ledger: &Ledger,
+    mut record: Record,
+    operation: Option<Arc<operations::WorktreeOperations>>,
+) -> Result<()> {
     let scratch = root.join("scratch").join(record.id.to_string());
     let repository = repository(root);
     if !is_directory(&repository.directory)? {
         return Err(conflict("private worktree repository is missing"));
     }
     let _lease = if is_instance(&record) && is_directory(&scratch)? {
-        Some(operations::branch_lease(&scratch)?)
+        Some(idle_lease(&scratch, operation)?)
     } else {
         None
     };
@@ -581,7 +605,7 @@ fn cleanup(root: &Path, ledger: &Ledger, owner: &str) -> Result<bool> {
                 "worktree resource belongs to a different run owner",
             ));
         }
-        retire(root, ledger, record)?;
+        retire(root, ledger, record, None)?;
     }
     let directory = repository(root).directory;
     let removed = is_directory(&directory)?;
@@ -680,7 +704,8 @@ impl ProviderLifecycle for WorktreeProvider {
                 if !instance {
                     deleted_snapshots.push(ProviderSnapshotId(record.id.to_string()));
                 }
-                retire(&provider.config.state_dir, ledger, record)?;
+                let operation = provider.attached(record.id);
+                retire(&provider.config.state_dir, ledger, record, operation)?;
             }
             Ok(ProviderDeleteOutcome {
                 backend_id: request.backend_id,

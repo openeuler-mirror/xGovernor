@@ -15,6 +15,7 @@ pub(crate) const CLEANUP_WAIT: Duration = Duration::from_secs(15);
 pub(crate) struct CommandControl {
     state: Mutex<ControlState>,
     changed: Notify,
+    interrupted: Notify,
 }
 
 #[derive(Default)]
@@ -133,30 +134,30 @@ impl CommandControl {
         Self::check(&state, context.as_ref())
     }
 
+    pub(crate) async fn wait_for_access<T>(
+        &self,
+        acquire: impl std::future::Future<Output = T>,
+    ) -> Result<T, OperationError> {
+        // Subscribe before checking admission. A blocked turn can finish and
+        // disappear while the waiter is still waiting to be polled.
+        let interrupted = self.interrupted.notified();
+        self.check_context()?;
+        tokio::select! {
+            biased;
+            _ = interrupted => Err(failure("operation interrupted before dispatch")),
+            guard = acquire => {
+                self.check_context()?;
+                Ok(guard)
+            }
+        }
+    }
+
     pub(crate) fn register_operation(
         &self,
         context: Option<OperationContext>,
     ) -> Result<Arc<Flight>, OperationError> {
-        self.register(context, false)
-    }
-
-    pub(crate) fn register_exclusive(
-        &self,
-        context: Option<OperationContext>,
-    ) -> Result<Arc<Flight>, OperationError> {
-        self.register(context, true)
-    }
-
-    fn register(
-        &self,
-        context: Option<OperationContext>,
-        exclusive: bool,
-    ) -> Result<Arc<Flight>, OperationError> {
         let mut state = self.state.lock().unwrap();
         Self::check(&state, context.as_ref()).map_err(classify_before_dispatch)?;
-        if exclusive && !state.flights.is_empty() {
-            return Err(not_started("another worktree command is active"));
-        }
         let flight = Flight::new(context.unwrap_or_else(|| OperationContext {
             turn_id: String::new(),
             operation_id: uuid::Uuid::new_v4().to_string(),
@@ -168,8 +169,13 @@ impl CommandControl {
     }
 
     pub(crate) fn complete(&self, flight: &Flight, confirmed: bool) {
+        self.complete_with(flight, confirmed, || {});
+    }
+
+    pub(crate) fn complete_with(&self, flight: &Flight, confirmed: bool, release: impl FnOnce()) {
         let mut state = self.state.lock().unwrap();
         let Some((_, status)) = state.flights.get_mut(&flight.tag) else {
+            release();
             return;
         };
         if confirmed {
@@ -179,7 +185,10 @@ impl CommandControl {
             }
         } else {
             *status = FlightState::Unconfirmed;
+            self.interrupted.notify_waiters();
         }
+        // A drain must not observe completion while the command still owns access.
+        release();
         self.changed.notify_waiters();
     }
 
@@ -196,6 +205,7 @@ impl CommandControl {
     pub(crate) fn confirm_shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        self.interrupted.notify_waiters();
         state.turn = None;
         state.flights.clear();
         self.changed.notify_waiters();
@@ -216,6 +226,7 @@ impl CommandControl {
         if let Some((id, open)) = state.turn.as_mut() {
             if id == turn {
                 *open = false;
+                self.interrupted.notify_waiters();
             }
         }
         for (flight, _) in state
@@ -238,6 +249,7 @@ impl CommandControl {
         {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
+            self.interrupted.notify_waiters();
             for (flight, _) in state.flights.values() {
                 flight.request_stop();
             }
