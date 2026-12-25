@@ -85,6 +85,16 @@ impl platform_agent_acp::AcpAgent for XiaooRuntime {
         Ok(Box::new(move || launch(root.path())))
     }
 
+    fn model_error(data: &serde_json::Value) -> platform_agent_acp::ModelError<'_> {
+        let model = &data["modelError"];
+        platform_agent_acp::ModelError {
+            status: model["httpStatus"].as_u64(),
+            timeout: model["timedOut"] == true,
+            request: model["requestId"].as_str(),
+            retryable: model["retryable"].as_bool(),
+        }
+    }
+
     fn reported_usage(
         reply: &platform_agent_acp::schema::PromptResponse,
     ) -> Option<(RuntimeUsage, bool)> {

@@ -1,6 +1,6 @@
 //! Private execution tape for a single run.
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,15 @@ struct TapeWriter {
     clock: rusqlite::Connection,
     sequence: u64,
     bytes: u64,
-    error: Option<String>,
+    error: Option<&'static str>,
+    sealed: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecordingReport {
+    pub complete: bool,
+    pub last_sequence: u64,
+    pub reason: Option<&'static str>,
 }
 
 impl RecordingBackend {
@@ -56,34 +64,33 @@ impl RecordingBackend {
                 sequence: 0,
                 bytes: 0,
                 error: None,
+                sealed: false,
             }),
         };
         recording.write(
             "opened",
             json!({"capabilities": recording.inner.capabilities()}),
         );
-        recording.check()?;
         Ok(recording)
     }
 
-    fn check(&self) -> crate::Result<()> {
-        match &self.writer.lock().unwrap().error {
-            Some(error) => Err(io::Error::other(format!("execution recording: {error}")).into()),
-            None => Ok(()),
-        }
-    }
-
-    pub(crate) fn finish(&self, status: RunStatus) -> crate::Result<()> {
+    pub(crate) fn finish(&self, status: RunStatus) -> RecordingReport {
         self.write("sealed", json!({"status": status}));
-        self.check()?;
-        self.writer.lock().unwrap().file.sync_data()?;
-        Ok(())
+        let mut writer = self.writer.lock().unwrap();
+        if writer.file.sync_data().is_err() {
+            writer.error.get_or_insert("sync_failed");
+        }
+        RecordingReport {
+            complete: writer.error.is_none(),
+            last_sequence: writer.sequence,
+            reason: writer.error,
+        }
     }
 
     fn write(&self, name: &str, mut data: Value) {
         crate::redaction::value(&mut data, &self.secrets);
         let mut writer = self.writer.lock().unwrap();
-        if writer.error.is_some() {
+        if writer.error.is_some() || writer.sealed {
             return;
         }
         let write = (|| -> crate::Result<()> {
@@ -92,13 +99,13 @@ impl RecordingBackend {
                 [],
                 |row| row.get(0),
             )?;
-            writer.sequence += 1;
+            let sequence = writer.sequence + 1;
             let line = RunEvent {
                 run_id: self.run_id.clone(),
-                sequence: writer.sequence,
+                sequence,
                 source: EventSource {
                     source: "execution-recorder".into(),
-                    source_sequence: writer.sequence,
+                    source_sequence: sequence,
                 },
                 timestamp,
                 event: EventPayload::Extension {
@@ -111,15 +118,19 @@ impl RecordingBackend {
             };
             let mut bytes = serde_json::to_vec(&line)?;
             bytes.push(b'\n');
-            writer.bytes += bytes.len() as u64;
-            if self.max_bytes.is_some_and(|limit| writer.bytes > limit) {
-                return Err("execution recording exceeds its configured size limit".into());
+            let size = writer.bytes.saturating_add(bytes.len() as u64);
+            if self.max_bytes.is_some_and(|limit| size > limit) {
+                writer.error = Some("size_limit");
+                return Ok(());
             }
             writer.file.write_all(&bytes)?;
+            writer.sequence = sequence;
+            writer.bytes = size;
+            writer.sealed = name == "sealed";
             Ok(())
         })();
-        if let Err(error) = write {
-            writer.error = Some(error.to_string());
+        if write.is_err() {
+            writer.error = Some("write_failed");
         }
     }
 

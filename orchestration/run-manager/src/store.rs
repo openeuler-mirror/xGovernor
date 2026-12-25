@@ -22,6 +22,7 @@ use crate::config::{
     select_backend, BackendDescriptor, BackendRegistration, SolverIdentity, WorktreeIsolation,
 };
 use crate::export::{self, PendingCapture};
+use crate::recording::RecordingBackend;
 use crate::Result;
 
 mod projection;
@@ -711,7 +712,7 @@ impl RunManager {
         if !terminal(status) || status == RunStatus::Interrupted {
             return Err("invalid worker terminal".into());
         }
-        self.commit_terminal(run_id, status, cleanup, result, None)
+        self.commit_terminal(run_id, status, cleanup, result, None, None)
     }
 
     pub(crate) fn finish_execution(
@@ -719,6 +720,7 @@ impl RunManager {
         run_id: &str,
         outcome: ExecutionOutcome,
         cleanup: CleanupStatus,
+        recording: Option<&RecordingBackend>,
     ) -> Result<()> {
         let (status, result, failure) = match outcome {
             ExecutionOutcome::Completed(result) => (RunStatus::Completed, Some(result), None),
@@ -733,7 +735,7 @@ impl RunManager {
                 }),
             ),
         };
-        self.commit_terminal(run_id, status, cleanup, result, failure)
+        self.commit_terminal(run_id, status, cleanup, result, failure, recording)
     }
 
     pub(crate) fn fail_initialization(
@@ -751,6 +753,7 @@ impl RunManager {
                 code: code.into(),
                 message,
             }),
+            None,
         )
     }
 
@@ -761,6 +764,7 @@ impl RunManager {
         cleanup: CleanupStatus,
         mut result: Option<RunResult>,
         failure: Option<Failure>,
+        recording: Option<&RecordingBackend>,
     ) -> Result<()> {
         let _transition = self.transition_lock(run_id)?;
         let selected = result.as_ref().is_some_and(|result| {
@@ -771,7 +775,7 @@ impl RunManager {
         });
         // The worker owns the transition until the receipt and terminal event
         // commit together. A lost worker leaves the existing unknown outcome.
-        let (owner_exited, repository) = self.read(run_id, |_, record| {
+        let (owner_exited, cancelling, repository) = self.read(run_id, |_, record| {
             require_owner(record)?;
             let exited = record.stdio_owner_exited();
             let repository = match &record.request.code_source {
@@ -786,7 +790,11 @@ impl RunManager {
                 }
                 _ => None,
             };
-            Ok((exited, repository))
+            Ok((
+                exited,
+                exited || record.summary.status == RunStatus::Cancelling,
+                repository,
+            ))
         })?;
         let application = if let Some(path) = repository {
             // Preserve serialization of check/apply across runs sharing the
@@ -798,6 +806,16 @@ impl RunManager {
         } else {
             selected.then_some(PatchApplication::NotAttempted)
         };
+        // The transition lock excludes cancellation while sealing. Keep sync_data
+        // outside the SQLite write transaction shared by all runs.
+        let status = if !cancelling {
+            status
+        } else if cleanup == CleanupStatus::Complete {
+            RunStatus::Cancelled
+        } else {
+            RunStatus::Failed
+        };
+        let report = recording.map(|tape| tape.finish(status));
         self.update(run_id, |tx, record| {
             require_owner(record)?;
             if terminal(record.summary.status) {
@@ -806,22 +824,13 @@ impl RunManager {
             if owner_exited {
                 cancel_for_stdio_exit(tx, record)?;
             }
-            let cancelling = record.summary.status == RunStatus::Cancelling;
-            let status = if cancelling {
+            if cancelling {
                 let stopped = result.get_or_insert_with(|| stopped_result("user_cancelled"));
                 stopped.stop_reason = "user_cancelled".into();
                 stopped.summary.clone_from(&record.summary.summary);
-                if cleanup == CleanupStatus::Complete {
-                    RunStatus::Cancelled
-                } else {
-                    RunStatus::Failed
-                }
-            } else {
-                if status == RunStatus::Cancelled && result.is_none() {
-                    result = Some(stopped_result("algorithm_cancelled"));
-                }
-                status
-            };
+            } else if status == RunStatus::Cancelled && result.is_none() {
+                result = Some(stopped_result("algorithm_cancelled"));
+            }
             if status == RunStatus::Failed {
                 if let Some(mut failure) = failure {
                     failure.code = crate::redaction::text(failure.code, &self.secrets);
@@ -840,11 +849,7 @@ impl RunManager {
                 }
                 record.summary.patch_application = application;
                 crate::redaction::result_fields(&mut result, &self.secrets);
-                if result
-                    .artifacts
-                    .iter()
-                    .any(|artifact| artifact.artifact_id == "selection.json")
-                {
+                if has_selection(&result) {
                     result.answer.clear();
                     result.limitations.clear();
                 }
@@ -857,6 +862,24 @@ impl RunManager {
                 .map(|failure| failure.message.clone())
                 .or_else(|| result.as_ref().map(|result| result.summary.clone()))
                 .unwrap_or_else(|| format!("{status:?}"));
+            if let Some(report) = report {
+                record.summary.summary.push('\n');
+                record
+                    .summary
+                    .summary
+                    .push_str(&orchestration_query::recording_line(
+                        report.complete,
+                        report.last_sequence,
+                        report.reason,
+                    ));
+                custody(
+                    tx,
+                    run_id,
+                    "execution_recording",
+                    1,
+                    serde_json::to_value(report)?,
+                )?;
+            }
             record.summary.status = status;
             record.result = result;
             append_lifecycle(tx, record)
@@ -879,44 +902,51 @@ impl RunManager {
         )
     }
 
-    fn result_payload(&self, record: &Record) -> Result<(Option<RunResult>, Option<Verification>)> {
-        let Some(mut result) = record.result.clone() else {
-            return Ok((None, None));
-        };
-        let mut verification = None;
-        if result
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.artifact_id == "selection.json")
-        {
-            let path = self
-                .root
-                .join(&record.summary.run_id)
-                .join("selection.json");
-            if let Some(selection) = export::read_optional_json(&path)? {
-                if let Some(id) = &result.selected_candidate_id {
-                    verification = selected_verification(&selection, id, &self.secrets);
-                }
-                if result.answer.is_empty() {
-                    result.answer = selection["answer"].as_str().unwrap_or_default().into();
-                }
-                if result.limitations.is_empty() {
-                    result.limitations = serde_json::from_value(selection["limitations"].clone())
-                        .unwrap_or_default();
-                }
-                crate::redaction::result_fields(&mut result, &self.secrets);
-            }
-        }
-        Ok((Some(result), verification))
-    }
-
     fn response(
         &self,
         tx: &Transaction<'_>,
         record: &Record,
         patch_view: PatchView,
     ) -> Result<ResultResponse> {
-        let (result, verification) = self.result_payload(record)?;
+        let mut result = record.result.clone();
+        let mut verification = None;
+        let mut failure = record.failure.clone();
+        let mut run = orchestration_query::summary(&record.summary, failure.as_ref());
+        if let Some(result) = result.as_mut().filter(|r| has_selection(r)) {
+            let path = self
+                .root
+                .join(&record.summary.run_id)
+                .join("selection.json");
+            match export::read_optional_json(&path) {
+                Ok(Some(selection)) if selection.is_object() => {
+                    if let Some(id) = &result.selected_candidate_id {
+                        verification = selected_verification(&selection, id, &self.secrets);
+                    }
+                    result.answer = selection["answer"].as_str().unwrap_or_default().into();
+                    result.limitations = serde_json::from_value(selection["limitations"].clone())
+                        .unwrap_or_default();
+                    crate::redaction::result_fields(result, &self.secrets);
+                }
+                unavailable => {
+                    let (code, message) = match unavailable {
+                        Ok(None) => ("artifact_missing", "Missing result artifact selection.json"),
+                        _ => (
+                            "artifact_damaged",
+                            "Unreadable result artifact selection.json",
+                        ),
+                    };
+                    result.limitations.push(message.into());
+                    if failure.is_some() {
+                        run.summary.push_str(&format!("\n{message}"));
+                    } else {
+                        failure = Some(Failure {
+                            code: code.into(),
+                            message: message.into(),
+                        });
+                    }
+                }
+            }
+        }
         Ok(ResultResponse {
             usage: record.usage.clone(),
             goal: crate::redaction::text(record.request.goal.clone(), &self.secrets),
@@ -925,11 +955,11 @@ impl RunManager {
                 [&record.summary.run_id],
                 |row| row.get(0),
             )?,
-            run: orchestration_query::summary(&record.summary, record.failure.as_ref()),
+            run,
             patch_view,
             result,
             verification,
-            failure: record.failure.clone(),
+            failure,
         })
     }
 
@@ -1030,7 +1060,7 @@ impl RunManager {
                 "result": view.result,
                 "failure": view.failure,
                 "events": events,
-                "selection": export::read_optional_json(&directory.join("selection.json"))?,
+                "selection": export::read_optional_json(&directory.join("selection.json")).ok().flatten(),
                 "patch": patch,
                 "patch_view": view.patch_view,
                 "cleanup": export::read_optional_json(&directory.join("cleanup.json"))?,
@@ -1281,7 +1311,10 @@ impl RunManager {
             if !record.accounted_jobs.contains(job) {
                 let mut total = record.usage.clone();
                 total.token_usage_incomplete |= delta.token_usage_incomplete;
-                total.tokens = total.tokens.saturating_add(delta.tokens);
+                total.tokens = total.tokens.checked_add(delta.tokens).unwrap_or_else(|| {
+                    total.token_usage_incomplete = true;
+                    u64::MAX
+                });
                 total.cost_microunits = total.cost_microunits.saturating_add(delta.cost_microunits);
                 data["run_usage"] = serde_json::to_value(&total)?;
                 crate::redaction::value(&mut data, &self.secrets);
@@ -1423,6 +1456,13 @@ fn observe_interruption(record: &mut Record) -> bool {
     } else {
         false
     }
+}
+
+fn has_selection(result: &RunResult) -> bool {
+    result
+        .artifacts
+        .iter()
+        .any(|a| a.artifact_id == "selection.json")
 }
 
 fn selected_verification(

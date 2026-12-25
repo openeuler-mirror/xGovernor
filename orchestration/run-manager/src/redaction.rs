@@ -182,9 +182,70 @@ fn text_with_pem(
 pub(crate) struct Stream {
     pending: Vec<u8>,
     pem_end: Option<String>,
+    skip_lines: usize,
 }
 
 impl Stream {
+    // Keep just enough overlap to recognize a PEM terminator split across reads.
+    fn retain_pem_suffix(&mut self) {
+        let keep = self.pem_end.as_ref().map_or(0, |marker| marker.len() - 1);
+        self.pending
+            .drain(..self.pending.len().saturating_sub(keep));
+    }
+
+    /// Bound unfinished lines separately from the already redacted output.
+    pub(crate) fn push_bounded(
+        &mut self,
+        mut bytes: &[u8],
+        secrets: &[String],
+        limit: usize,
+    ) -> (String, bool) {
+        let finished = bytes.is_empty();
+        while self.skip_lines > 0 {
+            let newline = bytes.iter().position(|&b| b == b'\n');
+            if let Some(marker) = &self.pem_end {
+                self.pending
+                    .extend_from_slice(&bytes[..newline.unwrap_or(bytes.len())]);
+                if self
+                    .pending
+                    .windows(marker.len())
+                    .any(|w| w.eq_ignore_ascii_case(marker.as_bytes()))
+                {
+                    self.pem_end = None;
+                }
+                self.retain_pem_suffix();
+            }
+            let Some(end) = newline else {
+                return (String::new(), true);
+            };
+            self.pending.clear();
+            bytes = &bytes[end + 1..];
+            self.skip_lines -= 1;
+        }
+        let safe = self.push(bytes, secrets, finished);
+        if self.pending.len() <= limit {
+            return (safe, false);
+        }
+        // Plain output can roll forward. Never detach a value from a field
+        // name, a PEM boundary or the beginning of a configured credential.
+        let excess = self.pending.len() - limit;
+        if secrets.is_empty() && !self.pending.iter().any(|b| b"=:-".contains(b)) {
+            self.pending.drain(..excess);
+        } else {
+            // Track PEM state but withhold the rest of this line, including
+            // any following lines that can belong to a multiline credential.
+            let line = String::from_utf8_lossy(&self.pending).into_owned();
+            text_with_pem(line, secrets, &mut self.pem_end, true);
+            self.retain_pem_suffix();
+            self.skip_lines = 1 + secrets
+                .iter()
+                .map(|s| s.matches('\n').count())
+                .max()
+                .unwrap_or(0);
+        }
+        (safe, true)
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8], secrets: &[String], finished: bool) -> String {
         self.pending.extend_from_slice(bytes);
         let mut ready = self.pending.len();
@@ -212,6 +273,18 @@ impl Stream {
         // Diagnostics can be embedded in JSON and redacted again by the ledger.
         text_with_pem(input, secrets, &mut self.pem_end, true)
     }
+}
+
+#[test]
+fn skipped_pem_terminator_restores_diagnostics_after_an_oversized_line() {
+    let mut stream = Stream::default();
+    let (first, truncated) =
+        stream.push_bounded(b"-----BEGIN PRIVATE KEY-----secret-----En", &[], 32);
+    assert!(truncated && first.is_empty());
+    let (middle, _) = stream.push_bounded(b"D PRIVATE", &[], 32);
+    assert!(middle.is_empty());
+    let (tail, _) = stream.push_bounded(b" KEY-----\nfilter failed\n", &[], 32);
+    assert_eq!(tail, "filter failed\n");
 }
 
 fn line_start(bytes: &[u8]) -> usize {
