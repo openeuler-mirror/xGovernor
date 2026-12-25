@@ -16,10 +16,13 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Host {
-    reject_write: bool,
+    reject: Option<ToolKind>,
     kinds: Mutex<Vec<ToolKind>>,
     files: Mutex<Vec<&'static str>>,
     terminals: Mutex<Vec<Value>>,
+    writes: Option<Arc<tokio::sync::Barrier>>,
+    fail_first_wait: bool,
+    lifecycle: Mutex<Vec<&'static str>>,
 }
 
 #[async_trait]
@@ -34,7 +37,7 @@ impl Permissions for Host {
             .kind
             .expect("permission has a kind");
         self.kinds.lock().unwrap().push(kind);
-        let choice = if self.reject_write && kind == ToolKind::Edit {
+        let choice = if self.reject == Some(kind) {
             PermissionOptionKind::RejectOnce
         } else {
             PermissionOptionKind::AllowOnce
@@ -65,6 +68,9 @@ impl Operations for Host {
                 json!({"content":content})
             }
             Operation::WriteFile(r) => {
+                if let Some(writes) = &self.writes {
+                    writes.wait().await;
+                }
                 self.files.lock().unwrap().push("write");
                 std::fs::write(r.path, r.content).unwrap();
                 json!({})
@@ -86,13 +92,24 @@ impl Operations for Host {
                 json!({"terminalId":id})
             }
             Operation::WaitForExit(r) => {
+                let mut lifecycle = self.lifecycle.lock().unwrap();
+                lifecycle.push("wait");
+                if self.fail_first_wait && lifecycle.len() == 1 {
+                    return Err(Error::internal_error());
+                }
                 json!({"exitCode": self.terminals.lock().unwrap()[index(&r.terminal_id)]["exitCode"]})
             }
             Operation::TerminalOutput(r) => {
                 self.terminals.lock().unwrap()[index(&r.terminal_id)].clone()
             }
-            Operation::ReleaseTerminal(_) => json!({}),
-            _ => panic!("unexpected terminal operation"),
+            Operation::KillTerminal(_) => {
+                self.lifecycle.lock().unwrap().push("kill");
+                json!({})
+            }
+            Operation::ReleaseTerminal(_) => {
+                self.lifecycle.lock().unwrap().push("release");
+                json!({})
+            }
         })
     }
 }
@@ -254,6 +271,32 @@ async fn delegates_workspace_tools_after_classified_permissions() {
         .any(|t| t["output"] == "bridge-shell"));
 }
 
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn write_only_session_creates_and_replaces_non_utf8_files() {
+    let fixture = Fixture::new().await;
+    let existing = fixture.source.join("alpha.txt");
+    std::fs::write(&existing, [0xff, 0xfe, 0x00]).unwrap();
+    let host = Arc::new(Host {
+        reject: Some(ToolKind::Read),
+        ..Host::default()
+    });
+    let mut client = fixture.client("data", &fixture.source, host.clone()).await;
+    let session = new_session(&mut client, &fixture.source).await;
+    let (_, output) = prompt(&mut client, &session, "write only").await;
+    assert!(output.contains("fixture-ok"), "{output}");
+    assert_eq!(
+        *host.kinds.lock().unwrap(),
+        [ToolKind::Edit, ToolKind::Edit]
+    );
+    assert_eq!(*host.files.lock().unwrap(), ["write", "write"]);
+    assert_eq!(
+        std::fs::read(fixture.source.join("created.txt")).unwrap(),
+        b"created"
+    );
+    assert_eq!(std::fs::read(existing).unwrap(), b"replaced");
+}
+
 async fn git(cwd: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(cwd)
@@ -288,7 +331,7 @@ async fn standalone_imports_resume_in_independent_worktrees() {
     )
     .await;
     let host = Arc::new(Host {
-        reject_write: true,
+        reject: Some(ToolKind::Edit),
         ..Host::default()
     });
     let mut client = fixture
@@ -317,7 +360,8 @@ async fn standalone_imports_resume_in_independent_worktrees() {
     );
     let transcript = fixture.root.path().join("session.json");
     std::fs::write(&transcript, exported.stdout).unwrap();
-    for name in ["A", "B"] {
+    let writes = Arc::new(tokio::sync::Barrier::new(2));
+    let resume = async |name: &str| {
         let cwd = fixture.root.path().join(name);
         git(
             &fixture.source,
@@ -339,7 +383,12 @@ async fn standalone_imports_resume_in_independent_worktrees() {
         );
         let id = String::from_utf8(imported.stdout).unwrap();
         let imported_session = SessionId::new(id.trim().to_owned());
-        let mut branch = fixture.client(name, &cwd, Arc::new(Host::default())).await;
+        std::fs::write(cwd.join("alpha.txt"), "\u{feff}source marker\n").unwrap();
+        let host = Arc::new(Host {
+            writes: Some(writes.clone()),
+            ..Host::default()
+        });
+        let mut branch = fixture.client(name, &cwd, host).await;
         branch
             .load_session(
                 LoadSessionRequest::new(imported_session.clone(), &cwd),
@@ -351,8 +400,13 @@ async fn standalone_imports_resume_in_independent_worktrees() {
             prompt(&mut branch, &imported_session, &format!("branch {name}")).await;
         assert_eq!(reason, StopReason::EndTurn);
         assert!(output.contains("fixture-ok"), "{output}");
-    }
-    for (directory, expected) in [("source", "source marker\n"), ("A", "A"), ("B", "B")] {
+    };
+    tokio::join!(resume("A"), resume("B"));
+    for (directory, expected) in [
+        ("source", "source marker\n"),
+        ("A", "\u{feff}A"),
+        ("B", "\u{feff}B"),
+    ] {
         assert_eq!(
             std::fs::read_to_string(fixture.root.path().join(directory).join("alpha.txt")).unwrap(),
             expected
@@ -381,12 +435,67 @@ async fn remote_sessions_keep_the_same_prefix_across_private_directories() {
 
 #[tokio::test]
 #[ignore = "requires a local OpenCode executable and Python 3"]
-async fn question_is_hidden_in_unattended_sessions() {
+async fn parallel_edits_preserve_crlf_and_reject_conflicts() {
     let fixture = Fixture::new().await;
-    let mut client = fixture
-        .client("data", &fixture.source, Arc::new(Host::default()))
-        .await;
+    let path = fixture.source.join("alpha.txt");
+    std::fs::write(&path, "start\r\none\r\ntwo\r\nthree\r\nfour\r\n").unwrap();
+    let host = Arc::new(Host::default());
+    let mut client = fixture.client("data", &fixture.source, host.clone()).await;
     let session = new_session(&mut client, &fixture.source).await;
-    let (_, output) = prompt(&mut client, &session, "list tools").await;
+    let (_, output) = prompt(&mut client, &session, "parallel edits").await;
     assert!(output.contains("fixture-ok"), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "start\r\nONE\r\nTWO\r\nTHREE\r\nextra\r\nFOUR\r\n"
+    );
+    let (_, output) = prompt(&mut client, &session, "conflict").await;
+    assert!(output.contains("fixture-ok"), "{output}");
+    assert_eq!(
+        *host.files.lock().unwrap(),
+        ["read", "write", "read", "write", "read", "write", "read", "write", "read"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn directory_and_search_pages_respect_entry_limits() {
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.source.join("alpha.txt"), "match-one\nmatch-two\n").unwrap();
+    std::fs::write(fixture.source.join("beta.txt"), "").unwrap();
+    let mut command = fixture.command("data", &fixture.source);
+    command.env("XGOVERNOR_AGENT_SEARCH_ENTRIES", "1");
+    let mut client = Fixture::connect(&mut command, Arc::new(Host::default())).await;
+    let session = new_session(&mut client, &fixture.source).await;
+    let (_, output) = prompt(&mut client, &session, "limited").await;
+    assert!(output.contains("fixture-ok"), "{output}");
+}
+
+#[tokio::test]
+#[ignore = "requires a local OpenCode executable and Python 3"]
+async fn failed_terminal_wait_stops_confirms_and_releases() {
+    let fixture = Fixture::new().await;
+    let host = Arc::new(Host {
+        fail_first_wait: true,
+        ..Host::default()
+    });
+    let mut client = fixture.client("data", &fixture.source, host.clone()).await;
+    let session = new_session(&mut client, &fixture.source).await;
+    let (_, output) = prompt(&mut client, &session, "failed wait").await;
+    assert!(output.contains("fixture-ok"), "{output}");
+    assert_eq!(
+        *host.lifecycle.lock().unwrap(),
+        ["wait", "kill", "wait", "release"]
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 22 or later"]
+fn plugin_orders_requests_across_abort_and_disconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("node")
+        .arg("tests/bridge.mjs")
+        .env("XG_OPENCODE_ACP_SOCKET", root.path().join("bridge.sock"))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

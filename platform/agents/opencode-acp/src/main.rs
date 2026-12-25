@@ -79,9 +79,11 @@ fn host_supports(capabilities: &Value, method: &str) -> bool {
     match method {
         "fs/read_text_file" => capabilities["fs"]["readTextFile"] == true,
         "fs/write_text_file" => capabilities["fs"]["writeTextFile"] == true,
-        "terminal/create" | "terminal/wait_for_exit" | "terminal/output" | "terminal/release" => {
-            capabilities["terminal"] == true
-        }
+        "terminal/create"
+        | "terminal/wait_for_exit"
+        | "terminal/output"
+        | "terminal/kill"
+        | "terminal/release" => capabilities["terminal"] == true,
         _ => false,
     }
 }
@@ -211,6 +213,10 @@ async fn serve() -> Result<()> {
             }
         }
     }
+    // Unblock plugin sockets before waiting for OpenCode to finish its tools.
+    drop(listener);
+    drop(requests);
+    drop(pending);
     drop(child_in);
     let status = child.wait().await?;
     if !status.success() {

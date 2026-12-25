@@ -30,6 +30,7 @@ pub struct OpenCodeAgent {
     wrapper: Option<PathBuf>,
     model: Option<ModelSelection>,
     providers: BTreeSet<String>,
+    search_entries: Option<usize>,
 }
 
 struct ModelSelection {
@@ -341,6 +342,7 @@ impl OpenCodeAgent {
             wrapper: None,
             model: None,
             providers: BTreeSet::new(),
+            search_entries: None,
         }
     }
     pub fn with_wrapper(mut self, path: PathBuf) -> Self {
@@ -380,6 +382,11 @@ impl OpenCodeAgent {
             .filter_map(|m| m.split_once('/'))
             .map(|(provider, _)| provider.to_owned())
             .collect();
+        self
+    }
+
+    pub fn with_search_entries(mut self, limit: Option<usize>) -> Self {
+        self.search_entries = limit;
         self
     }
 
@@ -480,6 +487,7 @@ impl platform_agent_acp::AcpAgent for OpenCodeAgent {
         )
         .await?;
         let model = self.model.as_ref().map(ModelSelection::config_name);
+        let search_entries = self.search_entries;
         let remote = platform_execution::provider_policy(backend)
             .remote_workspace()
             .then(|| cwd.to_owned());
@@ -488,6 +496,9 @@ impl platform_agent_acp::AcpAgent for OpenCodeAgent {
             .map_err(|_| failure("Cannot prepare OpenCode temporary directory"))?;
         Ok(Box::new(move || {
             let mut command = private_opencode_command(&wrapper, root.path());
+            if let Some(limit) = search_entries {
+                command.env("XGOVERNOR_AGENT_SEARCH_ENTRIES", limit.to_string());
+            }
             if let Some(cwd) = &remote {
                 command.env("XG_OPENCODE_REMOTE_ROOT", cwd);
             }
