@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     process::Command,
-    sync::{mpsc, Mutex, OwnedMutexGuard},
+    sync::{mpsc, Mutex, OnceCell, OwnedMutexGuard},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -55,17 +55,18 @@ pub trait AcpAgent: Send + Sync {
     }
 }
 
-#[derive(Clone)]
 struct ActiveTurn {
     session: SessionId,
     id: String,
     cancel: CancellationToken,
     policy: ToolPolicyContext,
+    terminals: Mutex<HashMap<TerminalId, operations::Terminal>>,
+    drained: OnceCell<bool>,
 }
 
 #[derive(Default)]
 struct AcpPermissions {
-    turn: StdMutex<Option<ActiveTurn>>,
+    turn: StdMutex<Option<Arc<ActiveTurn>>>,
     rejected: AtomicBool,
 }
 
@@ -80,7 +81,7 @@ impl Permissions for AcpPermissions {
             .lock()
             .unwrap()
             .clone()
-            .filter(|turn| turn.session == request.session_id)
+            .filter(|turn| turn.session == request.session_id && !turn.cancel.is_cancelled())
             .ok_or_else(Error::invalid_params)?;
         let fields = request.tool_call.fields;
         let decide = |category| {
@@ -206,9 +207,8 @@ impl Session {
             .as_ref()
             .filter(|turn| id.is_none_or(|id| id == turn.id))
         {
-            let blocked = self.operations.backend.block_turn(&turn.id);
-            turn.cancel.cancel();
-            blocked.map_err(unavailable)?;
+            turn.block(self.operations.backend.as_ref())
+                .map_err(unavailable)?;
         }
         Ok(())
     }
@@ -321,7 +321,6 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             limits: self.limits.clone()?,
             backend: context.operation_backend,
             permissions: permissions.clone(),
-            terminals: Mutex::default(),
         });
         let cwd = operations.cwd();
         let launch = self
@@ -460,12 +459,14 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             }
         }
         let policy = ToolPolicyContext::from_turn(&request)?;
-        let turn = ActiveTurn {
+        let turn = Arc::new(ActiveTurn {
             policy,
             session: session.id.clone(),
             id: request.turn_id,
             cancel: CancellationToken::new(),
-        };
+            terminals: Mutex::default(),
+            drained: OnceCell::new(),
+        });
         session
             .operations
             .backend
@@ -591,7 +592,7 @@ impl TurnUpdates {
 async fn run_turn(
     session: Arc<Session>,
     mut client: OwnedMutexGuard<Client>,
-    turn: ActiveTurn,
+    turn: Arc<ActiveTurn>,
     input: String,
     events: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
@@ -606,12 +607,12 @@ async fn run_turn(
     let backend = &session.operations.backend;
     let cancelled = turn.cancel.is_cancelled();
     let grace = client.cancel_grace;
-    let mut settled = true;
+    let mut settled = client.unsettled_effects == 0;
     if cancelled || reply.is_err() {
-        let cancel = tokio::time::timeout(grace, backend.cancel_turn(&turn.id)).await;
-        settled = matches!(cancel, Ok(Ok(())));
+        let cancel = tokio::time::timeout(grace, turn.drain(backend.as_ref())).await;
+        settled &= matches!(cancel, Ok(true));
     }
-    session.operations.terminals.lock().await.clear();
+    turn.terminals.lock().await.clear();
     let finish = tokio::time::timeout(grace, backend.finish_turn(&turn.id)).await;
     settled &= matches!(finish, Ok(Ok(())));
     let _ = session.operations.permissions.turn.lock().unwrap().take();
