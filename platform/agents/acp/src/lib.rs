@@ -88,6 +88,7 @@ type NotificationHandler = Box<dyn FnMut(&str, &str, &Value) + Send>;
 pub struct Client {
     wire: Wire,
     cancel_grace: Duration,
+    unsettled_effects: usize,
     operations: Arc<dyn Operations>,
     permissions: Arc<dyn Permissions>,
     capabilities: ClientCapabilities,
@@ -107,6 +108,7 @@ impl Client {
         Ok(Self {
             wire,
             cancel_grace: Duration::from_secs(25),
+            unsettled_effects: 0,
             operations,
             permissions,
             capabilities: ClientCapabilities::default(),
@@ -272,7 +274,7 @@ impl Client {
     ) -> Result<Value, Error> {
         let id = self.wire.request(method, params).await?;
         let mut replies = JoinSet::new();
-        let mut pending = HashMap::<tokio::task::Id, (Value, tokio::task::AbortHandle)>::new();
+        let mut pending = HashMap::<tokio::task::Id, Pending>::new();
         let mut cancelled = false;
         let permission_cancel = CancellationToken::new();
         loop {
@@ -296,10 +298,14 @@ impl Client {
                     }
                     Message::Notification { method, params } if method == PROTOCOL_LEVEL_METHOD_NAMES.cancel_request => {
                         let request_id = &params["requestId"];
-                        if let Some(task) = pending.iter().find_map(|(task, (id, _))| (id == request_id).then_some(*task)) {
-                            let (id, handle) = pending.remove(&task).unwrap();
-                            handle.abort();
-                            self.wire.respond(id, Err(json!(schema::Error::request_cancelled()))).await?;
+                        if let Some((&key, callback)) = pending.iter().find(|(_, p)| &p.id == request_id) {
+                            if let Some(token) = &callback.before_dispatch {
+                                token.cancel();
+                            } else {
+                                callback.task.abort();
+                                let id = pending.remove(&key).unwrap().id;
+                                self.wire.respond(id, Err(json!(schema::Error::request_cancelled()))).await?;
+                            }
                         }
                     }
                     Message::Notification { method, params } => self.notify(&method, &params),
@@ -308,7 +314,7 @@ impl Client {
                             self.wire.respond(id, Err(json!(schema::Error::method_not_found()))).await?;
                             continue;
                         }
-                        if pending.values().any(|(callback_id, _)| *callback_id == id) {
+                        if pending.values().any(|callback| callback.id == id) {
                             return Err(Error::Protocol("duplicate ACP callback ID"));
                         }
                         let operations = Arc::clone(&self.operations);
@@ -318,19 +324,28 @@ impl Client {
                         } else {
                             CancellationToken::new()
                         };
+                        let effect = matches!(method.as_str(),
+                            "fs/write_text_file" | "terminal/create" | "terminal/kill" | "terminal/release");
+                        let before_dispatch = effect.then(CancellationToken::new);
+                        let token = before_dispatch.clone();
                         let task = replies.spawn(async move {
+                            // Once dispatched, a mutation must return its actual receipt.
+                            if token.is_some_and(|token| token.is_cancelled()) {
+                                return Reply::Operation(Err(schema::Error::request_cancelled()));
+                            }
                             if method == CLIENT_METHOD_NAMES.session_request_permission {
                                 permission(permissions.as_ref(), params, &cancel).await
                             } else {
                                 Reply::Operation(operate(operations.as_ref(), &method, params).await)
                             }
                         });
-                        pending.insert(task.id(), (id, task));
+                        self.unsettled_effects += usize::from(effect);
+                        pending.insert(task.id(), Pending { id, task, before_dispatch });
                     }
                 },
                 Some(reply) = replies.join_next_with_id(), if !replies.is_empty() => {
                     let task = match &reply { Ok((task, _)) => *task, Err(error) => error.id() };
-                    let Some((id, _)) = pending.remove(&task) else { continue };
+                    let Some(Pending { id, before_dispatch, .. }) = pending.remove(&task) else { continue };
                     match reply.map_err(|_| Error::Protocol("ACP callback failed"))?.1 {
                         Reply::Operation(result) => self.wire.respond(id, result.map_err(|error| json!(error))).await?,
                         Reply::Permission(request, mut result) => {
@@ -343,6 +358,7 @@ impl Client {
                             }
                         }
                     }
+                    self.unsettled_effects -= usize::from(before_dispatch.is_some());
                 }
             }
         }
@@ -355,6 +371,12 @@ impl Client {
             handler(session, method, params);
         }
     }
+}
+
+struct Pending {
+    id: Value,
+    task: tokio::task::AbortHandle,
+    before_dispatch: Option<CancellationToken>,
 }
 
 enum Reply {

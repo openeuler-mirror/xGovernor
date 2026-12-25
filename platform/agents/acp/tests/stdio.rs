@@ -5,7 +5,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{process::Command, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-struct Callbacks(Arc<Notify>);
+struct Callbacks {
+    resume: Arc<Notify>,
+    writing: Notify,
+}
 
 #[async_trait]
 impl Operations for Callbacks {
@@ -13,11 +16,18 @@ impl Operations for Callbacks {
         &self,
         operation: Operation,
     ) -> Result<Value, platform_agent_acp::schema::Error> {
+        if let Operation::WriteFile(_) = operation {
+            self.writing.notify_one();
+            self.resume.notified().await;
+            return Ok(json!({}));
+        }
         let Operation::ReadFile(request) = operation else {
             panic!("unexpected operation")
         };
         if request.path.to_str() == Some("/first") {
-            self.0.notified().await;
+            self.resume.notified().await;
+        } else if request.path.to_str() == Some("/started") {
+            self.writing.notified().await;
         } else {
             assert_eq!(request.session_id.0.as_ref(), "other-session");
         }
@@ -46,12 +56,17 @@ async fn fixture(scenario: &str) -> (Client, SessionId, Arc<Notify>) {
         ..Limits::default()
     };
     let order = Arc::new(Notify::new());
-    let callbacks = Arc::new(Callbacks(order.clone()));
+    let callbacks = Arc::new(Callbacks {
+        resume: order.clone(),
+        writing: Notify::new(),
+    });
     let mut client =
         Client::spawn(&mut command, limits, &[], callbacks.clone(), callbacks).unwrap();
     client
         .initialize(
-            ClientCapabilities::new().fs(FileSystemCapabilities::new().read_text_file(true)),
+            ClientCapabilities::new().fs(FileSystemCapabilities::new()
+                .read_text_file(true)
+                .write_text_file(true)),
         )
         .await
         .unwrap();
@@ -82,6 +97,18 @@ async fn streams_updates_until_end_turn() {
         .await
         .unwrap();
     assert_eq!(chunks, ["hello", " world"]);
+    assert_eq!(reply.stop_reason, StopReason::EndTurn);
+}
+
+#[tokio::test]
+async fn withdrawing_a_dispatched_write_returns_its_receipt() {
+    let (mut client, session, resume) = fixture("withdraw_write").await;
+    let reply = client
+        .prompt(prompt(&session), &CancellationToken::new(), |_| {
+            resume.notify_one()
+        })
+        .await
+        .unwrap();
     assert_eq!(reply.stop_reason, StopReason::EndTurn);
 }
 

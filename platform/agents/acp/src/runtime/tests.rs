@@ -1,7 +1,7 @@
 use super::*;
 use platform_agent_support::process_group::process_group_exists;
 use platform_contracts_operation::{
-    capability::{filesystem::*, path::ResolvePathRequest, *},
+    capability::{exec::*, filesystem::*, path::ResolvePathRequest, *},
     *,
 };
 use platform_execution::{cancel_turn, verify_restore_request};
@@ -37,6 +37,21 @@ impl AcpAgent for Agent {
 struct Backend {
     root: BackendPath,
     reject_block: bool,
+    started: CancellationToken,
+    stopped: CancellationToken,
+    exit: CancellationToken,
+}
+
+impl Backend {
+    fn new(reject_block: bool) -> Self {
+        Self {
+            root: BackendPath("/".into()),
+            reject_block,
+            started: CancellationToken::new(),
+            stopped: CancellationToken::new(),
+            exit: CancellationToken::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -60,7 +75,7 @@ impl OperationBackend for Backend {
         unreachable!()
     }
     fn exec(&self) -> &dyn OperationExec {
-        unreachable!()
+        self
     }
     fn export(&self) -> &dyn OperationExport {
         unreachable!()
@@ -83,11 +98,42 @@ impl OperationExecutionControl for Backend {
         }
         Ok(())
     }
-    async fn cancel_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
+    async fn cancel_turn(&self, id: &str) -> Result<(), OperationError> {
+        self.stopped.cancel();
+        OperationExecutionControl::block_turn(self, id)
     }
     async fn finish_turn(&self, _: &str) -> Result<(), OperationError> {
         Ok(())
+    }
+}
+
+#[async_trait]
+impl OperationExec for Backend {
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        self.started.cancel();
+        if request.command == "disconnect" {
+            return Err(OperationError::Transport {
+                message: "lost command receipt".into(),
+            });
+        }
+        self.stopped.cancelled().await;
+        if request.command == "held" {
+            self.exit.cancelled().await;
+            return Ok(ExecResult {
+                stdout: vec![],
+                stderr: vec![],
+                exit_code: Some(143),
+                timed_out: false,
+            });
+        }
+        Err(OperationError::ExecutionInterrupted {
+            message: "stopped".into(),
+            stdout: b"partial".to_vec(),
+            stderr: vec![],
+            state: ExecutionState::RunningOrCompleted,
+            exit_code: Some(137),
+            timed_out: Some(false),
+        })
     }
 }
 
@@ -106,14 +152,25 @@ impl OperationPathResolver for Backend {
 
 #[async_trait]
 impl OperationFileSystem for Backend {
-    async fn read_bytes(&self, _: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
-        Ok("first\n你好hidden\n".as_bytes().to_vec())
+    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
+        let text = match request.path.0.as_str() {
+            "/started" => {
+                self.started.cancelled().await;
+                ""
+            }
+            "/lines" => "a\nb\n",
+            "/bytes" => "你好",
+            "/exact" => "你\r\n",
+            _ => "first\n你好hidden\n",
+        };
+        Ok(text.as_bytes().to_vec())
     }
     async fn stat(&self, _: &BackendPath) -> Result<PathStat, OperationError> {
         unreachable!()
     }
     async fn write_bytes(&self, _: WriteBytesRequest) -> Result<WriteBytesOutcome, OperationError> {
-        unreachable!()
+        self.started.cancel();
+        std::future::pending().await
     }
     async fn create_dir_all(&self, _: &BackendPath) -> Result<(), OperationError> {
         unreachable!()
@@ -137,10 +194,7 @@ async fn start(scenario: &'static str, reject_block: bool) -> Arc<AcpRuntime<Age
     .unwrap();
     let context = RuntimeExecutionContext {
         network_policy: AgentNetworkPolicy::Offline,
-        operation_backend: Arc::new(Backend {
-            root: BackendPath("/".into()),
-            reject_block,
-        }),
+        operation_backend: Arc::new(Backend::new(reject_block)),
     };
     runtime.start(request, context).await.unwrap();
     runtime
@@ -168,6 +222,111 @@ async fn terminal(mut events: RuntimeEventReceiver) -> RuntimeEvent {
             return event;
         }
     }
+}
+
+#[tokio::test]
+async fn full_reads_preserve_bytes_or_fail_at_either_limit() {
+    let runtime = start("full_reads", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(matches!(
+        terminal(events).await,
+        RuntimeEvent::Completed { .. }
+    ));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn losing_the_agent_with_an_outstanding_write_is_unknown() {
+    let runtime = start("lost_write", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(
+        matches!(terminal(events).await, RuntimeEvent::Failed { error, .. }
+        if error.code == "operation_result_unknown")
+    );
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_turn_can_clean_up_only_its_registered_terminals() {
+    let runtime = start("cleanup", false).await;
+    let mut events = runtime.submit_turn(turn()).await.unwrap();
+    assert_eq!(activity(&mut events).await.1, Begin);
+    cancel_turn(runtime.as_ref(), "r", Some("t")).await.unwrap();
+    assert_eq!(activity(&mut events).await.1, End);
+    assert!(matches!(
+        terminal(events).await,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Cancelled,
+            ..
+        }
+    ));
+    assert!(runtime.check_alive("r").await.unwrap());
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_terminal_cleanup_fails_the_turn() {
+    let runtime = start("lost_terminal", true).await;
+    let mut events = runtime.submit_turn(turn()).await.unwrap();
+    assert_eq!(activity(&mut events).await.1, Begin);
+    assert_eq!(activity(&mut events).await.1, End);
+    assert!(
+        matches!(terminal(events).await, RuntimeEvent::Failed { error, .. }
+        if error.code == "operation_result_unknown")
+    );
+    assert!(!runtime.check_alive("r").await.unwrap());
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn creation_waits_for_registration_and_release_waits_for_exit() {
+    let backend = Arc::new(Backend::new(false));
+    let active = Arc::new(ActiveTurn {
+        session: SessionId::new("s"),
+        id: "t".into(),
+        policy: ToolPolicyContext::from_turn(&turn()).unwrap(),
+        cancel: CancellationToken::new(),
+        terminals: Mutex::default(),
+        drained: OnceCell::new(),
+    });
+    let ops = AcpOperations {
+        limits: ToolLimits::default(),
+        backend: backend.clone(),
+        permissions: Arc::default(),
+    };
+    *ops.permissions.turn.lock().unwrap() = Some(active.clone());
+    let create = || {
+        crate::operate(
+            &ops,
+            "terminal/create",
+            json!({"sessionId":"s","command":"held"}),
+        )
+    };
+    let guard = active.terminals.lock().await;
+    tokio::select! {
+        biased;
+        _ = create() => panic!("created without registration"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::task::yield_now().await;
+    assert!(!backend.started.is_cancelled());
+    drop(guard);
+
+    let created = create().await.unwrap();
+    timeout(WAIT, backend.started.cancelled()).await.unwrap();
+    let params = json!({"sessionId":"s","terminalId":created["terminalId"]});
+    let release = crate::operate(&ops, "terminal/release", params.clone());
+    tokio::pin!(release);
+    tokio::select! {
+        biased;
+        _ = &mut release => panic!("released before exit"),
+        result = timeout(WAIT, backend.stopped.cancelled()) => result.unwrap(),
+    }
+    let output = || crate::operate(&ops, "terminal/output", params.clone());
+    assert!(timeout(WAIT, output()).await.unwrap().is_ok());
+    backend.exit.cancel();
+    timeout(WAIT, release).await.unwrap().unwrap();
+    assert!(output().await.is_err());
 }
 
 #[tokio::test]
