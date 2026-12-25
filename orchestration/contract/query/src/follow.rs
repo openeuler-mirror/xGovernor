@@ -17,7 +17,7 @@ pub struct Follow {
     cursor: u64,
     phase: Option<RunStatus>,
     round: Option<i64>,
-    tokens: Option<u64>,
+    tokens: Option<(u64, bool)>,
     first: Option<i64>,
     last: Option<i64>,
     #[serde(skip)]
@@ -437,7 +437,10 @@ impl Follow {
                 data,
                 ..
             } if namespace == "agent" && name == "job_usage" => {
-                self.tokens = data["run_usage"]["tokens"].as_u64();
+                let usage = &data["run_usage"];
+                self.tokens = usage["tokens"]
+                    .as_u64()
+                    .map(|n| (n, usage["token_usage_incomplete"] == true));
                 return None;
             }
             EventPayload::Selection { candidate_ids, .. } => {
@@ -499,6 +502,19 @@ impl Follow {
                     }
                 }
                 extension(&name, &data)?
+            }
+            EventPayload::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if namespace == "run-manager" && name == "execution_recording" => {
+                terminal_text = TerminalText::InResult;
+                crate::recording_line(
+                    data["complete"].as_bool()?,
+                    data["last_sequence"].as_u64()?,
+                    data["reason"].as_str(),
+                )
             }
             EventPayload::Extension {
                 namespace,
@@ -651,13 +667,20 @@ impl Follow {
             None if self.compact => String::new(),
             None => " · Oracle —".into(),
         };
+        let usage = if page.has_more {
+            self.tokens
+        } else {
+            Some((page.usage.tokens, page.usage.token_usage_incomplete))
+        };
+        let tokens = match usage {
+            Some((n, true)) => format!("{n} (partial)"),
+            Some((n, false)) => n.to_string(),
+            None => "—".into(),
+        };
         format!(
-            "Phase {phase} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {}",
+            "Phase {phase} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {tokens}",
             self.round
                 .map(|r| r.to_string())
-                .unwrap_or_else(|| "—".into()),
-            if page.has_more { self.tokens } else { Some(page.usage.tokens) }
-                .map(|v| v.to_string())
                 .unwrap_or_else(|| "—".into())
         )
     }
@@ -1057,6 +1080,28 @@ fn finish(page: &StatusResponse, selected: &[String]) -> String {
         },
         page.run.cleanup
     )
+}
+
+#[test]
+fn partial_usage_follows_the_visible_cursor() {
+    let mut page: StatusResponse = serde_json::from_value(serde_json::json!({
+        "run":{"run_id":"r","status":"running","summary":"","cleanup":"pending"},
+        "events":[],"next_sequence":1,"has_more":true,"patch_view":{"status":"unregistered"},
+        "usage":{"tokens":42,"cost_microunits":0,"token_usage_incomplete":true}
+    }))
+    .unwrap();
+    let mut follow = Follow::default();
+    follow.consume(serde_json::from_value(serde_json::json!({
+        "run_id":"r","sequence":1,"source":{"source":"agent.job_usage","source_sequence":1},
+        "timestamp":"2026-01-01T00:00:00Z",
+        "type":"extension","payload":{"namespace":"agent","name":"job_usage","version":"1",
+            "schema":"urn:test","data":{"run_usage":{"tokens":17,"token_usage_incomplete":true}}}
+    })).unwrap());
+    for (has_more, count) in [(true, "17"), (false, "42")] {
+        page.has_more = has_more;
+        let state = follow.current(&page, false);
+        assert!(state.contains(count) && state.contains("partial"));
+    }
 }
 
 #[test]

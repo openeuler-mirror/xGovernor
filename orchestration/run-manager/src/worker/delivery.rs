@@ -221,39 +221,29 @@ impl Worker<'_> {
             .kill_on_drop(true);
         let mut child = command.spawn()?;
         let mut input = child.stdin.take().ok_or("patch filter stdin unavailable")?;
-        let mut stderr = child
+        let stderr = child
             .stderr
             .take()
             .ok_or("patch filter stderr unavailable")?;
         let (write, output, stderr) = tokio::join!(
             async move { input.write_all(patch.as_bytes()).await },
             child.wait_with_output(),
-            async move {
-                let mut tail = StderrTail::default();
-                let mut chunk = [0; 4096];
-                loop {
-                    let size = stderr.read(&mut chunk).await?;
-                    if size == 0 {
-                        return Ok::<_, std::io::Error>(tail);
-                    }
-                    tail.push(&chunk[..size]);
-                }
-            },
+            StderrTail::read(stderr, &self.manager.secrets),
         );
         let output = output?;
         let stderr = stderr?;
         if !output.status.success() {
-            let (tail, truncated) = stderr.diagnostic(&self.manager.secrets);
-            if let Some(detail) = dependency_error(&tail, &self.config.python_executable) {
+            let tail = stderr.text.trim_end();
+            if let Some(detail) = dependency_error(tail, &self.config.python_executable) {
                 return Err(std::io::Error::other(detail).into());
             }
             let mut detail = format!("task patch filter exited with {}", output.status);
-            if truncated {
+            if stderr.truncated {
                 detail.push_str(" (stderr truncated)");
             }
             if !tail.is_empty() {
                 detail.push_str("\n");
-                detail.push_str(&tail);
+                detail.push_str(tail);
             }
             return Err(std::io::Error::other(detail).into());
         }

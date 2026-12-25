@@ -44,8 +44,15 @@ for line in sys.stdin:
                                      "messages": [], "plan": [], "history": []}}
     elif method == "session/prompt":
         status = int(request["params"]["prompt"][0]["text"])
-        reply["error"] = {"code": -32000, "message": "fixture-key",
-                          "data": {"modelError": {"httpStatus": status}}}
+        if sys.argv[1:2] == ["acp"]:
+            data = {"modelError": {"httpStatus": status, "requestId": "req-42"}}
+        else:
+            header = "X-Request-ID" if status == 502 else "Request-Id"
+            data = {"name": "APIError", "data": {
+                "statusCode": status, "responseBody": "private",
+                "responseHeaders": {header: "req-42", "authorization": "private"},
+            }}
+        reply["error"] = {"code": -32000, "message": "fixture-key", "data": data}
     else:
         raise AssertionError(method)
     print(json.dumps(reply), flush=True)

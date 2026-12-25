@@ -23,6 +23,7 @@ async fn model_authentication_is_distinct_from_missing_models_and_other_failures
             ("403", "llm_auth"),
             ("404", "llm_model"),
             ("429", "acp_prompt_failed"),
+            ("502", "llm_gateway"),
         ] {
             let turn = serde_json::from_value(
                 json!({"runtime_id":"source","turn_id":status,"text":status}),
@@ -42,7 +43,15 @@ async fn model_authentication_is_distinct_from_missing_models_and_other_failures
                 "{} {status}",
                 runtime.runtime_kind()
             );
-            assert!(!failure.message.contains("fixture-key"));
+            assert_eq!(failure.details["request_id"], "req-42");
+            assert!(failure.message.contains("req-42"));
+            assert!(!failure.retryable);
+            assert_eq!(
+                failure.details["request_retryable"],
+                matches!(status, "429" | "502")
+            );
+            let diagnostic = format!("{}{}", failure.message, failure.details);
+            assert!(!diagnostic.contains("fixture-key") && !diagnostic.contains("private"));
             assert!(events.recv().await.is_none());
             gate.release("source", status);
         }

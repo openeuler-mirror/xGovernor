@@ -1641,7 +1641,6 @@ fn completed_turn(
     usage: BTreeMap<String, u64>,
     output: String,
 ) -> JobState {
-    let truncated = outcome == RuntimeTurnOutcome::ModelOutputLimit;
     let outcome = match outcome {
         RuntimeTurnOutcome::PolicyRejected => Some(AgentTurnOutcome::PolicyRejected),
         RuntimeTurnOutcome::MaxTurns => Some(AgentTurnOutcome::MaxTurns),
@@ -1653,7 +1652,7 @@ fn completed_turn(
         output,
         usage,
         exit_code: None,
-        truncated,
+        truncated: outcome == Some(AgentTurnOutcome::ModelOutputLimit),
         outcome,
     })
 }
@@ -1797,6 +1796,10 @@ mod tests {
             RuntimeTurnOutcome::ModelOutputLimit,
             BTreeMap::new(),
             "final answer".into(),
+        );
+        assert!(
+            matches!(&complete, JobState::Completed(job) if job.truncated
+            && job.outcome == Some(AgentTurnOutcome::ModelOutputLimit))
         );
         for (job, state, cleanup_pending) in [("exec", failure, true), ("agent", complete, false)] {
             let record = JobRecord {

@@ -12,6 +12,8 @@ use tokio::{process::Command, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use wire::with_timeout;
 
+mod adapters;
+pub use adapters::ModelError;
 mod runtime;
 pub use runtime::{
     run_standalone, AcpAgent, AcpCommand, AcpRuntime, AcpStateTransfer, TerminalLimits, ToolLimits,

@@ -1,4 +1,4 @@
-use crate::{schema::*, Client, Limits, Permissions};
+use crate::{schema::*, Client, Limits, ModelError, Permissions};
 use async_trait::async_trait;
 use platform_agent_support::{trace::TurnTraceCapture, OperationExecutionExt};
 use platform_contracts_agent::*;
@@ -36,6 +36,10 @@ pub trait AcpAgent: Send + Sync {
         instance: &str,
         backend: &str,
     ) -> Result<AcpCommand, RuntimeError>;
+    /// Extract model diagnostics from this agent's RPC error data.
+    fn model_error(_data: &Value) -> ModelError<'_> {
+        ModelError::default()
+    }
     /// Returns the observed counts and whether they cover the entire turn.
     fn reported_usage(reply: &PromptResponse) -> Option<(RuntimeUsage, bool)> {
         let usage = crate::TurnUsage::from_prompt(reply, None);
@@ -143,6 +147,7 @@ struct Session {
     launch: AcpCommand,
     options: Mutex<Vec<SessionConfigOption>>,
     redact: fn(String) -> String,
+    model_error: fn(&Value) -> ModelError<'_>,
     reported_usage: fn(&PromptResponse) -> Option<(RuntimeUsage, bool)>,
     stopping: AtomicBool,
     process: Arc<crate::wire::Process>,
@@ -386,6 +391,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 options: Mutex::new(options),
                 redact: self.redact,
                 reported_usage: A::reported_usage,
+                model_error: A::model_error,
                 stopping: AtomicBool::new(false),
                 process: client.wire.process.clone(),
                 client: Arc::new(Mutex::new(client)),
@@ -628,36 +634,41 @@ async fn run_turn(
             .rejected
             .load(Ordering::Acquire);
     drop(client);
-    let model_error = match &reply {
-        Err(crate::Error::Rpc { error, .. }) => error.data.as_ref().map(|data| &data["modelError"]),
-        _ => None,
-    };
-    let status = model_error.and_then(|model| model["httpStatus"].as_u64());
-    let timed_out = model_error.is_some_and(|model| model["timedOut"] == true);
-    let ((usage, complete), mut outcome) = match &reply {
+    let mut details = serde_json::json!({});
+    let ((usage, complete), mut outcome, message) = match reply {
         Ok(response) => (
-            (session.reported_usage)(response).unwrap_or_default(),
-            crate::prompt_outcome(response, cancelled, policy_rejected),
+            (session.reported_usage)(&response).unwrap_or_default(),
+            crate::prompt_outcome(&response, cancelled, policy_rejected),
+            format!("ACP stop reason: {:?}", response.stop_reason),
         ),
         Err(crate::Error::Rpc { error, .. }) => {
-            let usage = crate::TurnUsage::from_error(error);
-            // Some agents also use the ACP auth-required number for general prompt failures.
-            let code = match status {
-                Some(401 | 403) => "llm_auth",
-                Some(404) => "llm_model",
-                _ => "acp_prompt_failed",
-            };
-            ((usage.counts(), usage.complete), Err(code))
+            let model = error
+                .data
+                .as_ref()
+                .map(session.model_error)
+                .unwrap_or_default();
+            let failure = crate::adapters::prompt_failure(model, &error, session.redact);
+            details = failure.details;
+            (
+                (failure.usage.counts(), failure.usage.complete),
+                Err(failure.code),
+                failure.message,
+            )
         }
-        Err(_) => (Default::default(), Err("acp_prompt_failed")),
+        Err(error) => (
+            Default::default(),
+            Err("acp_prompt_failed"),
+            error.to_string(),
+        ),
     };
+    details["usage_complete"] = complete.into();
     if !complete {
         let _ = events.send(RuntimeEvent::Extension {
             namespace: "acp".into(),
             payload: serde_json::json!({"kind":"usage_observation","status":"incomplete"}),
         });
     }
-    if !settled || (cancelled && reply.is_err()) {
+    if !settled || (cancelled && outcome.is_err()) {
         outcome = Err("operation_result_unknown");
     }
     let trace = Some(updates.trace.finish(outcome.is_ok()));
@@ -670,24 +681,9 @@ async fn run_turn(
         Err(code) => RuntimeEvent::Failed {
             error: RuntimeFailure {
                 code: code.into(),
-                message: match reply {
-                    Ok(reply) => format!("ACP stop reason: {:?}", reply.stop_reason),
-                    Err(crate::Error::Rpc { error, .. }) => {
-                        let code = i32::from(error.code);
-                        let mut message =
-                            format!("ACP error {code}: {}", (session.redact)(error.message));
-                        if let Some(status) = status {
-                            message.push_str(&format!(" (HTTP {status})"));
-                        }
-                        if timed_out {
-                            message.push_str(" (model request timed out)");
-                        }
-                        message
-                    }
-                    Err(error) => error.to_string(),
-                },
+                message,
                 retryable: false,
-                details: serde_json::json!({"usage_complete":complete}),
+                details,
             },
             usage,
             trace,

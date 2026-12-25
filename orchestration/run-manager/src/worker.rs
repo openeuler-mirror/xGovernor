@@ -61,28 +61,39 @@ const STDERR_TAIL_BYTES: usize = 2048;
 
 #[derive(Default)]
 struct StderrTail {
-    bytes: Vec<u8>,
+    text: String,
+    truncated: bool,
 }
 
 impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes.extend(chunk);
+    fn push(&mut self, safe: &str) {
+        self.text.push_str(safe);
+        let mut start = self.text.len().saturating_sub(STDERR_TAIL_BYTES);
+        while !self.text.is_char_boundary(start) {
+            start += 1;
+        }
+        self.text.drain(..start);
+        self.truncated |= start > 0;
     }
 
-    fn diagnostic(&self, secrets: &[String]) -> (String, bool) {
-        let mut text = redact_text(String::from_utf8_lossy(&self.bytes).into_owned(), secrets);
-        let truncated = trim_stderr_tail(&mut text);
-        (text.trim_end().into(), truncated)
+    async fn read(
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+        secrets: &[String],
+    ) -> std::io::Result<Self> {
+        let mut tail = Self::default();
+        let mut redactor = crate::redaction::Stream::default();
+        let mut chunk = [0; 4096];
+        loop {
+            let size = pipe.read(&mut chunk).await?;
+            let (safe, truncated) =
+                redactor.push_bounded(&chunk[..size], secrets, 4 * STDERR_TAIL_BYTES);
+            tail.push(&safe);
+            tail.truncated |= truncated;
+            if size == 0 {
+                return Ok(tail);
+            }
+        }
     }
-}
-
-fn trim_stderr_tail(text: &mut String) -> bool {
-    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text.drain(..start);
-    start > 0
 }
 
 pub(crate) fn configured_secrets(config: &Configuration) -> Vec<String> {
@@ -161,7 +172,7 @@ async fn capture_stderr(
     mut stderr: tokio::process::ChildStderr,
     path: PathBuf,
     secrets: Arc<Vec<String>>,
-    tail: Arc<Mutex<(String, bool)>>,
+    tail: Arc<Mutex<StderrTail>>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     drained: tokio::sync::oneshot::Sender<()>,
 ) -> StderrDiagnostic {
@@ -205,12 +216,7 @@ async fn capture_stderr(
             }
         };
         let safe = redactor.push(&chunk[..count], &secrets, count == 0);
-        {
-            let mut guard = tail.lock().unwrap();
-            guard.0.push_str(&safe);
-            let truncated = trim_stderr_tail(&mut guard.0);
-            guard.1 |= truncated;
-        }
+        tail.lock().unwrap().push(&safe);
         if let Ok(handle) = &mut file {
             match handle.write_all(safe.as_bytes()).await {
                 Ok(()) => diagnostic.bytes += safe.len() as u64,
@@ -381,16 +387,7 @@ pub(crate) async fn execute_claimed(
     let cleanup = worker.cleanup().await;
     let finished = worker
         .ledger(move |manager, id| {
-            manager.finish_execution(id, outcome, cleanup)?;
-            if let Some(recording) = recording {
-                recording.finish(
-                    manager
-                        .result_run(ResultRequest { run_id: id.into() })?
-                        .run
-                        .status,
-                )?;
-            }
-            Ok(())
+            manager.finish_execution(id, outcome, cleanup, recording.as_deref())
         })
         .await;
     if let Some(capture) = worker.stderr_capture.take() {
@@ -864,7 +861,7 @@ impl<'a> Worker<'a> {
         );
         let output = child.stdout.take().ok_or("algorithm stdout unavailable")?;
         let stderr = child.stderr.take().ok_or("algorithm stderr unavailable")?;
-        let tail = Arc::new(Mutex::new((String::new(), false)));
+        let tail = Arc::new(Mutex::new(StderrTail::default()));
         let capture = Arc::clone(&tail);
         let secrets = Arc::clone(&self.manager.secrets);
         let stderr_path = self.directory.join("algorithm.stderr");
@@ -902,7 +899,7 @@ impl<'a> Worker<'a> {
                 let elapsed_ms = launched_at.elapsed().as_millis();
                 let status = child.try_wait();
                 let exit = status.as_ref().ok().and_then(Option::as_ref);
-                let (stderr_tail, stderr_truncated) = tail.lock().unwrap().clone();
+                let tail = tail.lock().unwrap();
                 InitializationTimeout {
                     elapsed_ms,
                     pid,
@@ -912,8 +909,8 @@ impl<'a> Worker<'a> {
                     child_exited: status.as_ref().ok().map(Option::is_some),
                     exit_code: exit.and_then(ExitStatus::code),
                     exit_signal: exit.and_then(ExitStatusExt::signal),
-                    stderr_tail: stderr_tail.trim_end().into(),
-                    stderr_truncated,
+                    stderr_tail: tail.text.trim_end().into(),
+                    stderr_truncated: tail.truncated,
                 }
             })
             .await;
@@ -927,7 +924,7 @@ impl<'a> Worker<'a> {
             && ready.await.is_ok()
         {
             if let Some(detail) =
-                dependency_error(&tail.lock().unwrap().0, &self.config.python_executable)
+                dependency_error(&tail.lock().unwrap().text, &self.config.python_executable)
             {
                 return Err(detail.into());
             }
@@ -1469,48 +1466,39 @@ mod jobs {
             Ok(())
         }
 
-        fn add_usage(total: &mut Usage, usage: &BTreeMap<String, u64>) {
-            total.tokens = total.tokens.saturating_add(
-                usage
-                    .get("total_tokens")
-                    .copied()
-                    .or_else(|| usage.get("tokens").copied())
-                    .or_else(|| usage.get("observed_total_tokens").copied())
-                    .unwrap_or_else(|| {
-                        usage
-                            .get("input_tokens")
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(usage.get("output_tokens").copied().unwrap_or(0))
-                    }),
-            );
-            total.cost_microunits = total
-                .cost_microunits
-                .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
-        }
-
         pub(super) async fn account_job(
             &mut self,
             job: &str,
             usage: &BTreeMap<String, u64>,
             status: &str,
         ) -> Result<bool> {
-            let known = usage.contains_key("total_tokens")
-                || usage.contains_key("tokens")
-                || (usage.contains_key("input_tokens") && usage.contains_key("output_tokens"));
-            let incomplete = usage.contains_key("observed_total_tokens")
-                || (!known && self.resources.turn_jobs.contains(job));
+            let count = |key: &str| usage.get(key).copied();
+            let input = count("input_tokens").max(count("observed_input_tokens"));
+            let output = count("output_tokens").max(count("observed_output_tokens"));
+            let reported = count("total_tokens").max(count("tokens"));
+            let observed = count("observed_total_tokens");
+            let partial = observed.is_some()
+                || usage.contains_key("observed_input_tokens")
+                || usage.contains_key("observed_output_tokens");
+            let known = reported.is_some() || (input.is_some() && output.is_some());
+            let counts = platform_agent_acp::TurnUsage::new(
+                input,
+                output,
+                reported.max(observed),
+                !partial && (known || !self.resources.turn_jobs.contains(job)),
+            );
+            let incomplete = !counts.complete;
             if self.resources.jobs.get(job) == Some(&true) {
                 return Ok(incomplete);
             }
-            let mut delta = Usage {
+            let delta = Usage {
+                tokens: counts.counts().total_tokens,
                 token_usage_incomplete: incomplete,
-                ..Usage::default()
+                cost_microunits: count("cost_microunits").unwrap_or_default(),
             };
-            Self::add_usage(&mut delta, usage);
             let data = json!({"job_id":job, "status":status,
                 "kind":if self.resources.turn_jobs.contains(job) {"agent"} else {"exec"},
-                "input_tokens":usage.get("input_tokens"),"output_tokens":usage.get("output_tokens"),
+                "input_tokens":input,"output_tokens":output,
                 "total_tokens":(!usage.is_empty()).then_some(delta.tokens),"token_usage_incomplete":incomplete,
                 "observed_total_tokens":usage.get("observed_total_tokens"),
                 "cached_tokens":usage.get("cached_tokens").or(usage.get("cache_read_input_tokens")),
@@ -1573,10 +1561,8 @@ mod jobs {
                     .await?;
                 }
                 let (method, call) = match self.poll_job_with_trace(&job).await? {
-                    Some(JobState::Completed(mut value)) => {
+                    Some(JobState::Completed(value)) => {
                         let incomplete = self.account_job(&job, &value.usage, "completed").await?;
-                        value.truncated |=
-                            value.outcome == Some(AgentTurnOutcome::ModelOutputLimit);
                         (
                             "host.job.completed",
                             JobNotification::Completed(JobEvent {
@@ -2313,6 +2299,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_filter_drains_large_stderr_and_keeps_only_a_safe_tail() -> Result<()> {
+        let input = format!(
+            "password={}\n{}\nAuthorization: Bearer private\nfailed",
+            "a".repeat(2_000_000),
+            "详情\n".repeat(20_000)
+        );
+        let tail = StderrTail::read(input.as_bytes(), &[]).await?;
+        assert!(tail.truncated && tail.text.len() <= STDERR_TAIL_BYTES);
+        assert!(tail.text.ends_with("failed") && !tail.text.contains("private"));
+        let line = format!("{}final diagnostic", "x".repeat(100_000));
+        let tail = StderrTail::read(line.as_bytes(), &[]).await?;
+        assert!(tail.truncated && tail.text.ends_with("final diagnostic"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn missing_sqlite_reaches_the_run_failure_without_other_stderr() -> Result<()> {
         let root = tempfile::tempdir()?;
         let python = std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
@@ -2992,6 +2994,57 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
         Ok((directory, manager.run_directory(&id)?))
     }
 
+    #[test]
+    fn recording_limit_keeps_the_task_result_and_last_written_sequence() -> Result<()> {
+        let (_dir, manager, _, id) = patch_fixture();
+        manager.claim(&id)?;
+        let directory = manager.run_directory(&id)?;
+        let tape = RecordingBackend::open(
+            Arc::new(TestBackend::default()),
+            &id,
+            &directory,
+            Some(1024),
+            Arc::default(),
+        )?;
+        for _ in 0..10 {
+            tape.capabilities();
+        }
+        let result = serde_json::from_value(
+            json!({"answer":"ready","summary":"done","stop_reason":"completed","artifacts":[],"limitations":[]}),
+        )?;
+        manager.finish_execution(
+            &id,
+            ExecutionOutcome::Completed(result),
+            CleanupStatus::Complete,
+            Some(&tape),
+        )?;
+        let reply = manager.result_run(ResultRequest { run_id: id.clone() })?;
+        assert_eq!(reply.run.status, RunStatus::Completed);
+        assert!(reply.failure.is_none());
+        assert_eq!(reply.result.unwrap().answer, "ready");
+        let page = manager.status_run(StatusRequest {
+            run_id: id,
+            after_sequence: 0,
+            limit: 100,
+        })?;
+        assert_eq!(page.run, reply.run);
+        let report = page
+            .events
+            .iter()
+            .find_map(|row| match &row.event {
+                EventPayload::Extension { name, data, .. } if name == "execution_recording" => {
+                    Some(data)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let written = std::fs::read_to_string(directory.join("execution-recording.raw.jsonl"))?;
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["reason"], "size_limit");
+        assert_eq!(report["last_sequence"], written.lines().count());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_plugin_diagnostics_stay_redacted_in_records_and_export() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -3031,6 +3084,12 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         manager.export_run(&id, &export, None)?;
         let record: Value = serde_json::from_slice(&std::fs::read(&export)?)?;
         assert_eq!(record["run"]["status"], "failed");
+        assert!(record["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["payload"]["name"] == "execution_recording"
+                && event["payload"]["data"]["complete"] == true));
         assert!(record["failure"]["message"]
             .as_str()
             .unwrap()
@@ -3192,7 +3251,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                     message: "execution failed".into(),
                     result: None,
                 };
-                manager.finish_execution(&run_id, outcome, cleanup.clone())?;
+                manager.finish_execution(&run_id, outcome, cleanup.clone(), None)?;
             }
             let reply = cancel()?;
             let terminal = manager.result_run(ResultRequest { run_id })?;
@@ -3303,7 +3362,18 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 .account_job("missing", &BTreeMap::new(), "completed")
                 .await?
         );
-        assert_eq!(worker.usage.tokens, 17);
+        let contradictory = [
+            ("input_tokens".into(), 10),
+            ("output_tokens".into(), 5),
+            ("total_tokens".into(), 3),
+        ]
+        .into();
+        assert!(
+            worker
+                .account_job("conflict", &contradictory, "failed")
+                .await?
+        );
+        assert_eq!(worker.usage.tokens, 32);
         assert!(worker.usage.token_usage_incomplete);
         let jobs: Vec<Value> = std::fs::read_to_string(worker.directory.join("events.jsonl"))?
             .lines()
@@ -3311,10 +3381,10 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             .filter(|event| event["name"] == "job_usage")
             .map(|event| event["data"].clone())
             .collect();
-        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs.len(), 4);
         assert_eq!(jobs[1]["total_tokens"], 17);
         assert!(jobs[1]["cost_microunits"].is_null());
-        assert_eq!(jobs[2]["run_usage"], json!(worker.usage));
+        assert_eq!(jobs[3]["run_usage"], json!(worker.usage));
         Ok(())
     }
 
@@ -4072,7 +4142,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             "selected_candidate_id":"node", "branch_id":"selected", "official_report":{"resolved":true}});
         let outcome = worker.deliver(selection.clone()).await.unwrap();
         manager
-            .finish_execution(&run_id, outcome, CleanupStatus::Unknown)
+            .finish_execution(&run_id, outcome, CleanupStatus::Unknown, None)
             .unwrap();
         let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
         assert_eq!(terminal.run.status, RunStatus::Failed);
@@ -4177,7 +4247,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 "selected_candidate_id":"node","branch_id":"selected","limitations":["prior"]});
             let outcome = worker.deliver(selection).await.unwrap();
             manager
-                .finish_execution(&run_id, outcome, CleanupStatus::Unknown)
+                .finish_execution(&run_id, outcome, CleanupStatus::Unknown, None)
                 .unwrap();
             let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
             assert_eq!(terminal.run.status, expected_status);

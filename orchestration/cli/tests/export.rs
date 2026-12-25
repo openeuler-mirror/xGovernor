@@ -370,19 +370,60 @@ fn explicit_pending_export_checks_registration_integrity_and_destination(
 }
 
 #[test]
+fn damaged_selection_preserves_the_same_partial_result_in_exports(
+) -> orchestration_run_manager::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (manager, id) = start(root.path())?;
+    let selection = manager.run_directory(&id)?.join("selection.json");
+    fs::write(&selection, r#"{"answer":"verified","limitations":[]}"#)?;
+    manager.finish(
+        &id, RunStatus::Completed, CleanupStatus::Complete,
+        Some(serde_json::from_value(json!({
+            "summary":"checked", "answer":"verified", "stop_reason":"completed",
+            "artifacts":[{"artifact_id":"selection.json","kind":"selection","media_type":"application/json"}],
+            "limitations":[],
+        }))?),
+    )?;
+    fs::write(selection, b"{broken")?;
+    let view = manager.result_run(ResultRequest { run_id: id.clone() })?;
+    let output = root.path().join("record.json");
+    manager.export_run(&id, &output, None)?;
+    let exported: Value = serde_json::from_slice(&fs::read(output)?)?;
+    assert_eq!(exported["failure"]["code"], "artifact_damaged");
+    assert_eq!(exported["failure"], json!(view.failure));
+    assert_eq!(exported["result"], json!(view.result));
+    assert_eq!(exported["result"]["summary"], "checked");
+    assert!(exported["selection"].is_null());
+    Ok(())
+}
+
+#[test]
 fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_manager::Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
 
     let root = tempfile::tempdir()?;
     let (manager, id) = start(&root.path().join("runs"))?;
+    let selection = manager.run_directory(&id)?.join("selection.json");
+    fs::write(
+        &selection,
+        json!({"answer":"verified answer","limitations":[]}).to_string(),
+    )?;
+    manager.account_usage(
+        &id,
+        Usage {
+            tokens: 17,
+            token_usage_incomplete: true,
+            ..Usage::default()
+        },
+    )?;
     manager.finish(
         &id,
         RunStatus::Completed,
         CleanupStatus::Complete,
         Some(serde_json::from_value(json!({
             "summary":"checked", "answer":"verified answer", "stop_reason":"completed",
-            "artifacts":[], "limitations":[],
+            "artifacts":[{"artifact_id":"selection.json","kind":"selection","media_type":"application/json"}], "limitations":[],
         }))?),
     )?;
     let config = root.path().join("config.json");
@@ -403,7 +444,13 @@ fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_m
     let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
     let mut cursor = Value::Null;
     let mut report = Value::Null;
-    for (index, verb) in ["status", "result", "follow"].into_iter().enumerate() {
+    for (index, verb) in ["status", "result", "follow", "result", "follow"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 3 {
+            fs::remove_file(&selection)?;
+        }
         writeln!(
             server.stdin.as_mut().unwrap(),
             "{}",
@@ -428,7 +475,17 @@ fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_m
                 cursor = value["next_sequence"].clone();
             } else {
                 report = reply["content"][0]["text"].clone();
-                assert!(report.as_str().unwrap().contains("verified answer"));
+                let text = report.as_str().unwrap();
+                assert!(text.to_ascii_lowercase().contains("partial"));
+                if selection.exists() {
+                    assert!(text.contains("verified answer"));
+                } else {
+                    assert_eq!(value["failure"]["code"], "artifact_missing");
+                    assert_eq!(value["run"]["status"], "completed");
+                    assert_eq!(value["usage"]["tokens"], 17);
+                    assert_eq!(value["result"]["summary"], "checked");
+                    assert!(text.contains("selection.json"));
+                }
             }
         }
     }

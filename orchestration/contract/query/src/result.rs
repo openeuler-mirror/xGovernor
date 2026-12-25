@@ -55,7 +55,16 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
     }
     let cursor = reply.next_sequence;
     let mut lines = vec![match status {
-        RunStatus::Completed => format!("Finished · Completed · {patch}"),
+        RunStatus::Completed => match &reply.failure {
+            Some(error) => {
+                let mut detail = format!("Task completed · Result incomplete\n{}", error.message);
+                if !matches!(reply.patch_view, PatchView::Unregistered) {
+                    detail.push_str(&format!("\n{patch}"));
+                }
+                detail
+            }
+            None => format!("Finished · Completed · {patch}"),
+        },
         RunStatus::Interrupted if run.patch_application.is_some() => {
             format!("Interrupted: {reason}\n{patch}")
         }
@@ -78,11 +87,23 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
         lines.push(patch);
     }
     lines.push(format!("Cleanup: {:?}", run.cleanup));
+    if reply.usage.token_usage_incomplete {
+        lines.push(format!(
+            "Partial token usage: at least {}",
+            reply.usage.tokens
+        ));
+    }
     let result = reply.result.as_ref();
     fn recorded(text: Option<&str>) -> &str {
         text.filter(|s| !s.is_empty()).unwrap_or("not recorded")
     }
     if status == RunStatus::Completed {
+        if let Some(extra) = result
+            .and_then(|r| reason.strip_prefix(&r.summary))
+            .and_then(|s| s.strip_prefix('\n'))
+        {
+            lines.push(extra.into());
+        }
         lines.push(format!("Goal: {}", reply.goal));
         match result.and_then(|r| r.changed_files.as_deref()) {
             Some([]) => lines.push("Changed files: none".into()),
@@ -117,7 +138,9 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
         retrieval(client, id)
     ));
     let answer = result.map(|r| r.answer.as_str());
-    if status == RunStatus::Completed || answer.is_some_and(|s| !s.is_empty()) {
+    if (status == RunStatus::Completed && reply.failure.is_none())
+        || answer.is_some_and(|s| !s.is_empty())
+    {
         let answer = recorded(answer);
         lines.push(format!("\nSelected agent's final answer:\n{answer}"));
     }

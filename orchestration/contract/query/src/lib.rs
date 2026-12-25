@@ -210,6 +210,17 @@ pub struct StatusPage {
     pub agent: Option<String>,
 }
 
+pub fn recording_line(complete: bool, last_sequence: u64, reason: Option<&str>) -> String {
+    let state = if complete { "complete" } else { "incomplete" };
+    let reason = match reason {
+        Some("size_limit") => ", size limit reached",
+        Some("write_failed") => ", write failed",
+        Some("sync_failed") => ", sync failed",
+        _ => "",
+    };
+    format!("Execution recording: {state} (last sequence {last_sequence}{reason})")
+}
+
 pub fn summary(run: &RunSummary, failure: Option<&Failure>) -> RunSummary {
     let mut run = run.clone();
     if run.status == RunStatus::Failed {
@@ -217,7 +228,13 @@ pub fn summary(run: &RunSummary, failure: Option<&Failure>) -> RunSummary {
             .map(|f| f.message.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&run.summary);
-        run.summary = detail.to_owned();
+        if !run
+            .summary
+            .strip_prefix(detail)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
+        {
+            run.summary = detail.to_owned();
+        }
     }
     run
 }

@@ -426,6 +426,32 @@ impl platform_agent_acp::AcpAgent for OpenCodeAgent {
         Ok(self)
     }
 
+    fn model_error(data: &Value) -> platform_agent_acp::ModelError<'_> {
+        let error = data.get("error").unwrap_or(data);
+        let api = error.get("data").unwrap_or(error);
+        let header = |name: &str| {
+            api["responseHeaders"]
+                .as_object()?
+                .iter()
+                .find_map(|(key, value)| {
+                    if key.eq_ignore_ascii_case(name) {
+                        value.as_str()
+                    } else {
+                        None
+                    }
+                })
+        };
+        platform_agent_acp::ModelError {
+            status: api["statusCode"].as_u64(),
+            timeout: error["name"] == "TimeoutError" || api["timedOut"] == true,
+            request: api["requestId"]
+                .as_str()
+                .or_else(|| header("x-request-id"))
+                .or_else(|| header("request-id")),
+            retryable: api["isRetryable"].as_bool(),
+        }
+    }
+
     fn state_transfer(&self) -> Option<platform_agent_acp::AcpStateTransfer> {
         Some(platform_agent_acp::AcpStateTransfer::Standalone)
     }

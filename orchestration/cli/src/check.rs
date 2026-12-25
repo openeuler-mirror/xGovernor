@@ -168,9 +168,7 @@ pub async fn run(path: &Path) -> Result<()> {
     {
         eprintln!("Warning: install journalctl to locate the viewer address.");
     }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")));
+    let data = data_home(std::env::var_os("XDG_DATA_HOME"), std::env::home_dir());
     if data.is_some_and(|d| !d.join("bash-completion/completions/xg-go").is_file()) {
         eprintln!("Warning: Bash completion missing. Use xg-go help.");
     }
@@ -178,6 +176,23 @@ pub async fn run(path: &Path) -> Result<()> {
         return Err("Fix the reported dependencies and run xg-go check again.".into());
     }
     Ok(())
+}
+
+fn data_home(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    xdg.map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|p| p.join(".local/share")))
+}
+
+#[test]
+fn relative_data_home_uses_the_home_directory() {
+    assert_eq!(
+        data_home(Some("relative".into()), Some("/home/user".into())),
+        Some("/home/user/.local/share".into())
+    );
 }
 
 #[test]
