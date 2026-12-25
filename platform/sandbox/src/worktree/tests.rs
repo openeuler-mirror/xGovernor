@@ -6,6 +6,7 @@ use platform_contracts_operation::{
         filesystem::{
             ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesRequest, WriteMode,
         },
+        path::{ResolveBase, ResolvePathRequest},
         search::{GlobRequest, GrepMode, GrepRequest},
     },
     BackendPath, ExecutionState, OperationError,
@@ -612,6 +613,14 @@ async fn assert_files_busy(backend: &dyn OperationBackend) {
         preferred_name: None,
     };
     let errors = [
+        backend
+            .paths()
+            .resolve_path(ResolvePathRequest {
+                raw_path: path.0.clone(),
+                base: ResolveBase::WorkspaceRoot,
+            })
+            .await
+            .err(),
         files.stat(&path).await.err(),
         files.read_bytes(read).await.err(),
         files.write_bytes(write).await.err(),
@@ -697,6 +706,156 @@ async fn foreground_exit_reaps_detached_process_before_unlocking_files() {
     assert_eq!(file, b"base");
 }
 
+async fn assert_checkpoint_busy(provider: &WorktreeProvider, instance: &ProviderInstance) {
+    let capture = provider
+        .checkpoint(ProviderCheckpointRequest {
+            backend_id: instance.backend_id.clone(),
+            instance_id: instance.instance_id.clone(),
+            reason: ProviderLifecycleReason::UserRequested,
+            correlation: Value::Null,
+        })
+        .await;
+    assert!(matches!(
+        capture,
+        Err(ProviderControlError::UnsupportedCapability { .. })
+    ));
+}
+
+async fn tool<F: std::future::Future>(operation: F) -> F::Output {
+    crate::execution::OPERATION_CONTEXT
+        .scope(
+            platform_contracts_operation::OperationContext {
+                turn_id: "parallel".into(),
+                operation_id: Id::new_v4().to_string(),
+            },
+            operation,
+        )
+        .await
+}
+
+fn shell(command: &str) -> ExecRequest {
+    ExecRequest {
+        shell: Some("/bin/sh".into()),
+        command: command.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn parallel_tools_share_reads_and_order_mutations() {
+    let fixture = Fixture::new();
+    check_parallel_tools(&fixture, fixture.provider()).await;
+}
+
+async fn check_parallel_tools(fixture: &Fixture, provider: WorktreeProvider) {
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let control = backend.execution_control().unwrap();
+    control.begin_turn("parallel").await.unwrap();
+    let path = BackendPath("tracked.txt".into());
+    let run = |cmd| tool(backend.exec().exec(shell(cmd)));
+    let request = ReadBytesRequest { path: path.clone() };
+    let read = || tool(backend.files().read_bytes(request.clone()));
+    let write = tool(backend.files().write_bytes(WriteBytesRequest {
+        path: path.clone(),
+        content: b"written".to_vec(),
+        mode: WriteMode::AtomicOverwrite,
+    }));
+    let first = run("printf first > tracked.txt");
+    let a = read();
+    let b = read();
+    let second = run("cat tracked.txt && printf second > tracked.txt");
+    let last = run("cat tracked.txt");
+    // Submit in order without yielding to the spawned supervisor.
+    tokio::pin!(first, a, b, second, write, last);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert!(futures::poll!(&mut write).is_pending());
+    assert!(futures::poll!(&mut last).is_pending());
+
+    assert_eq!(first.await.unwrap().exit_code, Some(0));
+    // No process lock is held between commands. The readers still have priority.
+    assert_checkpoint_busy(&provider, &instance).await;
+    let delete = ProviderDeleteRequest {
+        backend_id: instance.backend_id.clone(),
+        instance_id: Some(instance.instance_id.clone()),
+        snapshot_id: None,
+        reason: ProviderLifecycleReason::Release,
+        correlation: Value::Null,
+    };
+    assert!(matches!(
+        provider.delete(delete.clone()).await,
+        Err(ProviderControlError::Conflict { .. })
+    ));
+    let shared = tokio::time::timeout(Duration::from_secs(2), b)
+        .await
+        .unwrap();
+    assert_eq!(shared.unwrap(), b"first");
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(a.await.unwrap(), b"first");
+    let result = second.await.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.stdout, b"first");
+    write.await.unwrap();
+    let result = last.await.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.stdout, b"written");
+    control.finish_turn("parallel").await.unwrap();
+    make_snapshot(&provider, &instance).await;
+    assert!(provider.delete(delete).await.unwrap().deleted);
+}
+
+#[tokio::test]
+async fn closing_admission_interrupts_queued_tools_before_command_cleanup() {
+    for action in ["block", "cancel", "finish", "shutdown"] {
+        let fixture = Fixture::new();
+        let provider = fixture.provider();
+        let instance = provider.create(fixture.create_request()).await.unwrap();
+        let backend = provider.attach(&instance).await.unwrap();
+        let control = backend.execution_control().unwrap();
+        control.begin_turn("parallel").await.unwrap();
+        let active = tool(backend.exec().exec(shell("true")));
+        let queued = tool(backend.exec().exec(shell("touch unexpected")));
+        let read = tool(backend.files().read_bytes(ReadBytesRequest {
+            path: BackendPath("tracked.txt".into()),
+        }));
+        tokio::pin!(active, queued, read);
+        assert!(futures::poll!(&mut active).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert!(futures::poll!(&mut read).is_pending());
+
+        let close = async {
+            match action {
+                "block" => control.block_turn("parallel"),
+                "cancel" => control.cancel_turn("parallel").await,
+                "finish" => control.finish_turn("parallel").await,
+                _ => backend.shutdown().await,
+            }
+        };
+        tokio::pin!(close);
+        let closing = futures::poll!(&mut close);
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            futures::poll!(&mut read),
+            std::task::Poll::Ready(Err(_))
+        ));
+        match closing {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => close.await.unwrap(),
+        }
+        let _ = active.await;
+        assert!(!workspace(&instance).join("unexpected").exists());
+    }
+}
+
 #[tokio::test]
 async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
     let fixture = Fixture::new();
@@ -744,20 +903,22 @@ async fn check_cancellation(fixture: &Fixture, provider: WorktreeProvider) {
             .await
     });
     wait_detached(&worktree).await;
-    let other = fixture.provider().attach(&instance).await.unwrap();
-    assert_files_busy(other.as_ref()).await;
-    let capture = provider
-        .checkpoint(ProviderCheckpointRequest {
-            backend_id: instance.backend_id.clone(),
-            instance_id: instance.instance_id.clone(),
-            reason: ProviderLifecycleReason::UserRequested,
-            correlation: Value::Null,
-        })
-        .await;
-    assert!(matches!(
-        capture,
-        Err(ProviderControlError::UnsupportedCapability { .. })
-    ));
+    let independent = fixture.provider();
+    let other = independent.attach(&instance).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_checkpoint_busy(&independent, &instance).await;
+        assert_files_busy(other.as_ref()).await;
+        assert!(matches!(
+            other.exec().exec(shell("true")).await,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            })
+        ));
+    })
+    .await
+    .unwrap();
+    assert_checkpoint_busy(&provider, &instance).await;
     control.cancel_turn("running").await.unwrap();
     assert_eq!(
         command.await.unwrap().unwrap().exit_code,
@@ -774,6 +935,13 @@ mod bwrap {
 
     fn open(fixture: &Fixture) -> WorktreeProvider {
         WorktreeProvider::open(fixture.config.clone(), WorktreeIsolation::Bwrap, &[]).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn parallel_tools_share_reads_and_order_mutations() {
+        let fixture = Fixture::new();
+        check_parallel_tools(&fixture, open(&fixture)).await;
     }
 
     #[tokio::test]
