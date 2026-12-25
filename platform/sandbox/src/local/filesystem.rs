@@ -1,6 +1,4 @@
-use crate::local::backend::{
-    file_name_string, io_error_for_path, system_time_millis, LocalBackendState,
-};
+use crate::local::backend::{io_error_for_path, system_time_millis, LocalBackendState};
 use async_trait::async_trait;
 use platform_contracts_operation::{
     capability::{
@@ -12,7 +10,7 @@ use platform_contracts_operation::{
     },
     BackendPath, OperationError, PathStat,
 };
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +22,37 @@ pub(crate) struct LocalFileSystem {
 impl LocalFileSystem {
     pub(crate) fn new(state: Arc<LocalBackendState>) -> Self {
         Self { _state: state }
+    }
+
+    // Resolve the final link before choosing the directory for an atomic replacement.
+    fn file_target(
+        &self,
+        mut host: PathBuf,
+    ) -> Result<(PathBuf, Option<Metadata>), OperationError> {
+        let meta = match host.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                let in_workspace = host.starts_with(&self._state.workspace_root_host);
+                host = host
+                    .canonicalize()
+                    .map_err(|e| io_error_for_path(&host, e))?;
+                if in_workspace && !host.starts_with(&self._state.workspace_root_host) {
+                    return Err(OperationError::PermissionDenied {
+                        path: host.display().to_string(),
+                    });
+                }
+                host.symlink_metadata()
+                    .map_err(|e| io_error_for_path(&host, e))?
+            }
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((host, None)),
+            Err(e) => return Err(io_error_for_path(&host, e)),
+        };
+        if !meta.is_file() {
+            return Err(OperationError::NotFile {
+                path: host.display().to_string(),
+            });
+        }
+        Ok((host, Some(meta)))
     }
 }
 
@@ -40,7 +69,7 @@ impl OperationFileSystem for LocalFileSystem {
         self._state
             .policy
             .check_read(host_path.as_path(), "file_read")?;
-        self._state.ensure_file(host_path.as_path())?;
+        let (host_path, _) = self.file_target(host_path)?;
         std::fs::read(host_path.as_path())
             .map_err(|error| io_error_for_path(host_path.as_path(), error))
     }
@@ -53,6 +82,7 @@ impl OperationFileSystem for LocalFileSystem {
         self._state
             .policy
             .check_write(host_path.as_path(), "file_write")?;
+        let (host_path, existing) = self.file_target(host_path)?;
         let parent = host_path
             .parent()
             .ok_or_else(|| OperationError::InvalidPath {
@@ -63,7 +93,6 @@ impl OperationFileSystem for LocalFileSystem {
             })?;
         self._state.policy.check_write(parent, "file_write")?;
         self._state.ensure_directory(parent)?;
-        let existed = host_path.exists();
 
         match request.mode {
             WriteMode::Create => {
@@ -90,27 +119,13 @@ impl OperationFileSystem for LocalFileSystem {
                     })?;
             }
             WriteMode::AtomicOverwrite => {
-                let temp_path = atomic_write_temp_path(parent, host_path.as_path())?;
-                self._state
-                    .policy
-                    .check_write(temp_path.as_path(), "file_write")?;
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(temp_path.as_path())
-                    .map_err(|error| io_error_for_path(temp_path.as_path(), error))?;
-                file.write_all(request.content.as_slice())
-                    .map_err(|error| OperationError::Transport {
-                        message: format!("{}: {error}", temp_path.display()),
-                    })?;
-                std::fs::rename(temp_path.as_path(), host_path.as_path())
-                    .map_err(|error| io_error_for_path(host_path.as_path(), error))?;
+                atomic_write(parent, &host_path, existing.as_ref(), &request.content)?;
             }
         }
 
         Ok(WriteBytesOutcome {
             path: request.path,
-            created: !existed,
+            created: existing.is_none(),
         })
     }
 
@@ -160,9 +175,32 @@ impl OperationFileSystem for LocalFileSystem {
     }
 }
 
-fn atomic_write_temp_path(parent: &Path, destination: &Path) -> Result<PathBuf, OperationError> {
-    let name = file_name_string(destination)?;
-    temp_entry_path(parent, format!(".{name}.atomic-").as_str(), ".tmp")
+fn atomic_write(
+    parent: &Path,
+    host_path: &Path,
+    existing: Option<&Metadata>,
+    content: &[u8],
+) -> Result<(), OperationError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".atomic-");
+    #[cfg(unix)]
+    if existing.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder
+        .tempfile_in(parent)
+        .map_err(|e| io_error_for_path(parent, e))?;
+    file.write_all(content)
+        .map_err(|e| io_error_for_path(file.path(), e))?;
+    if let Some(meta) = existing {
+        file.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(|e| io_error_for_path(file.path(), e))?;
+    }
+    file.persist(host_path)
+        .map_err(|e| io_error_for_path(host_path, e.error))?;
+    Ok(())
 }
 
 fn temp_entry_path(parent: &Path, prefix: &str, suffix: &str) -> Result<PathBuf, OperationError> {
@@ -213,6 +251,50 @@ mod tests {
                 false,
             ),
         }))
+    }
+
+    #[test]
+    fn failed_replacement_leaves_no_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("destination");
+        std::fs::create_dir(&path).unwrap();
+        assert!(atomic_write(root.path(), &path, None, b"data").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_follows_an_outside_link_after_a_policy_grant() {
+        use platform_contracts_operation::{SandboxPermissionGrantRequest, SandboxPermissionScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fs = filesystem(&root);
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let request = WriteBytesRequest {
+            path: BackendPath(link.display().to_string()),
+            content: b"new".to_vec(),
+            mode: WriteMode::AtomicOverwrite,
+        };
+        let Err(OperationError::SandboxPolicyDenied { denial }) =
+            fs.write_bytes(request.clone()).await
+        else {
+            panic!("expected a policy denial before the grant");
+        };
+        fs._state
+            .policy
+            .grant(SandboxPermissionGrantRequest {
+                denial,
+                scope: SandboxPermissionScope::Once,
+            })
+            .unwrap();
+        fs.write_bytes(request).await.unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(target).unwrap(), b"new");
     }
 
     #[test]

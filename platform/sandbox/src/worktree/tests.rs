@@ -511,6 +511,80 @@ async fn open_host_rejects_offline_before_creating_a_worktree() {
 }
 
 #[tokio::test]
+async fn atomic_edit_follows_workspace_link_and_preserves_script_mode() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let branch = workspace(&instance);
+    let target = branch.join("tracked.txt");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o751)).unwrap();
+    fs::create_dir(branch.join("bin")).unwrap();
+    let link = branch.join("bin/run");
+    symlink("../tracked.txt", &link).unwrap();
+    let path = BackendPath("bin/run".into());
+    let files = backend.files();
+    let mut content = files
+        .read_bytes(ReadBytesRequest { path: path.clone() })
+        .await
+        .unwrap();
+    content.extend_from_slice(b"-edited");
+    let outcome = files
+        .write_bytes(WriteBytesRequest {
+            path,
+            content,
+            mode: WriteMode::AtomicOverwrite,
+        })
+        .await
+        .unwrap();
+    assert!(!outcome.created);
+    assert_eq!(Path::new(&outcome.path.0), link);
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("../tracked.txt"));
+    assert_eq!(fs::read(&target).unwrap(), b"base-edited");
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+}
+
+#[tokio::test]
+async fn file_operations_reject_outside_and_dangling_links() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let branch = workspace(&instance);
+    let outside = fixture.config.source_repository.join("tracked.txt");
+    symlink(&outside, branch.join("outside")).unwrap();
+    symlink("missing", branch.join("dangling")).unwrap();
+    let files = backend.files();
+    for name in ["outside", "dangling"] {
+        let path = BackendPath(name.into());
+        assert!(files
+            .read_bytes(ReadBytesRequest { path: path.clone() })
+            .await
+            .is_err());
+        for mode in [WriteMode::AtomicOverwrite, WriteMode::Overwrite] {
+            assert!(files
+                .write_bytes(WriteBytesRequest {
+                    path: path.clone(),
+                    content: b"edited".to_vec(),
+                    mode,
+                })
+                .await
+                .is_err());
+        }
+        assert!(branch.join(name).is_symlink());
+    }
+    assert_eq!(fs::read(outside).unwrap(), b"base");
+    assert!(!branch.join("missing").exists());
+}
+
+#[tokio::test]
 async fn delayed_export_rechecks_links_and_excludes_commands_through_the_last_reader() {
     use tokio::io::AsyncReadExt;
 
