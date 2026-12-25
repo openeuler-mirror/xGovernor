@@ -2,13 +2,15 @@
 """Install the dsh xg-go MCP patch and Skill alongside user configuration."""
 
 import json
-import os
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from install_support import APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
+from install_support import (  # noqa: E402,F401
+    APPENDED_COMMAND, Installation, STATE, launch_args, launch_command, read, render_commands,
+    render_skill, run_cli, serialized,
+)
 
 SKILL = HERE.parents[1] / "skills/xg-go/SKILL.md"
 BEGIN = "# BEGIN xg-go\n"
@@ -37,11 +39,10 @@ def _appendable(patch: str) -> str:
     return patch if not patch or patch.endswith("\n") else patch + "\n"
 
 
-def install(config_dir: Path | None = None, *, config: Path | None = None,
+@serialized("dsh")
+def install(root: Path, *, config: Path | None = None,
             uninstall=False, algorithms: tuple[str, ...] = (),
             rollback=None, executable: Path | None = None) -> None:
-    default = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
-    root = (config_dir or default).expanduser().absolute()
     registration = root / "cordis.patch.yml"
     if executable is not None:
         binding = f"        command: {json.dumps(str(executable))}".encode()

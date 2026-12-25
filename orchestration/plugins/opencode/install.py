@@ -2,13 +2,15 @@
 """Install or uninstall the xg-go plugin for OpenCode."""
 
 import json
-import os
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from install_support import algorithm_catalog, Installation, STATE, command_file, launch_args, launch_command, read, render_commands, render_skill, run_cli  # noqa: E402,F401
+from install_support import (  # noqa: E402,F401
+    algorithm_catalog, Installation, STATE, command_file, launch_args, launch_command, read,
+    render_commands, render_skill, run_cli, serialized,
+)
 
 COMMAND = "commands/xg-go.md"
 PANEL = "plugins/xg-go-view/tui.tsx"
@@ -27,11 +29,10 @@ def _bound_to(plugin, executable):
     return any(line.startswith(binding) for line in (plugin or b"").splitlines())
 
 
-def install(config_dir: Path | None = None, *, config: Path | None = None,
+@serialized("opencode")
+def install(root: Path, *, config: Path | None = None,
             uninstall=False, algorithms: tuple[str, ...] = (),
             rollback=None, executable: Path | None = None) -> None:
-    default = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode"
-    root = (config_dir or default).expanduser().absolute()
     plugin = root / "plugins/xg-go.js"
     if executable is not None and not _bound_to(read(plugin), executable):
         return

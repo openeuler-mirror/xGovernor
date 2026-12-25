@@ -1,4 +1,5 @@
 """Tests for the native bundle installer."""
+import fcntl
 import json
 import os
 import shlex
@@ -340,12 +341,97 @@ def install(**options):
             self.assertTrue(plugin.exists() and patch_file.exists())
             self.assertIn("xg-go", json.loads(servers.read_bytes())["mcpServers"])
 
-            subprocess.run([sys.executable, manifest.parent / "uninstall.py", "--uninstall"],
-                           check=True, env=env, capture_output=True)
+            lock = manifest.parent / "opencode/auth.lock"
+            self.assertTrue(lock.is_file())
+            db = Path(env["HOME"]) / ".xgovernor/xgovernor.db"
+            db.parent.mkdir()
+            db.write_text("runs")
+            result = subprocess.run([sys.executable, manifest.parent / "uninstall.py", "--uninstall"],
+                                    check=True, env=env, capture_output=True, text=True)
+            self.assertFalse(lock.parent.exists())
+            self.assertEqual(db.read_text(), "runs")
+            for path in (db, servers.parent, plugin.parent):
+                self.assertIn(str(path), result.stdout)
             self.assertEqual(servers.read_bytes(), original)
             self.assertEqual(other.read_text(), "keep")
             for path in (plugin, patch_file, manifest, *private_dirs):
                 self.assertFalse(path.exists(), path)
+
+    def test_uninstall_reports_legacy_items_and_busy_account_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            publish, command, env, _, manifest = self.release_fixture(root)
+            env.update(XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
+                       XGOVERNOR_DATA_DIR=str(root / "ledger"))
+            home = Path(env["HOME"])
+            opencode = root / "config/opencode"
+            existing = (opencode / "plugins/xg-go-view", opencode / "skills/xg-go",
+                        home / ".xiaoo/skills/xg-go")
+            for path in existing:
+                path.mkdir(parents=True)
+            log = home / ".xgovernor/xiaoo-acp.log"
+            db = root / "ledger/xgovernor.db"
+            for path in (log, db):
+                path.parent.mkdir()
+                path.write_text("keep")
+            publish("a")
+            subprocess.run([*command[:-1], "--agent", "opencode"], check=True, env=env, capture_output=True)
+            lock = root / "data/xg-go/opencode/auth.lock"
+            with lock.open() as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                result = subprocess.run([sys.executable, manifest.parent / "uninstall.py", "--uninstall"],
+                                        check=True, env=env, capture_output=True, text=True, timeout=30)
+                self.assertTrue(os.path.samestat(os.fstat(held.fileno()), lock.stat()))
+            for path in (*existing, log, db, lock):
+                self.assertIn(str(path), result.stdout)
+                self.assertTrue(path.exists())
+            self.assertTrue(all(not any(path.iterdir()) for path in existing))
+            self.assertEqual(log.read_text(), "keep")
+            self.assertEqual(db.read_text(), "keep")
+
+    def test_relative_xdg_roots_fall_back_and_unowned_lock_is_kept(self):
+        import setup
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, HOME=directory, XDG_CONFIG_HOME="relative", XDG_DATA_HOME="relative",
+        ):
+            home = Path(directory)
+            self.assertEqual(install.config_home(), home.resolve() / ".config")
+            override = home.resolve() / "other"
+            self.assertEqual(install.account_lock_path({"HOME": str(override)}),
+                             override / ".local/share/xg-go/opencode/auth.lock")
+            lock = home.resolve() / ".local/share/xg-go/opencode/auth.lock"
+            lock.parent.mkdir(parents=True)
+            lock.touch()
+            with setup.opencode_account_lock(os.environ):
+                with lock.open() as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            retained = {}
+            install.clean_account_lock(setup.XG_GO.parents[1], retained)
+            self.assertEqual(lock.read_bytes(), b"")
+            self.assertIn(lock, retained)
+
+    def test_removal_stays_in_verified_parent_during_symlink_swap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            parent = root / "installed"
+            foreign = root / "foreign"
+            for folder in (parent, foreign):
+                folder.mkdir()
+                (folder / "item").write_text(folder.name)
+            path = parent / "item"
+            unlink = os.unlink
+
+            def swap(*args, **kwargs):
+                parent.rename(root / "moved")
+                parent.symlink_to(foreign)
+                unlink(*args, **kwargs)
+
+            with patch.object(os, "unlink", side_effect=swap):
+                install.remove_file(path, path.stat())
+            self.assertEqual((foreign / "item").read_text(), "foreign")
+            self.assertFalse((root / "moved/item").exists())
+            with self.assertRaises((OSError, ValueError)):
+                install.remove_file(path, path.stat())
 
     def test_upgrade_preserves_configuration_and_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -454,6 +540,44 @@ os.replace = fail_publish
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"mcp.json", result.stderr)
         self.check_restored(before, env)
+
+    def test_removed_registration_does_not_break_package_rollback(self):
+        root, publish, command, env, config, _ = self.upgrade_fixture()
+        registration = config.parents[1] / "xiaoo/mcp.json"
+        registration.parent.mkdir()
+        before = self.snapshot(env)
+        registration.write_text("{}")
+        with (root / "xg-go/plugins/install_support.py").open("a") as script:
+            script.write("""
+replace = _replace
+def _replace(path, data, **options):
+    if path.name == "mcp.json":
+        path.unlink()
+    replace(path, data, **options)
+""")
+        publish("b")
+        result = subprocess.run(command[:-1], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(registration.exists())
+        self.check_restored(before, env)
+
+    def test_setup_conflict_preserves_user_save_through_package_rollback(self):
+        root, publish, command, env, config, manifest = self.upgrade_fixture()
+        before = manifest.read_bytes()
+        with (root / "xg-go/plugins/install_support.py").open("a") as script:
+            script.write("""
+replace = _replace
+def _replace(path, data, **options):
+    if path.name == "config.json":
+        path.write_text('{"user": true}')
+    replace(path, data, **options)
+""")
+        publish("b")
+        result = subprocess.run([*command[:-1], "--agent", "xiaoo"], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(os.fsencode(config), result.stderr)
+        self.assertEqual(json.loads(config.read_bytes()), {"user": True})
+        self.assertEqual(manifest.read_bytes(), before)
 
     def test_configuration_write_failure_restores_plugins_and_settings(self):
         root, publish, command, env, _, _ = self.upgrade_fixture()
