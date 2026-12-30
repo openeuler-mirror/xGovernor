@@ -1443,6 +1443,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix 1.1.4",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",

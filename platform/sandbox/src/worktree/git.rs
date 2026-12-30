@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use super::environment::{EnvironmentEntry, EnvironmentRoots};
+use super::environment::{Checkout, EnvironmentEntry, EnvironmentRoots};
 use super::{conflict, failure, invalid, io, Id, Result, SourceIndex};
 
 fn command(directory: &Path) -> Command {
@@ -351,26 +351,23 @@ impl Repository {
 
     // Empty or ignored paths may disappear from the snapshot. A changed
     // checkout symlink could also redirect the saved environment on restore.
-    pub fn verify_link_paths(
-        &self,
-        commit: &str,
-        mut paths: BTreeMap<PathBuf, EnvironmentEntry>,
-    ) -> Result<()> {
+    pub fn verify_link_paths(&self, commit: &str, mut paths: Checkout) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
         let tree = checked(command(&self.directory), &["ls-tree", "-rtz", commit])?;
         for (header, path) in staged_paths(&tree) {
-            let Some(entry) = paths.remove(path) else {
+            let Some((entry, location)) = paths.remove(path) else {
                 continue;
             };
             let matches = match entry {
-                EnvironmentEntry::Directory => header.starts_with(b"040000 "),
-                EnvironmentEntry::File { .. } => header.starts_with(b"100"),
-                EnvironmentEntry::Symlink(target) => {
+                None => true,
+                Some(EnvironmentEntry::Directory) => header.starts_with(b"040000 "),
+                Some(EnvironmentEntry::File { .. }) => header.starts_with(b"100"),
+                Some(EnvironmentEntry::Symlink(target)) => {
                     let oid = header
                         .strip_prefix(b"120000 blob ")
-                        .ok_or_else(|| invalid("expected checkout symlink"))?;
+                        .ok_or_else(|| invalid(format!("{location}: expected checkout symlink")))?;
                     checked(
                         command(&self.directory),
                         &["cat-file", "blob", std::str::from_utf8(oid).map_err(io)?],
@@ -378,15 +375,15 @@ impl Repository {
                 }
             };
             if !matches {
-                return Err(invalid(
-                    "environment symlink depends on a changed checkout path",
-                ));
+                return Err(invalid(format!(
+                    "{location}: environment symlink depends on a changed checkout path"
+                )));
             }
         }
-        if !paths.is_empty() {
-            return Err(invalid(
-                "environment symlink depends on an unsaved checkout path",
-            ));
+        if let Some((_, location)) = paths.values().next() {
+            return Err(invalid(format!(
+                "{location}: environment symlink depends on an unsaved checkout path"
+            )));
         }
         Ok(())
     }

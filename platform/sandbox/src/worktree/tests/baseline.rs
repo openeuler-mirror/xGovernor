@@ -225,7 +225,7 @@ async fn source_import_and_checkpoint_never_store_installed_blobs() {
 }
 
 #[tokio::test]
-async fn restore_rejects_redirected_ancestors_before_writing_assets() {
+async fn checkpoint_rejects_redirected_environment_ancestors() {
     let fixture = checkout();
     let provider = fixture.provider();
     let first = provider
@@ -236,11 +236,13 @@ async fn restore_rejects_redirected_ancestors_before_writing_assets() {
     let app = workspace(&first).join("app");
     fs::remove_dir_all(&app).unwrap();
     symlink(outside.path(), app).unwrap();
-    let snapshot = make_snapshot(&provider, &first).await;
-    assert!(provider
-        .load(load_request(&snapshot, "redirected"))
+    let err = provider
+        .checkpoint(super::delta::checkpoint(&first))
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("redirected environment root ancestor"));
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     assert_eq!(provider.list_instances().await.unwrap().len(), 1);
 }

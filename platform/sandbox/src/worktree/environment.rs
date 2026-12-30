@@ -1,8 +1,9 @@
 //! Admission of explicitly selected, ignored directories in a source checkout.
 
-use super::{git::source_command, invalid, io, Result};
-use platform_workspace_paths::sensitive_environment;
+use super::{git::source_command, invalid, io, isolation::Bwrap, ProviderControlError, Result};
+use platform_workspace_paths::{environment_content, sensitive_environment};
 use rustix::fs::{openat, readlinkat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -18,6 +19,10 @@ mod links;
 
 pub(super) use baseline::Baseline;
 pub(super) use delta::remove_delta;
+
+// The originating link supplies safe diagnostics for a failed Git check.
+// Missing entries are only used to prove a deletion against the original tree.
+pub(super) type Checkout = BTreeMap<PathBuf, (Option<EnvironmentEntry>, String)>;
 
 /// Limits count regular files and link targets, across all declared roots.
 #[derive(Default, Clone, Copy)]
@@ -35,6 +40,53 @@ pub struct EnvironmentRoots(BTreeSet<PathBuf>);
 pub(super) struct CapturePolicy<'a> {
     pub protected: &'a [PathBuf],
     pub secrets: &'a [String],
+    pub bwrap: Option<&'a Bwrap>,
+}
+
+// Path components are untrusted and may themselves contain credentials.
+// Retain common structural names and a stable SHA-256 prefix for the rest.
+fn label(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return ".".into();
+    }
+    path.iter()
+        .map(|part| match part.to_str() {
+            Some(
+                name @ ("node_modules" | ".pnpm" | ".bin" | ".venv" | "bin" | "packages"
+                | "credentials" | ".env" | ".env.example" | ".env.sample" | ".env.template"),
+            ) => name.to_owned(),
+            _ => format!(
+                "#{}",
+                &format!("{:x}", Sha256::digest(part.as_bytes()))[..12]
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn location(root: &Path, path: &Path) -> String {
+    format!(
+        "environment root={} relative={}",
+        label(root),
+        label(path.strip_prefix(root).unwrap_or(path))
+    )
+}
+
+fn at<'a>(
+    root: &'a Path,
+    path: &'a Path,
+) -> impl FnOnce(ProviderControlError) -> ProviderControlError + 'a {
+    move |mut error| {
+        let prefix = location(root, path);
+        match &mut error {
+            ProviderControlError::InvalidRequest { message }
+            | ProviderControlError::Transport { message } => {
+                *message = format!("{prefix}: {message}");
+            }
+            _ => {}
+        }
+        error
+    }
 }
 
 struct ProtectedFiles(BTreeSet<(u64, u64)>);
@@ -56,9 +108,11 @@ impl EnvironmentRoots {
         for path in paths {
             let resolved = super::isolation::protected_directory(path)?;
             for root in &self.0 {
-                let root = workspace.join(root);
-                if super::overlaps(&root, path) || super::overlaps(&root, &resolved) {
-                    return Err(invalid("environment overlaps a protected host path"));
+                let absolute = workspace.join(root);
+                if super::overlaps(&absolute, path) || super::overlaps(&absolute, &resolved) {
+                    return Err(at(root, root)(invalid(
+                        "environment overlaps a protected host path",
+                    )));
                 }
             }
             match path.metadata() {
@@ -70,6 +124,21 @@ impl EnvironmentRoots {
             }
         }
         Ok(ProtectedFiles(identities))
+    }
+
+    fn root_of<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.ancestors().find(|p| self.contains(p))
+    }
+
+    fn location(&self, path: &Path) -> String {
+        location(self.root_of(path).unwrap_or(path), path)
+    }
+
+    fn context<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl FnOnce(ProviderControlError) -> ProviderControlError + 'a {
+        move |error| at(self.root_of(path).unwrap_or(path), path)(error)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -140,12 +209,15 @@ enum RootLocation {
     Present(File),
     Absent,
     BlockedByFile,
-    Redirected,
 }
 
 // A missing or replaced ancestor hides the root. Never follow a link
 // in its place, even to determine whether the old assets still exist.
 fn locate_root(workspace: &Path, root: &Path) -> Result<RootLocation> {
+    locate(workspace, root).map_err(at(root, root))
+}
+
+fn locate(workspace: &Path, root: &Path) -> Result<RootLocation> {
     let mut parent = directory(rustix::fs::CWD, workspace)?;
     let mut parts = root.iter().peekable();
     while let Some(name) = parts.next() {
@@ -161,7 +233,7 @@ fn locate_root(workspace: &Path, root: &Path) -> Result<RootLocation> {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => return Ok(RootLocation::BlockedByFile),
             FileType::Directory => parent = directory(&parent, Path::new(name))?,
-            _ => return Ok(RootLocation::Redirected),
+            _ => return Err(invalid("redirected environment root ancestor")),
         }
     }
     Err(invalid("empty environment root"))
@@ -178,6 +250,14 @@ pub enum EnvironmentEntry {
 pub struct AdmittedEnvironment {
     pub roots: EnvironmentRoots,
     pub entries: BTreeMap<PathBuf, EnvironmentEntry>,
+}
+
+fn check_entry(path: &Path, kind: FileType) -> Result<()> {
+    if kind == FileType::RegularFile && path.to_str().and_then(environment_content).is_some() {
+        // The parent directories have already passed their own path checks.
+        return Ok(());
+    }
+    check_path(path, kind.is_dir())
 }
 
 fn check_path(path: &Path, directory: bool) -> Result<()> {
@@ -213,9 +293,9 @@ pub fn validate_roots(paths: &[String]) -> Result<EnvironmentRoots> {
             || path.as_bytes().get(1) == Some(&b':')
             || path.split('/').any(|p| matches!(p, "" | "." | ".."))
         {
-            return Err(invalid(
+            return Err(at(Path::new(path), Path::new(""))(invalid(
                 "expected normalized repository-relative environment directory",
-            ));
+            )));
         }
         let path = Path::new(path);
         // Git may read control files without an explicit pathspec, including
@@ -224,20 +304,21 @@ pub fn validate_roots(paths: &[String]) -> Result<EnvironmentRoots> {
             let name = name.to_string_lossy();
             name.eq_ignore_ascii_case(".gitignore") || name.eq_ignore_ascii_case(".gitattributes")
         }) {
-            return Err(invalid("environment root conflicts with Git control file"));
+            return Err(at(path, path)(invalid(
+                "environment root conflicts with Git control file",
+            )));
         }
         for prefix in path.ancestors().take_while(|p| p.parent().is_some()) {
-            check_path(prefix, true)?;
+            check_path(prefix, true).map_err(at(path, prefix))?;
         }
         if !roots.insert(path.to_owned()) {
-            return Err(invalid("duplicate environment root"));
+            return Err(at(path, path)(invalid("duplicate environment root")));
         }
     }
-    if roots
-        .iter()
-        .any(|root| root.ancestors().skip(1).any(|p| roots.contains(p)))
-    {
-        return Err(invalid("overlapping environment roots"));
+    for root in &roots {
+        if let Some(parent) = root.ancestors().skip(1).find(|p| roots.contains(*p)) {
+            return Err(at(parent, root)(invalid("overlapping environment roots")));
+        }
     }
     Ok(EnvironmentRoots(roots))
 }
@@ -366,6 +447,7 @@ pub fn admit_environment(
         limits,
         known_secrets,
         None,
+        None,
     )
 }
 
@@ -375,6 +457,7 @@ fn enumerate(
     limits: EnvironmentLimits,
     known_secrets: &[String],
     mut capture: Option<&mut baseline::Capture>,
+    bwrap: Option<&Bwrap>,
 ) -> Result<AdmittedEnvironment> {
     let mut entries = BTreeMap::new();
     let mut budget = Budget {
@@ -384,13 +467,15 @@ fn enumerate(
     let mut scanner = content::Scanner::new(known_secrets);
     let anchor = directory(rustix::fs::CWD, workspace)?;
     for root in &roots.0 {
-        let dir = source_directory(&anchor, root)?;
-        check_git(workspace, root)?;
+        let dir = source_directory(&anchor, root).map_err(at(root, root))?;
+        check_git(workspace, root).map_err(at(root, root))?;
         if let Some(capture) = &mut capture {
-            capture.directory(root, &rustix::fs::fstat(&dir).map_err(super::io)?)?;
+            capture
+                .directory(root, &rustix::fs::fstat(&dir).map_err(super::io)?)
+                .map_err(at(root, root))?;
         }
         entries.insert(root.clone(), EnvironmentEntry::Directory);
-        let unreadable = |_| invalid("cannot enumerate environment directory");
+        let unreadable = |_| at(root, root)(invalid("cannot enumerate environment directory"));
         let mut pending = vec![(root.clone(), Dir::new(dir).map_err(unreadable)?)];
         while let Some((parent, stream)) = pending.last_mut() {
             let Some(entry) = stream.next() else {
@@ -407,52 +492,59 @@ fn enumerate(
                 continue;
             }
             let path = parent.join(name);
-            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(unreadable)?;
-            let file_type = FileType::from_raw_mode(stat.st_mode);
-            check_path(&path, file_type.is_dir())?;
-            let kind = match file_type {
-                FileType::Directory => {
-                    let child = directory(dir, Path::new(name))?;
-                    check_repository_boundary(&child)?;
-                    if let Some(capture) = &mut capture {
-                        capture.directory(&path, &stat)?;
+            let mut child_dir = None;
+            let kind = (|| -> Result<_> {
+                let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                check_entry(&path, file_type)?;
+                Ok(match file_type {
+                    FileType::Directory => {
+                        let child = directory(dir, Path::new(name))?;
+                        check_repository_boundary(&child)?;
+                        if let Some(capture) = &mut capture {
+                            capture.directory(&path, &stat)?;
+                        }
+                        child_dir = Some(Dir::new(child).map_err(io)?);
+                        EnvironmentEntry::Directory
                     }
-                    pending.push((path.clone(), Dir::new(child).map_err(unreadable)?));
-                    EnvironmentEntry::Directory
-                }
-                FileType::RegularFile => {
-                    let mut file = open_file(dir, Path::new(name))?;
-                    let meta = file
-                        .metadata()
-                        .map_err(|_| invalid("cannot inspect environment file"))?;
-                    if !meta.is_file()
-                        || meta.len() != stat.st_size as u64
-                        || meta.ino() != stat.st_ino
-                        || meta.dev() != stat.st_dev as u64
-                    {
-                        return Err(invalid("environment file changed during admission"));
+                    FileType::RegularFile => {
+                        let mut file = open_file(dir, Path::new(name))?;
+                        let meta = file
+                            .metadata()
+                            .map_err(|_| invalid("cannot inspect environment file"))?;
+                        if !meta.is_file()
+                            || meta.len() != stat.st_size as u64
+                            || meta.ino() != stat.st_ino
+                            || meta.dev() != stat.st_dev as u64
+                        {
+                            return Err(invalid("environment file changed during admission"));
+                        }
+                        budget.charge(meta.len())?;
+                        if let Some(capture) = &mut capture {
+                            capture.file(&path, &stat, &file, &mut scanner)?;
+                        } else {
+                            scanner.scan(&path, &mut file, &meta)?;
+                        }
+                        EnvironmentEntry::File { bytes: meta.len() }
                     }
-                    budget.charge(meta.len())?;
-                    if let Some(capture) = &mut capture {
-                        capture.file(&path, &stat, &file, &mut scanner)?;
-                    } else {
-                        scanner.scan(&mut file, &meta)?;
+                    FileType::Symlink => {
+                        let target = readlinkat(dir, name, Vec::new())
+                            .map_err(|_| invalid("cannot read environment symlink"))?
+                            .into_string()
+                            .map_err(|_| invalid("invalid environment symlink encoding"))?;
+                        budget.charge(target.len() as u64)?;
+                        if let Some(capture) = &mut capture {
+                            capture.symlink(&path, &stat, &target)?;
+                        }
+                        EnvironmentEntry::Symlink(target)
                     }
-                    EnvironmentEntry::File { bytes: meta.len() }
-                }
-                FileType::Symlink => {
-                    let target = readlinkat(dir, name, Vec::new())
-                        .map_err(|_| invalid("cannot read environment symlink"))?
-                        .into_string()
-                        .map_err(|_| invalid("invalid environment symlink encoding"))?;
-                    budget.charge(target.len() as u64)?;
-                    if let Some(capture) = &mut capture {
-                        capture.symlink(&path, &stat, &target)?;
-                    }
-                    EnvironmentEntry::Symlink(target)
-                }
-                _ => return Err(invalid("unsupported special file in environment")),
-            };
+                    _ => return Err(invalid("unsupported special file in environment")),
+                })
+            })()
+            .map_err(at(root, &path))?;
+            if let Some(child) = child_dir {
+                pending.push((path.clone(), child));
+            }
             entries.insert(path, kind);
         }
     }
@@ -461,6 +553,7 @@ fn enumerate(
         &roots,
         &entries,
         capture.as_ref().map(|c| &c.protected),
+        bwrap,
     )?;
     if let Some(capture) = capture {
         capture.checkout = checkout;

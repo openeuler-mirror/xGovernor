@@ -230,6 +230,7 @@ impl WorktreeProvider {
                 CapturePolicy {
                     protected: &provider.protected,
                     secrets: &known_secrets,
+                    bwrap: provider.bwrap.as_deref(),
                 },
             )?;
             let roots = baseline
@@ -591,11 +592,13 @@ impl WorktreeProvider {
             self.repository()
                 .add_worktree(&self.workspace(record.id), &commit)?;
             if let Some(baseline) = baseline {
-                let delta = match environment_restore {
-                    EnvironmentRestore::Full => delta,
-                    _ => None,
-                };
-                baseline.restore(&self.config.state_dir, &self.workspace(record.id), delta)?;
+                baseline.restore(
+                    &self.config.state_dir,
+                    &self.workspace(record.id),
+                    delta,
+                    environment_restore,
+                    self.bwrap.as_deref(),
+                )?;
             }
             ensure_directory(&self.scratch(record.id))?;
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
@@ -691,6 +694,7 @@ impl WorktreeProvider {
                     CapturePolicy {
                         protected: &self.protected,
                         secrets: values,
+                        bwrap: self.bwrap.as_deref(),
                     },
                 )?;
             }

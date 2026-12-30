@@ -76,7 +76,7 @@ impl From<&Stat> for Stamp {
 }
 
 pub(super) struct Capture {
-    pub(super) checkout: super::links::Checkout,
+    pub(super) checkout: super::Checkout,
     pub(super) protected: ProtectedFiles,
     tree: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
@@ -132,7 +132,7 @@ impl Capture {
         duplicate(source, &copy, bytes, reflink)?;
         copy.rewind().map_err(io)?;
         let meta = copy.metadata().map_err(io)?;
-        let sha256 = scanner.scan(&mut copy, &meta)?;
+        let sha256 = scanner.scan(path, &mut copy, &meta)?;
         self.record(path, stat, Kind::File { bytes, sha256 });
         Ok(())
     }
@@ -184,16 +184,20 @@ impl Pending {
         let protected = self.roots.protected_files(workspace, &self.protected)?;
         let anchor = directory(rustix::fs::CWD, workspace)?;
         for root in &self.roots.0 {
-            source_directory(&anchor, root)?;
-            check_git(workspace, root)?;
+            source_directory(&anchor, root).map_err(self.roots.context(root))?;
+            check_git(workspace, root).map_err(self.roots.context(root))?;
         }
         for (path, entry) in &self.capture.entries {
-            let parent = descend(&anchor, path.parent().unwrap(), false)?;
-            let stat =
-                statat(parent, path.file_name().unwrap(), AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
-            protected.check(&stat)?;
+            let parent = descend(&anchor, path.parent().unwrap(), false)
+                .map_err(self.roots.context(path))?;
+            let stat = statat(parent, path.file_name().unwrap(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io)
+                .map_err(self.roots.context(path))?;
+            protected.check(&stat).map_err(self.roots.context(path))?;
             if Stamp::from(&stat) != entry.original {
-                return Err(invalid("environment changed during capture"));
+                return Err(self.roots.context(path)(invalid(
+                    "environment changed during capture",
+                )));
             }
         }
         fs::rename(&self.capture.tree, self.env.join("baseline")).map_err(io)?;
@@ -223,7 +227,11 @@ impl Baseline {
             return Ok(None);
         }
         let roots = validate_roots(paths)?;
-        let CapturePolicy { protected, secrets } = policy;
+        let CapturePolicy {
+            protected,
+            secrets,
+            bwrap,
+        } = policy;
         let files = roots.protected_files(workspace, protected)?;
         let env = state.join("environment");
         fs::DirBuilder::new().mode(0o700).create(&env).map_err(io)?;
@@ -247,11 +255,14 @@ impl Baseline {
             limits,
             secrets,
             Some(capture),
+            bwrap,
         )?;
         // Create links only after the entire graph has passed admission.
         for (path, entry) in &capture.entries {
             if let Kind::Symlink { target, .. } = &entry.kind {
-                std::os::unix::fs::symlink(target, capture.tree.join(path)).map_err(io)?;
+                std::os::unix::fs::symlink(target, capture.tree.join(path))
+                    .map_err(io)
+                    .map_err(pending.roots.context(path))?;
             }
         }
         Ok(Some(pending))
@@ -317,7 +328,9 @@ impl Baseline {
         let mut blocked = BTreeSet::new();
         for root in &self.roots.0 {
             if !matches!(entries.get(root).map(|e| &e.kind), Some(Kind::Directory)) {
-                return Err(invalid("missing environment root in manifest"));
+                return Err(self.roots.context(root)(invalid(
+                    "missing environment root in manifest",
+                )));
             }
             // A candidate file can occupy an ancestor even when restoring
             // without the candidate delta. Preserve it and skip only that tree.
@@ -326,7 +339,11 @@ impl Baseline {
                 RootLocation::BlockedByFile => {
                     blocked.insert(root.as_path());
                 }
-                _ => return Err(invalid("unexpected checkout entry at environment root")),
+                _ => {
+                    return Err(self.roots.context(root)(invalid(
+                        "unexpected checkout entry at environment root",
+                    )))
+                }
             }
         }
         // Path ordering visits parents first. Only ancestors above an asset
@@ -338,36 +355,43 @@ impl Baseline {
             {
                 continue;
             }
-            let parent = path.parent().unwrap();
-            let name = path.file_name().unwrap();
-            let dest = descend(&destination, parent, self.roots.contains(&path))?;
-            // Give the branch owner write access, keeping executable bits but
-            // never transferring set-id or other special permissions.
-            let mode = entry.branch_mode();
-            match entry.kind {
-                Kind::Directory => {
-                    mkdirat(&dest, name, Mode::RWXU).map_err(io)?;
-                    if self.roots.contains(&path) {
-                        require_spelling(&dest, name)?;
+            let materialize = || -> Result<()> {
+                let parent = path.parent().unwrap();
+                let name = path.file_name().unwrap();
+                let dest = descend(&destination, parent, self.roots.contains(&path))?;
+                // Give the branch owner write access, keeping executable bits but
+                // never transferring set-id or other special permissions.
+                let mode = entry.branch_mode();
+                match entry.kind {
+                    Kind::Directory => {
+                        mkdirat(&dest, name, Mode::RWXU).map_err(io)?;
+                        if self.roots.contains(&path) {
+                            require_spelling(&dest, name)?;
+                        }
+                        directory(&dest, Path::new(name))?
+                            .set_permissions(Permissions::from_mode(mode))
+                            .map_err(io)?;
                     }
-                    directory(&dest, Path::new(name))?
-                        .set_permissions(Permissions::from_mode(mode))
-                        .map_err(io)?;
+                    Kind::File { bytes, .. } => {
+                        let src = descend(&source, parent, false)?;
+                        let input = open_file(src, Path::new(name))?;
+                        let output = create_file(&dest, Path::new(name))?;
+                        duplicate(&input, &output, bytes, clone)?;
+                        output
+                            .set_permissions(Permissions::from_mode(mode))
+                            .map_err(io)?;
+                    }
+                    Kind::Symlink { target, sha256, .. } => {
+                        if format!("{:x}", Sha256::digest(target.as_bytes())) != sha256 {
+                            return Err(invalid("environment link manifest mismatch"));
+                        }
+                        symlinkat(target.as_str(), dest, name).map_err(io)?;
+                        links.push(path.clone());
+                    }
                 }
-                Kind::File { bytes, .. } => {
-                    let src = descend(&source, parent, false)?;
-                    let input = open_file(src, Path::new(name))?;
-                    let output = create_file(&dest, Path::new(name))?;
-                    duplicate(&input, &output, bytes, clone)?;
-                    output
-                        .set_permissions(Permissions::from_mode(mode))
-                        .map_err(io)?;
-                }
-                Kind::Symlink { target, .. } => {
-                    symlinkat(target.as_str(), dest, name).map_err(io)?;
-                    links.push(path);
-                }
-            }
+                Ok(())
+            };
+            materialize().map_err(self.roots.context(&path))?;
         }
         Ok(links)
     }

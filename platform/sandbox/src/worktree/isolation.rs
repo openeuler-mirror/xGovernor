@@ -10,9 +10,11 @@ pub(super) const TMP: &str = "/tmp";
 pub(super) const BWRAP: &str = "/usr/bin/bwrap";
 const HOME: &str = "/home/xg";
 
+const TOOLCHAIN: &str = "/usr";
+
 // Mount certificate stores separately from private keys.
 const SYSTEM: &[&str] = &[
-    "/usr",
+    TOOLCHAIN,
     "/bin",
     "/sbin",
     "/lib",
@@ -253,6 +255,34 @@ impl Bwrap {
             host_home,
             host_roots,
         })
+    }
+
+    // Only the toolchain tree and explicitly authorized inputs are eligible.
+    // Other system mounts include configuration, databases and runtime state.
+    pub(super) fn allows_tool(&self, path: &Path) -> bool {
+        (path.starts_with(TOOLCHAIN) || self.read_only.iter().any(|root| path.starts_with(root)))
+            && !self
+                .protected
+                .iter()
+                .chain(&self.protected_dirs)
+                .chain(&self.host_roots)
+                .any(|p| overlaps(path, p))
+            && !overlaps(path, &self.runs)
+    }
+
+    pub(super) fn protected_alias(&self, stat: &rustix::fs::Stat) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        for path in &self.protected {
+            match path.metadata() {
+                Ok(m) if (m.dev(), m.ino()) == (stat.st_dev as u64, stat.st_ino) => {
+                    return Ok(true)
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn probe(&self, state: &Path) -> Result<()> {

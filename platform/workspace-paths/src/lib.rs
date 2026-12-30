@@ -6,16 +6,16 @@ fn leaf(path: &str) -> &str {
 
 /// Name and subtree rules apply before descending into a directory.
 pub fn sensitive_directory(path: &str) -> bool {
+    restricted_directory(path) || leaf(path) == "credentials"
+}
+
+fn restricted_directory(path: &str) -> bool {
     let name = leaf(path);
     name == ".env"
         || name.starts_with(".env.")
         || matches!(
             name,
-            "id_rsa"
-                | "id_ed25519"
-                | "credentials"
-                | "credentials.json"
-                | "application_default_credentials.json"
+            "id_rsa" | "id_ed25519" | "credentials.json" | "application_default_credentials.json"
         )
         || path
             .split('/')
@@ -35,13 +35,40 @@ pub fn sensitive(path: &str) -> bool {
         || name.ends_with(".pfx")
 }
 
+/// Only scanned regular files qualify for these exceptions. A link, a
+/// checkout target or an external mount cannot use its name as proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentContent {
+    Certificate,
+    Template,
+}
+
+pub fn environment_content(path: &str) -> Option<EnvironmentContent> {
+    let name = leaf(path);
+    if matches!(name, ".env.example" | ".env.sample" | ".env.template") {
+        return Some(EnvironmentContent::Template);
+    }
+    if !name.starts_with(".env.")
+        && name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "crt" | "cer" | "der" | "pem"
+                )
+        })
+    {
+        return Some(EnvironmentContent::Certificate);
+    }
+    None
+}
+
 /// Environment assets may include entire home or package-manager directories.
 pub fn sensitive_environment(path: &str, directory: bool) -> bool {
     if path.ends_with("/.config/gcloud") || path.contains("/.config/gcloud/") {
         return true;
     }
     if directory {
-        return sensitive_directory(path);
+        return restricted_directory(path);
     }
     let name = leaf(path);
     sensitive(path)
