@@ -698,6 +698,87 @@ async fn baseline_omits_links_to_a_renamed_package_without_importing_candidate_a
     assert!(error.contains("relative=") && error.contains("leaves workspace"));
 }
 
+#[tokio::test]
+async fn scoring_omits_children_of_a_source_directory_replaced_by_a_file() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    fs::create_dir_all(source.join("tools/build")).unwrap();
+    fs::write(source.join("tools/build/cli"), "original").unwrap();
+    symlink("../../tools/build/cli", source.join(ROOT).join("cli")).unwrap();
+    let provider = fixture.provider();
+    let first = provider
+        .create(freeze(&fixture, &provider).await)
+        .await
+        .unwrap();
+    let branch = workspace(&first);
+    fs::remove_dir_all(branch.join("tools/build")).unwrap();
+    fs::write(branch.join("tools/build"), "standalone").unwrap();
+    assert!(provider.checkpoint(checkpoint(&first)).await.is_err());
+
+    let cli = branch.join(ROOT).join("cli");
+    fs::remove_file(&cli).unwrap();
+    symlink("../../tools/build", &cli).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let full = provider
+        .load(load_request(&snapshot, "full"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(workspace(&full).join(ROOT).join("cli")).unwrap(),
+        b"standalone"
+    );
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap());
+    assert_eq!(fs::read(score.join("tools/build")).unwrap(), b"standalone");
+    assert!(!score.join(ROOT).join("cli").is_symlink());
+}
+
+#[tokio::test]
+async fn restoring_nested_dependencies_does_not_revive_a_deleted_package() {
+    let fixture = Fixture::new();
+    let source = &fixture.config.source_repository;
+    let nested = "packages/react/node_modules";
+    fs::write(source.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::create_dir(source.join("node_modules")).unwrap();
+    fs::create_dir_all(source.join(nested)).unwrap();
+    fs::write(source.join("packages/react/index.js"), "source").unwrap();
+    fs::write(source.join(nested).join("tool"), "installed").unwrap();
+    symlink("../packages/react", source.join("node_modules/react")).unwrap();
+    symlink("react/node_modules/tool", source.join("node_modules/alias")).unwrap();
+    symlink(
+        "../packages/react/node_modules/tool",
+        source.join("node_modules/direct"),
+    )
+    .unwrap();
+    let provider = fixture.provider();
+    let (commit, _) = provider
+        .snapshot_checkout_with_environment(
+            fixture.commit.clone(),
+            vec!["node_modules".into(), nested.into()],
+            Default::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let mut request = fixture.create_request();
+    request.provider_options = json!({"commit": commit});
+    let first = provider.create(request).await.unwrap();
+    let branch = workspace(&first);
+    fs::remove_dir_all(branch.join("packages/react")).unwrap();
+    fs::remove_dir_all(branch.join("node_modules")).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap());
+    assert_eq!(
+        fs::read(score.join("node_modules/direct")).unwrap(),
+        b"installed"
+    );
+    assert!(!score.join("node_modules/react").is_symlink());
+    assert!(!score.join("node_modules/alias").is_symlink());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires bubblewrap and Linux namespaces"]

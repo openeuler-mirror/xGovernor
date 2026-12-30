@@ -399,7 +399,7 @@ LQWXNN0W5dTPip9pBZNOghiaDMU5TGVUVZEGBQ==
     fs::write(deps.join("root.crt"), CERT).unwrap();
     fs::write(
         deps.join("bundle.pem"),
-        format!("# Issuer: CN=fixture\n{CERT}{CERT}"),
+        format!("# Issuer: CN=fixture\n# Serial Number: 0123456789012345678901234567890123456789\n{CERT}{CERT}"),
     )
     .unwrap();
     for name in [".env.example", ".env.sample", ".env.template"] {
@@ -433,4 +433,42 @@ fn checkout_special_files_are_not_valid_link_targets() {
     symlink("../endpoint", source.join("assets/endpoint")).unwrap();
     let error = admit(source, &["assets"]).unwrap_err().to_string();
     assert!(error.contains("unsupported environment symlink target"));
+}
+
+#[test]
+fn credential_checks_distinguish_package_metadata_and_endpoints_from_secrets() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    let package = source.join("assets/credentials");
+    fs::create_dir(&package).unwrap();
+    let json = package.join("package.json");
+    fs::write(&json, r#"{"author":"Alice <alice@example.org> (https://example.org)","keywords":["monkey"],"monkey":"public","authUrl":"https://example.org"}"#).unwrap();
+    let example = source.join("assets/.env.example");
+    fs::write(
+        &example,
+        "AUTH_URL=http://localhost:8080\nTOKEN_ENDPOINT=https://example.org/auth\nAPI_KEY=",
+    )
+    .unwrap();
+    admit(source, &["assets"]).unwrap();
+    for key in [
+        "API_KEY",
+        "ACCESS_TOKEN",
+        "APP_SECRET",
+        "DB_PASSWORD",
+        "AUTHORIZATION",
+    ] {
+        fs::write(&example, format!("{key}=private-value")).unwrap();
+        assert!(admit(source, &["assets"]).is_err(), "{key}");
+    }
+    for value in [
+        "https://example.org/?token=private-value",
+        "https://user:private-value@example.org",
+        "0fr6j8SzVPApRs3cB9oHt2DyXuFw5Qlm",
+    ] {
+        fs::write(&example, format!("AUTH_URL={value}")).unwrap();
+        assert!(admit(source, &["assets"]).is_err());
+    }
+    fs::remove_file(example).unwrap();
+    fs::write(json, r#"{"accessToken":"private-value"}"#).unwrap();
+    assert!(admit(source, &["assets"]).is_err());
 }

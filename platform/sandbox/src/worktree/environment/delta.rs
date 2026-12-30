@@ -163,6 +163,7 @@ impl Baseline {
         workspace: &Path,
         delta: Option<Id>,
         mode: EnvironmentRestore,
+        commit: &str,
         bwrap: Option<&Bwrap>,
     ) -> Result<()> {
         let destination = directory(CWD, workspace)?;
@@ -171,7 +172,8 @@ impl Baseline {
             let base = self.id.clone();
             let links = self.materialize_with(workspace, &BTreeSet::new(), reflink)?;
             let repo = repository(state);
-            let original = (mode == EnvironmentRestore::Baseline).then_some((&repo, base.as_str()));
+            let original =
+                (mode == EnvironmentRestore::Baseline).then_some((&repo, base.as_str(), commit));
             return links::restored(&destination, &links, &roots, bwrap, original);
         };
         let env = directory(CWD, &state.join("environment"))?;

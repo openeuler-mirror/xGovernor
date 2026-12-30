@@ -25,11 +25,12 @@ pub(super) fn captured(
         .flat_map(|root| root.ancestors().skip(1))
         .collect();
     let mut checkout = Checkout::new();
+    let removed = BTreeSet::new();
     for (link, entry) in entries {
         let Entry::Symlink(target) = entry else {
             continue;
         };
-        validate(link, target, bwrap, |path| {
+        validate(link, target, bwrap, &removed, |path| {
             if let Some(entry) = entries.get(path) {
                 return Ok(Some(entry.clone()));
             }
@@ -59,8 +60,17 @@ pub(super) fn restored(
     links: &[PathBuf],
     roots: &EnvironmentRoots,
     bwrap: Option<&Bwrap>,
-    original: Option<(&Repository, &str)>,
+    original: Option<(&Repository, &str, &str)>,
 ) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let removed = match original {
+        Some((repo, base, candidate)) if base != candidate => {
+            repo.removed_directories(base, candidate)?
+        }
+        _ => BTreeSet::new(),
+    };
     let mut omitted = Vec::new();
     let mut verify = Checkout::new();
     for link in links {
@@ -69,7 +79,7 @@ pub(super) fn restored(
             let Some(Entry::Symlink(target)) = read_entry(workspace, link, None, true)? else {
                 return Err(invalid("expected restored environment symlink"));
             };
-            validate(link, &target, bwrap, |path| {
+            validate(link, &target, bwrap, &removed, |path| {
                 let asset = roots.root_of(path).is_some();
                 let entry = read_entry(workspace, path, None, asset)?;
                 if entry.is_none() && (asset || original.is_none()) {
@@ -86,7 +96,7 @@ pub(super) fn restored(
             omitted.push(link);
         }
     }
-    if let Some((repo, commit)) = original {
+    if let Some((repo, commit, _)) = original {
         repo.verify_link_paths(commit, verify)?;
         for link in omitted {
             let parent = descend(workspace, link.parent().unwrap(), false)?;
@@ -147,6 +157,7 @@ fn read_entry(
 enum Destination {
     Directory,
     File,
+    Tool,
     Missing,
 }
 
@@ -154,12 +165,18 @@ fn validate(
     link: &Path,
     target: &str,
     bwrap: Option<&Bwrap>,
+    removed: &BTreeSet<PathBuf>,
     mut lookup: impl FnMut(&Path) -> Result<Option<Entry>>,
 ) -> Result<Destination> {
     let mut path = link.parent().unwrap().to_owned();
-    let dest = resolve(&mut path, target, &mut 40, bwrap, &mut lookup)?;
-    if dest == Destination::Directory && link.starts_with(path) {
+    let dest = resolve(&mut path, target, &mut 40, bwrap, removed, &mut lookup)?;
+    if dest == Destination::Directory && link.starts_with(&path) {
         return Err(invalid("cyclic environment symlink"));
+    }
+    // A recreated parent may still lead to an installed child. Only omit
+    // the link when it names the deleted package directory itself.
+    if dest == Destination::Directory && removed.contains(&path) {
+        return Ok(Destination::Missing);
     }
     Ok(dest)
 }
@@ -177,6 +194,7 @@ fn resolve(
     target: &str,
     remaining: &mut usize,
     bwrap: Option<&Bwrap>,
+    removed: &BTreeSet<PathBuf>,
     lookup: &mut impl FnMut(&Path) -> Result<Option<Entry>>,
 ) -> Result<Destination> {
     follow(remaining)?;
@@ -185,6 +203,11 @@ fn resolve(
     }
     let mut dest = Destination::Directory;
     for part in target.split('/') {
+        if dest == Destination::File && removed.contains(path.as_path()) {
+            // The candidate replaced a source directory with a regular file.
+            // A link ending at the file is valid, but its children are gone.
+            return Ok(Destination::Missing);
+        }
         if dest != Destination::Directory {
             return Err(invalid("invalid environment symlink ancestor"));
         }
@@ -206,9 +229,14 @@ fn resolve(
                     Some(Entry::File { .. }) => Destination::File,
                     Some(Entry::Symlink(next)) => {
                         path.pop();
-                        let result = resolve(path, &next, remaining, bwrap, lookup)?;
-                        if result == Destination::Missing {
-                            return Ok(result);
+                        let result = resolve(path, &next, remaining, bwrap, removed, lookup)?;
+                        // A link removed at the end of this pass must not
+                        // leave a dangling chain through a recreated parent.
+                        if result == Destination::Missing
+                            || (result == Destination::Directory
+                                && removed.contains(path.as_path()))
+                        {
+                            return Ok(Destination::Missing);
                         }
                         result
                     }
@@ -252,7 +280,7 @@ fn tool(target: &str, bwrap: Option<&Bwrap>, remaining: &mut usize) -> Result<De
                 if policy.protected_alias(&stat).map_err(|_| denied())? {
                     return Err(denied());
                 }
-                return Ok(Destination::File);
+                return Ok(Destination::Tool);
             }
             FileType::Symlink => {
                 follow(remaining)?;

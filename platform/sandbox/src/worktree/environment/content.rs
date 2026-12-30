@@ -105,10 +105,14 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 _ => {
-                    let template = rule == Some(EnvironmentContent::Template);
+                    let kind = if rule == Some(EnvironmentContent::Template) {
+                        Line::Template
+                    } else {
+                        Line::Config
+                    };
                     if !input
                         .lines()
-                        .all(|line| line.is_ok_and(|s| public_line(&s, template)))
+                        .all(|line| line.is_ok_and(|s| public_line(&s, kind)))
                     {
                         return Err(invalid("possible credential in environment configuration"));
                     }
@@ -217,27 +221,112 @@ fn certificates(input: &mut impl BufRead) -> bool {
             }
             (Some(data), _) => data.push_str(line),
             (None, "") => {}
-            (None, comment) if comment.starts_with('#') && public_line(comment, false) => {}
+            // Certificate serials and fingerprints can look like opaque tokens.
+            // Keep checking assignments and the scanner's credential signatures.
+            (None, comment)
+                if comment.starts_with('#') && public_line(comment, Line::Certificate) => {}
             _ => return false,
         }
     }
     count > 0 && block.is_none()
 }
 
+// Match words in configuration names, including camelCase and APIKey.
+// An endpoint describes where to authenticate, not the credential itself.
 fn credential_field(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "secret",
-        "password",
-        "passwd",
-        "token",
-        "key",
-        "auth",
-        "credential",
-        "pwd",
-    ]
-    .iter()
-    .any(|name| key.contains(name))
+    let mut words = String::with_capacity(key.len());
+    let bytes = key.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase()
+            && i > 0
+            && (bytes[i - 1].is_ascii_lowercase()
+                || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+        {
+            words.push('_');
+        }
+        words.push(if b.is_ascii_alphanumeric() {
+            b.to_ascii_lowercase() as char
+        } else {
+            '_'
+        });
+    }
+    let mut parts = words.split('_').filter(|s| !s.is_empty()).rev();
+    let Some(last) = parts.next() else {
+        return false;
+    };
+    if matches!(last, "url" | "uri" | "endpoint") {
+        return false;
+    }
+    std::iter::once(last).chain(parts).any(|word| {
+        matches!(
+            word,
+            "secret"
+                | "password"
+                | "passwd"
+                | "token"
+                | "key"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "pwd"
+                | "apikey"
+                | "accesskey"
+                | "privatekey"
+                | "accesstoken"
+                | "refreshtoken"
+                | "clientsecret"
+        )
+    })
+}
+
+// Check values independently of their labels, including URL parameters.
+// Restrict the entropy heuristic to long opaque tokens, not prose or URLs.
+fn opaque_token(value: &str) -> bool {
+    if value.len() < 32
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'='))
+    {
+        return false;
+    }
+    let mut counts = [0usize; 128];
+    for b in value.bytes() {
+        counts[b as usize] += 1;
+    }
+    let entropy: f64 = counts
+        .into_iter()
+        .filter(|&n| n != 0)
+        .map(|n| {
+            let p = n as f64 / value.len() as f64;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 4.0 || (entropy >= 3.0 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn public_value(value: &str) -> bool {
+    let mut words = value.split_whitespace();
+    if words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("bearer") || w.eq_ignore_ascii_case("basic"))
+        && words.next().is_some()
+    {
+        return false;
+    }
+    if let Some((_, query)) = value.split_once('?') {
+        for pair in query.split(['&', '#']) {
+            if let Some((key, value)) = pair.split_once('=') {
+                if credential_field(key) && !placeholder(value) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some((_, url)) = value.split_once("://") {
+        return !url.split(['/', '?', '&', '#', '=']).any(opaque_token);
+    }
+    !value.split(['?', '&', '#', '=']).any(opaque_token)
 }
 
 fn placeholder(value: &str) -> bool {
@@ -261,20 +350,33 @@ fn public_json(value: &serde_json::Value) -> bool {
             }
         }),
         Value::Array(values) => values.iter().all(public_json),
-        Value::String(text) => public_line(text, false),
+        Value::String(text) => public_value(text.trim()) && public_line(text, Line::Config),
         _ => true,
     }
 }
 
-fn public_line(line: &str, template: bool) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Template,
+    Config,
+    Certificate,
+}
+
+fn public_line(line: &str, kind: Line) -> bool {
     let line = line.trim();
-    if line.contains('\0') || (line.contains("://") && line.contains('@')) {
+    if line.contains('\0')
+        || line.split("://").skip(1).any(|url| {
+            url.split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        })
+    {
         return false;
     }
     if line.is_empty() {
         return true;
     }
-    if template && !line.starts_with('#') {
+    if kind == Line::Template && !line.starts_with('#') {
         let Some((key, value)) = line.split_once('=') else {
             return false;
         };
@@ -282,12 +384,18 @@ fn public_line(line: &str, template: bool) -> bool {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return false;
         }
-        return !credential_field(key) || placeholder(value.trim().trim_matches(['"', '\'']));
+        return public_assignment(key, value, kind);
     }
     line.split(',').all(|pair| {
         let Some((key, value)) = pair.split_once(['=', ':']) else {
             return true;
         };
-        !credential_field(key) || placeholder(value.trim().trim_matches(['"', '\'']))
+        public_assignment(key, value, kind)
     })
+}
+
+fn public_assignment(key: &str, value: &str, kind: Line) -> bool {
+    let value = value.trim().trim_matches(['"', '\'']);
+    placeholder(value)
+        || (!credential_field(key) && (kind == Line::Certificate || public_value(value)))
 }

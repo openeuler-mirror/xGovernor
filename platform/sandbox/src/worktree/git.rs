@@ -349,6 +349,39 @@ impl Repository {
         text(checked(git(), &["write-tree"])?)
     }
 
+    // Restoring an environment can recreate a deleted package directory.
+    // Compare the two source trees before interpreting these paths as packages.
+    pub fn removed_directories(&self, base: &str, candidate: &str) -> Result<BTreeSet<PathBuf>> {
+        let changes = checked(
+            command(&self.directory),
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--raw",
+                "-r",
+                "-t",
+                "-z",
+                "--no-renames",
+                "--diff-filter=DT",
+                base,
+                candidate,
+                "--",
+            ],
+        )?;
+        // Without rename detection each raw record has one NUL-delimited path.
+        let mut fields = changes.split(|&b| b == 0).filter(|field| !field.is_empty());
+        let mut removed = BTreeSet::new();
+        while let Some(header) = fields.next() {
+            let name = fields
+                .next()
+                .ok_or_else(|| invalid("incomplete Git tree change"))?;
+            if header.starts_with(b":040000 ") {
+                removed.insert(PathBuf::from(OsStr::from_bytes(name)));
+            }
+        }
+        Ok(removed)
+    }
+
     // Empty or ignored paths may disappear from the snapshot. A changed
     // checkout symlink could also redirect the saved environment on restore.
     pub fn verify_link_paths(&self, commit: &str, mut paths: Checkout) -> Result<()> {

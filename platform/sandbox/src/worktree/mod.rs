@@ -597,6 +597,7 @@ impl WorktreeProvider {
                     &self.workspace(record.id),
                     delta,
                     environment_restore,
+                    &commit,
                     self.bwrap.as_deref(),
                 )?;
             }
