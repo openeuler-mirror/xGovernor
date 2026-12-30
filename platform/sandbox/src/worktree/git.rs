@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use super::environment::EnvironmentRoots;
+use super::environment::{EnvironmentEntry, EnvironmentRoots};
 use super::{conflict, failure, invalid, io, Id, Result, SourceIndex};
 
 fn command(directory: &Path) -> Command {
@@ -349,18 +349,39 @@ impl Repository {
         text(checked(git(), &["write-tree"])?)
     }
 
-    // Only the committed tree proves which ordinary directories survive a
-    // checkout. A directory may contain just empty children or skipped files.
-    pub fn verify_link_paths(&self, commit: &str, mut paths: BTreeSet<PathBuf>) -> Result<()> {
+    // Empty or ignored paths may disappear from the snapshot. A changed
+    // checkout symlink could also redirect the saved environment on restore.
+    pub fn verify_link_paths(
+        &self,
+        commit: &str,
+        mut paths: BTreeMap<PathBuf, EnvironmentEntry>,
+    ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
-        let tree = checked(
-            command(&self.directory),
-            &["ls-tree", "-rtz", "--name-only", commit],
-        )?;
-        for path in zpaths(&tree) {
-            paths.remove(path);
+        let tree = checked(command(&self.directory), &["ls-tree", "-rtz", commit])?;
+        for (header, path) in staged_paths(&tree) {
+            let Some(entry) = paths.remove(path) else {
+                continue;
+            };
+            let matches = match entry {
+                EnvironmentEntry::Directory => header.starts_with(b"040000 "),
+                EnvironmentEntry::File { .. } => header.starts_with(b"100"),
+                EnvironmentEntry::Symlink(target) => {
+                    let oid = header
+                        .strip_prefix(b"120000 blob ")
+                        .ok_or_else(|| invalid("expected checkout symlink"))?;
+                    checked(
+                        command(&self.directory),
+                        &["cat-file", "blob", std::str::from_utf8(oid).map_err(io)?],
+                    )? == target.as_bytes()
+                }
+            };
+            if !matches {
+                return Err(invalid(
+                    "environment symlink depends on a changed checkout path",
+                ));
+            }
         }
         if !paths.is_empty() {
             return Err(invalid(

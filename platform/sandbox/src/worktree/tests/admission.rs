@@ -224,16 +224,40 @@ fn fixed_width_credentials_require_a_right_boundary_across_reads() {
 }
 
 #[test]
-fn symlinks_cannot_leave_the_tree_even_temporarily_or_form_cycles() {
+fn cross_root_links_resolve_in_both_directions_regardless_of_declaration_order() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    fs::create_dir(source.join("other")).unwrap();
+    symlink("../other/tool", source.join("assets/run")).unwrap();
+    symlink("../assets/alias", source.join("other/tool")).unwrap();
+    symlink("../tracked.txt", source.join("assets/alias")).unwrap();
+    for roots in [["assets", "other"], ["other", "assets"]] {
+        let admitted = admit(source, &roots).unwrap();
+        assert!(!admitted.entries.contains_key(Path::new("tracked.txt")));
+    }
+    fs::remove_file(source.join("assets/alias")).unwrap();
+    symlink("run", source.join("assets/alias")).unwrap();
+    assert!(admit(source, &["assets", "other"]).is_err());
+}
+
+#[test]
+fn symlinks_reject_checkout_escapes_git_metadata_and_cycles() {
     let fixture = checkout();
     let source = &fixture.config.source_repository;
     let assets = source.join("assets");
-    fs::write(assets.join("tool"), "tool").unwrap();
+    symlink("..", source.join("redirect")).unwrap();
+    symlink(".git", source.join("metadata")).unwrap();
     symlink("run", assets.join("alias")).unwrap();
+    fs::create_dir_all(source.join(".GiT")).unwrap();
     for target in [
-        "../tracked.txt",
-        "../assets/tool",
-        "/tmp/tool",
+        "../../source/tracked.txt",
+        "../redirect",
+        "../redirect/source/tracked.txt",
+        "../.git/HEAD",
+        "../.GiT/../tracked.txt",
+        "../metadata/HEAD",
+        "../tracked.txt/..",
+        "/",
         "alias",
         ".",
         "missing",
@@ -243,6 +267,21 @@ fn symlinks_cannot_leave_the_tree_even_temporarily_or_form_cycles() {
         assert!(admit(source, &["assets"]).is_err(), "{target}");
         fs::remove_file(link).unwrap();
     }
+}
+
+#[test]
+fn link_depth_includes_checkout_links() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    symlink("../link1", source.join("assets/run")).unwrap();
+    for i in 1..40 {
+        symlink(format!("link{}", i + 1), source.join(format!("link{i}"))).unwrap();
+    }
+    fs::write(source.join("link40"), "target").unwrap();
+    admit(source, &["assets"]).unwrap();
+    fs::remove_file(source.join("link40")).unwrap();
+    symlink("tracked.txt", source.join("link40")).unwrap();
+    assert!(admit(source, &["assets"]).is_err());
 }
 
 #[test]
