@@ -2,7 +2,7 @@ use super::baseline::{checkout, freeze, private_blobs, ROOT};
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-fn checkpoint(branch: &ProviderInstance) -> ProviderCheckpointRequest {
+pub(super) fn checkpoint(branch: &ProviderInstance) -> ProviderCheckpointRequest {
     ProviderCheckpointRequest {
         backend_id: branch.backend_id.clone(),
         instance_id: branch.instance_id.clone(),
@@ -66,6 +66,15 @@ async fn pnpm_links_survive_baseline_checkpoint_restore_and_cleanup() {
     }
     assert_eq!(fs::read(copy.join("vitest/cli")).unwrap(), b"updated");
     assert_eq!(fs::read(copy.join("entry")).unwrap(), b"edited");
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap()).join(modules);
+    assert_eq!(fs::read(score.join("vitest/cli")).unwrap(), b"installed");
+    assert_eq!(
+        fs::read(score.join("@koota/react/index.js")).unwrap(),
+        b"edited"
+    );
+    assert!(!score.join("entry").is_symlink());
     drop(provider);
     assert!(
         WorktreeProvider::cleanup_run(&fixture.config.state_dir, "run-owner")
@@ -428,6 +437,8 @@ async fn sensitive_candidate_assets_are_rejected_before_publication() {
     for (name, value) in [
         (".npmrc", "registry=local"),
         (".env.test", "setting=value"),
+        (".env.example", "PASSWORD=do-not-publish"),
+        ("bundle.pem", "-----BEGIN PRIVATE KEY-----"),
         ("payload", "-----BEGIN OPENSSH PRIVATE KEY-----"),
         ("new", secret),
     ] {
@@ -567,7 +578,12 @@ async fn link_to_unsaved_checkout_directory_is_rejected_before_publication() {
     let target = branch.join("cache");
     fs::create_dir(&target).unwrap();
     symlink("../../cache", branch.join(ROOT).join("link")).unwrap();
-    assert!(provider.checkpoint(checkpoint(&first)).await.is_err());
+    let error = provider
+        .checkpoint(checkpoint(&first))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("root=") && error.contains("relative=") && error.contains("unsaved"));
 
     // A file gives Git a tree to restore at the same path.
     fs::write(target.join("data"), "saved").unwrap();
@@ -632,4 +648,204 @@ async fn reopened_provider_rejects_link_payloads_but_keeps_metadata_changes() {
     WorktreeProvider::cleanup_run(reopened.run_directory(), "run-owner")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn baseline_omits_links_to_a_renamed_package_without_importing_candidate_assets() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    fs::create_dir(source.join("react")).unwrap();
+    fs::write(source.join("react/index.js"), "source").unwrap();
+    symlink("../../react", source.join(ROOT).join("pkg")).unwrap();
+    symlink("pkg/index.js", source.join(ROOT).join("entry")).unwrap();
+    let provider = fixture.provider();
+    let first = provider
+        .create(freeze(&fixture, &provider).await)
+        .await
+        .unwrap();
+    let branch = workspace(&first);
+    fs::rename(branch.join("react"), branch.join("ui")).unwrap();
+    let assets = branch.join(ROOT);
+    fs::write(assets.join("payload"), "candidate").unwrap();
+    fs::remove_file(assets.join("pkg")).unwrap();
+    symlink("../../ui", assets.join("pkg")).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let full = provider
+        .load(load_request(&snapshot, "continue"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(workspace(&full).join(ROOT).join("entry")).unwrap(),
+        b"source"
+    );
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap());
+    assert_eq!(fs::read(score.join("ui/index.js")).unwrap(), b"source");
+    assert_eq!(
+        fs::read(score.join(ROOT).join("payload")).unwrap(),
+        b"installed bytes"
+    );
+    for link in ["pkg", "entry"] {
+        assert!(!score.join(ROOT).join(link).is_symlink());
+    }
+
+    symlink("../outside", branch.join("react")).unwrap();
+    let unsafe_snapshot = provider.checkpoint(checkpoint(&first)).await.unwrap();
+    let mut request = load_request(&unsafe_snapshot, "unsafe");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let error = provider.load(request).await.unwrap_err().to_string();
+    assert!(error.contains("relative=") && error.contains("leaves workspace"));
+}
+
+#[tokio::test]
+async fn scoring_omits_children_of_a_source_directory_replaced_by_a_file() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    fs::create_dir_all(source.join("tools/build")).unwrap();
+    fs::write(source.join("tools/build/cli"), "original").unwrap();
+    symlink("../../tools/build/cli", source.join(ROOT).join("cli")).unwrap();
+    let provider = fixture.provider();
+    let first = provider
+        .create(freeze(&fixture, &provider).await)
+        .await
+        .unwrap();
+    let branch = workspace(&first);
+    fs::remove_dir_all(branch.join("tools/build")).unwrap();
+    fs::write(branch.join("tools/build"), "standalone").unwrap();
+    assert!(provider.checkpoint(checkpoint(&first)).await.is_err());
+
+    let cli = branch.join(ROOT).join("cli");
+    fs::remove_file(&cli).unwrap();
+    symlink("../../tools/build", &cli).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let full = provider
+        .load(load_request(&snapshot, "full"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(workspace(&full).join(ROOT).join("cli")).unwrap(),
+        b"standalone"
+    );
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap());
+    assert_eq!(fs::read(score.join("tools/build")).unwrap(), b"standalone");
+    assert!(!score.join(ROOT).join("cli").is_symlink());
+}
+
+#[tokio::test]
+async fn restoring_nested_dependencies_does_not_revive_a_deleted_package() {
+    let fixture = Fixture::new();
+    let source = &fixture.config.source_repository;
+    let nested = "packages/react/node_modules";
+    fs::write(source.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::create_dir(source.join("node_modules")).unwrap();
+    fs::create_dir_all(source.join(nested)).unwrap();
+    fs::write(source.join("packages/react/index.js"), "source").unwrap();
+    fs::write(source.join(nested).join("tool"), "installed").unwrap();
+    symlink("../packages/react", source.join("node_modules/react")).unwrap();
+    symlink("react/node_modules/tool", source.join("node_modules/alias")).unwrap();
+    symlink(
+        "../packages/react/node_modules/tool",
+        source.join("node_modules/direct"),
+    )
+    .unwrap();
+    let provider = fixture.provider();
+    let (commit, _) = provider
+        .snapshot_checkout_with_environment(
+            fixture.commit.clone(),
+            vec!["node_modules".into(), nested.into()],
+            Default::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let mut request = fixture.create_request();
+    request.provider_options = json!({"commit": commit});
+    let first = provider.create(request).await.unwrap();
+    let branch = workspace(&first);
+    fs::remove_dir_all(branch.join("packages/react")).unwrap();
+    fs::remove_dir_all(branch.join("node_modules")).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let mut request = load_request(&snapshot, "score");
+    request.provider_options = json!({"environment_restore":"baseline"});
+    let score = workspace(&provider.load(request).await.unwrap());
+    assert_eq!(
+        fs::read(score.join("node_modules/direct")).unwrap(),
+        b"installed"
+    );
+    assert!(!score.join("node_modules/react").is_symlink());
+    assert!(!score.join("node_modules/alias").is_symlink());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires bubblewrap and Linux namespaces"]
+async fn absolute_tools_require_a_read_only_mount_for_capture_and_restore() {
+    let fixture = checkout();
+    let link = fixture.config.source_repository.join(ROOT).join("python");
+    symlink("/usr/bin/python3", &link).unwrap();
+    let plain = fixture.provider();
+    let error = plain
+        .snapshot_checkout_with_environment(
+            fixture.commit.clone(),
+            vec![ROOT.into()],
+            Default::default(),
+            vec![],
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("read_only_paths") && !error.contains("/usr/bin"));
+    let tools = tempfile::tempdir_in("/tmp").unwrap();
+    let exe = tools.path().join("tool");
+    fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&exe, link.with_file_name("tool")).unwrap();
+    let sensitive = tools.path().join(".env");
+    fs::write(&sensitive, "secret").unwrap();
+    fs::set_permissions(&sensitive, fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = WorktreeProvider::open_with_paths(
+        fixture.config.clone(),
+        WorktreeIsolation::Bwrap,
+        &[],
+        &[tools.path().to_owned()],
+    )
+    .unwrap();
+    let first = provider
+        .create(freeze(&fixture, &provider).await)
+        .await
+        .unwrap();
+    let backend = provider.attach(&first).await.unwrap();
+    let result = backend
+        .exec()
+        .exec(shell("app/assets/python -V && app/assets/tool"))
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    let snapshot = make_snapshot(&provider, &first).await;
+    let next = provider
+        .load(load_request(&snapshot, "next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_link(workspace(&next).join(ROOT).join("tool")).unwrap(),
+        exe
+    );
+    assert!(plain.load(load_request(&snapshot, "plain")).await.is_err());
+    let bad = workspace(&first).join(ROOT).join("bad");
+    symlink("/usr/bin/python3", tools.path().join("redirect")).unwrap();
+    for target in [
+        sensitive,
+        PathBuf::from("/etc/passwd"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/usr/../usr/bin/python3"),
+        tools.path().join("redirect"),
+    ] {
+        symlink(target, &bad).unwrap();
+        assert!(provider.checkpoint(checkpoint(&first)).await.is_err());
+        fs::remove_file(&bad).unwrap();
+    }
 }

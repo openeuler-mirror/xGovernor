@@ -378,3 +378,97 @@ fn candidate_never_indexes_environment_roots_or_writes_their_blobs() {
         }
     }
 }
+
+#[test]
+fn public_dependencies_require_safe_content_and_keep_errors_private() {
+    const CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBODCB66ADAgECAhReOVSFIzBHsAlk4h1NU/xfGzKNIzAFBgMrZXAwEjEQMA4G
+A1UEAwwHZml4dHVyZTAeFw0yNjEyMzAwODEzMTdaFw0yNzAxMjkwODEzMTdaMBIx
+EDAOBgNVBAMMB2ZpeHR1cmUwKjAFBgMrZXADIQA8YwFSOvw+3pH7qZHagktRDHWv
+Ugh+eZ3M9sir82Ome6NTMFEwHQYDVR0OBBYEFLH5OPWFCfpQsStOWdTxywTHg0wR
+MB8GA1UdIwQYMBaAFLH5OPWFCfpQsStOWdTxywTHg0wRMA8GA1UdEwEB/wQFMAMB
+Af8wBQYDK2VwA0EAVozr7INBJ4SRmcqEFXdciIxyDQ5GL++Zy/FMAFuPRCmxhBd1
+LQWXNN0W5dTPip9pBZNOghiaDMU5TGVUVZEGBQ==
+-----END CERTIFICATE-----
+";
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    let deps = source.join("assets/credentials");
+    fs::create_dir(&deps).unwrap();
+    fs::write(deps.join("index.js"), "export const user = null").unwrap();
+    fs::write(deps.join("root.crt"), CERT).unwrap();
+    fs::write(
+        deps.join("bundle.pem"),
+        format!("# Issuer: CN=fixture\n# Serial Number: 0123456789012345678901234567890123456789\n{CERT}{CERT}"),
+    )
+    .unwrap();
+    for name in [".env.example", ".env.sample", ".env.template"] {
+        fs::write(deps.join(name), "PORT=8080\nAPI_TOKEN=").unwrap();
+    }
+    admit(source, &["assets"]).unwrap();
+    for (name, value) in [
+        ("private-name.key", "key material"),
+        ("config.json", r#"{"db":{"password":"private-value"}}"#),
+        (".env", "PORT=8080"),
+        (".env.example", "API_TOKEN=private-value"),
+        ("private-name.pem", "-----BEGIN PRIVATE KEY-----"),
+        ("private-name.crt", "unrecognized data"),
+    ] {
+        fs::write(deps.join(name), value).unwrap();
+        let error = admit(source, &["assets"]).unwrap_err().to_string();
+        assert!(
+            error.contains("root=") && error.contains("relative=credentials/"),
+            "{error}"
+        );
+        assert!(!error.contains("private-name") && !error.contains(value));
+        fs::remove_file(deps.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn checkout_special_files_are_not_valid_link_targets() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    let _socket = UnixListener::bind(source.join("endpoint")).unwrap();
+    symlink("../endpoint", source.join("assets/endpoint")).unwrap();
+    let error = admit(source, &["assets"]).unwrap_err().to_string();
+    assert!(error.contains("unsupported environment symlink target"));
+}
+
+#[test]
+fn credential_checks_distinguish_package_metadata_and_endpoints_from_secrets() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    let package = source.join("assets/credentials");
+    fs::create_dir(&package).unwrap();
+    let json = package.join("package.json");
+    fs::write(&json, r#"{"author":"Alice <alice@example.org> (https://example.org)","keywords":["monkey"],"monkey":"public","authUrl":"https://example.org"}"#).unwrap();
+    let example = source.join("assets/.env.example");
+    fs::write(
+        &example,
+        "AUTH_URL=http://localhost:8080\nTOKEN_ENDPOINT=https://example.org/auth\nAPI_KEY=",
+    )
+    .unwrap();
+    admit(source, &["assets"]).unwrap();
+    for key in [
+        "API_KEY",
+        "ACCESS_TOKEN",
+        "APP_SECRET",
+        "DB_PASSWORD",
+        "AUTHORIZATION",
+    ] {
+        fs::write(&example, format!("{key}=private-value")).unwrap();
+        assert!(admit(source, &["assets"]).is_err(), "{key}");
+    }
+    for value in [
+        "https://example.org/?token=private-value",
+        "https://user:private-value@example.org",
+        "0fr6j8SzVPApRs3cB9oHt2DyXuFw5Qlm",
+    ] {
+        fs::write(&example, format!("AUTH_URL={value}")).unwrap();
+        assert!(admit(source, &["assets"]).is_err());
+    }
+    fs::remove_file(example).unwrap();
+    fs::write(json, r#"{"accessToken":"private-value"}"#).unwrap();
+    assert!(admit(source, &["assets"]).is_err());
+}
