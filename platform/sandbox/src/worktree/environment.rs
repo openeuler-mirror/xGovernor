@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 mod baseline;
 mod content;
 mod delta;
+mod links;
 
 pub(super) use baseline::Baseline;
 pub(super) use delta::remove_delta;
@@ -166,7 +167,7 @@ fn locate_root(workspace: &Path, root: &Path) -> Result<RootLocation> {
     Err(invalid("empty environment root"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum EnvironmentEntry {
     Directory,
     File { bytes: u64 },
@@ -351,8 +352,8 @@ impl Budget {
     }
 }
 
-/// Enumerate without following links. Validate the link graph against exactly
-/// the entries admitted, without consulting any target outside the checkout.
+/// Enumerate only the selected trees. Links may also reference checkout paths,
+/// which are verified separately and never added to the environment.
 pub fn admit_environment(
     workspace: &Path,
     paths: &[String],
@@ -381,7 +382,7 @@ fn enumerate(
         ..Default::default()
     };
     let mut scanner = content::Scanner::new(known_secrets);
-    let anchor = File::open(workspace).map_err(|_| invalid("cannot open environment workspace"))?;
+    let anchor = directory(rustix::fs::CWD, workspace)?;
     for root in &roots.0 {
         let dir = source_directory(&anchor, root)?;
         check_git(workspace, root)?;
@@ -454,56 +455,15 @@ fn enumerate(
             };
             entries.insert(path, kind);
         }
-        for (path, entry) in entries
-            .range(root.clone()..)
-            .take_while(|(p, _)| p.starts_with(root))
-        {
-            if let EnvironmentEntry::Symlink(target) = entry {
-                let resolved = resolve(&entries, root, path, target, &mut 40)?;
-                if path.starts_with(resolved) {
-                    return Err(invalid("cyclic environment symlink"));
-                }
-            }
-        }
+    }
+    let checkout = links::captured(
+        &anchor,
+        &roots,
+        &entries,
+        capture.as_ref().map(|c| &c.protected),
+    )?;
+    if let Some(capture) = capture {
+        capture.checkout = checkout;
     }
     Ok(AdmittedEnvironment { roots, entries })
-}
-
-fn resolve(
-    entries: &BTreeMap<PathBuf, EnvironmentEntry>,
-    root: &Path,
-    link: &Path,
-    target: &str,
-    remaining: &mut usize,
-) -> Result<PathBuf> {
-    if target.starts_with('/') {
-        return Err(invalid("absolute environment symlink"));
-    }
-    *remaining = remaining
-        .checked_sub(1)
-        .ok_or_else(|| invalid("cyclic or too deep environment symlink"))?;
-    let mut path = link.parent().unwrap().to_owned();
-    for part in target.split('/') {
-        if !matches!(entries.get(&path), Some(EnvironmentEntry::Directory)) {
-            return Err(invalid("invalid environment symlink ancestor"));
-        }
-        match part {
-            "" | "." => continue,
-            ".." if path == root => return Err(invalid("environment symlink leaves its root")),
-            ".." => {
-                path.pop();
-            }
-            name => {
-                path.push(name);
-                match entries.get(&path) {
-                    None => return Err(invalid("dangling environment symlink")),
-                    Some(EnvironmentEntry::Symlink(next)) => {
-                        path = resolve(entries, root, &path, next, remaining)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(path)
 }

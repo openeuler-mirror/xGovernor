@@ -12,6 +12,78 @@ fn checkpoint(branch: &ProviderInstance) -> ProviderCheckpointRequest {
 }
 
 #[tokio::test]
+async fn pnpm_links_survive_baseline_checkpoint_restore_and_cleanup() {
+    let fixture = Fixture::new();
+    let source = &fixture.config.source_repository;
+    let modules = "packages/core/node_modules";
+    let store = "node_modules/.pnpm/vitest/node_modules/vitest";
+    let tool = "../../../node_modules/.pnpm/vitest/node_modules/vitest";
+    fs::write(source.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::create_dir_all(source.join(modules).join("@koota")).unwrap();
+    fs::create_dir_all(source.join(store)).unwrap();
+    fs::create_dir_all(source.join("packages/react")).unwrap();
+    fs::write(source.join(store).join("cli"), "installed").unwrap();
+    fs::write(source.join("packages/react/index.js"), "source").unwrap();
+    symlink(tool, source.join(modules).join("vitest")).unwrap();
+    symlink("../../../react", source.join(modules).join("@koota/react")).unwrap();
+
+    let provider = fixture.provider();
+    let (commit, _) = provider
+        .snapshot_checkout_with_environment(
+            fixture.commit.clone(),
+            vec![modules.into(), "node_modules".into()],
+            Default::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let mut request = fixture.create_request();
+    request.provider_options = json!({"commit": commit});
+    let first = provider.create(request).await.unwrap();
+    let branch = workspace(&first);
+    let deps = branch.join(modules);
+    assert_eq!(fs::read(deps.join("vitest/cli")).unwrap(), b"installed");
+    assert_eq!(
+        fs::read(deps.join("@koota/react/index.js")).unwrap(),
+        b"source"
+    );
+    fs::write(deps.join("vitest/cli"), "updated").unwrap();
+    fs::write(deps.join("@koota/react/index.js"), "edited").unwrap();
+    symlink("react", branch.join("packages/current")).unwrap();
+    symlink("../../current/index.js", deps.join("entry")).unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let restored = provider
+        .load(load_request(&snapshot, "next"))
+        .await
+        .unwrap();
+    let copy = workspace(&restored).join(modules);
+    for (name, target) in [
+        ("vitest", tool),
+        ("@koota/react", "../../../react"),
+        ("entry", "../../current/index.js"),
+    ] {
+        assert_eq!(fs::read_link(copy.join(name)).unwrap(), Path::new(target));
+    }
+    assert_eq!(fs::read(copy.join("vitest/cli")).unwrap(), b"updated");
+    assert_eq!(fs::read(copy.join("entry")).unwrap(), b"edited");
+    drop(provider);
+    assert!(
+        WorktreeProvider::cleanup_run(&fixture.config.state_dir, "run-owner")
+            .await
+            .unwrap()
+    );
+    assert!(!copy.exists());
+    assert_eq!(
+        fs::read(source.join(store).join("cli")).unwrap(),
+        b"installed"
+    );
+    assert_eq!(
+        fs::read(source.join("packages/react/index.js")).unwrap(),
+        b"source"
+    );
+}
+
+#[tokio::test]
 async fn restored_environment_replays_changes_without_sharing_files() {
     let fixture = checkout();
     let source = fixture.config.source_repository.join(ROOT);

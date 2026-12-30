@@ -301,6 +301,33 @@ async fn cross_device_clone_falls_back_to_an_independent_complete_copy() {
 }
 
 #[test]
+fn redirected_checkout_link_prevents_baseline_publication() {
+    let fixture = checkout();
+    let provider = fixture.provider();
+    let state = &provider.config.state_dir;
+    let source = &fixture.config.source_repository;
+    let alias = source.join("alias");
+    symlink("tracked.txt", &alias).unwrap();
+    symlink("../../alias", source.join(ROOT).join("entry")).unwrap();
+    let pending = Baseline::stage(
+        state,
+        source,
+        &[ROOT.into()],
+        EnvironmentLimits::default(),
+        CapturePolicy::default(),
+    )
+    .unwrap()
+    .unwrap();
+
+    fs::remove_file(&alias).unwrap();
+    symlink("../outside", &alias).unwrap();
+    let commit = commit_fixture(source);
+    provider.repository().import(source, &commit).unwrap();
+    assert!(pending.publish(source, &commit, || Ok(())).is_err());
+    assert!(!state.join("environment").exists());
+}
+
+#[test]
 fn changed_input_prevents_publication() {
     let fixture = checkout();
     let provider = fixture.provider();

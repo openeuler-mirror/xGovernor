@@ -76,7 +76,8 @@ impl From<&Stat> for Stamp {
 }
 
 pub(super) struct Capture {
-    protected: ProtectedFiles,
+    pub(super) checkout: super::links::Checkout,
+    pub(super) protected: ProtectedFiles,
     tree: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
 }
@@ -163,6 +164,8 @@ impl Pending {
         commit: &str,
         publish_source: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        repository(self.env.parent().unwrap())
+            .verify_link_paths(commit, std::mem::take(&mut self.capture.checkout))?;
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -179,7 +182,7 @@ impl Pending {
         // Recheck earlier files too. A directory's ctime covers additions and
         // removals, but not in-place edits to an already scanned child.
         let protected = self.roots.protected_files(workspace, &self.protected)?;
-        let anchor = File::open(workspace).map_err(io)?;
+        let anchor = directory(rustix::fs::CWD, workspace)?;
         for root in &self.roots.0 {
             source_directory(&anchor, root)?;
             check_git(workspace, root)?;
@@ -227,6 +230,7 @@ impl Baseline {
         let mut pending = Pending {
             protected: protected.to_vec(),
             capture: Capture {
+                checkout: Default::default(),
                 protected: files,
                 tree: env.join("staging"),
                 entries: BTreeMap::new(),

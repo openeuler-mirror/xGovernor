@@ -3,9 +3,9 @@
 
 use super::baseline::{create_file, descend, duplicate, reflink, Entry, Kind};
 use super::{
-    check_path, check_repository_boundary, content::Scanner, directory, locate_root, open_file,
-    Baseline, Budget, CapturePolicy, EnvironmentLimits, EnvironmentRoots, ProtectedFiles,
-    RootLocation,
+    check_path, check_repository_boundary, content::Scanner, directory, links, locate_root,
+    open_file, Baseline, Budget, CapturePolicy, EnvironmentEntry, EnvironmentLimits,
+    EnvironmentRoots, ProtectedFiles, RootLocation,
 };
 use crate::worktree::{
     ensure_directory, invalid, io, is_directory, remove_directory, repository, Id, Result,
@@ -52,7 +52,7 @@ impl Baseline {
         let mut remaining: BTreeMap<PathBuf, Entry> =
             serde_json::from_reader(self.manifest).map_err(io)?;
         let mut delta = Delta::default();
-        let mut links = Vec::new();
+        let mut entries = BTreeMap::new();
         let mut budget = Budget {
             limits,
             ..Default::default()
@@ -64,16 +64,14 @@ impl Baseline {
                 remaining.remove(path),
                 &protected,
                 &mut budget,
-                &mut links,
+                &mut entries,
             )
         };
         let anchor = directory(CWD, workspace)?;
-        let mut parents = BTreeSet::new();
         for root in &self.roots.0 {
             let RootLocation::Present(parent) = locate_root(workspace, root)? else {
                 continue;
             };
-            parents.extend(root.ancestors().skip(1));
             let mut pending = Vec::new();
             if visit(&parent, root)? {
                 pending.push(root.clone());
@@ -97,15 +95,9 @@ impl Baseline {
                 }
             }
         }
-        // Restoring a present environment root also recreates its ancestors.
-        // Every other path traversed outside the roots must come from Git.
-        let mut checkout_paths = BTreeSet::new();
-        validate_links(&anchor, &links, |path| {
-            if !parents.contains(path) && !path.ancestors().any(|p| self.roots.contains(p)) {
-                checkout_paths.insert(path.to_owned());
-            }
-        })?;
-        repository(state).verify_link_paths(commit, checkout_paths)?;
+        let checkout = links::captured(&anchor, &self.roots, &entries, Some(&protected))?;
+        drop(entries);
+        repository(state).verify_link_paths(commit, checkout)?;
         delta.removed.extend(remaining.into_keys());
         if delta.changed.is_empty() && delta.removed.is_empty() {
             return Ok(None);
@@ -155,7 +147,7 @@ impl Baseline {
         let destination = directory(CWD, workspace)?;
         let Some(id) = delta else {
             let links = self.materialize_with(workspace, &BTreeSet::new(), reflink)?;
-            return validate_links(&destination, &links, |_| {});
+            return links::restored(&destination, &links);
         };
         let env = directory(CWD, &state.join("environment"))?;
         let source = descend(&env, &Path::new("deltas").join(id.to_string()), false)?;
@@ -186,7 +178,7 @@ impl Delta {
         old: Option<Entry>,
         protected: &ProtectedFiles,
         budget: &mut Budget,
-        links: &mut Vec<PathBuf>,
+        entries: &mut BTreeMap<PathBuf, EnvironmentEntry>,
     ) -> Result<bool> {
         let name = Path::new(path.file_name().unwrap());
         let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
@@ -196,10 +188,17 @@ impl Delta {
         check_path(path, kind.is_dir())?;
         let previous = old.as_ref().map(|e| &e.kind);
         let change = match kind {
-            FileType::Directory if matches!(previous, Some(Kind::Directory)) => Change::Mode(mode),
-            FileType::Directory => Change::Directory(mode),
+            FileType::Directory => {
+                entries.insert(path.to_owned(), EnvironmentEntry::Directory);
+                if matches!(previous, Some(Kind::Directory)) {
+                    Change::Mode(mode)
+                } else {
+                    Change::Directory(mode)
+                }
+            }
             FileType::RegularFile => {
                 let bytes = stat.st_size as u64;
+                entries.insert(path.to_owned(), EnvironmentEntry::File { bytes });
                 let comparable = match previous {
                     Some(Kind::File {
                         bytes: size,
@@ -225,11 +224,11 @@ impl Delta {
                 }
             }
             FileType::Symlink => {
-                links.push(path.to_owned());
                 let target = readlinkat(parent, name, Vec::new())
                     .map_err(io)?
                     .into_string()
                     .map_err(|_| invalid("invalid environment symlink encoding"))?;
+                entries.insert(path.to_owned(), EnvironmentEntry::Symlink(target.clone()));
                 if matches!(previous, Some(Kind::Symlink { target: old, .. }) if *old == target) {
                     return Ok(false);
                 }
@@ -284,7 +283,7 @@ impl Delta {
                 }
             }
         }
-        validate_links(workspace, &links, |_| {})?;
+        links::restored(workspace, &links)?;
         // Restrictive directory modes must not prevent creating their children.
         for (path, change) in self.changed.into_iter().rev() {
             if let Change::Mode(mode) | Change::Directory(mode) = change {
@@ -297,65 +296,6 @@ impl Delta {
         }
         Ok(())
     }
-}
-
-// A link with unchanged text can resolve differently after a directory
-// replacement. Check all surviving links against the complete tree.
-fn validate_links(workspace: &File, links: &[PathBuf], mut visit: impl FnMut(&Path)) -> Result<()> {
-    for path in links {
-        let mut dirs = vec![Some(workspace.try_clone().map_err(io)?)];
-        let path = path
-            .to_str()
-            .ok_or_else(|| invalid("invalid environment path encoding"))?;
-        check_target(&mut dirs, &mut PathBuf::new(), path, &mut 40, &mut visit)?;
-    }
-    Ok(())
-}
-
-fn check_target(
-    dirs: &mut Vec<Option<File>>,
-    resolved: &mut PathBuf,
-    target: &str,
-    remaining: &mut usize,
-    visit: &mut impl FnMut(&Path),
-) -> Result<()> {
-    if target.starts_with('/') {
-        return Err(invalid("absolute environment symlink"));
-    }
-    for part in target.split('/') {
-        let Some(parent) = dirs.last().unwrap() else {
-            return Err(invalid("invalid environment symlink ancestor"));
-        };
-        match part {
-            "" | "." => continue,
-            ".." => {
-                if dirs.len() == 1 {
-                    return Err(invalid("environment symlink leaves workspace"));
-                }
-                dirs.pop();
-                resolved.pop();
-                continue;
-            }
-            _ => {}
-        }
-        let stat = statat(parent, part, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|_| invalid("cannot resolve environment symlink"))?;
-        resolved.push(part);
-        visit(resolved);
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => dirs.push(Some(directory(parent, Path::new(part))?)),
-            FileType::Symlink => {
-                *remaining = remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| invalid("cyclic or too deep environment symlink"))?;
-                let next = readlinkat(parent, part, Vec::new()).map_err(io)?;
-                resolved.pop();
-                check_target(dirs, resolved, next.to_str().map_err(io)?, remaining, visit)?;
-            }
-            _ => dirs.push(None),
-        }
-    }
-    Ok(())
 }
 
 fn set_mode(file: File, mode: u32) -> Result<()> {
